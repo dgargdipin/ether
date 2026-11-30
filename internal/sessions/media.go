@@ -1114,6 +1114,9 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		return
 	}
 	if len(tail) == 1 && tail[0] == "file" && (s.format == frontend.StreamDirect || (s.public.Protocol == "vela" && (s.opts.DirectPlay || s.opts.DirectStream))) {
+		if protocol == "silo" && access != nil && viewer.IsOwner && !s.live && !s.originalReplaced && s.format == frontend.StreamDirect && b.redirectSiloOriginal(w, r, s.playID) {
+			return
+		}
 		if s.decision.Reason == "original_runtime" {
 			policy, _ := core.RangeResponseFrom(r.Context())
 			policy.StrictRanges = true

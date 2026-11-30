@@ -28,6 +28,8 @@ import (
 
 // BrokerDeps are the explicit dependencies shared by all protocol surfaces.
 type BrokerDeps struct {
+	// SiloOwnerDirectDelivery opts the owner into receiving TorBox account-bearing links.
+	SiloOwnerDirectDelivery func() bool
 	PreviewAvailable func() bool
 	ExtraLookup      func(core.RatingKey) (frontend.Extra, bool)
 	ExtraSource      func(context.Context, *core.Viewer, *core.Title, core.RatingKey, string) (PreviewSource, error)
