@@ -28,7 +28,9 @@ import (
 //	Torrentio, KnightCrawler, Peerflix  /resolve/{service}/{key}/{hash}/{cache}/{fileIdx}/{file}
 //	Comet                               /{config}/playback/{hash}/{fileIdx|n}/…  and bingeGroup "comet|{hash}"
 //	MediaFusion                         /streaming_provider/{secret}/{stream|playback}/{hash}[/…]
-//	StremThru (Torz)                    …/strem/{hash}[/{fileIdx}]/…
+//	StremThru (Torz)                    …/strem/{hash}[/{fileIdx}]/… and
+//	                                    …/strem/{id}/{store}/{hash}[/{fileIdx}]/…
+//	Meteor                              /{secret}/play/{hash}[/{fileIdx}]/…
 //	TorBox, Comet (older)               a base64 JSON path segment: ["{hash}", …] or {"infoHash": …, "fileIdx": …}
 //	StremThru Store, TorBox             bingeGroup ending in "|{hash}" (also ":" / "-")
 //	any                                 ?infoHash= / ?info_hash= / ?hash= / ?btih= / ?magnet=, magnet: URLs
@@ -42,6 +44,15 @@ import (
 var resolveServices = map[string]bool{
 	"realdebrid": true, "alldebrid": true, "premiumize": true, "torbox": true,
 	"debridlink": true, "offcloud": true, "easydebrid": true, "putio": true,
+}
+
+// stremStores are the store codes StremThru puts between the torrent's id
+// and its hash on the current play route (…/strem/{id}/{store}/{hash}/…).
+// Naming the store is what keeps that route from being read out of a path
+// that merely happens to carry a 40-hex segment.
+var stremStores = map[string]bool{
+	"tb": true, "rd": true, "ad": true, "pm": true, "dl": true,
+	"oc": true, "ed": true, "pu": true, "st": true,
 }
 
 // hex40 returns s lower-cased when it is exactly a 40-hex v1 info hash.
@@ -140,10 +151,22 @@ func pathTorrent(rawPath string) linkMatch {
 			if v := strings.ToLower(seg(i + 2)); v == "stream" || v == "playback" {
 				m.add(hex40(seg(i+3)), -1)
 			}
+		case "play":
+			// Meteor: …/play/{hash}/{fileIdx|n}/… — a hash followed by an
+			// index or its placeholder, never a hash before a file name.
+			if h := hex40(seg(i + 1)); h != "" && placeholderIndex(seg(i+2)) {
+				m.add(h, fileIndex(seg(i+2)))
+			}
 		case "strem":
-			// StremThru: …/strem/{hash}/{fileIdx}/…
+			// StremThru: …/strem/{hash}/{fileIdx}/… and the current
+			// …/strem/{id}/{store}/{hash}/{fileIdx}/… route, where the
+			// id is the IMDb/tmdb id the add-on looked the title up by.
 			if h := hex40(seg(i + 1)); h != "" {
 				m.add(h, fileIndex(seg(i+2)))
+			} else if stremStores[strings.ToLower(seg(i+2))] {
+				if h := hex40(seg(i + 3)); h != "" && placeholderIndex(seg(i+4)) {
+					m.add(h, fileIndex(seg(i+4)))
+				}
 			}
 		}
 	}
