@@ -276,6 +276,10 @@ type ProviderOptions struct {
 	PollInterval time.Duration // 0 = 500ms
 	ReadyPolls   int           // 0 = 6: how long a cached torrent may take to report ready
 	Now          func() time.Time
+	// UserIP is the viewer's public address for providers that pick a CDN
+	// edge by it (TorBox user_ip). Empty leaves the provider to route by the
+	// requesting host.
+	UserIP string
 }
 
 func (o ProviderOptions) withDefaults(base string) ProviderOptions {

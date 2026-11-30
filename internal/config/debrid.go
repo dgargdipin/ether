@@ -33,6 +33,17 @@ type Debrid struct {
 	ReadAheadChunks int `json:"readAheadChunks,omitempty"`
 	// MaxConnections caps concurrent range requests per open file (0 = 4).
 	MaxConnections int `json:"maxConnections,omitempty"`
+	// UserIP is the viewer's public address, sent to providers that choose a
+	// CDN edge from it (TorBox's user_ip). Set it when clients reach Ether over
+	// a private overlay such as Tailscale: the request's source address is then
+	// the overlay's CGNAT address, which no provider can route by.
+	UserIP string `json:"userIp,omitempty"`
+	// DirectToClient lets a frontend answer an authorised direct-play range
+	// read with the provider's own file URL, so the bytes travel provider ->
+	// player instead of through Ether. Off by default: it discloses a signed
+	// provider link to the client and makes the provider see the client's
+	// address.
+	DirectToClient bool `json:"directToClient,omitempty"`
 }
 
 // DebridProvider is one debrid account.

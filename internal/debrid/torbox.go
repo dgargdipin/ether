@@ -592,6 +592,12 @@ func (p *torBox) Link(ctx context.Context, h Handle) (DirectLink, error) {
 
 func (p *torBox) requestDL(ctx context.Context, torrentID, fileID string, size int64) (DirectLink, error) {
 	q := url.Values{"token": {p.key}, "torrent_id": {torrentID}, "file_id": {fileID}, "zip_link": {"false"}}
+	// user_ip makes TorBox mint the link on the CDN edge nearest the viewer
+	// rather than nearest this host. Without it a viewer on the other side of
+	// an ocean is served from here, which is the whole path we are avoiding.
+	if ip := strings.TrimSpace(p.opts.UserIP); ip != "" {
+		q.Set("user_ip", ip)
+	}
 	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/requestdl", query: q})
 	if err != nil {
 		return DirectLink{}, err

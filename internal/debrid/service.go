@@ -330,9 +330,15 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 	defer s.notifyChange()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	providerOpts := s.opts.ProviderOptions
+	providerOpts.UserIP = strings.TrimSpace(cfg.UserIP)
 	old := map[string]*entry{}
 	for _, e := range s.entries {
-		old[e.config().ID+"|"+e.config().Kind+"|"+e.config().APIKey] = e
+		pc := e.config()
+		if pc.Kind == "torbox" && strings.TrimSpace(s.cfg.UserIP) != providerOpts.UserIP {
+			continue
+		}
+		old[pc.ID+"|"+pc.Kind+"|"+pc.APIKey] = e
 	}
 	next := make([]*entry, 0, len(cfg.Providers))
 	for i, pc := range cfg.Providers {
@@ -349,7 +355,7 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 		e := newEntry(pc, s.slotsFor(providerParallel))
 		s.wireLimiterEvents(e)
 		if pc.Enabled {
-			e.p, e.err = s.opts.NewProvider(pc, s.opts.ProviderOptions)
+			e.p, e.err = s.opts.NewProvider(pc, providerOpts)
 			switch p := e.p.(type) {
 			case pacedProvider:
 				e.api = p.accountPace()
