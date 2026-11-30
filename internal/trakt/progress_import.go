@@ -209,7 +209,17 @@ func (imp *progressImport) readSection(ctx context.Context, section progressSect
 	if !section.activity.IsZero() {
 		activity = max(activity, section.activity.UnixNano())
 	}
-	if !audit && activity == prior.activity {
+	// A manual check can follow catalogue changes even when Trakt history
+	// itself has not changed. Re-read episode history only if it has an
+	// unmatched item; leave playback offsets and movie checks on their
+	// ordinary incremental schedule.
+	rematch := false
+	if manual && section.media == "episodes" && !section.playback && activity == prior.activity {
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM trakt_progress_item WHERE user_id=? AND section=? AND rating_key=0)`, imp.userID, path).Scan(&rematch); err != nil {
+			return 0, err
+		}
+	}
+	if !audit && !rematch && activity == prior.activity {
 		return 0, nil
 	}
 	if audit {
@@ -219,7 +229,7 @@ func (imp *progressImport) readSection(ctx context.Context, section progressSect
 			return 0, err
 		}
 	}
-	snapshot, err := imp.fetchSection(ctx, section, prior, audit)
+	snapshot, err := imp.fetchSection(ctx, section, prior, audit || rematch)
 	if err != nil {
 		return 0, err
 	}
