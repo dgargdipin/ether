@@ -4,6 +4,7 @@
 /ether-tray
 /ether.exe
 /ether-tray.exe
+/ether-patched
 /internal/admin/dist/*
 !/internal/admin/dist/.gitkeep
 node_modules/

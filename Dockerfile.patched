@@ -1,0 +1,4 @@
+# Same base as the pinned upstream release (keeps bundled ffmpeg, entrypoint,
+# CA certs, vaapi userspace); only the Go binary is replaced.
+FROM ghcr.io/braedonsaunders/ether@sha256:c48790b96cff8aaccf2d0085ac32ee558645a34d62bcc56d19c146251085db02
+COPY ether-patched /usr/lib/ether/ether
