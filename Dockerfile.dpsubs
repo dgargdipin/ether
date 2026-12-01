@@ -1,0 +1,2 @@
+FROM ether-patched:0.3.27-strem-hash
+COPY ether-patched /usr/lib/ether/ether

@@ -59,6 +59,7 @@ func (i *instance) extraPlayback(w http.ResponseWriter, r *http.Request, v *fron
 	if len(v.AudioLanguages) > 0 {
 		lang = v.AudioLanguages[0]
 	}
+	alignDeclaredContainers(&declared.Client)
 	result, err := i.host.Sessions.(frontend.ExtraPlaybacks).ExtraPlayback(r.Context(), frontend.TrailerPreviewRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", Item: item, IdempotencyKey: idempotency, Language: lang, Caps: declared.Client})
 	if err != nil {
 		fail(w, err, r)

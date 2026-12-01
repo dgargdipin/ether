@@ -69,6 +69,7 @@ func (i *instance) clientCapabilities(r *http.Request, v *frontend.Viewer, c cli
 	}
 	result, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "vela", Product: "Vela", Platform: c.Device.Platform, Version: c.Device.AppVersion, ClientID: c.Device.ID, DeviceName: c.Device.Name, HDR10: hdr, DolbyVision: dv, VideoCodecs: c.VideoCodecs, AudioCodecs: c.AudioCodecs, Containers: c.Containers, SubtitleCodecs: c.SubtitleFormats, MaxHeight: maxHeight, MaxBitrateKbps: clientBitrateKbps(c.MaxBitrate)}, Profile: profile, UserAgent: r.UserAgent()})
 	result.Client.AwaitAdmissionIndex = result.Client.AwaitAdmissionIndex || (c.Features.AdaptiveHLS && (c.HLS || c.MSE))
+	alignDeclaredContainers(&result.Client)
 	velaDolbyVisionProfiles(&result.Client, c)
 	result.Quality.AllowDolbyVision = result.Quality.AllowDolbyVision && result.Client.DolbyVision
 	// Preserve exact declarations, after owner rules have denied any ranges.
@@ -81,6 +82,22 @@ func (i *instance) clientCapabilities(r *http.Request, v *frontend.Viewer, c cli
 		result.Client.HLSContainers = []string{"fmp4"}
 	}
 	return result, err
+}
+
+// alignDeclaredContainers keeps a client's declared output profile consistent
+// with the capability set the owner rules produced. A console override can widen
+// the container list after the client declared its own; the DirectPlay profile is
+// what accepts or rejects a direct play, so a stale list there would keep
+// refusing the very container the override just allowed.
+func alignDeclaredContainers(cc *frontend.ClientCaps) {
+	if cc == nil || cc.Profiles == nil || len(cc.Containers) == 0 {
+		return
+	}
+	for i := range cc.Profiles.DirectPlay {
+		if strings.EqualFold(cc.Profiles.DirectPlay[i].MediaType, "video") {
+			cc.Profiles.DirectPlay[i].Containers = slices.Clone(cc.Containers)
+		}
+	}
 }
 
 // velaDolbyVisionProfiles fills a missing profile policy with the client's

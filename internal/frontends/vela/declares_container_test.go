@@ -1,6 +1,12 @@
 package vela
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
+)
 
 func TestDeclaresContainer(t *testing.T) {
 	cases := []struct {
@@ -24,4 +30,23 @@ func TestDeclaresContainer(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAlignDeclaredContainers(t *testing.T) {
+	profiles := &core.ClientCapabilityProfiles{DirectPlay: []core.ClientDirectPlayProfile{
+		{MediaType: "Video", Containers: nil},
+		{MediaType: "Audio", Containers: []string{"mp4", "mka"}},
+	}}
+	cc := frontend.ClientCaps{Containers: []string{"mkv", "mp4"}, Profiles: profiles}
+	alignDeclaredContainers(&cc)
+	if got := strings.Join(cc.Profiles.DirectPlay[0].Containers, ","); got != "mkv,mp4" {
+		t.Fatalf("video profile containers = %q, want %q", got, "mkv,mp4")
+	}
+	if got := strings.Join(cc.Profiles.DirectPlay[1].Containers, ","); got != "mp4,mka" {
+		t.Fatalf("audio profile containers changed to %q", got)
+	}
+	// No containers resolved, or no profiles: nothing to align, no panic.
+	alignDeclaredContainers(&frontend.ClientCaps{Profiles: profiles})
+	alignDeclaredContainers(&frontend.ClientCaps{Containers: []string{"mkv"}})
+	alignDeclaredContainers(nil)
 }
