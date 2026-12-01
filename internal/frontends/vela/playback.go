@@ -1843,7 +1843,11 @@ func sourceMIME(container string) string {
 
 func playbackTransport(plan frontend.PlayPlan, audioOnly bool, c client) (frontend.StreamFormat, string, string) {
 	supportsHLS := c.HLS || c.MSE
-	if supportsHLS && c.Features.AdaptiveHLS && !audioOnly && plan.HLS && plan.Decision.Reason != "original_runtime" {
+	// A direct play on a container the client demuxes itself is a plain file
+	// read. Packaging it into segments would undo the decision that just
+	// accepted the file, so the player gets the source's own byte ranges.
+	fileDirect := plan.Decision.Kind == frontend.DecisionDirectPlay && declaresContainer(c, plan.Media.Container)
+	if supportsHLS && c.Features.AdaptiveHLS && !audioOnly && plan.HLS && plan.Decision.Reason != "original_runtime" && !fileDirect {
 		return frontend.StreamHLS, "hls", "application/vnd.apple.mpegurl"
 	}
 	if plan.Decision.Kind == frontend.DecisionDirectPlay {
@@ -1863,4 +1867,25 @@ func playbackTransport(plan frontend.PlayPlan, audioOnly bool, c client) (fronte
 		return frontend.StreamHLS, "hls", "application/vnd.apple.mpegurl"
 	}
 	return "", "", ""
+}
+
+// declaresContainer reports whether the client said it demuxes this source
+// container itself. Matroska answers to both its own name and "mkv" so a
+// capability override written either way keeps working.
+func declaresContainer(c client, container string) bool {
+	container = strings.ToLower(strings.TrimSpace(container))
+	if container == "" {
+		return false
+	}
+	for _, have := range c.Containers {
+		switch strings.ToLower(strings.TrimSpace(have)) {
+		case container:
+			return true
+		case "mkv", "matroska":
+			if container == "mkv" || container == "matroska" {
+				return true
+			}
+		}
+	}
+	return false
 }

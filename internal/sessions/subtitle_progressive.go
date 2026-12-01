@@ -48,6 +48,13 @@ func (b *Broker) progressiveSubtitle(s *brokerSession, info core.MediaInfo, stre
 	if b.deps.Transcoder == nil {
 		return false
 	}
+	// A direct-play session has no pipeline to tee cues from. serveSubtitle
+	// answers its window request with the complete indexed track instead, so
+	// the live-window path must not claim the request and then fail to serve
+	// it: there would be nothing behind the 503.
+	if _, ok := b.transcodeSession(s.public.ID); !ok {
+		return false
+	}
 	if cache, ok := b.deps.Transcoder.(interface {
 		CachedSubtitle(context.Context, int, string) ([]byte, bool)
 	}); ok {
