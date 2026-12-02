@@ -97,7 +97,8 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 			syncQuality = a.qualitySync.Sync
 		}
 		m["releases"] = a.resolver.ConsoleHandler(resolver.ConsoleDeps{
-			Catalog: a.catalog,
+			Catalog:      a.catalog,
+			TorrentFiles: a.debrid.ListReleaseFiles,
 			Invalidate: func(key core.RatingKey) {
 				if a.playback != nil {
 					// Every node drops its warm entries for the title.

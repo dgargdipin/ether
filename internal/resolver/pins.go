@@ -296,6 +296,12 @@ func (s *Service) pinForResolve(req core.ResolveRequest) (*Pin, string) {
 // that can otherwise reuse a release without calling Resolve. An active viewer
 // remembered choice overrides the owner pin in the Auto slot.
 func (s *Service) PinnedReleaseID(req core.ResolveRequest) string {
+	if override, ok := s.sourceOverrideFor(req); ok {
+		if override.Mode == onlySource {
+			return override.releaseID(req.Title.Key)
+		}
+		return ""
+	}
 	if s.viewerTitleChoiceForResolve(req, nil) != nil || s.viewerShowChoiceForResolve(req) != nil {
 		return ""
 	}

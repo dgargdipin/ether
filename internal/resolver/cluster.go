@@ -103,6 +103,9 @@ func (s *Service) applyRemote(ctx context.Context, hints []string, all bool) {
 			if k, err := strconv.ParseInt(arg, 10, 64); err == nil {
 				s.reloadPin(ctx, core.RatingKey(k))
 			}
+		case "source-override":
+			s.loadSourceOverrides(ctx)
+			s.InvalidateDetailVariants()
 		case "vchoice":
 			s.reloadViewerChoice(ctx, arg)
 		case "seadex":

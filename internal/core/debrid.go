@@ -97,6 +97,9 @@ type ReleaseTarget struct {
 	Anime bool `json:"anime,omitempty"`
 }
 
+// ErrSourceOverrideUnavailable means the owner required a source that did not play.
+var ErrSourceOverrideUnavailable = errors.New("configured source override is unavailable")
+
 // ErrWrongContent is a request-specific release mismatch, never an account
 // failure or proof that the torrent is unusable for another title.
 var ErrWrongContent = fmt.Errorf("release contains different content: %w", ErrNotAvailable)

@@ -129,6 +129,8 @@ func PlaybackSourceProblem(err error, languages ...string) (code string, status 
 		return "debrid_throttled", http.StatusTooManyRequests, fmt.Sprintf(debridThrottledText[locale], throttled.Provider)
 	case errors.Is(err, core.ErrBudgetExhausted):
 		return "indexer_budget_exhausted", http.StatusTooManyRequests, sourceProblemText[locale].budget
+	case errors.Is(err, core.ErrSourceOverrideUnavailable):
+		return "source_override_unavailable", http.StatusServiceUnavailable, "The configured source override could not play this title."
 	case errors.Is(err, core.ErrKindCandidatesRejected):
 		return "releases_rejected", http.StatusUnprocessableEntity, sourceProblemText[locale].rejected
 	}

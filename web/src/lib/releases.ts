@@ -366,7 +366,47 @@ const post = <T>(path: string, body: unknown) =>
   apiFetch<T>(base + path, { method: "POST", body: JSON.stringify(body) });
 const del = (path: string) => apiFetch<null>(base + path, { method: "DELETE" });
 
+export interface SourceOverrideInput {
+  key: string;
+  mode: "prefer" | "only";
+  magnet?: string;
+  torrent?: string;
+  mappings?: Record<string, string>;
+}
+
+export interface SourceOverridePreview {
+  name: string;
+  infoHash: string;
+  files: { path: string; size: number }[];
+  mappings: {
+    key: string;
+    title: string;
+    path?: string;
+    status: "mapped" | "missing" | "ambiguous";
+  }[];
+  canSave: boolean;
+  notice?: string;
+}
+
+export interface SourceOverrideEntry {
+  key: string;
+  title: string;
+  name: string;
+  mode: SourceOverrideInput["mode"];
+  infoHash: string;
+  mapped: number;
+  updatedAt: string;
+}
+
 export const releaseConsole = {
+  sourceOverrides: async (signal?: AbortSignal) =>
+    (await apiFetch<{ overrides: SourceOverrideEntry[] }>(`${base}/source-overrides`, { signal }))
+      .overrides,
+  previewSourceOverride: (input: SourceOverrideInput) =>
+    post<SourceOverridePreview>("/source-overrides/preview", input),
+  saveSourceOverride: (input: SourceOverrideInput) =>
+    post<SourceOverrideEntry>("/source-overrides", input),
+  removeSourceOverride: (key: string) => del(`/source-overrides/${encodeURIComponent(key)}`),
   profiles: (media?: string) =>
     apiFetch<ConsoleProfiles>(
       `${base}/profiles${media ? `?media=${encodeURIComponent(media)}` : ""}`,

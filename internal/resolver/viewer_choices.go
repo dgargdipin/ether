@@ -486,6 +486,9 @@ func (s *Service) viewerShowChoiceForResolve(req core.ResolveRequest) *ViewerCho
 // viewer title choice when one applies to req, else "". Used by playback so
 // stale warm/resume entries do not shadow a newer remembered choice.
 func (s *Service) ActiveViewerChoiceRelease(req core.ResolveRequest) string {
+	if s.SourceOverrideID(req) != "" {
+		return ""
+	}
 	if vc := s.viewerTitleChoiceForResolve(req, nil); vc != nil {
 		return vc.Release.ID
 	}

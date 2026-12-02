@@ -9,6 +9,7 @@ import { HistoryTab } from "./History";
 import { PinnedTab } from "./Pinned";
 import { QualityTab } from "./Quality";
 import { RulesTab } from "./Rules";
+import { SourceOverrides } from "./SourceOverrides";
 
 const TABS = localized(
   () =>
@@ -19,6 +20,7 @@ const TABS = localized(
       { key: "searching", label: t("Searching") },
       { key: "blocklist", label: t("Blocklist") },
       { key: "pinned", label: t("Pinned") },
+      { key: "source-overrides", label: t("Source overrides") },
       { key: "history", label: t("History") },
     ] as const,
 );
@@ -44,6 +46,7 @@ export default function Releases() {
       ) : null}
       {tab === "blocklist" ? <BlocklistTab /> : null}
       {tab === "pinned" ? <PinnedTab /> : null}
+      {tab === "source-overrides" ? <SourceOverrides /> : null}
       {tab === "history" ? <HistoryTab /> : null}
     </DomainPage>
   );

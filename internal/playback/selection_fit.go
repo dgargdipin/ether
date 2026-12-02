@@ -12,6 +12,11 @@ func (m *Manager) sessionFitsSelection(s *session, caps core.ClientCaps, prefer 
 	if g == nil || m.releaseBlockedLocally(g.releaseID()) {
 		return false
 	}
+	if !exact {
+		if want := m.sourceOverrideID(s, caps, prefer); want != "" && g.releaseID() != want {
+			return false
+		}
+	}
 	if caps.QualityRuleMaxHeight > 0 && g.res != nil {
 		g.mu.Lock()
 		exceeds := exceedsRuleHeight(caps.QualityRuleMaxHeight, g.res.Release, g.info)
@@ -49,6 +54,16 @@ func (m *Manager) sessionFitsSelection(s *session, caps core.ClientCaps, prefer 
 		}
 	}
 	return true
+}
+
+func (m *Manager) sourceOverrideID(s *session, caps core.ClientCaps, prefer string) string {
+	reader, ok := m.deps.Resolver.(interface {
+		SourceOverrideID(core.ResolveRequest) string
+	})
+	if !ok || s.title == nil {
+		return ""
+	}
+	return reader.SourceOverrideID(core.ResolveRequest{Title: s.title, Client: caps, User: &s.user, Prefer: prefer})
 }
 
 func prefersFreshQualitySource(s *session, res *core.Resolution, cached *probeCache) bool {

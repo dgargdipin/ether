@@ -47,9 +47,11 @@ const pad = (n: number | undefined) => String(n ?? 0).padStart(2, "0");
 export function TitlePicker({
   onPick,
   onPinsChanged,
+  onPickPack,
 }: {
   onPick: (key: string, name: string, media?: "movie" | "tv") => void;
   onPinsChanged?: () => void;
+  onPickPack?: (key: string, name: string) => void;
 }) {
   const id = useId();
   const [show, setShow] = useState<TitleCard | null>(null);
@@ -125,7 +127,27 @@ export function TitlePicker({
               ))}
             </Select>
           </Field>
-          {season ? (
+          {onPickPack ? (
+            <>
+              <Button variant="outline" onClick={() => onPickPack(show.key, show.title)}>
+                {t("Use entire show")}
+              </Button>
+              {season ? (
+                <Button
+                  variant="outline"
+                  onClick={() =>
+                    onPickPack(
+                      season,
+                      `${show.title} · ${seasonList.find((entry) => entry.key === season)?.title || t("Season")}`,
+                    )
+                  }
+                >
+                  {t("Use this season")}
+                </Button>
+              ) : null}
+            </>
+          ) : null}
+          {season && !onPickPack ? (
             <Button
               variant="outline"
               onClick={() => setPinningSeason(true)}

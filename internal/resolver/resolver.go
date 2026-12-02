@@ -284,6 +284,7 @@ type inflight struct {
 
 // Service implements core.Resolver.
 type Service struct {
+	overrides                 sourceOverrides
 	vault                     vault.Store
 	verifier                  vault.Verifier
 	releaseTitles             releaseTitleCache
@@ -952,6 +953,9 @@ func (s *Service) Resolve(ctx context.Context, req core.ResolveRequest) (*core.R
 	}
 	videoOff, _ := s.transcodeSettingsFor(req.Client)
 	key := fmt.Sprintf("%s|pin:%s|vc:%s|vt:%t|link:%d", flightKey(req, profile), s.PinnedReleaseID(req), s.viewerChoiceFlightKey(req), videoOff, req.ClientDeliveryBudgetKbps)
+	if override, ok := s.sourceOverrideFor(req); ok {
+		key += fmt.Sprintf("/override:%s:%s", override.Mode, override.releaseID(req.Title.Key))
+	}
 	if channelAvailabilityCheck(ctx) {
 		key += "/channel-availability"
 	}
@@ -1092,6 +1096,29 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		exclude[id] = true
 	}
 
+	if override, ok := s.sourceOverrideFor(req); ok {
+		attemptCtx, cancel := ctx, func() {}
+		if override.Mode == preferSource {
+			attemptCtx, cancel = context.WithTimeout(ctx, 8*time.Second)
+		}
+		res, err := s.attemptSourceOverride(attemptCtx, override, req, profile, &trace)
+		cancel()
+		if res != nil {
+			trace.PinStatus = "source override used"
+			selector, slotRelease = req.Prefer, res.Release.ID
+			return res, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if override.Mode == onlySource {
+			trace.Err = err.Error()
+			return nil, fmt.Errorf("%w: %w", core.ErrSourceOverrideUnavailable, err)
+		}
+		trace.PinStatus = "preferred source override unavailable"
+		trace.Err = ""
+	}
+
 	// Precedence in the Auto slot: viewer choice, then owner pin, then owner
 	// quality rules. A viewer choice retains full safety gates and falls back
 	// silently when unhealthy, blocklisted or unavailable.
@@ -1125,7 +1152,9 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	// (pins.go). It is authoritative, including when it cannot be played,
 	// unless a viewer's show-level episode choice matches a healthy candidate.
 	pin, pinNote := s.pinForResolve(req)
-	trace.PinStatus = pinNote
+	if pinNote != "" {
+		trace.PinStatus = pinNote
+	}
 	pinID := ""
 	resolveOwnerPin := func() (*core.Resolution, error) {
 		pinID = pin.Release.ID

@@ -15,6 +15,15 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 	if i.host.SourceOffers == nil {
 		return nil, nil, frontend.ErrSourceGone
 	}
+	if overrides, ok := i.host.Editions.(interface {
+		SourceOverrideID(frontend.ResolveRequest) string
+	}); ok &&
+		overrides.SourceOverrideID(frontend.ResolveRequest{Title: &detail.Title, User: scope.Viewer, Client: scope.Caps}) != "" {
+		// Silo sends a file ID even for Auto and ranks the listed files on
+		// the device. Offer the logical Auto ID so normal Play uses the
+		// configured override and any fallback is decided by the resolver.
+		detail.Versions = []frontend.Version{{ID: frontend.KindAutoVersionID, Name: "Auto", Media: frontend.MediaInfo{Estimated: true}}}
+	}
 	versions := make([]frontend.Version, 0, len(detail.Versions))
 	releases := make([]string, 0, len(detail.Versions))
 	for _, version := range detail.Versions {

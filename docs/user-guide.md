@@ -882,6 +882,30 @@ log says what changed.
 Pins, blocks and **Search again** take effect on the next play, including for
 titles a detail page has already prepared.
 
+### Use a specific torrent
+
+Open **Releases → Source overrides**, choose a movie, episode, season, or show,
+then paste a BitTorrent v1 magnet or upload a `.torrent` file. **Preview files**
+shows which pack files match each episode. Correct ambiguous rows before saving.
+For a magnet without a cached file list, upload the `.torrent` to preview a
+pack. A single movie or episode can be saved for verification at playback.
+
+**Prefer this source** tries the override first and falls back to the normal
+release search. **Only use this source** reports an error if the source cannot
+play. A movie or episode override takes priority over a broader override, and
+a season override takes priority over a show override. Playback still uses
+Ether's configured debrid accounts and cache policy. The override applies to
+new playback across clients.
+
+The owner API uses `GET /ether/api/releases/source-overrides` to list overrides,
+`POST /ether/api/releases/source-overrides/preview` to preview, and
+`POST /ether/api/releases/source-overrides` to save. Both POST requests take a
+catalogue `key`, `mode` (`prefer` or `only`), and either `magnet` or a Base64
+encoded `torrent`. Optionally send `mappings` as an object keyed by episode
+rating key with a file path for each manual assignment. An empty path leaves an
+episode unmapped. Use `DELETE /ether/api/releases/source-overrides/{key}` to
+remove an override.
+
 ## Bring your library and history
 
 Use **Maintenance › Backups & import › Import & export** to preview a Plex import. Map

@@ -427,3 +427,28 @@ func TestPluginItemVersionsWatchAndPlayback(t *testing.T) {
 		t.Fatalf("Plan req = %+v, want Item=%v ExactVersion=true Version=%q DetailSource=\"\"", plannedReq, key, issuedTargets[1].VersionHandle)
 	}
 }
+
+type overrideEditions struct{ batchEditions }
+
+func (overrideEditions) SourceOverrideID(frontend.ResolveRequest) string { return "imported-source" }
+
+func TestSourceOverrideRoutesSiloAutoThroughResolver(t *testing.T) {
+	key := frontend.MovieKey(1)
+	i := &instance{host: frontend.Host{
+		Editions: overrideEditions{},
+		VersionHandles: testVersionHandles{issue: func(_ frontend.VersionScope, item frontend.RatingKey, release string) (string, error) {
+			if item != key || release != frontend.KindAutoVersionID {
+				t.Fatalf("offered %s for %s instead of Auto", release, item)
+			}
+			return "auto-handle", nil
+		}},
+		SourceOffers: testSourceOffers{},
+	}}
+	versions, offers, err := i.sourceVersions(httptest.NewRequest("GET", "/api/v2/watch/movie", nil), frontend.VersionScope{}, frontend.ItemDetail{
+		Title:    frontend.Title{Key: key, Type: frontend.TypeMovie},
+		Versions: []frontend.Version{{ID: "alternative", Media: frontend.MediaInfo{Size: 1 << 30}}},
+	})
+	if err != nil || len(versions) != 1 || versions[0].ID != frontend.KindAutoVersionID || len(offers) != 1 || offers[0].Target.VersionHandle != "auto-handle" {
+		t.Fatalf("unexpected override offer: %+v %+v %v", versions, offers, err)
+	}
+}

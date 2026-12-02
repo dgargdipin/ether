@@ -26,7 +26,8 @@ type ConsoleCatalog interface {
 
 // ConsoleDeps wires the release console's owner API.
 type ConsoleDeps struct {
-	Catalog ConsoleCatalog
+	Catalog      ConsoleCatalog
+	TorrentFiles func(context.Context, core.Release) ([]core.ReleaseFile, error)
 	// Invalidate drops anything prepared for a title (playback's
 	// pre-resolved warm entries) so the next play honours a change.
 	Invalidate func(core.RatingKey)
@@ -87,6 +88,10 @@ func (s *Service) ConsoleHandler(deps ConsoleDeps) http.Handler {
 	mux.HandleFunc("POST /titles/{key}/children", h.children)
 	mux.HandleFunc("POST /health", h.health)
 	mux.HandleFunc("POST /forget", h.forget)
+	mux.HandleFunc("GET /source-overrides", h.listOverrides)
+	mux.HandleFunc("POST /source-overrides/preview", h.previewOverride)
+	mux.HandleFunc("POST /source-overrides", h.putOverride)
+	mux.HandleFunc("DELETE /source-overrides/{key}", h.removeOverride)
 	mux.HandleFunc("GET /pins", h.listPins)
 	mux.HandleFunc("POST /pins", h.pin)
 	mux.HandleFunc("POST /pins/batch", h.pinBatch)

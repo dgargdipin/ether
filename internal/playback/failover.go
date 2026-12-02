@@ -91,6 +91,11 @@ func (m *Manager) preparedResolution(ctx context.Context, s *session, profile co
 			}
 		}
 	}
+	if res != nil {
+		if want := m.sourceOverrideID(s, s.caps, prefer); want != "" && res.Release.ID != want {
+			return nil, nil, false
+		}
+	}
 	if res != nil && m.videoOff(s.caps) {
 		if cached != nil {
 			if _, needs := m.probedNeedsVideoTranscode(cached.info, s.caps); needs {

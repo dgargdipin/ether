@@ -130,6 +130,13 @@ func (s surfaceEditions) Variants(ctx context.Context, req core.ResolveRequest, 
 	return variants, err
 }
 
+func (s surfaceEditions) SourceOverrideID(req core.ResolveRequest) string {
+	if s.app == nil || s.app.resolver == nil {
+		return ""
+	}
+	return s.app.resolver.SourceOverrideID(req)
+}
+
 func (s surfaceEditions) RefillSearchCache(t *core.Title) <-chan struct{} {
 	if s.app == nil || s.app.resolver == nil || t == nil || t.Key.IsPluginKey() {
 		return nil

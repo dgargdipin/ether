@@ -815,7 +815,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	prepareExact := req.Intent.ExactVersion
 	slotSelector := false
 	if chosen != nil {
-		if req.Protocol == "vela" && chosen.Auto {
+		if chosen.Auto && (req.Protocol == "vela" || (req.Protocol == "silo" && core.IsAutoVersionSelector(chosen.ID))) {
 			prepareExact = false
 			req.Intent.ExactVersion = false
 		} else {
