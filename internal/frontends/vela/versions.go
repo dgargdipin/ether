@@ -509,9 +509,19 @@ func formatVersionItem(handle string, v frontend.ReleaseVariant) object {
 	}
 
 	label := versionHumanLabel(v, placeholder, res, dr, source, edition, audio, sizeBytes)
+	// The release group is what separates two otherwise identical entries, so
+	// it belongs in the label the picker renders. Placeholders have no release.
+	group := ""
+	if !placeholder {
+		group = strings.TrimSpace(v.Release.Info.Group)
+	}
+	if group != "" {
+		label += " · " + group
+	}
 	item := object{
 		"id":           handle,
 		"label":        label,
+		"group":        group,
 		"recommended":  v.Auto && !v.Remembered,
 		"availability": string(avail),
 	}

@@ -71,7 +71,7 @@ type ReleaseVariant struct {
 // MaxVariants caps both version-menu modes, including Auto. The resolver
 // and Plex front end share this bound for tier/cut selection and balanced
 // alternatives across resolutions.
-const MaxVariants = 7
+const MaxVariants = 9
 
 // VariantResolver lists distinct candidate releases of a title for a client,
 // best first, without health-checking every one of them. Implemented by

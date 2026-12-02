@@ -20,8 +20,8 @@ var _ core.VariantResolver = (*Service)(nil)
 // distinct tiers and cuts.
 const (
 	maxVariants          = core.MaxVariants
-	maxAlternativesLimit = 3
-	maxTierVariants      = 4 // Auto plus three tiers, the picker before alternatives
+	maxAlternativesLimit = 4
+	maxTierVariants      = 5 // Auto plus four tiers, the picker before alternatives
 )
 
 // Variants implements core.VariantResolver. It reads only the cached
