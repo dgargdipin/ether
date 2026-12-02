@@ -115,7 +115,7 @@ func (s *Service) listSourceOverrides() []sourceOverride {
 }
 
 func (s *Service) sourceOverrideFor(req core.ResolveRequest) (sourceOverride, bool) {
-	if req.Title == nil || req.Client.Download || !autoVersion(req.Prefer) {
+	if req.Title == nil || req.Client.Download || !core.IsAutoVersionSelector(req.Prefer) {
 		return sourceOverride{}, false
 	}
 	key := req.Title.Key
