@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/language"
@@ -266,25 +265,10 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 	req := frontend.ResolveRequest{Title: &title, Client: caps, User: v}
 	var variants []frontend.ReleaseVariant
 	var err error
-	// The player's menu is a choice between real releases: the group, size and
-	// availability are what the viewer picks between. Ask for the resolved
-	// variants, which read the cached search and spend no indexer budget, and
-	// fall back to the logical slots when nothing is cached yet. A cold title
-	// then shows slots exactly as before instead of an empty menu.
-	if i.host.Editions != nil {
-		// Bounded: a cold or slow search must never cost the viewer the menu.
-		concreteCtx, cancel := context.WithTimeout(core.WithoutLocalResponse(ctx), 3*time.Second)
-		variants, err = i.host.Editions.Variants(concreteCtx, req, frontend.MaxVariants)
-		cancel()
-		if err != nil || len(variants) == 0 {
-			// Resolved variants are a nicety; the logical slots are the
-			// guarantee. Anything other than a concrete list falls back, so a
-			// failed or slow search shows the menu it showed before.
-			variants, err = nil, nil
-			if slots, ok := i.host.Editions.(frontend.VersionSlots); ok {
-				variants, err = slots.VersionSlots(ctx, req, frontend.MaxVariants, true)
-			}
-		}
+	if slots, ok := i.host.Editions.(frontend.VersionSlots); ok {
+		variants, err = slots.VersionSlots(ctx, req, frontend.MaxVariants, true)
+	} else if i.host.Editions != nil {
+		variants, err = i.host.Editions.Variants(ctx, req, frontend.MaxVariants)
 	}
 	if err != nil {
 		return versionsProjection{}, err
@@ -525,19 +509,9 @@ func formatVersionItem(handle string, v frontend.ReleaseVariant) object {
 	}
 
 	label := versionHumanLabel(v, placeholder, res, dr, source, edition, audio, sizeBytes)
-	// The release group is what separates two otherwise identical entries, so
-	// it belongs in the label the picker renders. Placeholders have no release.
-	group := ""
-	if !placeholder {
-		group = strings.TrimSpace(v.Release.Info.Group)
-	}
-	if group != "" {
-		label += " · " + group
-	}
 	item := object{
 		"id":           handle,
 		"label":        label,
-		"group":        group,
 		"recommended":  v.Auto && !v.Remembered,
 		"availability": string(avail),
 	}
