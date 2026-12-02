@@ -1231,20 +1231,7 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 		if len(tracks) > 0 {
 			// Progressive cues need the playback demuxer. Negotiate its
 			// real output now, including the streaming audio constraints.
-			//
-			// A direct play starts no pipeline, so its cues come from the
-			// source index instead (serveSubtitle's complete-track path).
-			// Keeping direct play there plays the original file rather than
-			// a segment ladder built only to carry the cues.
-			if b.directPlayTextSubtitles(req, ps, tracks) {
-				if b.deps.Logger != nil {
-					b.deps.Logger.Info("text subtitles kept out of band for direct play",
-						"session", ps.ID, "protocol", req.Protocol, "tracks", len(tracks),
-						"container", ps.Info.Container)
-				}
-			} else {
-				req.Intent.Options.DirectPlay = false
-			}
+			req.Intent.Options.DirectPlay = false
 		}
 		// A native HLS client shows its selected text track as a rendition of
 		// the HLS stream. Only HLS can carry it, so the original file is not

@@ -1114,7 +1114,11 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		return
 	}
 	if len(tail) == 1 && tail[0] == "file" && (s.format == frontend.StreamDirect || (s.public.Protocol == "vela" && (s.opts.DirectPlay || s.opts.DirectStream))) {
-		if access != nil && viewer.IsOwner && !s.live && !s.originalReplaced && s.format == frontend.StreamDirect &&
+		// The Silo surface arrives with a device access object; every grant-based
+		// surface (Vela) arrives with access == nil after the stream grant
+		// authenticated this exact session and viewer. Ownership, not the shape
+		// of the credential, is what the provider redirect needs.
+		if viewer.IsOwner && !s.live && !s.originalReplaced && s.format == frontend.StreamDirect &&
 			((protocol == "silo" && b.redirectSiloOriginal(w, r, s.playID)) ||
 				(protocol == "vela" && b.redirectVelaOriginal(w, r, s.playID))) {
 			return
