@@ -272,8 +272,15 @@ func (i *instance) titleVersionsProjection(ctx context.Context, v *frontend.View
 	// fall back to the logical slots when nothing is cached yet. A cold title
 	// then shows slots exactly as before instead of an empty menu.
 	if i.host.Editions != nil {
-		variants, err = i.host.Editions.Variants(core.WithoutLocalResponse(ctx), req, frontend.MaxVariants)
-		if err == nil && len(variants) == 0 {
+		// Bounded: a cold or slow search must never cost the viewer the menu.
+		concreteCtx, cancel := context.WithTimeout(core.WithoutLocalResponse(ctx), 3*time.Second)
+		variants, err = i.host.Editions.Variants(concreteCtx, req, frontend.MaxVariants)
+		cancel()
+		if err != nil || len(variants) == 0 {
+			// Resolved variants are a nicety; the logical slots are the
+			// guarantee. Anything other than a concrete list falls back, so a
+			// failed or slow search shows the menu it showed before.
+			variants, err = nil, nil
 			if slots, ok := i.host.Editions.(frontend.VersionSlots); ok {
 				variants, err = slots.VersionSlots(ctx, req, frontend.MaxVariants, true)
 			}
