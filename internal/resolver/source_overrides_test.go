@@ -89,6 +89,21 @@ func TestSourceOverridePackAPIAndPersistence(t *testing.T) {
 	if res, err := reloaded.Resolve(ctx, core.ResolveRequest{Title: &missing, Client: webCaps()}); res != nil || err == nil || !strings.Contains(err.Error(), "no verified file") {
 		t.Fatalf("missing strict episode: %+v %v", res, err)
 	}
+	seasonRelease := reloaded.listSourceOverrides()[0].Release
+	const seasonHash = "2222222222222222222222222222222222222222"
+	seasonRelease.MagnetURL = strings.Replace(seasonRelease.MagnetURL, seasonRelease.InfoHash, seasonHash, 1)
+	seasonRelease.InfoHash = seasonHash
+	seasonOverride := sourceOverride{
+		Key: season2.Key, Mode: onlySource, Release: seasonRelease,
+		Files: map[string]core.ReleaseFile{two.Key.String(): files[1]},
+	}
+	if err := reloaded.saveSourceOverride(ctx, seasonOverride); err != nil {
+		t.Fatal(err)
+	}
+	res, err := reloaded.Resolve(ctx, core.ResolveRequest{Title: &two, Client: webCaps()})
+	if err != nil || res == nil || res.Release.InfoHash != seasonHash || res.Release.Target == nil || res.Release.Target.ExactFile != files[1].Path {
+		t.Fatalf("season override did not take precedence in playback: %+v %v", res, err)
+	}
 	if n := idx.searches.Load(); n != 0 {
 		t.Fatalf("strict override searched indexers %d times", n)
 	}
@@ -159,6 +174,26 @@ func TestSourceOverrideScopePrecedence(t *testing.T) {
 	input.Client.Download = true
 	if _, ok := s.sourceOverrideFor(input); ok {
 		t.Fatal("the override affected offline downloads")
+	}
+}
+
+func TestSourceOverrideUsesDisplayedSeason(t *testing.T) {
+	s := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	defer s.Close()
+	show := core.ShowKey(74)
+	canonical := core.SeasonKey(74, 2)
+	season, _ := core.AllocatedKey(core.KindSeason, 1)
+	allocatedEpisode, _ := core.AllocatedKey(core.KindEpisode, 1)
+	for _, key := range []core.RatingKey{show, canonical, season} {
+		if err := s.saveSourceOverride(t.Context(), sourceOverride{Key: key, Mode: onlySource}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []core.RatingKey{core.EpisodeKey(74, 2, 1), allocatedEpisode} {
+		ep := &core.Title{Key: key, ShowKey: show, ParentKey: season, Type: core.TypeEpisode, Season: 3, Episode: 2}
+		if active, ok := s.sourceOverrideFor(core.ResolveRequest{Title: ep}); !ok || active.Key != season {
+			t.Fatalf("episode %s inherited %+v, want displayed season %s", key, active, season)
+		}
 	}
 }
 

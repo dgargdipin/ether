@@ -181,8 +181,27 @@ type File struct {
 	// link, AllDebrid file link, Premiumize, Debrid-Link and Offcloud
 	// direct link).
 	Link     string
-	Zip      *ZipMember // non-nil when Path/Size name a member inside a provider server-side ZIP
-	selected bool       // Real-Debrid: already selected in a reused torrent
+	Zip      *ZipMember                 // non-nil when Path/Size name a member inside a provider server-side ZIP
+	selected bool                       // Real-Debrid: already selected in a reused torrent
+	parsed   *releaseparse.PackPathInfo // reused when checking the same file against many episodes
+}
+
+// WithParsedPath prepares a torrent file for repeated episode selection.
+func (f File) WithParsedPath() File {
+	parsed := releaseparse.ParsePackPath(f.Path)
+	f.parsed = &parsed
+	return f
+}
+
+func (f File) parsedPath() releaseparse.PackPathInfo {
+	if f.parsed != nil {
+		return *f.parsed
+	}
+	return releaseparse.ParsePackPath(f.Path)
+}
+
+func (f File) sized() releaseparse.PackSizedFile {
+	return releaseparse.PackSizedFile{Path: f.Path, Size: f.Size, Parsed: f.parsed}
 }
 
 // AcquireRequest asks a provider to make a torrent available.
@@ -1079,7 +1098,7 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 	var videos []File
 	identityMismatch := false
 	for _, f := range files {
-		if target != nil && (!movieMatches(f) || !fileCourMatchesTarget(f.Path, target) || !fileIdentityMatches(f, target)) {
+		if target != nil && (!movieMatches(f) || !f.courMatchesTarget(target) || !fileIdentityMatches(f, target)) {
 			identityMismatch = identityMismatch || playableVideo(f)
 			continue
 		}
@@ -1109,8 +1128,14 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 	}
 	if target.Season == 0 {
 		for _, f := range videos {
-			base := path.Base(strings.ReplaceAll(f.Path, "\\", "/"))
-			info := releaseparse.Parse(base)
+			var info core.ReleaseInfo
+			var base string
+			if f.parsed != nil {
+				base, info = f.parsed.BaseName, f.parsed.Base
+			} else {
+				base = path.Base(strings.ReplaceAll(f.Path, "\\", "/"))
+				info = releaseparse.Parse(base)
+			}
 			if releaseparse.EpisodeMatches(info, 0, target.Episode) ||
 				(len(info.Seasons) == 0 && len(info.Episodes) == 0 && len(info.AbsoluteEpisodes) == 0 && releaseparse.SpecialTitleEvidence(base, target.EpisodeTitle, target.ShowTitles...)) {
 				return f, nil
@@ -1131,18 +1156,17 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 		// Pass 1: explicit season + episode match on base name, or on full path
 		// when the base name carries no episode number of its own.
 		for _, f := range videos {
-			if !sizeGate.Accept(f.Path, f.Size) {
+			if !sizeGate.AcceptFile(f.sized()) {
 				continue
 			}
-			normPath := strings.ReplaceAll(f.Path, "\\", "/")
-			baseInfo := releaseparse.Parse(path.Base(normPath))
-			fullInfo := releaseparse.Parse(strings.ReplaceAll(normPath, "/", " "))
+			parsed := f.parsedPath()
+			baseInfo, fullInfo := parsed.Base, parsed.Full
 			// The file's own season, else the one its nearest season
 			// folder names: in a range pack "Show.S01-S05/S02/..." the
 			// whole path reads as seasons 1 to 5.
 			fileSeasons := baseInfo.Seasons
 			if len(fileSeasons) == 0 {
-				fileSeasons = releaseparse.FolderSeasons(normPath)
+				fileSeasons = parsed.FolderSeasons
 			}
 			fileCour, courRelative := baseInfo.Cour, baseInfo.CourRelative
 			if fileCour == 0 {
@@ -1194,7 +1218,7 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 		// or miniseries "Part 2 - Title.mkv") when no standard SxxExx matched.
 		if len(videos) > 1 {
 			for _, f := range videos {
-				if sizeGate.Accept(f.Path, f.Size) && classicPackEpisodeMatches(f.Path, cand.Season, cand.Episode) {
+				if sizeGate.AcceptFile(f.sized()) && classicPackEpisodeMatches(f.Path, cand.Season, cand.Episode) {
 					return f, nil
 				}
 			}
@@ -1204,12 +1228,11 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 	// A file that names a different episode (a partial pack) never stands
 	// in for the wanted one.
 	if len(videos) == 1 {
-		normPath := strings.ReplaceAll(videos[0].Path, "\\", "/")
-		baseInfo := releaseparse.Parse(path.Base(normPath))
-		info := releaseparse.Parse(strings.ReplaceAll(normPath, "/", " "))
+		parsed := videos[0].parsedPath()
+		baseInfo, info := parsed.Base, parsed.Full
 		seasons := baseInfo.Seasons
 		if len(seasons) == 0 {
-			seasons = releaseparse.FolderSeasons(normPath)
+			seasons = parsed.FolderSeasons
 		}
 		// Nor does one that sits in (or names) another season.
 		if len(baseInfo.AbsoluteEpisodes) == 0 && len(baseInfo.Episodes) == 0 && len(info.Episodes) == 0 && targetAllowsSeason(target, seasons) && !namesOtherClassicEpisodeForTarget(videos[0].Path, target) {
@@ -1288,12 +1311,15 @@ func torrentFileSummary(files []File) string {
 // fileCourMatchesTarget applies to every selection path, including classic
 // numbering and the unnamed single-file fallback.
 func fileCourMatchesTarget(filePath string, target *core.ReleaseTarget) bool {
+	return (File{Path: filePath}).courMatchesTarget(target)
+}
+
+func (f File) courMatchesTarget(target *core.ReleaseTarget) bool {
 	if target == nil || target.Episode <= 0 {
 		return true
 	}
-	norm := strings.ReplaceAll(filePath, "\\", "/")
-	base := releaseparse.Parse(path.Base(norm))
-	full := releaseparse.Parse(strings.ReplaceAll(norm, "/", " "))
+	parsed := f.parsedPath()
+	base, full := parsed.Base, parsed.Full
 	cour, courRelative := base.Cour, base.CourRelative
 	if cour == 0 {
 		cour, courRelative = full.Cour, full.CourRelative
@@ -1306,7 +1332,7 @@ func fileCourMatchesTarget(filePath string, target *core.ReleaseTarget) bool {
 		cour == 1 && target.Cour > 1 {
 		return false
 	}
-	folder := releaseparse.FolderSeasons(norm)
+	folder := parsed.FolderSeasons
 	return (len(base.Seasons) == 0 || targetAllowsSeason(target, base.Seasons)) &&
 		(len(folder) == 0 || targetAllowsSeason(target, folder))
 }
@@ -1398,10 +1424,16 @@ func fileIdentityMatches(f File, target *core.ReleaseTarget) bool {
 			return false
 		}
 	}
-	full := strings.NewReplacer("/", " ", "\\", " ").Replace(f.Path)
-	info := releaseparse.Parse(full)
-	year := releaseparse.EpisodeSeriesYear(full, info.Year)
-	return releaseparse.SeriesYearMatches(year, target.ShowYear) && (target.Season == 0 || year != 0 || idMatch || releaseparse.EpisodeTitleMatches(path.Base(strings.ReplaceAll(f.Path, "\\", "/")), target.EpisodeTitle))
+	var year int
+	var base string
+	if p := f.parsed; p != nil {
+		base, year = p.BaseName, releaseparse.EpisodeSeriesYear(p.FullName, p.Full.Year)
+	} else {
+		base = path.Base(strings.ReplaceAll(f.Path, "\\", "/"))
+		full := strings.NewReplacer("/", " ", "\\", " ").Replace(f.Path)
+		year = releaseparse.EpisodeSeriesYear(full, releaseparse.Parse(full).Year)
+	}
+	return releaseparse.SeriesYearMatches(year, target.ShowYear) && (target.Season == 0 || year != 0 || idMatch || releaseparse.EpisodeTitleMatches(base, target.EpisodeTitle))
 }
 
 func targetEpisodeCandidates(target *core.ReleaseTarget) []core.EpisodeNumber {
@@ -1472,7 +1504,7 @@ func episodeSizeGateForSeason(videos []File, season, cour int) releaseparse.Pack
 	}
 	sized := make([]releaseparse.PackSizedFile, len(videos))
 	for i, f := range videos {
-		sized[i] = releaseparse.PackSizedFile{Path: f.Path, Size: f.Size}
+		sized[i] = f.sized()
 	}
 	return releaseparse.NewPackEpisodeSizeGate(sized, season, cour)
 }

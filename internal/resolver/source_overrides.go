@@ -124,7 +124,11 @@ func (s *Service) sourceOverrideFor(req core.ResolveRequest) (sourceOverride, bo
 		return entry, true
 	}
 	if key.Kind() == core.KindEpisode {
-		if entry, ok := s.overrides.entries[key.Parent()]; ok {
+		season := req.Title.ParentKey
+		if season == 0 {
+			season = key.Parent()
+		}
+		if entry, ok := s.overrides.entries[season]; season.Kind() == core.KindSeason && ok {
 			return entry, true
 		}
 		show := req.Title.ShowKey

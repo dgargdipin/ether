@@ -5,6 +5,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 const (
@@ -14,8 +16,33 @@ const (
 
 // PackSizedFile describes one candidate episode file or archive unit in a pack.
 type PackSizedFile struct {
-	Path string
-	Size int64
+	Path   string
+	Size   int64
+	Parsed *PackPathInfo
+}
+
+// PackPathInfo holds the filename and folder facts shared by episode
+// matching and size checks. Treat the parsed fields as read-only.
+type PackPathInfo struct {
+	Path, BaseName, FullName string
+	Base, Full               core.ReleaseInfo
+	FolderSeasons            []int
+}
+
+func ParsePackPath(name string) PackPathInfo {
+	p := PackPathInfo{Path: strings.ReplaceAll(name, "\\", "/")}
+	p.BaseName = path.Base(p.Path)
+	p.FullName = strings.ReplaceAll(p.Path, "/", " ")
+	p.Base, p.Full = Parse(p.BaseName), Parse(p.FullName)
+	p.FolderSeasons = FolderSeasons(p.Path)
+	return p
+}
+
+func (e PackSizedFile) parsedPath() PackPathInfo {
+	if e.Parsed != nil {
+		return *e.Parsed
+	}
+	return ParsePackPath(e.Path)
 }
 
 // PackEpisodeSizeGate rejects season-pack episode files whose per-episode byte
@@ -42,7 +69,7 @@ func NewPackEpisodeSizeGate(entries []PackSizedFile, targetSeason, targetCour in
 		if e.Size <= 0 {
 			continue
 		}
-		epKey, epSpan, ok := packEpisodeKey(e.Path, targetSeason, targetCour)
+		epKey, epSpan, ok := packEpisodeKey(e.parsedPath(), targetSeason, targetCour)
 		if !ok {
 			continue
 		}
@@ -71,11 +98,16 @@ func NewPackEpisodeSizeGate(entries []PackSizedFile, targetSeason, targetCour in
 // Accept reports whether a candidate episode file's size falls within the
 // season pack's plausible episode size bounds ([15%, 400%] of median).
 func (g PackEpisodeSizeGate) Accept(filePath string, size int64) bool {
+	return g.AcceptFile(PackSizedFile{Path: filePath, Size: size})
+}
+
+func (g PackEpisodeSizeGate) AcceptFile(file PackSizedFile) bool {
+	size := file.Size
 	if g.season <= 0 || size <= 0 || len(g.peerSizes) < 2 {
 		return true
 	}
 	epSpan := 1
-	if _, span, ok := packEpisodeKey(filePath, g.season, g.cour); ok && span > 1 {
+	if _, span, ok := packEpisodeKey(file.parsedPath(), g.season, g.cour); ok && span > 1 {
 		epSpan = span
 	}
 	perEp := float64(size) / float64(epSpan)
@@ -89,15 +121,11 @@ func (g PackEpisodeSizeGate) Accept(filePath string, size int64) bool {
 	return perEp >= packEpisodeMinMedianRatio*g.median && perEp <= packEpisodeMaxMedianRatio*g.median
 }
 
-func packEpisodeKey(filePath string, targetSeason, targetCour int) (key int, span int, ok bool) {
-	normPath := strings.ReplaceAll(filePath, "\\", "/")
-	base := path.Base(normPath)
-	baseInfo := Parse(base)
-	fullInfo := Parse(strings.ReplaceAll(normPath, "/", " "))
-
+func packEpisodeKey(p PackPathInfo, targetSeason, targetCour int) (key int, span int, ok bool) {
+	baseInfo, fullInfo := p.Base, p.Full
 	seasons := baseInfo.Seasons
 	if len(seasons) == 0 {
-		seasons = FolderSeasons(normPath)
+		seasons = p.FolderSeasons
 	}
 	if len(seasons) > 0 && !slices.Contains(seasons, targetSeason) {
 		return 0, 0, false
@@ -122,7 +150,7 @@ func packEpisodeKey(filePath string, targetSeason, targetCour int) (key int, spa
 	case len(fullInfo.Episodes) == 1 && len(seasons) > 0:
 		return fullInfo.Episodes[0], 1, true
 	}
-	if ep, classicOK := ClassicPackEpisode(normPath, targetSeason); classicOK {
+	if ep, classicOK := ClassicPackEpisode(p.Path, targetSeason); classicOK {
 		return 200000 + ep, 1, true
 	}
 	return 0, 0, false

@@ -257,7 +257,7 @@ func (h *consoleAPI) prepareSourceOverride(ctx context.Context, title *core.Titl
 			continue
 		}
 		filesByPath[file.Path] = file
-		videos = append(videos, video)
+		videos = append(videos, video.WithParsedPath())
 		preview.Files = append(preview.Files, file)
 	}
 	entry.Release.FileCount = len(files)
