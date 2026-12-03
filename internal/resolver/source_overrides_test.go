@@ -172,6 +172,9 @@ func TestSourceOverrideBypassesProfileHardVeto(t *testing.T) {
 		}},
 	})
 	for i := range cfg.Quality.Profiles {
+		if cfg.Quality.Profiles[i].CustomFormatScores == nil {
+			cfg.Quality.Profiles[i].CustomFormatScores = map[string]int{}
+		}
 		cfg.Quality.Profiles[i].CustomFormatScores["cf-blocked"] = -10000
 	}
 	s := New(&fakeIndexer{releases: movieReleases()}, fakeHealth{}, nil, cfg, Options{})
@@ -185,8 +188,14 @@ func TestSourceOverrideBypassesProfileHardVeto(t *testing.T) {
 	if err := s.saveSourceOverride(t.Context(), override); err != nil {
 		t.Fatal(err)
 	}
-	manual, _ := override.releaseFor(title, searchRequestFor(title))
-	if res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: title, Client: webCaps()}); err != nil || res.Release.ID != manual.ID {
+	input := core.ResolveRequest{Title: title, Client: webCaps()}
+	search := searchRequestFor(title)
+	manual, _ := override.releaseFor(title, search)
+	var trace Trace
+	if ranked, _, err := s.rankCandidatesLocal(t.Context(), input, search, cfg.Quality.Profiles[0], []core.Release{manual}, &trace, manual.ID, false); err != nil || len(ranked) != 0 || candidateReason(&trace, manual.ID) != "blocked custom format: Blocked" {
+		t.Fatalf("fixture did not hit the profile veto: %+v %v", trace.Candidates, err)
+	}
+	if res, err := s.Resolve(t.Context(), input); err != nil || res == nil || res.Release.ID != manual.ID {
 		t.Fatalf("override blocked by a profile hard veto: %+v %v", res, err)
 	}
 }

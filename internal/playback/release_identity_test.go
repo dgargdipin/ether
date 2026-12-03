@@ -8,7 +8,28 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 )
+
+func TestMappedSourceOverrideChecksExactFileAndTitle(t *testing.T) {
+	title := &core.Title{Key: core.EpisodeKey(123, 3, 5), Type: core.TypeEpisode, Season: 3, Episode: 5, ShowYear: 2008}
+	target := &core.ReleaseTarget{ExactFile: "Boundary Bay (2010)/S03E05 Localized Title.mkv", OwnerOverride: true}
+	const hash = "0123456789abcdef0123456789abcdef01234567"
+	rel := core.Release{ID: core.SourceOverrideReleaseID(hash, title.Key, target.ExactFile), InfoHash: hash, Protocol: core.ProtocolTorrent, Target: target}
+	payload := debrid.Payload{ReleaseID: rel.ID, InfoHash: hash, Path: "S03E05 Localized Title.mkv", Size: 1, Target: target}
+	if !releaseMatchesTitle(rel, title) || !payloadMatchesTitle(payload.Encode(), title) {
+		t.Fatal("the mapped file was rejected")
+	}
+	other := *title
+	other.Key = core.EpisodeKey(123, 3, 6)
+	if releaseMatchesTitle(rel, &other) || payloadMatchesTitle(payload.Encode(), &other) {
+		t.Fatal("the override matched a different episode")
+	}
+	payload.Path = "S03E06 Another Title.mkv"
+	if payloadMatchesTitle(payload.Encode(), title) {
+		t.Fatal("the override accepted a different file")
+	}
+}
 
 func TestFallbackCannotOpenConflictingEpisodeIdentity(t *testing.T) {
 	h := newHarness(t, nil, nil)
