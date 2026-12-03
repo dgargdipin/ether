@@ -30,11 +30,11 @@ import (
 type BrokerDeps struct {
 	// SiloOwnerDirectDelivery opts the owner into receiving TorBox account-bearing links.
 	SiloOwnerDirectDelivery func() bool
-	PreviewAvailable func() bool
-	ExtraLookup      func(core.RatingKey) (frontend.Extra, bool)
-	ExtraSource      func(context.Context, *core.Viewer, *core.Title, core.RatingKey, string) (PreviewSource, error)
-	PreviewSource    func(context.Context, *core.Viewer, *core.Title, string) (PreviewSource, error)
-	SurfacePolicy    func(frontend.Protocol) core.SessionPolicy
+	PreviewAvailable        func() bool
+	ExtraLookup             func(core.RatingKey) (frontend.Extra, bool)
+	ExtraSource             func(context.Context, *core.Viewer, *core.Title, core.RatingKey, string) (PreviewSource, error)
+	PreviewSource           func(context.Context, *core.Viewer, *core.Title, string) (PreviewSource, error)
+	SurfacePolicy           func(frontend.Protocol) core.SessionPolicy
 	// OnActualPlaying runs in a bounded worker after authenticated playing telemetry.
 	OnActualPlaying func(context.Context, *Broker, PlayingSubtitleSession)
 	// DistributedHLS is opt-in; unsupported plans stay local before reservation.
@@ -51,6 +51,11 @@ type BrokerDeps struct {
 	DecisionTraces   core.DecisionTraceSource
 	Live             LiveBackend
 	Variants         func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error)
+	// SourceOverrideID reports the owner-managed source for a title, if any.
+	// When set, a remembered delivery release must not replace an Auto start:
+	// the override is the source the owner asked for, and an implicit reuse of
+	// the last-played release would silently bypass it.
+	SourceOverrideID func(core.ResolveRequest) string
 	SelectTracks     func(context.Context, *core.Viewer, *core.Title, core.MediaInfo, core.DecideOptions, bool, bool) (core.DecideOptions, error)
 	// SelectScopedTracks receives the authenticated device as well. If present,
 	// it replaces SelectTracks and must preserve the unscoped behavior.
@@ -539,6 +544,16 @@ func publicMedia(info core.MediaInfo) core.MediaInfo {
 // Plan plans a frontend's request. Its source preparation is a viewer's
 // explicit Play only when the frontend set PlayIntent.ViewerPlay and the
 // plan is not a queued next item.
+// sourceOverrideApplies reports whether the owner configured an authoritative
+// source for this title. The resolver owns the decision (scope precedence and
+// per-episode mappings), so the broker only asks.
+func (b *Broker) sourceOverrideApplies(title *core.Title, user *core.Viewer, caps core.ClientCaps) bool {
+	if b == nil || b.deps.SourceOverrideID == nil || title == nil {
+		return false
+	}
+	return b.deps.SourceOverrideID(core.ResolveRequest{Title: title, Client: caps, User: user}) != ""
+}
+
 func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (frontend.PlayPlan, error) {
 	return b.plan(ctx, req, true)
 }
@@ -833,7 +848,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	rememberedFallback := false
 	if remembered, rememberErr := b.rememberedDeliveryRelease(ctx, v.ID, string(req.Protocol), req.Device.ID, req.Item, req.Intent.ClientSessionID); rememberErr != nil {
 		return frontend.PlayPlan{}, rememberErr
-	} else if remembered != "" && release == "" && !prepareExact {
+	} else if remembered != "" && release == "" && !prepareExact && !b.sourceOverrideApplies(title, v, req.Caps) {
 		release, prepareExact, rememberedFallback = remembered, true, true
 	}
 	previous, existed := playback.SessionForSurface(string(req.Protocol), v.ID, req.Caps.ClientID, req.Item, release, prepareExact)

@@ -115,6 +115,12 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			// selected slot is resolved, never by reranking this listing.
 			return scorecardVariants(core.WithLocalResponse(ctx), a, v, t, caps)
 		},
+		SourceOverrideID: func(req core.ResolveRequest) string {
+			if a.resolver == nil {
+				return ""
+			}
+			return a.resolver.SourceOverrideID(req)
+		},
 		SelectScopedTracks: func(ctx context.Context, viewer *core.Viewer, device core.Device, title *core.Title, info core.MediaInfo, opts core.DecideOptions, audioSet, subtitleSet bool) (core.DecideOptions, error) {
 			if a.trackprefs == nil {
 				return opts, nil

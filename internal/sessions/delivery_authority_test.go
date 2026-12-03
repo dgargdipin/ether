@@ -283,3 +283,47 @@ func TestDeliveryTokenPruneKeepsReferencedAndNewest(t *testing.T) {
 		t.Fatalf("next token %d after %d: %v", next, tokens[4], err)
 	}
 }
+
+func TestSourceOverrideIgnoresRememberedDeliveryRelease(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	viewer := &core.Viewer{ID: 9}
+	device := core.Device{ID: "living-room"}
+	item := core.MovieKey(43)
+	const sessionID = "22222222-2222-4222-8222-222222222222"
+	token, err := reserveDeliveryToken(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := publishDeliveryAuthority(ctx, db, deliveryAuthority{
+		ViewerID: viewer.ID, ItemID: int64(item), Surface: "silo", DeviceID: device.ID,
+		SessionID: sessionID, Generation: 1, ReleaseID: "last-played", Revision: "rev", Token: token,
+	}, time.Now()); err != nil || !ok {
+		t.Fatalf("publish remembered release: ok=%v err=%v", ok, err)
+	}
+	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+	playback := &rememberingPlayback{fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 4}}
+	bus := NewEventBus(nil, active)
+	t.Cleanup(bus.Close)
+	b, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy,
+		DB: db, Events: bus, Playback: playback, Transcoder: fakeBrokerTranscoder{}, Progress: &fakeProgress{},
+		ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true },
+		BitrateLimit: func(*core.Viewer) int { return 0 },
+		OnTimeline:   func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
+		Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: key}, nil
+		},
+		SourceOverrideID: func(core.ResolveRequest) string { return "override-release" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close(context.Background()) })
+	if _, err = b.Plan(ctx, frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "silo", Item: item,
+		Intent: frontend.PlayIntent{ClientSessionID: sessionID, Options: core.DecideOptions{DirectPlay: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	if playback.release != "" || playback.exact {
+		t.Fatalf("remembered release %q exact=%v replaced the source override", playback.release, playback.exact)
+	}
+}

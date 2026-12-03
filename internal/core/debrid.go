@@ -49,6 +49,11 @@ type ReleaseTarget struct {
 	FileIndex *int `json:"fileIndex,omitempty"`
 	// ExactFile selects a plugin-requested path or unambiguous basename.
 	ExactFile string `json:"exactFile,omitempty"`
+	// OwnerOverride marks an ExactFile the owner bound to this catalogue
+	// item through a source override. The mapping is authoritative, so
+	// acquisition verifies the path but not season-year or episode-title
+	// identity (release folder years often name the season, not the show).
+	OwnerOverride bool `json:"ownerOverride,omitempty"`
 	// AllowNonVideo permits an explicit FileIndex/ExactFile, archive member
 	// selector (Member/MemberIndex), or non-video MIME target to choose a
 	// non-video file instead of requiring video.
@@ -95,6 +100,23 @@ type ReleaseTarget struct {
 	// Anime marks an anime request: its "Part N" files are read as counted
 	// within the cour unless its cour mapping says otherwise (additive).
 	Anime bool `json:"anime,omitempty"`
+}
+
+// SourceOverrideReleaseID binds the torrent and selected path to one title.
+func SourceOverrideReleaseID(hash string, key RatingKey, file string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(hash+"|"+key.String()+"|"+file)))
+}
+
+// MatchesExactFile accepts a provider path with or without the torrent's
+// root folder. Callers with a complete file list must also check uniqueness.
+func (t *ReleaseTarget) MatchesExactFile(file string) bool {
+	if t == nil || t.ExactFile == "" {
+		return true
+	}
+	file = strings.TrimPrefix(strings.ReplaceAll(file, "\\", "/"), "/")
+	want := strings.TrimPrefix(strings.ReplaceAll(t.ExactFile, "\\", "/"), "/")
+	return file != "" && want != "" &&
+		(file == want || strings.HasSuffix(file, "/"+want) || strings.HasSuffix(want, "/"+file))
 }
 
 // ErrSourceOverrideUnavailable means the owner required a source that did not play.

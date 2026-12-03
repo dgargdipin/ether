@@ -82,7 +82,7 @@ func TestSourceOverridePackAPIAndPersistence(t *testing.T) {
 		req := core.ResolveRequest{Title: &title, Client: webCaps()}
 		res, err := reloaded.Resolve(ctx, req)
 		want := files[[]int{0, 1, 3}[i]].Path
-		if err != nil || res == nil || res.Release.Target == nil || res.Release.Target.ExactFile != want || res.Release.ID != reloaded.PinnedReleaseID(req) {
+		if err != nil || res == nil || res.Release.Target == nil || res.Release.Target.ExactFile != want || !res.Release.Target.OwnerOverride || res.Release.ID != reloaded.PinnedReleaseID(req) {
 			t.Fatalf("play %s: %+v %v, want %s", title.Key, res, err, want)
 		}
 	}
@@ -159,5 +159,34 @@ func TestSourceOverrideScopePrecedence(t *testing.T) {
 	input.Client.Download = true
 	if _, ok := s.sourceOverrideFor(input); ok {
 		t.Fatal("the override affected offline downloads")
+	}
+}
+
+func TestSourceOverrideBypassesProfileHardVeto(t *testing.T) {
+	cfg := testCfg()
+	cfg.Resolver.CustomFormats = append(cfg.Resolver.CustomFormats, core.CustomFormat{
+		ID: "cf-blocked", Name: "Blocked",
+		Specifications: []core.FormatSpecification{{
+			Name: "title", Implementation: "ReleaseTitleSpecification",
+			Fields: map[string]json.RawMessage{"value": json.RawMessage(`"Boundary"`)},
+		}},
+	})
+	for i := range cfg.Quality.Profiles {
+		cfg.Quality.Profiles[i].CustomFormatScores["cf-blocked"] = -10000
+	}
+	s := New(&fakeIndexer{releases: movieReleases()}, fakeHealth{}, nil, cfg, Options{})
+	defer s.Close()
+	title := matrixTitle()
+	rel, _, err := importOverrideSource(overrideInput{Magnet: sourceOverrideMagnet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	override := sourceOverride{Key: title.Key, Mode: preferSource, Release: rel}
+	if err := s.saveSourceOverride(t.Context(), override); err != nil {
+		t.Fatal(err)
+	}
+	manual, _ := override.releaseFor(title, searchRequestFor(title))
+	if res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: title, Client: webCaps()}); err != nil || res.Release.ID != manual.ID {
+		t.Fatalf("override blocked by a profile hard veto: %+v %v", res, err)
 	}
 }

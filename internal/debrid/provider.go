@@ -971,22 +971,7 @@ func chooseNonVideoFile(files []File, target *core.ReleaseTarget) (File, error) 
 // episode or largest video.
 func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 	exactMatch := func(f File) bool {
-		want := strings.ReplaceAll(target.ExactFile, "\\", "/")
-		if want == "" {
-			return true
-		}
-		name := strings.TrimPrefix(strings.ReplaceAll(f.Path, "\\", "/"), "/")
-		want = strings.TrimPrefix(want, "/")
-		if name == want {
-			return true
-		}
-		// Providers list the same torrent with and without its root folder
-		// (Real-Debrid "/01.flac", TorBox "Album/01.flac"), so a path that is
-		// the other's suffix on a folder boundary is the same file.
-		if strings.HasSuffix(name, "/"+want) || strings.HasSuffix(want, "/"+name) {
-			return true
-		}
-		return !strings.Contains(want, "/") && path.Base(name) == want
+		return target.MatchesExactFile(f.Path)
 	}
 	if target != nil && target.AllowNonVideo && (target.FileIndex != nil || target.ExactFile != "") {
 		if target.FileIndex != nil {
@@ -1047,7 +1032,9 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 	if featureCount == 0 {
 		return File{}, fmt.Errorf("%w (%s)", errNoVideo, torrentFileSummary(files))
 	}
-	movieMatches := func(f File) bool { return featureCount <= 1 || movieFileMatches(f.Path, target) }
+	movieMatches := func(f File) bool {
+		return featureCount <= 1 || (target != nil && target.OwnerOverride && target.ExactFile != "") || movieFileMatches(f.Path, target)
+	}
 
 	if target != nil && (target.FileIndex != nil || target.ExactFile != "") {
 		if target.FileIndex != nil {
@@ -1325,6 +1312,9 @@ func fileCourMatchesTarget(filePath string, target *core.ReleaseTarget) bool {
 }
 
 func chosenFileMatchesTarget(filePath string, target *core.ReleaseTarget) bool {
+	if target != nil && target.OwnerOverride && target.ExactFile != "" {
+		return target.MatchesExactFile(filePath)
+	}
 	if !fileCourMatchesTarget(filePath, target) {
 		return false
 	}
@@ -1387,6 +1377,13 @@ func sameFile(p Payload) func([]File) (File, error) {
 
 func fileIdentityMatches(f File, target *core.ReleaseTarget) bool {
 	if target == nil {
+		return true
+	}
+	if target.OwnerOverride && target.ExactFile != "" {
+		// The owner bound this exact path to the catalogue item. A release
+		// folder year commonly names the season ("Show (2010) S3 ..."), so
+		// the series-year and episode-title guards would reject a correct
+		// mapping; the exact path is the identity here.
 		return true
 	}
 	if len(target.MovieTitles) > 0 {

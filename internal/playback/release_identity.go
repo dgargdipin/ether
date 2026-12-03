@@ -22,11 +22,17 @@ func payloadMatchesTitle(nzb []byte, title *core.Title) bool {
 		return true
 	}
 	var p struct {
-		Path   string              `json:"path"`
-		Target *core.ReleaseTarget `json:"target"`
+		Path      string              `json:"path"`
+		Target    *core.ReleaseTarget `json:"target"`
+		InfoHash  string              `json:"infoHash"`
+		ReleaseID string              `json:"releaseId"`
 	}
 	if err := json.Unmarshal(nzb[len(debridPayloadPrefix):], &p); err != nil || p.Path == "" {
 		return true
+	}
+	if p.Target != nil && p.Target.OwnerOverride && p.Target.ExactFile != "" {
+		return p.ReleaseID == core.SourceOverrideReleaseID(p.InfoHash, title.Key, p.Target.ExactFile) &&
+			p.Target.MatchesExactFile(p.Path)
 	}
 	season, episode := title.Season, title.Episode
 	if episode <= 0 {
@@ -112,6 +118,9 @@ func payloadMatchesTitle(nzb []byte, title *core.Title) bool {
 func releaseMatchesTitle(rel core.Release, title *core.Title) bool {
 	if title == nil {
 		return true
+	}
+	if rel.Target != nil && rel.Target.OwnerOverride && rel.Target.ExactFile != "" {
+		return rel.Protocol == core.ProtocolTorrent && rel.ID == core.SourceOverrideReleaseID(rel.InfoHash, title.Key, rel.Target.ExactFile)
 	}
 	expected := title.IDs
 	if title.Type == core.TypeEpisode {

@@ -14,6 +14,9 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 	if t == nil {
 		return false
 	}
+	if rel.Target != nil && rel.Target.OwnerOverride {
+		return s.SourceOverrideID(core.ResolveRequest{Title: t}) == rel.ID
+	}
 	pin, pinned := s.PinFor(t.Key)
 	if pinned && pin.Release.ID == rel.ID {
 		return true

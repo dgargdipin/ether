@@ -871,7 +871,9 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 	}
 	// Recheck at the shared open boundary, including failover and old
 	// cached alternates. A mismatch is request-specific, not a bad release.
-	if !releaseMatchesTitle(res.Release, s.title) || !payloadMatchesTitle(res.NZB, s.title) {
+	rel := res.Release
+	staleOverride := rel.Target != nil && rel.Target.OwnerOverride && m.sourceOverrideID(s, s.caps, s.prefer) != rel.ID
+	if staleOverride || !releaseMatchesTitle(rel, s.title) || !payloadMatchesTitle(res.NZB, s.title) {
 		return nil, fmt.Errorf("%w: release does not match requested episode", core.ErrWrongContent)
 	}
 	openStarted := time.Now()

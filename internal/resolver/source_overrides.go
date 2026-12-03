@@ -2,7 +2,6 @@ package resolver
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -152,7 +151,7 @@ func (s *Service) SourceOverrideID(req core.ResolveRequest) string {
 }
 
 func (o sourceOverride) releaseID(key core.RatingKey) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(o.Release.InfoHash+"|"+key.String()+"|"+o.Files[key.String()].Path)))
+	return core.SourceOverrideReleaseID(o.Release.InfoHash, key, o.Files[key.String()].Path)
 }
 
 // Match identity includes the selected path so a correction cannot reuse a
@@ -177,6 +176,7 @@ func (o sourceOverride) releaseFor(title *core.Title, req core.SearchRequest) (c
 	rel = withTarget(rel, req)
 	if mapped && rel.Target != nil {
 		rel.Target.ExactFile = file.Path
+		rel.Target.OwnerOverride = true
 	}
 	return rel, mapped || o.Key == title.Key
 }
@@ -191,7 +191,16 @@ func (s *Service) attemptSourceOverride(ctx context.Context, override sourceOver
 		return nil, fmt.Errorf("source override is blocked: %w", core.ErrNotAvailable)
 	}
 	req.Prefer, req.PreferredOnly = rel.ID, true
-	candidates, _, err := s.rankCandidatesLocal(ctx, req, search, profile, []core.Release{rel}, trace, rel.ID, false)
+	// The owner named this exact file. Profile custom formats still describe
+	// the release, but their hard vetoes (a -10000 "blocked" score) must not
+	// refuse a source the owner explicitly chose; device, container and
+	// transcoding limits still apply below.
+	rankProfile := profile
+	rankProfile.CustomFormatScores = nil
+	rankProfile.ReleaseRules = nil
+	rankProfile.PluginScores = nil
+	rankProfile.MinCustomFormatScore = nil
+	candidates, _, err := s.rankCandidatesLocal(ctx, req, search, rankProfile, []core.Release{rel}, trace, rel.ID, false)
 	if err != nil {
 		return nil, err
 	}
