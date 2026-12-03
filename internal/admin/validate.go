@@ -469,7 +469,7 @@ func ValidateConfig(cfg config.Config) []FieldError {
 		v.add("resolver.maxCandidates", "must be >= 0")
 	}
 	if n := cfg.Resolver.SameQualityAlternatives; n < 0 || n > config.MaxSameQualityAlternatives {
-		v.add("resolver.sameQualityAlternatives", fmt.Sprintf("must be between 0 and %d", config.MaxSameQualityAlternatives))
+		v.add("resolver.sameQualityAlternatives", "must be between 0 and %d", config.MaxSameQualityAlternatives)
 	}
 
 	profiles := map[string]bool{}
