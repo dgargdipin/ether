@@ -528,6 +528,8 @@ func (c Catalog) Bars() (minPopularity float64, minVotes int) {
 	return c.MinPopularity, c.MinVotes
 }
 
+const MaxSameQualityAlternatives = 4
+
 type Resolver struct {
 	// HardSubtitles is empty (prefer clean), exclude, or allow.
 	HardSubtitles   string `json:"hardSubtitles,omitempty"`
@@ -547,7 +549,7 @@ type Resolver struct {
 	MaxCandidates      int                 `json:"maxCandidates"`
 	// SameQualityAlternatives is how many other releases of the same cut,
 	// resolution and HDR type a detail page lists after Auto as Play
-	// Versions (0 = none, at most 3; default 1).
+	// Versions (0 = none; default 1).
 	SameQualityAlternatives int `json:"sameQualityAlternatives"`
 	// AlternativesPerResolution distributes the alternative count across
 	// available resolutions while retaining Auto and the shared menu cap.
