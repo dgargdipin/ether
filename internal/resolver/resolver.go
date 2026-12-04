@@ -142,6 +142,11 @@ type Options struct {
 	HistoryMaxAge time.Duration
 	// Events receives non-blocking resolver.* domain events when set.
 	Events *events.Bus
+
+	// SiloPrimaryIndexer is tried before full discovery for an owner's Silo Auto playback.
+	SiloPrimaryIndexer string
+	// SiloPrimaryLookup searches the configured indexers before debrid acquisition.
+	SiloPrimaryLookup core.ControlledSearchIndexer
 }
 
 // CandidateTrace explains one candidate's fate in a resolution.
@@ -335,6 +340,9 @@ type Service struct {
 	log            *slog.Logger
 	now            func() time.Time
 
+	siloPrimaryIndexer string
+	siloPrimaryLookup  core.ControlledSearchIndexer
+
 	cfgMu                sync.RWMutex
 	rcfg                 config.Resolver
 	quality              config.Quality
@@ -443,7 +451,9 @@ var _ core.Resolver = (*Service)(nil)
 // then skipped); db may be nil (state then lives in memory).
 func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config.Config, opts Options) *Service {
 	s := &Service{vault: opts.Vault, verifier: opts.Verifier, releaseTitleIDs: opts.ReleaseTitleIDs, verifyTitleIDs: opts.VerifyTitleIDs, episodeNumbering: opts.EpisodeNumbering, episodeIdentity: opts.EpisodeIdentity, specialTitles: opts.SpecialTitles, seriesNamesake: opts.SeriesNamesake, seriesYearConflict: opts.SeriesYearConflict, animeCour: opts.AnimeCour, libProfiles: opts.LibraryProfiles, searchObserved: opts.SearchObserved, discovered: opts.Discovered, observed: opts.Observed, invalidated: opts.Invalidated, usenetServing: opts.UsenetServing, probedMedia: opts.ProbedMedia,
-		indexer: indexer, health: health, db: db, releaseHealth: opts.ReleaseHealth,
+		siloPrimaryIndexer: strings.TrimSpace(opts.SiloPrimaryIndexer),
+		siloPrimaryLookup:  opts.SiloPrimaryLookup,
+		indexer:            indexer, health: health, db: db, releaseHealth: opts.ReleaseHealth,
 		bad: map[string]badMark{}, badContent: map[string]badMark{},
 		contentByRelease: map[string]contentLink{}, failedGrabs: map[string]failedGrabMark{},
 		reps:  map[string]reputation{},
@@ -1180,7 +1190,8 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		exclude[id] = true
 	}
 
-	if override, ok := s.sourceOverrideFor(req); ok {
+	override, hasOverride := s.sourceOverrideFor(req)
+	if hasOverride {
 		attemptCtx, cancel := ctx, func() {}
 		if override.Mode == preferSource {
 			attemptCtx, cancel = context.WithTimeout(ctx, 8*time.Second)
@@ -1350,6 +1361,13 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	}
 	if hit != nil && (showVC == nil || s.profileMatchesRelease(showVC.Profile, hit.Release)) {
 		return hit, nil
+	}
+	if !hasOverride && titleVC == nil && pin == nil && failedPreference == "" && showVC == nil &&
+		!hasExclude && !retry && !forgotten && prepared == nil && len(library) == 0 {
+		if res := s.resolveSiloPrimary(ctx, req, sreq, profile, &trace); res != nil {
+			selector, slotRelease = req.Prefer, res.Release.ID
+			return res, nil
+		}
 	}
 	fixedChoice := pin != nil || (autoVersion(req.Prefer) && (titleVC != nil || showVC != nil || req.PlayedRelease != ""))
 	early := newSearchPreparation(ctx, s, req, sreq, profile, pinID, fixedChoice)
