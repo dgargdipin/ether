@@ -3,10 +3,66 @@ package debrid
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"strings"
+	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+// WarmExistingTorBoxLink refreshes a stored link using only its torrent and
+// file IDs. Browsing cannot add a torrent, change providers or open media.
+func (s *Service) WarmExistingTorBoxLink(ctx context.Context, payload []byte) {
+	if s == nil || s.db == nil || !s.Config().DirectToClient {
+		return
+	}
+	p, err := DecodePayload(payload)
+	if err != nil || p.Kind != config.DebridTorBox || p.Zip != nil || p.OnReplayEdge || s.fresh(p) ||
+		p.Key == "" || p.InfoHash == "" || p.TorrentID == "" || p.FileID == "" || p.Path == "" {
+		return
+	}
+	var stored string
+	if err := s.db.QueryRowContext(ctx, `SELECT payload FROM debrid_payloads WHERE release_key = ?`, p.Key).Scan(&stored); err != nil {
+		return
+	}
+	old, err := DecodePayload([]byte(stored))
+	if err != nil || s.fresh(old) || old.Key != p.Key || old.ReleaseID != p.ReleaseID || old.Kind != p.Kind || old.Provider != p.Provider || old.Zip != nil || old.OnReplayEdge ||
+		old.InfoHash != p.InfoHash || old.TorrentID != p.TorrentID || old.FileID != p.FileID || old.Path != p.Path || old.Size != p.Size {
+		return
+	}
+	e := s.entryByID(p.Provider)
+	if e == nil || e.config().Kind != config.DebridTorBox || !s.probeProviderAllowed(p.Provider) || e.refusesHash(p.InfoHash) ||
+		s.checkMediaPaused(p.Provider, old.URL) != nil || !e.sem.tryAcquire(1) {
+		return
+	}
+	defer e.release()
+	ctx = core.WithUnattendedSearch(ctx)
+	if e.api != nil && e.api.answer(ctx, fileAnswerKey(old.InfoHash, old.Path, old.Size, old.FileID), e.api.now()).verdict == answerBlockedFile {
+		return
+	}
+	started := time.Now()
+	link, err := e.p.Link(ctx, old.handle())
+	if err != nil || (link.Size > 0 && link.Size != old.Size) {
+		return
+	}
+	dest, err := url.Parse(link.URL)
+	if err != nil || dest.Scheme != "https" || dest.Host == "" || dest.User != nil {
+		return
+	}
+	old.URL, old.Expires = link.URL, link.Expires
+	if !s.fresh(old) || s.entryByID(p.Provider) != e || !s.Config().DirectToClient {
+		return
+	}
+	// A foreground refresh or file change that landed during Link wins.
+	res, err := s.db.ExecContext(ctx, `UPDATE debrid_payloads SET payload=?, updated_at=? WHERE release_key=? AND payload=?`,
+		string(old.Encode()), s.now().Unix(), old.Key, stored)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			s.log.Info("warmed existing TorBox resume link", "release", old.ReleaseID, "provider", p.Provider, "elapsed", time.Since(started))
+		}
+	}
+}
 
 // reusablePayload uses stable release and episode identities before a tracker
 // lookup. Some indexers only return a detail URL; resolving that URL again must

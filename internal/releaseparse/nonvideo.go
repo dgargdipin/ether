@@ -123,6 +123,19 @@ func trailingExt(s string) string {
 }
 
 func hasVideoEvidence(s string) bool {
+	if s != "" {
+		if evidence, ok := videoEvidence.get(s); ok {
+			return evidence
+		}
+	}
+	evidence := hasVideoEvidenceFor(s)
+	if s != "" {
+		videoEvidence.put(s, evidence)
+	}
+	return evidence
+}
+
+func hasVideoEvidenceFor(s string) bool {
 	trimmed := cleanReleaseExtTarget(s)
 	if trimmed == "" {
 		return false

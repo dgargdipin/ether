@@ -49,6 +49,7 @@ func (b *Broker) mintEncoderInput(ctx context.Context, playID string) (core.Enco
 }
 
 func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id string, req frontend.StreamRequest) (string, error) {
+	defer core.MeasureWait(ctx, "playback.start_output")()
 	if (req.AudioStream != nil || req.SubtitleStream != nil) && req.Format != frontend.StreamHLS && req.Format != frontend.StreamDASH {
 		return "", core.ErrNotAvailable
 	}

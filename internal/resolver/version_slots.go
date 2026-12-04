@@ -56,9 +56,10 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 			return versions, err
 		}
 		if req.Title != nil && core.ColdDetail(ctx, req.Title.Key) {
-			// The already-cached search can supply tracks before a background
-			// version snapshot exists. Plugin ranking remains off the read path.
-			if results, ok := s.peekSearchCache(searchCacheKey(searchRequestFor(req.Title))); ok && len(results) > 0 {
+			// Small cached searches can supply tracks on the first detail read.
+			// Large pools and plugin ranking are handled by the snapshot worker.
+			const maxInlineDetailCandidates = 16
+			if results, ok := s.peekSmallSearchCache(searchCacheKey(searchRequestFor(req.Title)), maxInlineDetailCandidates); ok && len(results) > 0 {
 				dec := decideProfile(s.qualityCfg(), req.Client, req.User, titleTarget(req.Title, s.membershipFor(ctx, req.Title)))
 				if !usesPluginRanking(dec.profile) {
 					if cached, err := s.versionSlotsWithResults(ctx, req, limit, true, results, true); err == nil && len(cached) > 0 {

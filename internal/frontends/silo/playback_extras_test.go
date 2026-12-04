@@ -72,6 +72,9 @@ func TestWatchMarkersStayOnTheirFileAndHonourIntroSkip(t *testing.T) {
 	lookups := 0
 	previous := exp.ItemFunc
 	exp.ItemFunc = func(ctx context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+		if !req.OmitArtwork {
+			t.Fatal("playback marker lookup requested artwork")
+		}
 		lookups++
 		phase = "seek"
 		return previous(ctx, req)

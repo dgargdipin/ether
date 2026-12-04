@@ -62,6 +62,7 @@ func TestUpgradeFromReleasedMain(t *testing.T) {
 	}
 
 	t.Run("sqlite", func(t *testing.T) {
+		t.Parallel() // its own temporary database
 		dir := t.TempDir()
 		db := openSQLiteRW(t, filepath.Join(dir, "ether.db"))
 		t.Cleanup(func() { db.Close() })
@@ -69,6 +70,7 @@ func TestUpgradeFromReleasedMain(t *testing.T) {
 	})
 	if dsn := os.Getenv(store.TestPostgresEnv); dsn != "" {
 		t.Run("postgres", func(t *testing.T) {
+			t.Parallel()
 			run(t, newPostgresSchema(t, dsn), store.Postgres)
 		})
 	}

@@ -120,6 +120,9 @@ func (s *Service) persistBad(ctx context.Context, e BlockEntry) error {
 }
 
 func (s *Service) recordReputation(ctx context.Context, indexer string, success bool) {
+	if backgroundNextEpisode(ctx) {
+		return
+	}
 	if indexer == "" {
 		return
 	}
@@ -155,6 +158,9 @@ type availEntry struct {
 }
 
 func (s *Service) setAvailability(ctx context.Context, key int64, available bool, ttl time.Duration) {
+	if backgroundNextEpisode(ctx) {
+		return // a preparation sample carries no foreground availability verdict
+	}
 	now := s.now()
 	policy := s.availabilityProfileKey(ctx, core.RatingKey(key))
 	exp := now.Add(ttl)

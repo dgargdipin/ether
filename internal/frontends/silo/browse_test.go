@@ -452,8 +452,16 @@ func TestDetailWithEstimatedVersionSpec(t *testing.T) {
 	media := frontend.MediaInfo{Container: "mp4", Duration: time.Minute, BitrateKbps: 1000, Streams: []frontend.StreamInfo{{Type: "video", Codec: "h264", Width: 1920, Height: 1080, FrameRate: 24, ProbedInterlaced: &progressive, PixelFormat: "yuv420p", ColorTransfer: "smpte2084", HDR10Plus: &hdr10Plus, DolbyVisionConfigurationPresent: &knownPresent, DolbyVisionBLCompatibilityIDPresent: &knownPresent, DolbyVisionCompatibilityID: 1}, {Type: "audio", Codec: "aac", Language: "en", Channels: 2, Default: true}}}
 	key := frontend.RatingKey(1000000000000001)
 	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return v, nil }}
+	itemReads := 0
 	exp := frontendtest.Experience{ItemFunc: func(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error) {
-		return frontend.ItemDetail{Title: frontend.Title{Key: key, Type: "movie", Title: "Film", Released: time.Unix(10000, 0)}, Versions: []frontend.Version{{ID: "cut", Name: "release label", FileName: "real.mp4", AddedAt: time.Unix(10000, 0), Media: media, PartCount: &partCount}}, Markers: []frontend.Marker{{Type: "intro", Start: time.Second, End: 10 * time.Second}}, Extras: []frontend.Extra{{Title: "Trailer", Kind: "trailer", Source: "YouTube", SourceID: "clip", Language: "en"}}}, nil
+		itemReads++
+		return frontend.ItemDetail{
+			Title:    frontend.Title{Key: key, Type: "movie", Title: "Film", Released: time.Unix(10000, 0)},
+			Versions: []frontend.Version{{ID: "cut", Name: "release label", FileName: "real.mp4", AddedAt: time.Unix(10000, 0), Media: media, PartCount: &partCount}},
+			Markers:  []frontend.Marker{{Type: "intro", Start: time.Second, End: 10 * time.Second}},
+			Extras:   []frontend.Extra{{Title: "Trailer", Kind: "trailer", Source: "YouTube", SourceID: "clip", Language: "en"}},
+			Images:   []frontend.Image{{Kind: "poster", Path: "/poster"}, {Kind: "logo", Path: "/logo"}}, ImagesAuthoritative: true,
+		}, nil
 	}}
 	sess := frontendtest.Sessions{PlanFunc: func(_ context.Context, r frontend.PlanRequest) (frontend.PlayPlan, error) {
 		if !r.Intent.Estimate {
@@ -461,7 +469,12 @@ func TestDetailWithEstimatedVersionSpec(t *testing.T) {
 		}
 		return frontend.PlayPlan{Estimated: true, Media: media}, nil
 	}}
-	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Experience: exp, Sessions: sess, SourceOffers: testSourceOffers{}, VersionHandles: testVersionHandles{}, Capabilities: frontendtest.Capabilities{}, IDs: ids.Codecs{Allocator: fileIDs{}}})
+	var imageKinds []string
+	grants := frontendtest.ImageGrants{IssueFunc: func(_ context.Context, req frontend.ImageGrantRequest) (string, error) {
+		imageKinds = append(imageKinds, req.Image.Kind)
+		return strings.TrimPrefix(req.Image.Path, "/"), nil
+	}}
+	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Experience: exp, ImageGrants: grants, Sessions: sess, SourceOffers: testSourceOffers{}, VersionHandles: testVersionHandles{}, Capabilities: frontendtest.Capabilities{}, IDs: ids.Codecs{Allocator: fileIDs{}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,7 +514,11 @@ func TestDetailWithEstimatedVersionSpec(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer grant")
 	req.Header.Set("X-Silo-Device-Id", "tv")
 	rec := httptest.NewRecorder()
+	itemReads, imageKinds = 0, nil
 	inst.Handler().ServeHTTP(rec, req)
+	if itemReads != 1 || len(imageKinds) != 1 || imageKinds[0] != "poster" || !strings.Contains(rec.Body.String(), `"poster_url"`) {
+		t.Fatalf("watch detail reads=%d, image grants=%v, response=%s", itemReads, imageKinds, rec.Body.String())
+	}
 	if !strings.Contains(rec.Body.String(), `"bitrate":1000000`) {
 		t.Errorf("watch bitrate units: %s", rec.Body.String())
 	}

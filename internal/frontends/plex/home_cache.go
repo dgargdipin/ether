@@ -243,6 +243,7 @@ func markHomePluginRead(ctx context.Context) {
 }
 
 func (s *Server) buildHomeScreen(r *http.Request, build homeBuildFunc) homeBuild {
+	defer frontend.MeasureWait(r.Context(), "rows.build")()
 	var read atomic.Bool
 	ctx := context.WithValue(s.exp().NoProviderWait(r.Context()), homePluginReadKey{}, &read)
 	b := build(ctx, r.WithContext(ctx))

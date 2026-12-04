@@ -14,21 +14,23 @@ type skipSettings struct {
 	autoRecap              bool
 }
 
-func (s skipSettings) hideIntro() bool { return s.introMode == "never" }
-
 func (s skipSettings) seekIntro() bool {
 	return s.introMode == "always" || (s.autoIntro && s.introMode != "never")
 }
 
-func (i *instance) skipSettings(r *http.Request, viewer *frontend.Viewer) skipSettings {
-	settings := skipSettings{introMode: "ask"}
+func (i *instance) introSkipMode(r *http.Request, viewer *frontend.Viewer) string {
 	var mode string
 	if json.Unmarshal(i.effectiveSetting(r, viewer, "playback.intro_skip_mode"), &mode) == nil {
 		switch mode {
 		case "never", "ask", "always":
-			settings.introMode = mode
+			return mode
 		}
 	}
+	return "ask"
+}
+
+func (i *instance) skipSettings(r *http.Request, viewer *frontend.Viewer) skipSettings {
+	settings := skipSettings{introMode: i.introSkipMode(r, viewer)}
 	settings.autoIntro = settingBool(i.effectiveSetting(r, viewer, "playback.auto_skip_intro"))
 	settings.autoCredits = settingBool(i.effectiveSetting(r, viewer, "playback.auto_skip_credits"))
 	settings.autoRecap = settingBool(i.effectiveSetting(r, viewer, "playback.auto_skip_recap"))
@@ -97,8 +99,8 @@ func (i *instance) effectiveSetting(r *http.Request, viewer *frontend.Viewer, ke
 	return fallback
 }
 
-func (i *instance) withoutSkippedIntros(r *http.Request, viewer *frontend.Viewer, segments []any) []any {
-	if !i.skipSettings(r, viewer).hideIntro() {
+func withoutSkippedIntros(segments []any, hideIntro bool) []any {
+	if !hideIntro {
 		if segments == nil {
 			return []any{}
 		}
@@ -136,7 +138,7 @@ func (i *instance) skipIntroAtStart(r *http.Request, viewer *frontend.Viewer, sc
 	if (!settings.seekIntro() && !settings.autoCredits && !settings.autoRecap) || i.host.Experience == nil {
 		return position
 	}
-	detail, err := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: viewer, Device: device(r), Key: key})
+	detail, err := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: viewer, Device: device(r), Key: key, OmitArtwork: true})
 	if err != nil {
 		return position
 	}

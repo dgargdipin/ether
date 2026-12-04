@@ -482,6 +482,9 @@ func TestStreamNamesTheAutoVersion(t *testing.T) {
 				return &frontend.Viewer{ID: 7}, nil
 			}},
 			Experience: frontendtest.Experience{ItemFunc: func(_ context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+				if !req.OmitArtwork {
+					t.Error("stream label requested artwork")
+				}
 				return frontend.ItemDetail{Versions: tc.versions}, nil
 			}},
 			Sessions: frontendtest.Sessions{}, LazyStreams: &lazyFixture{},

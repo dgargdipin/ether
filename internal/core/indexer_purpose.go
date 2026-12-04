@@ -71,6 +71,17 @@ func SpeculativeIndexerWork(ctx context.Context) bool {
 }
 
 type cachedIndexerSearchKey struct{}
+type continuationSearchKey struct{}
+
+// WithContinuationSearch lets a bounded recent-viewing prefetch query the
+// eligible indexers under the unattended allowance.
+func WithContinuationSearch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, continuationSearchKey{}, true)
+}
+
+func ContinuationSearch(ctx context.Context) bool {
+	return ctx.Value(continuationSearchKey{}) != nil
+}
 
 // WithCachedIndexerSearch marks detached preparation that only needs already
 // discovered releases. A real Play can promote the request and search again.

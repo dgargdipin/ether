@@ -64,4 +64,18 @@ func TestVersionHandleBatchValidatesOnceAndIsAtomic(t *testing.T) {
 	if err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_version_ids`).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("rows %d %v", count, err)
 	}
+
+	available := service.(frontend.AvailableVersionHandleBatch)
+	lookups, variants = 0, 0
+	got, err = available.IssueAvailable(ctx, scope, item, []string{"one", "missing", "three", "one"})
+	if err != nil || len(got) != 2 || got["one"] != again["one"] || got["three"] == "" || lookups != 1 || variants != 1 {
+		t.Fatalf("available=%v err=%v lookups=%d variants=%d", got, err, lookups, variants)
+	}
+	got, err = available.IssueAvailable(ctx, scope, item, []string{"missing"})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("unavailable=%v err=%v", got, err)
+	}
+	if err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_version_ids`).Scan(&count); err != nil || count != 3 {
+		t.Fatalf("rows %d %v", count, err)
+	}
 }

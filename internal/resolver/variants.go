@@ -281,10 +281,14 @@ func (s *Service) sameQualityAlternatives() int {
 }
 
 func (s *Service) peekSearchCache(key string) ([]core.Release, bool) {
+	return s.peekSmallSearchCache(key, 0)
+}
+
+func (s *Service) peekSmallSearchCache(key string, maxResults int) ([]core.Release, bool) {
 	s.mu.RLock()
 	e, ok := s.searchCache[key]
 	s.mu.RUnlock()
-	if !ok || !s.now().Before(e.expires) {
+	if !ok || !s.now().Before(e.expires) || (maxResults > 0 && len(e.results) > maxResults) {
 		return nil, false
 	}
 	return append([]core.Release(nil), e.results...), true

@@ -451,6 +451,7 @@ func (e *Engine) Check(ctx context.Context, payload []byte) (bool, error) {
 // checker for Usenet payloads so its reads are cached under that ID.
 // Implements core.ReleaseHealthChecker.
 func (e *Engine) CheckRelease(ctx context.Context, releaseID string, payload []byte) (bool, error) {
+	defer core.MeasureWait(ctx, "source.health_check")()
 	if !IsPayload(payload) {
 		if e.inHC == nil {
 			return true, nil

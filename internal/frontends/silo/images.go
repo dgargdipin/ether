@@ -186,6 +186,13 @@ func (i *instance) artwork(r *http.Request, viewer *frontend.Viewer, credential 
 	if err != nil {
 		return
 	}
+	i.detailArtwork(r, viewer, credential, key, detail, out, false)
+}
+
+func (i *instance) detailArtwork(r *http.Request, viewer *frontend.Viewer, credential string, key frontend.RatingKey, detail frontend.ItemDetail, out map[string]any, watch bool) {
+	if i.host.ImageGrants == nil {
+		return
+	}
 	backdrops := []string{}
 	var images []frontend.Image
 	if detail.ImagesAuthoritative {
@@ -194,6 +201,9 @@ func (i *instance) artwork(r *http.Request, viewer *frontend.Viewer, credential 
 	for _, img := range images {
 		field := map[string]string{"poster": "poster_url", "backdrop": "backdrop_url", "logo": "logo_url"}[img.Kind]
 		if field == "" || img.Path == "" {
+			continue
+		}
+		if watch && (img.Kind == frontend.ImageLogo || out[field] != nil) {
 			continue
 		}
 		token, err := i.host.ImageGrants.Issue(r.Context(), frontend.ImageGrantRequest{Credential: credential, Device: device(r), Item: key, Image: img})
@@ -213,6 +223,9 @@ func (i *instance) artwork(r *http.Request, viewer *frontend.Viewer, credential 
 		if img.Kind == "backdrop" {
 			backdrops = append(backdrops, path)
 		}
+	}
+	if watch {
+		return
 	}
 	if r.PathValue("id") != "" && len(backdrops) > 0 {
 		out["backdrop_urls"] = backdrops

@@ -48,34 +48,52 @@ export function TitlePicker({
   onPick,
   onPinsChanged,
   onPickPack,
+  selectedKey,
 }: {
   onPick: (key: string, name: string, media?: "movie" | "tv") => void;
   onPinsChanged?: () => void;
   onPickPack?: (key: string, name: string) => void;
+  selectedKey?: string;
 }) {
   const id = useId();
   const [show, setShow] = useState<TitleCard | null>(null);
   const [season, setSeason] = useState("");
   const [pinningSeason, setPinningSeason] = useState(false);
   const seasons = useAsync(
-    (signal) => (show ? releaseConsole.children(show.key, signal) : Promise.resolve([])),
+    async (signal) =>
+      show && { key: show.key, items: await releaseConsole.children(show.key, signal) },
     [show?.key],
   );
   const episodes = useAsync(
-    (signal) => (season ? releaseConsole.children(season, signal) : Promise.resolve([])),
+    async (signal) =>
+      season ? { key: season, items: await releaseConsole.children(season, signal) } : null,
     [season],
   );
-  const seasonList = (seasons.data ?? []).filter((s) => s.type !== "episode");
-  const episodeList = episodes.data ?? [];
+  const seasonItems = seasons.data?.key === show?.key ? seasons.data?.items : undefined;
+  const episodeItems = episodes.data?.key === season ? episodes.data.items : undefined;
+  const seasonList = (seasonItems ?? []).filter((s) => s.type !== "episode");
+  const episodeList = episodeItems ?? [];
+
+  const pickPack = (series: TitleCard, selectedSeason?: ChildTitle) => {
+    const seriesName = series.year ? `${series.title} (${series.year})` : series.title;
+    if (!selectedSeason) {
+      onPickPack?.(series.key, seriesName);
+      return;
+    }
+    const seasonName = selectedSeason.title || t("Season {n}", { n: selectedSeason.season ?? 0 });
+    onPickPack?.(selectedSeason.key, `${seriesName} · ${seasonName}`);
+  };
 
   return (
     <div className="space-y-3">
       <TitleSearch
         placeholder={t("Find a movie or show…")}
+        clearOnPick={Boolean(onPickPack)}
         onPick={(title) => {
+          setSeason("");
           if (title.type === "show") {
             setShow(title);
-            setSeason("");
+            if (onPickPack) pickPack(title);
             return;
           }
           setShow(null);
@@ -83,17 +101,31 @@ export function TitlePicker({
         }}
       />
       {show ? (
-        <div className="flex flex-wrap items-end gap-3" role="group" aria-label={t("Episode")}>
-          <p className="w-full text-sm font-medium text-fg">{show.title}</p>
+        <div
+          className="flex flex-wrap items-end gap-3"
+          role="group"
+          aria-label={onPickPack ? t("Override scope") : t("Episode")}
+        >
+          {onPickPack ? null : <p className="w-full text-sm font-medium text-fg">{show.title}</p>}
           <Field label={t("Season")} htmlFor={`${id}-season`} className="w-48">
             <Select
               id={`${id}-season`}
               aria-label={t("Season")}
               value={season}
-              onChange={(e) => setSeason(e.target.value)}
-              disabled={!seasons.data}
+              onChange={(e) => {
+                const key = e.target.value;
+                setSeason(key);
+                if (onPickPack)
+                  pickPack(
+                    show,
+                    seasonList.find((entry) => entry.key === key),
+                  );
+              }}
+              disabled={!seasonItems}
             >
-              <option value="">{seasons.data ? t("Choose a season") : t("Loading…")}</option>
+              <option value="">
+                {onPickPack ? t("Entire show") : seasonItems ? t("Choose a season") : t("Loading…")}
+              </option>
               {seasonList.map((s: ChildTitle) => (
                 <option key={s.key} value={s.key}>
                   {s.title || t("Season {n}", { n: s.season ?? 0 })}
@@ -105,8 +137,10 @@ export function TitlePicker({
             <Select
               id={`${id}-episode`}
               aria-label={t("Episode")}
-              value=""
-              disabled={!season || !episodes.data}
+              value={
+                onPickPack && episodeList.some((ep) => ep.key === selectedKey) ? selectedKey : ""
+              }
+              disabled={!season || !episodeItems}
               onChange={(e) => {
                 const ep = episodeList.find((x) => x.key === e.target.value);
                 if (ep)
@@ -115,9 +149,16 @@ export function TitlePicker({
                     `${show.title} S${pad(ep.season)}E${pad(ep.episode)}${ep.title ? ` · ${ep.title}` : ""}`,
                     "tv",
                   );
+                else if (onPickPack)
+                  pickPack(
+                    show,
+                    seasonList.find((entry) => entry.key === season),
+                  );
               }}
             >
-              <option value="">{t("Choose an episode")}</option>
+              <option value="">
+                {onPickPack && season ? t("Entire season") : t("Choose an episode")}
+              </option>
               {episodeList.map((ep) => (
                 <option key={ep.key} value={ep.key}>
                   {ep.pinned
@@ -127,31 +168,11 @@ export function TitlePicker({
               ))}
             </Select>
           </Field>
-          {onPickPack ? (
-            <>
-              <Button variant="outline" onClick={() => onPickPack(show.key, show.title)}>
-                {t("Use entire show")}
-              </Button>
-              {season ? (
-                <Button
-                  variant="outline"
-                  onClick={() =>
-                    onPickPack(
-                      season,
-                      `${show.title} · ${seasonList.find((entry) => entry.key === season)?.title || t("Season")}`,
-                    )
-                  }
-                >
-                  {t("Use this season")}
-                </Button>
-              ) : null}
-            </>
-          ) : null}
           {season && !onPickPack ? (
             <Button
               variant="outline"
               onClick={() => setPinningSeason(true)}
-              disabled={!episodes.data || episodeList.length === 0}
+              disabled={!episodeItems || episodeList.length === 0}
             >
               <PinIcon size={14} /> {t("Pin a release for every episode")}
             </Button>

@@ -65,6 +65,11 @@ type VersionHandleBatch interface {
 	IssueBatch(context.Context, VersionScope, core.RatingKey, []string) (map[string]string, error)
 }
 
+// AvailableVersionHandleBatch issues the authorized subset of a version menu.
+type AvailableVersionHandleBatch interface {
+	IssueAvailable(context.Context, VersionScope, core.RatingKey, []string) (map[string]string, error)
+}
+
 // VersionHandlePreview authorizes version names for item-scoped detail.
 // Playback registers a selected name through ListedVersionHandles.
 type VersionHandlePreview interface {

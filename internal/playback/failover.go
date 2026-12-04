@@ -877,7 +877,9 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 		return nil, fmt.Errorf("%w: release does not match requested episode", core.ErrWrongContent)
 	}
 	openStarted := time.Now()
+	finishOpen := core.MeasureWait(ctx, "playback.open_source")
 	src, finish, err := m.openSource(ctx, s.sources, res)
+	finishOpen()
 	m.log.Debug("playback candidate open", "session", s.id, "release", res.Release.ID, "duration", time.Since(openStarted), "ok", err == nil)
 	if err != nil {
 		m.rememberOpenFailure(s, res.Release, err)
@@ -961,6 +963,7 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 }
 
 func (m *Manager) probeGeneration(ctx context.Context, s *session, res *core.Resolution, src core.MediaSource, finish func(error), fallback func(int64) core.MediaInfo, cached ...*probeCache) (*generation, error) {
+	defer core.MeasureWait(ctx, "playback.probe")()
 	inner, closeShared := unwrapShared(src)
 	// Probes, revisions and optional source interfaces must see the backend,
 	// not the refcount wrapper. Close stays on the wrapper.

@@ -114,8 +114,21 @@ func normalizeSpanishCapRange(s string) string {
 	return reSpanishCapUnderscore.ReplaceAllString(s, "${1}-${2}")
 }
 
-// Parse extracts structured info from a release name.
+// Parse extracts structured info from a release name. Results are memoized:
+// ranking, non-video evidence and source suitability parse the same names
+// repeatedly, and the parse is pure.
 func Parse(name string) core.ReleaseInfo {
+	if info, ok := cachedParse(name); ok {
+		return info
+	}
+	info := parseRelease(name)
+	if name != "" {
+		storeParse(name, info)
+	}
+	return info
+}
+
+func parseRelease(name string) core.ReleaseInfo {
 	var info core.ReleaseInfo
 	raw := strings.TrimSpace(name)
 	if raw == "" {

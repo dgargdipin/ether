@@ -44,7 +44,8 @@ func TestConfiguredVersionSlots(t *testing.T) {
 			}
 			want := 3
 			if mode == "higher" {
-				want = 6
+				// Auto plus the configured alternatives and four offered tiers.
+				want = 7
 			} else if mode != "default" {
 				want = core.MaxVariants
 			}
@@ -349,6 +350,79 @@ func TestColdDetailSlotsReadProbeFromCachedSearch(t *testing.T) {
 	cached, err := svc.VersionSlots(core.WithColdDetail(core.WithLocalResponse(ctx), title.Key), req, core.MaxVariants, true)
 	if err != nil || len(cached) == 0 || cached[0].Info.Estimated || len(cached[0].Info.Streams) != 2 {
 		t.Fatalf("first detail did not use the cached probe: %v", err)
+	}
+}
+
+func TestColdDetailReturnsSlotsDuringLargePoolRanking(t *testing.T) {
+	ctx := context.Background()
+	svc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	defer svc.Close()
+	title := matrixTitle()
+	req := core.ResolveRequest{Title: title, Client: appleTVCaps()}
+	var pool []core.Release
+	for i := range 40 {
+		release := variantReleases()[0]
+		release.ID = fmt.Sprintf("release-%d", i)
+		pool = append(pool, release)
+	}
+	svc.storeSearchCache(ctx, searchRequestFor(title), pool)
+	probes := make(chan struct{}, 1)
+	releaseProbe := make(chan struct{})
+	defer close(releaseProbe)
+	svc.SetProbedMedia(func(core.Release) (core.MediaInfo, bool) {
+		select {
+		case probes <- struct{}{}:
+		default:
+		}
+		<-releaseProbe
+		return core.MediaInfo{}, false
+	})
+	cold := core.WithColdDetail(core.WithLocalResponse(ctx), title.Key)
+	result := make(chan []core.ReleaseVariant, 1)
+	go func() {
+		variants, _ := svc.VersionSlots(cold, req, core.MaxVariants, true)
+		result <- variants
+	}()
+	select {
+	case variants := <-result:
+		if len(variants) == 0 || !variants[0].Auto || variants[0].Release.ID != variants[0].ID {
+			t.Fatalf("expected Auto slot before background ranking finishes, got %+v", variants)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("detail request waited for a large release pool")
+	}
+	select {
+	case <-probes:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background worker did not rank the cached releases")
+	}
+}
+
+func TestSearchRefreshInvalidatesOnlyMatchingDetailSlots(t *testing.T) {
+	ctx := context.Background()
+	svc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	defer svc.Close()
+	title := matrixTitle()
+	other := *title
+	other.Key = core.MovieKey(1234)
+	other.Title = "Another Movie"
+	other.IDs = core.IDs{TMDB: 1234}
+	req := core.ResolveRequest{Title: title, Client: appleTVCaps()}
+	otherReq := core.ResolveRequest{Title: &other, Client: req.Client}
+	versions := []core.ReleaseVariant{{ID: "auto", Release: variantReleases()[0]}}
+	svc.cacheDetailVariants(req, core.MaxVariants, true, versions)
+	svc.cacheDetailVariants(otherReq, core.MaxVariants, true, versions)
+	svc.storeSearchCache(ctx, searchRequestFor(title), nil)
+	key, err := svc.detailVariantKey(req, core.MaxVariants, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc.detailVariants[key] != nil {
+		t.Fatal("stale detail labels survived a search refresh")
+	}
+	got, err := svc.detailVariantRead(otherReq, core.MaxVariants, true)
+	if err != nil || len(got) != 1 || got[0].Release.ID != versions[0].Release.ID {
+		t.Fatalf("refresh evicted an unrelated detail snapshot: %+v, %v", got, err)
 	}
 }
 

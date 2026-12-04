@@ -429,7 +429,8 @@ func (e *entry) blocked(now time.Time) error {
 
 func (e *entry) acquire(ctx context.Context) error {
 	adapter, paced := e.p.(pacedProvider)
-	if paced && lowPriority(ctx) {
+	previous, _ := core.NextEpisodePreparation(ctx)
+	if (paced && lowPriority(ctx)) || (previous != 0 && core.IsBackgroundCheck(ctx)) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1237,6 +1238,7 @@ ON CONFLICT (release_key) DO UPDATE SET payload = excluded.payload, updated_at =
 // download queued by QueueDownload (cached-only off) is the exception it
 // follows, by torrent id, until it plays: core.ErrDownloadQueued meanwhile.
 func (s *Service) Acquire(ctx context.Context, rel core.Release) ([]byte, error) {
+	defer core.MeasureWait(ctx, "debrid.acquire")()
 	entries := s.active()
 	if len(entries) == 0 {
 		return nil, ErrNoProvider

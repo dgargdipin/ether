@@ -2,6 +2,7 @@ package silo
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
@@ -270,9 +272,11 @@ func (i *instance) childItems(w http.ResponseWriter, r *http.Request) {
 	}
 	episode := r.PathValue("season") != "" || r.PathValue("all") != ""
 	limit, offset := 0, 0
+	complete := false
 	if episode {
+		params := r.URL.Query()
 		limit = 50
-		if x := r.URL.Query().Get("limit"); x != "" {
+		if x := params.Get("limit"); x != "" {
 			n, e := paging.ParseLimit(x, 50, 100)
 			if e != nil {
 				http.Error(w, "Bad Request", 400)
@@ -280,12 +284,18 @@ func (i *instance) childItems(w http.ResponseWriter, r *http.Request) {
 			}
 			limit = n
 		}
-		n, e := decodeEpisodeCursor(r.URL.Query().Get("cursor"))
+		n, e := decodeEpisodeCursor(params.Get("cursor"))
 		if e != nil {
 			http.Error(w, "Bad Request", 400)
 			return
 		}
 		offset = n
+		// The installed Silo app reads a complete season unless it requests
+		// pagination explicitly. Keep each underlying catalogue read bounded.
+		complete = r.PathValue("season") != "" && !frontend.IsCatchUpGUID(wire) && !params.Has("limit") && !params.Has("cursor")
+		if complete {
+			limit = 1000
+		}
 	}
 	query := frontend.ItemQuery{Limit: limit, Offset: offset}
 	if r.PathValue("season") != "" {
@@ -317,7 +327,24 @@ func (i *instance) childItems(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
-	page, err := i.host.Experience.Children(r.Context(), v, device(r), key, query)
+	ctx := r.Context()
+	var pending *frontend.DetailPending
+	if offset == 0 && key.Kind() == core.KindShow {
+		detailKey := key
+		if query.Season != nil && !key.Allocated() && *query.Season < 1000 {
+			detailKey = core.SeasonKey(key.TMDB(), *query.Season)
+		}
+		if !episode || detailKey != key {
+			// Allow only this hierarchy page to fill missing catalogue data.
+			ctx, pending = frontend.WithDetailPending(frontend.WithColdDetail(ctx, detailKey), detailKey)
+		}
+	}
+	page, err := i.host.Experience.Children(ctx, v, device(r), key, query)
+	if errors.Is(err, context.DeadlineExceeded) || (err == nil && len(page.Items) == 0 && len(pending.Fields()) > 0) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		if r.PathValue("season") != "" {
 			reply(w, 200, map[string]any{"items": []any{}, "page": map[string]any{"has_more": false}})
@@ -325,6 +352,17 @@ func (i *instance) childItems(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Error(w, "Unavailable", 503)
 		return
+	}
+	if complete {
+		for query.Offset = limit; query.Offset < page.Total; query.Offset += limit {
+			next, e := i.host.Experience.Children(r.Context(), v, device(r), key, query)
+			if e != nil {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			page.Items = append(page.Items, next.Items...)
+		}
 	}
 	if raw := r.PathValue("season"); raw != "" {
 		n, _ := strconv.Atoi(raw)
@@ -410,7 +448,7 @@ func (i *instance) childItems(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, item)
 	}
-	more := limit > 0 && page.Total > offset+limit
+	more := !complete && limit > 0 && page.Total > offset+limit
 	info := map[string]any{"has_more": more}
 	if more {
 		info["next_cursor"] = encodeEpisodeCursor(offset + limit)

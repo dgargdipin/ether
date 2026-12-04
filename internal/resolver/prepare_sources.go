@@ -252,7 +252,7 @@ func (s *Service) cachePreparedSources(title *core.Title, byID map[string]core.R
 		}
 		s.mu.Unlock()
 		if cacheChanged {
-			s.InvalidateDetailVariants()
+			s.invalidateDetailVariantsForSearch(key)
 		}
 	}
 	c := &s.con

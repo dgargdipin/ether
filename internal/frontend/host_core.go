@@ -222,6 +222,11 @@ func WithLocalResponse(ctx context.Context) context.Context {
 	return core.WithLocalResponse(ctx)
 }
 
+// MeasureWait tracks a frontend phase when request profiling is enabled.
+func MeasureWait(ctx context.Context, phase string) func() {
+	return core.MeasureWait(ctx, phase)
+}
+
 // WithoutLocalResponse clears LocalResponse on ctx while preserving deadlines,
 // cancellation and other request values.
 func WithoutLocalResponse(ctx context.Context) context.Context {

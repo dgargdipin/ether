@@ -133,6 +133,7 @@ func (a *App) startServerWorkers(ctx context.Context, g *backgroundGroup) {
 	g.start(func() { a.cluster.RunAsLeader(ctx, "poll limiter maintenance", a.maintainPollBuckets) })
 	g.start(func() { a.runFlows(ctx) })
 	g.start(func() { a.runLiveEvents(ctx) })
+	g.start(func() { a.cluster.RunAsLeader(ctx, "continuation search prefetch", a.runContinuationSearchPrefetch) })
 	if a.plexWatch != nil {
 		g.start(func() { a.plexWatch.Run(ctx) })
 		g.start(func() { a.cluster.RunAsLeader(ctx, "plex watch imports", a.plexWatch.RunImports) })

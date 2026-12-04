@@ -1564,6 +1564,7 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 const primaryMissKey = "|primary-miss"
 
 func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+	defer core.MeasureWait(ctx, "indexer.search_calls")()
 	cats, err := core.SearchCategories(req.Category)
 	if err != nil {
 		return nil, err

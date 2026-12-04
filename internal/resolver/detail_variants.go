@@ -12,15 +12,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// A detail view may label already configured choices, but must not run release
-// ranking, namesake lookups or provider checks on the request goroutine. These
-// snapshots are populated only when viewed, use no persistent writes, and share
-// the resolver's cancellable background lifetime. Admission still revalidates
+// Snapshots let detail views reuse release labels without ranking large pools
+// on the request goroutine. They use no persistent writes and share the
+// resolver's cancellable background lifetime. Admission still revalidates
 // every selected source through the normal resolver.
 type detailVariantSnapshot struct {
-	variants []core.ReleaseVariant
-	until    time.Time
-	pending  bool
+	searchKey string
+	variants  []core.ReleaseVariant
+	until     time.Time
+	pending   bool
 }
 
 type detailVariantTitleKey struct {
@@ -145,8 +145,9 @@ func (s *Service) cacheDetailVariants(req core.ResolveRequest, limit int, slots 
 		}
 	}
 	s.detailVariants[key] = &detailVariantSnapshot{
-		variants: cloneDetailVariants(versions),
-		until:    now.Add(ttl),
+		searchKey: searchCacheKey(searchRequestFor(req.Title)),
+		variants:  cloneDetailVariants(versions),
+		until:     now.Add(ttl),
 	}
 }
 
@@ -197,7 +198,7 @@ func (s *Service) detailVariantRead(req core.ResolveRequest, limit int, slots bo
 		}
 	}
 	if entry == nil {
-		entry = &detailVariantSnapshot{pending: true}
+		entry = &detailVariantSnapshot{searchKey: searchCacheKey(searchRequestFor(req.Title)), pending: true}
 		s.detailVariants[key] = entry
 	} else {
 		entry.pending = true
@@ -209,7 +210,7 @@ func (s *Service) detailVariantRead(req core.ResolveRequest, limit int, slots bo
 	if err := gob.NewDecoder(bytes.NewReader(request.Bytes())).Decode(&owned); err != nil {
 		s.bgMu.Lock()
 		entry.pending = false
-		if len(entry.variants) == 0 {
+		if len(entry.variants) == 0 && s.detailVariants[key] == entry {
 			delete(s.detailVariants, key)
 		}
 		s.detailVariantWorkers--
@@ -232,6 +233,10 @@ func (s *Service) detailVariantRead(req core.ResolveRequest, limit int, slots bo
 		s.bgMu.Lock()
 		entry.pending = false
 		s.detailVariantWorkers--
+		if s.detailVariants[key] != entry {
+			s.bgMu.Unlock()
+			return
+		}
 		if err == nil {
 			entry.variants = cloneDetailVariants(versions)
 			entry.until = s.now().Add(ttl)
@@ -273,7 +278,7 @@ func (s *Service) RefreshDetailVariants() {
 }
 
 // InvalidateDetailVariants drops completed cached detail-variant snapshots so
-// policy, pin, viewer-choice, or search-cache updates appear on the next read.
+// policy, pin, or viewer-choice updates appear on the next read.
 func (s *Service) InvalidateDetailVariants() {
 	if s == nil {
 		return
@@ -285,4 +290,15 @@ func (s *Service) InvalidateDetailVariants() {
 		}
 	}
 	s.bgMu.Unlock()
+}
+
+// A search refresh only changes the release pool for its own detail labels.
+func (s *Service) invalidateDetailVariantsForSearch(key string) {
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	for k, v := range s.detailVariants {
+		if v.searchKey == key {
+			delete(s.detailVariants, k)
+		}
+	}
 }

@@ -51,6 +51,8 @@ type BrokerDeps struct {
 	DecisionTraces   core.DecisionTraceSource
 	Live             LiveBackend
 	Variants         func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error)
+	// PrefetchDetailSearch schedules indexer discovery for an authorized detail or stream offer.
+	PrefetchDetailSearch func(*core.Viewer, string, *core.Title)
 	// SourceOverrideID reports the owner-managed source for a title, if any.
 	// When set, a remembered delivery release must not replace an Auto start:
 	// the override is the source the owner asked for, and an implicit reuse of
@@ -555,6 +557,7 @@ func (b *Broker) sourceOverrideApplies(title *core.Title, user *core.Viewer, cap
 }
 
 func (b *Broker) Plan(ctx context.Context, req frontend.PlanRequest) (frontend.PlayPlan, error) {
+	defer core.MeasureWait(ctx, "playback.plan")()
 	return b.plan(ctx, req, true)
 }
 

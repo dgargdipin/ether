@@ -564,7 +564,7 @@ func TestVariantsAlternativesFromStrictPoolCacheOnly(t *testing.T) {
 	}
 }
 
-// The owner chooses how many same-quality alternatives are listed (0-3);
+// The owner chooses how many same-quality alternatives are listed (0-4);
 // the picker never exceeds core.MaxVariants.
 func TestVariantsAlternativeCountSetting(t *testing.T) {
 	releases := []core.Release{
@@ -574,7 +574,7 @@ func TestVariantsAlternativeCountSetting(t *testing.T) {
 		rel("d", "The.Signal.1999.1080p.WEB-DL.AAC2.0.H.264-KiNGS", 5000),
 		rel("e", "The.Signal.1999.1080p.WEB-DL.AAC2.0.H.264-NTb", 4000),
 	}
-	for _, tc := range []struct{ setting, want int }{{0, 0}, {1, 1}, {3, 3}, {9, 3}, {-2, 0}} {
+	for _, tc := range []struct{ setting, want int }{{0, 0}, {1, 1}, {3, 3}, {9, config.MaxSameQualityAlternatives}, {-2, 0}} {
 		cfg := testCfg()
 		cfg.Resolver.SameQualityAlternatives = tc.setting
 		svc := New(&fakeIndexer{releases: releases}, fakeHealth{}, nil, cfg, Options{})

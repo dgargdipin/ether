@@ -37,20 +37,33 @@ func TestItemDetailRemainsVisibleWhenPlaybackDenied(t *testing.T) {
 	availability := a.availability
 	a.availability = nil
 	t.Cleanup(func() { a.availability = availability })
-	service, err := a.newSurfaceExperience("jellyfin")
+	service, err := a.newSurfaceExperience("silo")
 	if err != nil {
 		t.Fatal(err)
 	}
 	surface := service.(*surfaceExperience)
 	calls := 0
-	surface.playability = func(context.Context, frontend.ItemRequest) *bool { calls++; denied := false; return &denied }
-	detail, err := service.Item(ctx, frontend.ItemRequest{Viewer: viewer, Device: core.Device{ID: "tv"}, Key: title.Key})
+	canPlay := false
+	surface.playability = func(context.Context, frontend.ItemRequest) *bool { calls++; return &canPlay }
+	prefetches := 0
+	surface.prefetchDetail = func(*core.Viewer, string, *core.Title) { prefetches++ }
+	ctx = core.WithColdDetail(ctx, title.Key)
+	req := frontend.ItemRequest{Viewer: viewer, Device: core.Device{ID: "tv"}, Key: title.Key}
+	detail, err := service.Item(ctx, req)
 	if err != nil || detail.Title.Key != title.Key || detail.CanPlay == nil || *detail.CanPlay || calls != 1 {
 		t.Fatalf("detail=%+v error=%v calls=%d", detail, err, calls)
 	}
+	if prefetches != 0 {
+		t.Fatal("playback-denied title triggered prefetch")
+	}
 	_, err = service.Item(ctx, frontend.ItemRequest{Viewer: &core.User{ID: viewer.ID + 10000}, Key: title.Key})
-	if err == nil || calls != 1 {
+	if err == nil || calls != 1 || prefetches != 0 {
 		t.Fatal("unauthorized viewer reached playback policy")
+	}
+	canPlay = true
+	detail, err = service.Item(ctx, req)
+	if err != nil || detail.CanPlay == nil || !*detail.CanPlay || calls != 2 || prefetches != 1 {
+		t.Fatalf("playable detail=%+v error=%v calls=%d prefetches=%d", detail, err, calls, prefetches)
 	}
 }
 

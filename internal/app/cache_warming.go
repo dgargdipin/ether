@@ -1,14 +1,96 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
+
+func (a *App) warmSiloResumeLink(viewer *core.User, rows []core.NeutralImpression) {
+	if viewer == nil || !viewer.IsOwner || a.prefetch == nil || !a.cfg.Read().Debrid.DirectToClient {
+		return
+	}
+	for _, row := range rows {
+		if row.Purpose == frontend.RowContinue && row.Placement == string(frontend.PlacementHome) && len(row.Items) > 0 {
+			a.prefetch.QueueResumeLink(viewer.ID, row.Items[0])
+			break
+		}
+	}
+	// The periodic landing cycle prepares the auto source of what this page
+	// just showed, so a later Play does not repeat discovery and linking.
+	keys := make([]core.RatingKey, 0, len(rows))
+	for _, row := range rows {
+		if row.Placement != string(frontend.PlacementHome) {
+			continue
+		}
+		keys = append(keys, row.Items...)
+	}
+	a.prefetch.NoteLandingPage(viewer, keys)
+}
+
+func (a *App) runContinuationSearchPrefetch(ctx context.Context) {
+	timer := time.NewTimer(45 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			a.prefetchContinuationSearches(ctx)
+			timer.Reset(20 * time.Minute)
+		}
+	}
+}
+
+func (a *App) prefetchContinuationSearches(ctx context.Context) {
+	if a.resolver == nil || a.state == nil {
+		return
+	}
+	cfg := a.cfg.Read()
+	cache := cfg.EffectiveCache()
+	if cache.DisableSpeculation {
+		return
+	}
+	viewers, err := a.cacheHousehold(ctx, cache.PreloadHouseholdScope)
+	if err != nil {
+		return
+	}
+	libraries := serverLibraries(cfg)
+	visibility := experienceVisibility(a.safety, a.catalog.CachedGet, nil, nil, libraries)
+	visibility.SectionFor = brokerSectionFor(visibility.SectionFor)
+	ctx = core.WithLocalResponse(ctx)
+	seen := map[core.RatingKey]bool{}
+	for _, viewer := range viewers {
+		titles, err := a.experienceContinue(ctx, &viewer, libraries, visibility, 5)
+		if err != nil {
+			continue
+		}
+		for _, title := range titles {
+			if ctx.Err() != nil || len(seen) >= 8 {
+				return
+			}
+			if seen[title.Key] || (title.Type != core.TypeMovie && title.Type != core.TypeEpisode) ||
+				title.IsFutureRelease(time.Now()) || !visibility.Playable(ctx, &viewer, &title) {
+				continue
+			}
+			seen[title.Key] = true
+			if done := a.resolver.PrefetchContinuationSearch(&title); done != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-done:
+				}
+			}
+		}
+	}
+}
 
 // These controls are mounted only on the authenticated owner cache extension.
 // Reads touch only the bounded pin list and cached metadata, never the library.

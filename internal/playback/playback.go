@@ -979,6 +979,7 @@ func (m *Manager) PrepareWithin(ctx context.Context, wait time.Duration, user *c
 }
 
 func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, user *core.User, key core.RatingKey, caps core.ClientCaps, prefer string, exact, deferSupersession, playRequested bool) (prepared *core.PlaySession, retired core.SourceRetirement, prepareErr error) {
+	defer core.MeasureWait(ctx, "playback.prepare")()
 	prepareStarted := time.Now()
 	if user == nil {
 		return nil, nil, core.ErrUnauthorized

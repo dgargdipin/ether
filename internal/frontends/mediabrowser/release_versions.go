@@ -320,6 +320,11 @@ func (i *instance) releaseVersionSourcesFor(r *http.Request, scope frontend.Vers
 			ctx := i.identityContext(r)
 			if preview, ok := i.host.VersionHandles.(frontend.VersionHandlePreview); ok && frontend.QuietIdentity(ctx) {
 				batched, _ = preview.PreviewVersionHandles(ctx, scope, key, releases)
+			} else if available, ok := batch.(frontend.AvailableVersionHandleBatch); ok {
+				batched, _ = available.IssueAvailable(ctx, scope, key, releases)
+				if batched == nil {
+					batched = map[string]string{}
+				}
 			} else {
 				batched, _ = batch.IssueBatch(ctx, scope, key, releases)
 			}

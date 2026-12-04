@@ -54,6 +54,7 @@ var tierTouchSources = []touchSource{
 	{table: "catalog_title_overrides", column: "key", tierA: true},
 	{table: "catalog_manual_artwork", column: "key", tierA: true},
 	{table: "catalog_manual_sources", column: "key", tierA: true},
+	{table: "resolver_source_overrides", column: "rating_key", tierA: true},
 	{table: "state_watch", column: "rating_key", tierA: true},
 	{table: "state_history", column: "rating_key", tierA: true},
 	{table: "state_history_events", column: "rating_key"},

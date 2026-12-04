@@ -450,6 +450,10 @@ func (i *instance) issueVersionHandles(ctx context.Context, scope frontend.Versi
 	if len(ids) == 0 {
 		return nil
 	}
+	if batch, ok := i.host.VersionHandles.(frontend.AvailableVersionHandleBatch); ok {
+		out, _ := batch.IssueAvailable(ctx, scope, key, ids)
+		return out
+	}
 	if batch, ok := i.host.VersionHandles.(frontend.VersionHandleBatch); ok {
 		if out, err := batch.IssueBatch(ctx, scope, key, ids); err == nil && len(out) > 0 {
 			return out

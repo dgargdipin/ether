@@ -164,5 +164,7 @@ func (s *Service) logPlayDecision(tr Trace) {
 			}
 		}
 	}
-	s.log.Info("resolver: play decision", "key", tr.TitleKey, "considered", len(candidates), "candidates", candidates, "chosen", tr.Winner, "why", why, "time_to_decision", tr.TotalDuration, "failover", tr.Failover)
+	s.log.Info("resolver: play decision", "key", tr.TitleKey, "considered", len(candidates), "candidates", candidates,
+		"chosen", tr.Winner, "why", why, "time_to_decision", tr.TotalDuration, "search_time", tr.SearchDuration,
+		"source_preparation_time", tr.SourcePreparationDuration, "failover", tr.Failover)
 }

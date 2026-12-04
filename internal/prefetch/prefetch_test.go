@@ -1,9 +1,12 @@
 package prefetch
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,13 +14,25 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/playback"
 )
 
 type fakeCatalog struct {
 	core.Catalog
-	mu   sync.Mutex
-	next map[core.RatingKey]*core.Title
+	mu     sync.Mutex
+	next   map[core.RatingKey]*core.Title
+	titles map[core.RatingKey]*core.Title
+}
+
+func (c *fakeCatalog) Get(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if t, ok := c.titles[key]; ok {
+		cp := *t
+		return &cp, nil
+	}
+	return nil, core.ErrNotFound
 }
 
 func (c *fakeCatalog) NextEpisode(ctx context.Context, key core.RatingKey) (*core.Title, error) {
@@ -31,15 +46,19 @@ func (c *fakeCatalog) NextEpisode(ctx context.Context, key core.RatingKey) (*cor
 }
 
 type fakeResolver struct {
-	mu    sync.Mutex
-	calls []core.ResolveRequest
-	err   error
+	mu      sync.Mutex
+	calls   []core.ResolveRequest
+	err     error
+	resolve func(context.Context, core.ResolveRequest) (*core.Resolution, error)
 }
 
 func (r *fakeResolver) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls = append(r.calls, req)
+	if r.resolve != nil {
+		return r.resolve(ctx, req)
+	}
 	if r.err != nil {
 		return nil, r.err
 	}
@@ -54,6 +73,12 @@ func (r *fakeResolver) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.calls)
+}
+
+func (r *fakeResolver) requests() []core.ResolveRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]core.ResolveRequest(nil), r.calls...)
 }
 
 type call struct {
@@ -163,6 +188,15 @@ func (s *fakeState) InProgress(ctx context.Context, userID int64, limit int) ([]
 	return s.byUser[userID], nil
 }
 
+func (s *fakeState) Get(_ context.Context, userID int64, key core.RatingKey) (core.WatchStatus, error) {
+	for _, state := range s.byUser[userID] {
+		if state.Key == key {
+			return state, nil
+		}
+	}
+	return core.WatchStatus{}, nil
+}
+
 type fakeAuth struct {
 	core.Auth
 	users []core.User
@@ -226,6 +260,33 @@ func (f *fixture) wait(t *testing.T) {
 	}
 }
 
+func TestBrowseResumeLinkWarmsOnlyInProgressWithoutOpening(t *testing.T) {
+	f := newFixture(t, Options{}, func(f *fixture) {
+		f.state.byUser[user.ID] = []core.WatchStatus{{Key: ep1, ViewOffset: time.Minute}}
+		f.hints.points[[2]int64{user.ID, int64(ep1)}] = &playback.ResumePoint{NZB: []byte("remembered")}
+		f.hints.points[[2]int64{user.ID + 1, int64(ep2)}] = &playback.ResumePoint{NZB: []byte("next episode")}
+	})
+	cfg := f.p.config()
+	cfg.Mode, cfg.KeepInProgressWarm = "off", false
+	f.p.SetConfig(cfg)
+	var payloads []string
+	f.p.deps.WarmResumeLink = func(_ context.Context, payload []byte) {
+		payloads = append(payloads, string(payload))
+	}
+	f.p.QueueResumeLink(user.ID+1, ep2)
+	f.wait(t)
+	if len(payloads) != 0 {
+		t.Fatal("a title without progress warmed a link")
+	}
+	for range 3 {
+		f.p.QueueResumeLink(user.ID, ep1)
+	}
+	f.wait(t)
+	if len(payloads) != 1 || payloads[0] != "remembered" || f.resolver.count() != 0 || len(f.engine.got()) != 0 {
+		t.Fatalf("unexpected browse warm work, callbacks=%v resolves=%d reads=%d", payloads, f.resolver.count(), len(f.engine.got()))
+	}
+}
+
 func TestNextEpisodeTriggerAndDedupe(t *testing.T) {
 	f := newFixture(t, Options{}, nil)
 	// Isolate next-episode jobs from timeline-triggered resume warming.
@@ -270,6 +331,57 @@ func TestNextEpisodeTriggerAndDedupe(t *testing.T) {
 	f.wait(t)
 	if n := f.resolver.count(); n != 1 {
 		t.Fatalf("Resolve calls = %d", n)
+	}
+}
+
+func TestSiloResolvesNextEpisodeWithMediaCacheOff(t *testing.T) {
+	owner := &core.User{ID: user.ID, IsOwner: true}
+	f := newFixture(t, Options{}, func(f *fixture) {
+		f.hints.caps.Protocol = "silo"
+		f.hints.live[ep1] = true
+		f.resolver.resolve = func(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+			previous, allowAdd := core.NextEpisodePreparation(ctx)
+			if previous != ep1 || allowAdd != nil || !core.IsBackgroundCheck(ctx) || !core.ContinuationSearch(ctx) || req.Title.Key != ep2 || req.Client.ClientID != "tv" {
+				t.Errorf("unexpected preparation for %s with client %q and predecessor %s", req.Title.Key, req.Client.ClientID, previous)
+			}
+			if !errors.Is(core.SpendBackground(ctx, "grab", "example", 1), core.ErrBudgetExhausted) {
+				t.Error("next-episode resolve admitted an indexer grab")
+			}
+			payload := debrid.Payload{Kind: config.DebridTorBox, InfoHash: strings.Repeat("a", 40), Path: "next.mkv", Size: 128, URL: "https://edge.tb-cdn.pw/dld/signed"}
+			return &core.Resolution{Title: ep2, Release: core.Release{ID: "next"}, NZB: payload.Encode()}, nil
+		}
+	})
+	f.p.deps.ResolveNextSilo = func() bool { return true }
+	var log bytes.Buffer
+	f.p.log = slog.New(slog.NewTextHandler(&log, nil))
+	cfg := f.p.config()
+	cfg.Mode, cfg.PrefetchNextEpisode = "off", false
+	f.p.SetConfig(cfg)
+	f.p.OnTimeline(owner, ep1, 39*time.Minute, 50*time.Minute, "playing")
+	f.p.OnTimeline(owner, ep1, 41*time.Minute, 50*time.Minute, "paused")
+	f.p.OnTimeline(user, ep1, 41*time.Minute, 50*time.Minute, "playing")
+	f.wait(t)
+	if f.resolver.count() != 0 {
+		t.Fatal("resolved before an eligible playback reached the threshold")
+	}
+	for range 3 {
+		f.p.OnTimeline(owner, ep1, 41*time.Minute, 50*time.Minute, "playing")
+	}
+	f.wait(t)
+	if f.resolver.count() != 1 || len(f.engine.got()) != 0 || len(f.hints.remembered) != 0 {
+		t.Fatal("next-episode preparation fetched media, changed resume state, or repeated the resolve")
+	}
+	if err := f.p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	output := log.String()
+	for _, want := range []string{"next episode resolve queued", "next episode resolve finished", "outcome=torbox_link_prepared", "release=next"} {
+		if !strings.Contains(output, want) {
+			t.Errorf("missing log field %q in %s", want, output)
+		}
+	}
+	if strings.Contains(output, "/dld/signed") {
+		t.Fatal("next-episode log exposed a signed link")
 	}
 }
 
@@ -554,5 +666,71 @@ func TestCloseIsIdempotent(t *testing.T) {
 	f.p.OnTimeline(user, ep1, 49*time.Minute, 50*time.Minute, "playing") // ignored
 	if f.resolver.count() != 0 {
 		t.Fatal("ran after close")
+	}
+}
+
+func TestLandingCycleResolvesAutoLinksOnce(t *testing.T) {
+	owner := &core.User{ID: user.ID, Username: "owner", IsOwner: true}
+	movie := core.MovieKey(9001)
+	show := core.ShowKey(81189)
+	f := newFixture(t, Options{LandingSpacing: time.Millisecond, LandingLimit: 10}, func(f *fixture) {
+		f.hints.caps = core.ClientCaps{Product: "Silo", ClientID: "tv", MaxHeight: 2160}
+		f.catalog.titles = map[core.RatingKey]*core.Title{
+			ep1:   {Key: ep1, Type: core.TypeEpisode, Title: "One"},
+			movie: {Key: movie, Type: core.TypeMovie, Title: "Film", Released: time.Now().Add(-time.Hour)},
+		}
+		f.resolver.resolve = func(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+			if !core.IsBackgroundCheck(ctx) {
+				t.Error("landing resolve ran without a background budget")
+			}
+			if previous, _ := core.NextEpisodePreparation(ctx); previous != req.Title.Key {
+				t.Errorf("background marker = %s, want %s", previous, req.Title.Key)
+			}
+			if err := core.SpendBackground(ctx, "bytes", "debrid", 128<<10); err != nil {
+				t.Errorf("background sample denied: %v", err)
+			}
+			if err := core.SpendBackground(ctx, "bytes", "debrid", 1); !errors.Is(err, core.ErrBudgetExhausted) {
+				t.Errorf("landing bytes exceeded its budget: %v", err)
+			}
+			for range 6 {
+				if err := core.SpendBackground(ctx, "debrid", "torbox", 1); err != nil {
+					t.Errorf("background debrid call denied: %v", err)
+				}
+			}
+			if err := core.SpendBackground(ctx, "debrid", "torbox", 1); !errors.Is(err, core.ErrBudgetExhausted) {
+				t.Errorf("landing debrid calls exceeded their budget: %v", err)
+			}
+			return nil, core.ErrNotCached
+		}
+	})
+	f.p.deps.ResolveNextSilo = func() bool { return true }
+	f.p.NoteLandingPage(owner, []core.RatingKey{ep1, movie, show, ep1})
+	f.p.warmLanding(t.Context())
+	f.wait(t)
+	calls := f.resolver.requests()
+	if len(calls) != 2 {
+		t.Fatalf("landing resolves = %d, want 2 (%+v)", len(calls), calls)
+	}
+	want := map[core.RatingKey]bool{ep1: true, movie: true}
+	for _, req := range calls {
+		if !want[req.Title.Key] {
+			t.Errorf("unexpected landing title %s", req.Title.Key)
+		}
+		delete(want, req.Title.Key)
+		if req.Client.Product != "Silo" || req.Client.ClientID != "tv" || req.User == nil || req.User.ID != owner.ID {
+			t.Errorf("landing resolve used %+v, user %+v", req.Client, req.User)
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("landing cycle missed %v", want)
+	}
+	if len(f.engine.got()) != 0 || len(f.hints.remembered) != 0 {
+		t.Fatal("landing resolve opened media or changed resume state")
+	}
+	// A second cycle within the interval must not repeat the work.
+	f.p.warmLanding(t.Context())
+	f.wait(t)
+	if got := f.resolver.count(); got != 2 {
+		t.Fatalf("repeat landing cycle resolved %d titles, want 2", got)
 	}
 }

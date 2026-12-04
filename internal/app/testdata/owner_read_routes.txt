@@ -348,6 +348,7 @@ resolver/console_http.go ConsoleHandler GET /history | read
 resolver/console_http.go ConsoleHandler GET /history/{id} | read
 resolver/console_http.go ConsoleHandler GET /pins | read
 resolver/console_http.go ConsoleHandler GET /presets | read
+resolver/console_http.go ConsoleHandler GET /source-overrides | read
 resolver/console_http.go ConsoleHandler GET /profiles | derived
 resolver/console_http.go ConsoleHandler GET /trash/{app}/profiles | derived
 safety/policy.go Handler GET /presets/kids | read

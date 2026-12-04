@@ -44,7 +44,7 @@ func TestSeasonEpisodesPageInsteadOfRefusing(t *testing.T) {
 		return w
 	}
 	id := ids.RatingKeyGUID(show)
-	first := call("/api/v2/catalog/series/" + id + "/seasons/1/episodes")
+	first := call("/api/v2/catalog/series/" + id + "/seasons/1/episodes?limit=50")
 	var body map[string]any
 	if first.Code != 200 || json.Unmarshal(first.Body.Bytes(), &body) != nil || gotLimit != 50 || gotOffset != 0 {
 		t.Fatalf("first %d limit %d offset %d %s", first.Code, gotLimit, gotOffset, first.Body.String())
@@ -67,13 +67,28 @@ func TestSeasonEpisodesPageInsteadOfRefusing(t *testing.T) {
 	if w := call("/api/v2/catalog/series/" + id + "/seasons/1/episodes?cursor=nope"); w.Code != 400 {
 		t.Fatalf("cursor %d", w.Code)
 	}
+	complete := call("/api/v2/catalog/series/" + id + "/seasons/1/episodes?still_width=720")
+	var full struct {
+		Items []struct {
+			EpisodeNumber int `json:"episode_number"`
+		}
+		Page struct {
+			HasMore    bool   `json:"has_more"`
+			NextCursor string `json:"next_cursor"`
+		}
+	}
+	if complete.Code != 200 || json.Unmarshal(complete.Body.Bytes(), &full) != nil ||
+		gotLimit != 1000 || gotOffset != 2000 || len(full.Items) != 3 ||
+		full.Items[2].EpisodeNumber != 2001 || full.Page.HasMore || full.Page.NextCursor != "" {
+		t.Fatalf("complete season: status %d, last query limit %d offset %d: %s", complete.Code, gotLimit, gotOffset, complete.Body.String())
+	}
 }
 
 func TestSeasonPageNeverSubstitutesAnotherSeason(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 7}
 	show := frontend.RatingKey(core.ShowKey(91759))
 	id := ids.RatingKeyGUID(show)
-	mount := func(children frontendtest.Experience) http.Handler {
+	mount := func(t *testing.T, children frontendtest.Experience) http.Handler {
 		t.Helper()
 		inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{
 			Identity:   testDeviceIdentity(frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}, viewer),
@@ -92,19 +107,41 @@ func TestSeasonPageNeverSubstitutesAnotherSeason(t *testing.T) {
 		h.ServeHTTP(w, r)
 		return w
 	}
-	foreign := mount(frontendtest.Experience{ChildrenFunc: func(context.Context, *frontend.Viewer, frontend.Device, frontend.RatingKey, frontend.ItemQuery) (core.Page, error) {
+	foreign := mount(t, frontendtest.Experience{ChildrenFunc: func(context.Context, *frontend.Viewer, frontend.Device, frontend.RatingKey, frontend.ItemQuery) (core.Page, error) {
 		return core.Page{Items: []core.Title{{Key: core.EpisodeKey(91759, 11, 1), Type: core.TypeEpisode, Season: 11, Episode: 1, Title: "Later"}}, Total: 102}, nil
 	}})
 	wrong := call(foreign, "/api/v2/catalog/series/"+id+"/seasons/1/episodes")
 	if wrong.Code != 200 || !strings.Contains(wrong.Body.String(), `"items":[]`) || strings.Contains(wrong.Body.String(), "Later") {
 		t.Fatalf("foreign season %d %s", wrong.Code, wrong.Body.String())
 	}
-	failed := mount(frontendtest.Experience{ChildrenFunc: func(context.Context, *frontend.Viewer, frontend.Device, frontend.RatingKey, frontend.ItemQuery) (core.Page, error) {
+	failed := mount(t, frontendtest.Experience{ChildrenFunc: func(context.Context, *frontend.Viewer, frontend.Device, frontend.RatingKey, frontend.ItemQuery) (core.Page, error) {
 		return core.Page{}, errors.New("season unavailable")
 	}})
 	down := call(failed, "/api/v2/catalog/series/"+id+"/seasons/1/episodes")
 	if down.Code != 200 || !strings.Contains(down.Body.String(), `"items":[]`) {
 		t.Fatalf("failed season %d %s", down.Code, down.Body.String())
+	}
+
+	for _, tc := range []struct {
+		path string
+		key  core.RatingKey
+	}{
+		{"/seasons", show},
+		{"/seasons/1/episodes", core.SeasonKey(91759, 1)},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			loading := mount(t, frontendtest.Experience{ChildrenFunc: func(ctx context.Context, _ *frontend.Viewer, _ frontend.Device, parent frontend.RatingKey, _ frontend.ItemQuery) (core.Page, error) {
+				if parent != show || !core.ColdDetail(ctx, tc.key) {
+					t.Errorf("cold hierarchy read: parent %v, detail %v", parent, tc.key)
+				}
+				core.ReportDetailPending(ctx, tc.key, "episodes")
+				return core.Page{}, nil
+			}})
+			w := call(loading, "/api/v2/catalog/series/"+id+tc.path)
+			if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+				t.Fatalf("pending hierarchy page: %d %s", w.Code, w.Body.String())
+			}
+		})
 	}
 }
 

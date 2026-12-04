@@ -18,7 +18,7 @@ func (m *Manager) reuseWarmSearch(ctx context.Context, req core.SearchRequest, c
 		}
 		return ctx
 	}
-	if !core.IsUnattendedSearch(ctx) || usagePurpose(ctx) != core.IndexerPurposeWarmup {
+	if !core.IsUnattendedSearch(ctx) || usagePurpose(ctx) != core.IndexerPurposeWarmup || core.ContinuationSearch(ctx) {
 		return ctx
 	}
 	cats, err := core.SearchCategories(req.Category)

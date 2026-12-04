@@ -425,6 +425,8 @@ type ItemRequest struct {
 	Viewer *core.Viewer
 	Device core.Device
 	Key    core.RatingKey
+	// OmitArtwork skips artwork assembly for callers that only use other item data.
+	OmitArtwork bool
 	// IncludeClientYouTube opts into YouTube trailers that can play on the device.
 	IncludeClientYouTube bool
 }

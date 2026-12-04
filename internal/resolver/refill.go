@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"errors"
+	"os"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -20,11 +21,22 @@ var (
 )
 
 type refillSearchContextKey struct{}
+type joinColdDetailRefillKey struct{}
 
 type searchRefill struct {
-	done chan struct{}
-	live *liveSearch
+	done        chan struct{}
+	live        *liveSearch
+	interactive bool
 }
+
+type refillKind int
+
+const (
+	refillDetail refillKind = iota
+	refillDetailPrefetch
+	refillWarmup
+	refillContinueWatching
+)
 
 // refillMark records a finished detail discovery: no other discovery for
 // the title until until; missed reports that it left no search answer.
@@ -39,26 +51,39 @@ type refillMark struct {
 //
 // An open detail page can retry a miss using the bounded detail allowance.
 func (s *Service) RefillSearchCache(title *core.Title) <-chan struct{} {
-	return s.refillSearchCache(title, false)
+	return s.refillSearchCache(title, refillDetail)
+}
+
+// PrefetchSearchCache starts discovery for a playable detail page. Repeated
+// page requests reuse recent successes and respect failed-search cooldowns.
+func (s *Service) PrefetchSearchCache(title *core.Title) {
+	s.refillSearchCache(title, refillDetailPrefetch)
 }
 
 // RefillWarmupSearchCache recovers picker candidates for a warm-up reusing
 // a remembered source. No viewer is waiting on this work, so it uses the
 // unattended share, even when the warm-up originated from a detail page.
 func (s *Service) RefillWarmupSearchCache(title *core.Title) <-chan struct{} {
-	return s.refillSearchCache(title, true)
+	return s.refillSearchCache(title, refillWarmup)
 }
 
-func (s *Service) refillSearchCache(title *core.Title, unattended bool) <-chan struct{} {
+// PrefetchContinuationSearch fills the candidate cache for a recent resume
+// or next episode, spending only the unattended search allowance.
+func (s *Service) PrefetchContinuationSearch(title *core.Title) <-chan struct{} {
+	return s.refillSearchCache(title, refillContinueWatching)
+}
+
+func (s *Service) refillSearchCache(title *core.Title, kind refillKind) <-chan struct{} {
 	if title == nil || title.Key.IsPluginKey() {
 		return nil
 	}
 	purpose := core.IndexerPurposeDetail
+	unattended := kind == refillWarmup || kind == refillContinueWatching
 	if unattended {
 		purpose = core.IndexerPurposeWarmup
 	}
 	req := searchRequestFor(title)
-	if !unattended && req.Anime {
+	if kind == refillDetail && req.Anime {
 		if e, ok := s.getAvailability(s.bgCtx, int64(title.Key)); !ok || e.available {
 			s.warmSeaDexForOpen(title, req)
 		}
@@ -78,15 +103,17 @@ func (s *Service) refillSearchCache(title *core.Title, unattended bool) <-chan s
 	if s.activeLiveSearch(key) != nil || len(s.refills) >= maxSearchRefills {
 		return nil
 	}
-	if unattended {
+	if kind != refillDetail {
 		if mark := s.refillRetryAfter[key]; s.now().Before(mark.until) {
 			return nil
 		}
 		if _, ok := s.peekSearchCache(key); ok {
 			return nil
 		}
-		if e, ok := s.getAvailability(s.bgCtx, int64(title.Key)); ok && !e.available {
-			return nil
+		if unattended {
+			if e, ok := s.getAvailability(s.bgCtx, int64(title.Key)); ok && !e.available {
+				return nil
+			}
 		}
 	} else if _, cached := s.peekSearchCache(key); cached && !s.searchNeedsRefresh(s.bgCtx, title, req) {
 		return nil
@@ -99,11 +126,13 @@ func (s *Service) refillSearchCache(title *core.Title, unattended bool) <-chan s
 	// Publish the live search synchronously before returning so a concurrent
 	// play-intent version prober never misses a refill started by a resumed Auto.
 	ls := s.beginLiveSearch(req)
-	s.refills[key] = searchRefill{done: done, live: ls}
+	s.refills[key] = searchRefill{done: done, live: ls, interactive: !unattended}
 	// Use the service lifetime, not the metadata request or source warm-up.
 	searchCtx := core.WithIndexerPurpose(context.WithValue(s.bgCtx, refillSearchContextKey{}, true), core.IndexerPurposeDetail)
-	if unattended {
-		searchCtx = core.WithCachedIndexerSearch(core.WithUnattendedSearch(core.WithIndexerPurpose(searchCtx, core.IndexerPurposeWarmup)))
+	if kind == refillWarmup {
+		searchCtx = core.WithCachedIndexerSearch(core.WithUnattendedSearch(core.WithIndexerPurpose(searchCtx, purpose)))
+	} else if kind == refillContinueWatching {
+		searchCtx = core.WithContinuationSearch(core.WithUnattendedSearch(core.WithIndexerPurpose(searchCtx, purpose)))
 	}
 	searchCtx = context.WithValue(searchCtx, liveSearchContextKey{}, ls)
 	ctx, cancel := context.WithTimeout(searchCtx, searchRefillBudget)
@@ -144,8 +173,20 @@ func (s *Service) refillSearchCache(title *core.Title, unattended bool) <-chan s
 		ls.retarget(sreq)
 		// Recheck the cache: a foreground search may have filled it since
 		// admission. No admin-console discovery/observation side effects.
+		start := time.Now()
+		var profile *core.WaitProfile
+		if os.Getenv("ETHER_PERF_PHASES") == "1" {
+			ctx, profile = core.WithWaitProfile(ctx)
+		}
+		ctx, coverage := core.WithSearchCoverage(ctx)
 		var results []core.Release
-		results, _, err = s.searchCached(ctx, sreq, !unattended && s.searchNeedsRefresh(ctx, title, sreq))
+		var cached bool
+		results, cached, err = s.searchCached(ctx, sreq, !unattended && s.searchNeedsRefresh(ctx, title, sreq))
+		if profile != nil {
+			s.log.Info("indexer prefetch finished", "key", title.Key, "purpose", purpose,
+				"duration", time.Since(start), "candidates", len(results), "cached", cached,
+				"complete", err == nil && !coverage.Incomplete(), "request_id", profile.ID, "phases", profile.Snapshot())
+		}
 		if !unattended && err == nil && len(results) > 0 {
 			s.warmReleaseTitlesForSearch(title, sreq, results)
 		}

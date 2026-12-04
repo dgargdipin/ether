@@ -59,7 +59,10 @@ func TestPrismUpgradeCandidateMigrationFailures(t *testing.T) {
 				first = 5
 			}
 			for version := first; version <= prismCandidateMigrations[component]; version++ {
-				t.Run(fmt.Sprintf("%s/%s/%d", dialect, component, version), func(t *testing.T) { verifyPrismMigrationFailure(t, dialect, component, version) })
+				t.Run(fmt.Sprintf("%s/%s/%d", dialect, component, version), func(t *testing.T) {
+					t.Parallel() // each case owns its database and migration replay
+					verifyPrismMigrationFailure(t, dialect, component, version)
+				})
 			}
 		}
 	}

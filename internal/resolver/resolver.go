@@ -935,6 +935,7 @@ func (s *Service) searchNeedsRefresh(ctx context.Context, title *core.Title, req
 // Resolve implements core.Resolver. Concurrent calls for the same
 // title+profile share one search via a singleflight.
 func (s *Service) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+	defer core.MeasureWait(ctx, "resolver.total")()
 	if req.Title == nil {
 		return nil, fmt.Errorf("resolver: nil title")
 	}
@@ -1214,7 +1215,8 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	if hit != nil && (showVC == nil || s.profileMatchesRelease(showVC.Profile, hit.Release)) {
 		return hit, nil
 	}
-	early := newSearchPreparation(ctx, s, req, sreq, profile, pinID)
+	fixedChoice := pin != nil || (autoVersion(req.Prefer) && (titleVC != nil || showVC != nil || req.PlayedRelease != ""))
+	early := newSearchPreparation(ctx, s, req, sreq, profile, fixedChoice)
 	defer early.close()
 	ctx = context.WithValue(ctx, searchPreparationKey{}, early)
 	var discovered []core.Release
@@ -1279,6 +1281,9 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	// picked a specific version, or the owner pinned a release.
 	forceFresh := retry || forgotten
 	if playbackSearch(ctx) && !req.PreferredOnly {
+		if !forceFresh {
+			ctx = context.WithValue(ctx, joinColdDetailRefillKey{}, s.now())
+		}
 		forceFresh = forceFresh || s.searchNeedsRefresh(ctx, t, sreq)
 	} else if !forceFresh && !hasExclude && req.Prefer == "" && pin == nil && len(discovered) == 0 && len(library) == 0 {
 		if e, ok := s.getAvailability(ctx, int64(t.Key)); ok && !e.available {
@@ -1312,8 +1317,10 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	}
 
 	searchStart := time.Now()
+	finishSearch := core.MeasureWait(ctx, "resolver.discovery")
 	sreq.Fresh = forceFresh
 	results, cached, searchErr := s.searchWithNumbering(ctx, &sreq, forceFresh)
+	finishSearch()
 	if os.Getenv("ETHER_TRACE_PLAYBACK") != "" {
 		s.log.Info("playback trace: resolver.searchCached",
 			"key", t.Key,
@@ -1399,15 +1406,9 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	// in that slot with Auto's failover machinery, stepping down only to lower
 	// tiers the client allows and never up to Auto/4K.
 	if slot, ok := parseVersionSlot(req.Prefer); ok {
-		plan := s.configuredSlots(profile, req.Client, core.MaxVariants)
-		selected := -1
-		for i, configured := range plan {
-			if configured == slot {
-				selected = i
-				break
-			}
-		}
 		if slot.Kind != "auto" {
+			plan := s.configuredSlots(profile, req.Client, core.MaxVariants)
+			selected := slices.Index(plan, slot)
 			if selected < 0 {
 				if req.PreferredOnly {
 					return nil, core.ErrNotAvailable
@@ -1437,31 +1438,14 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 			}
 		} else {
 			cands = pinFirst(acceptableVariantAudio(clearIdentityVariants(cands)), pinID)
-			pool := cands
 			autoReq := req
 			autoReq.Prefer = ""
 			titleVC := s.viewerTitleChoiceForResolve(autoReq, nil)
 			showVC := s.viewerShowChoiceForResolve(autoReq)
-			auto, _ := s.slotAutoWithSource(autoReq, cands, pool, titleVC, showVC)
-			picks := slotPicks(plan, pool, auto, req, titleVC)
-			if selected >= 0 && selected < len(picks) && picks[selected].ID != "" {
-				selector, slotRelease = req.Prefer, picks[selected].ID
+			auto, _ := s.slotAutoWithSource(autoReq, cands, cands, titleVC, showVC)
+			if req.Prefer == core.KindAutoVersionID && auto.ID != "" {
+				selector, slotRelease = req.Prefer, auto.ID
 				slotAutoFulfilled = !req.PreferredOnly
-				found := false
-				for _, c := range cands {
-					if c.rel.ID == slotRelease {
-						found = true
-						break
-					}
-				}
-				if !found {
-					for _, c := range pool {
-						if c.rel.ID == slotRelease {
-							cands = append(cands, c)
-							break
-						}
-					}
-				}
 				req.Prefer = slotRelease
 			} else {
 				if req.PreferredOnly {
@@ -1576,6 +1560,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		cands = s.demoteBackingOffUsenet(cands, &trace)
 	}
 	prioritizeOwnerTracks(cands)
+	early.attach(cands)
 	// resolvePreferred drops the preferred release from cands in place.
 	var preferredCand *candidate
 	if prefer := cmp.Or(req.Prefer, pinID); prefer != "" {
@@ -1607,7 +1592,6 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		lead = append(lead, *preferredCand)
 	}
 	cands = preferred.candidates
-	early.attach(cands)
 	optimisticErr := preferred.transient
 	preferTried := preferred.attempted
 
@@ -1963,7 +1947,7 @@ func (s *Service) searchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		}
 	}
 	s.mu.Unlock()
-	s.InvalidateDetailVariants()
+	s.invalidateDetailVariantsForSearch(primaryKey)
 	return results, "live-complete"
 }
 
@@ -2000,7 +1984,6 @@ func (s *Service) searchSeasonPacks(ctx context.Context, req core.SearchRequest,
 		boundMap(s.searchCache, maxSearchCache, func(e searchCacheEntry) bool { return !now.Before(e.expires) })
 		s.searchCache[key] = searchCacheEntry{results: append([]core.Release(nil), results...), expires: s.now().Add(s.searchTTL()), refreshed: s.now(), req: req}
 		s.mu.Unlock()
-		s.InvalidateDetailVariants()
 	}
 	return results
 }
@@ -2040,23 +2023,44 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 	ls, _ := ctx.Value(liveSearchContextKey{}).(*liveSearch)
 	// A detail search starts before playback preparation. Join it rather
 	// than spending a second set of indexer requests for the same title.
-	if !fresh && ctx.Value(refillSearchContextKey{}) == nil {
+	playOpened, allowColdJoin := ctx.Value(joinColdDetailRefillKey{}).(time.Time)
+	joinColdRefill := fresh && allowColdJoin
+	freshIndexers := fresh
+	if (!fresh || joinColdRefill) && ctx.Value(refillSearchContextKey{}) == nil {
 		s.bgMu.Lock()
 		refill := s.refills[key]
 		mark := s.refillRetryAfter[key]
 		s.bgMu.Unlock()
+		if joinColdRefill {
+			// A detail discovery can supply a cold first Play. Unattended
+			// warmups have a separate, smaller indexer budget.
+			s.mu.RLock()
+			entry, found := s.searchCache[key]
+			s.mu.RUnlock()
+			current := found && !entry.forgotten && s.now().Before(entry.expires) && entry.serves(req)
+			if current && len(entry.results) > 0 && !entry.refreshed.Before(playOpened) {
+				return append([]core.Release(nil), entry.results...), true, nil
+			}
+			if current || !refill.interactive {
+				refill = searchRefill{}
+			}
+		}
 		if refill.done != nil {
 			// Source preparation can use live candidates from the refill.
 			// Keep the same bound on waiting before starting its own search.
 			var bound <-chan time.Time
 			var early *searchPreparation
 			if !core.SpeculativeIndexerWork(ctx) {
-				t := time.NewTimer(playStartDeadline)
-				defer t.Stop()
-				bound = t.C
 				early, _ = ctx.Value(searchPreparationKey{}).(*searchPreparation)
+				if early == nil || !early.autoSlot {
+					t := time.NewTimer(playStartDeadline)
+					defer t.Stop()
+					bound = t.C
+				}
 			}
+			finishWait := core.MeasureWait(ctx, "resolver.join_prefetch")
 			results, complete, err := refill.wait(ctx, req, early, bound)
+			finishWait()
 			if err != nil || len(results) > 0 {
 				return results, false, err
 			}
@@ -2069,6 +2073,10 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 				if core.SpeculativeIndexerWork(ctx) {
 					return nil, false, core.ErrBudgetExhausted
 				}
+			}
+			if joinColdRefill {
+				// Successful indexers already wrote their own result caches.
+				freshIndexers = false
 			}
 		} else if core.SpeculativeIndexerWork(ctx) && mark.missed && s.now().Before(mark.until) {
 			// Discovery for this title found nothing this cooloff: speculative
@@ -2106,7 +2114,7 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 		}
 	}()
 	partial := false
-	req.Fresh = fresh
+	req.Fresh = freshIndexers
 	if early, ok := ctx.Value(searchPreparationKey{}).(*searchPreparation); ok && early != nil {
 		if streaming, ok := s.indexer.(core.StreamingIndexer); ok {
 			liveOwnedByBg = !early.disabled
@@ -2136,7 +2144,7 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 		}
 		return results, false, nil
 	}
-	s.storeSearchCache(req, results)
+	s.storeSearchCache(ctx, req, results)
 	if !liveOwnedByBg {
 		s.finishLiveSearch(ls, results)
 	}
@@ -2147,7 +2155,7 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 // search cache. Used when a progressive Play start left discovery running.
 func (s *Service) rememberSearchResults(req core.SearchRequest, results []core.Release) {
 	results = s.normalizeSearchResults(req, results)
-	s.storeSearchCache(req, results)
+	s.storeSearchCache(s.bgCtx, req, results)
 }
 
 func filterOutPlaceholders(in []core.Release) []core.Release {
@@ -2185,10 +2193,17 @@ func (s *Service) normalizeSearchResults(req core.SearchRequest, results []core.
 	return results
 }
 
-func (s *Service) storeSearchCache(req core.SearchRequest, results []core.Release) {
+func (s *Service) storeSearchCache(ctx context.Context, req core.SearchRequest, results []core.Release) {
 	key := searchCacheKey(req)
 	s.mu.Lock()
 	now := s.now()
+	// A continuation prefetch can finish after a cold foreground search.
+	// Keep the foreground answer or a marker requiring explicit refresh.
+	if entry, ok := s.searchCache[key]; core.ContinuationSearch(ctx) && ok &&
+		now.Before(entry.expires) && (entry.forgotten || entry.serves(req)) {
+		s.mu.Unlock()
+		return
+	}
 	boundMap(s.searchCache, maxSearchCache, func(e searchCacheEntry) bool { return !now.Before(e.expires) })
 	ttl := s.searchTTL()
 	if len(results) == 0 && ttl > freshReleaseCooloff {
@@ -2196,8 +2211,8 @@ func (s *Service) storeSearchCache(req core.SearchRequest, results []core.Releas
 	}
 	s.searchCache[key] = searchCacheEntry{results: append([]core.Release(nil), results...), expires: now.Add(ttl), refreshed: now, req: req}
 	s.mu.Unlock()
+	s.invalidateDetailVariantsForSearch(key)
 	s.notifyLiveWaiters(key)
-	s.InvalidateDetailVariants()
 }
 
 // rankCandidates is scoreCandidates with the owner's pinned release id
@@ -2217,6 +2232,7 @@ func (s *Service) rankCandidatesLocal(ctx context.Context, req core.ResolveReque
 }
 
 func (s *Service) rankCandidatesWith(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, results []core.Release, trace *Trace, pinID string, allowSync, allowWarm bool) ([]candidate, bool, error) {
+	defer core.MeasureWait(ctx, "resolver.rank")()
 	policy, err := s.compileRules(profile.ReleaseRules)
 	if err != nil {
 		return nil, true, err

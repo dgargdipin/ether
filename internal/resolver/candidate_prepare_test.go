@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -44,6 +45,33 @@ func overlapReleases() []core.Release {
 	d := rel("torrent", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-D", 4000)
 	d.Protocol, d.InfoHash = core.ProtocolTorrent, hashA
 	return []core.Release{u, d}
+}
+
+func TestBackgroundNextEpisodeLeavesForegroundSourcesAndAvailabilityAlone(t *testing.T) {
+	idx := &overlappingIndexer{fakeIndexer: fakeIndexer{releases: overlapReleases()[:1]}, fetches: map[string]int{}}
+	s := New(idx, fakeHealth{}, nil, testCfg(), Options{})
+	defer s.Close()
+	ctx := core.WithUnattendedSearch(t.Context())
+	ctx = core.WithNextEpisodePreparation(ctx, core.EpisodeKey(10, 1, 1), nil)
+	ctx = core.WithBackgroundBudget(ctx, func(context.Context, string, string, int64) error { return nil })
+	req := core.ResolveRequest{Title: matrixTitle(), Client: webCaps()}
+	s.markVerifiedKeys(ctx, []string{"sample-only"})
+	if s.recentlyVerifiedKeys(t.Context(), []string{"sample-only"}) {
+		t.Fatal("background sample became a foreground health verdict")
+	}
+	if res, err := s.Resolve(ctx, req); res != nil || !errors.Is(err, core.ErrForegroundOnly) {
+		t.Fatalf("expected the next-episode warm-up to defer Usenet, got %v, %v", res, err)
+	}
+	if known, available := s.Available(t.Context(), req.Title.Key); known && !available {
+		t.Fatal("background miss marked the title unavailable")
+	}
+	if idx.fetches["usenet"] != 0 {
+		t.Fatal("background resolve opened a Usenet release")
+	}
+	res, err := s.Resolve(t.Context(), req)
+	if err != nil || res == nil || res.Release.ID != "usenet" {
+		t.Fatalf("foreground play lost its source, got %v, %v", res, err)
+	}
 }
 
 func TestUsenetHedgeOverlapsDiscoveryAndIsNotFetchedTwice(t *testing.T) {

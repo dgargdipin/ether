@@ -851,6 +851,7 @@ func discardLog() *slog.Logger {
 func TestPrismPlaybackPayloadMigrationFailureRepair(t *testing.T) {
 	for _, sabotage := range []string{"malformed-parent", "incompatible-index"} {
 		t.Run(sabotage, func(t *testing.T) {
+			t.Parallel() // separate database per case
 			ctx := context.Background()
 			var db *sql.DB
 			if dsn := os.Getenv(store.TestPostgresEnv); dsn != "" {

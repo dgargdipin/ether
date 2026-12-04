@@ -92,6 +92,7 @@ func (v *versionHandles) allowedOffers(ctx context.Context, scope frontend.Versi
 }
 
 func (v *versionHandles) versionOffers(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, preview bool) (*core.Viewer, map[string]bool, error) {
+	defer core.MeasureWait(ctx, "versions.authorize")()
 	if scope.Protocol != v.protocol || scope.Device.ID == "" || len(scope.Device.ID) > 512 || item == 0 {
 		return nil, nil, core.ErrNotFound
 	}
@@ -205,21 +206,31 @@ func (v *versionHandles) versionOffers(ctx context.Context, scope frontend.Versi
 }
 
 func (v *versionHandles) IssueBatch(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string) (map[string]string, error) {
-	out, err := v.versionHandles(ctx, scope, item, releases, false)
+	return v.issueBatch(ctx, scope, item, releases, false)
+}
+
+func (v *versionHandles) IssueAvailable(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string) (map[string]string, error) {
+	return v.issueBatch(ctx, scope, item, releases, true)
+}
+
+func (v *versionHandles) issueBatch(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string, partial bool) (map[string]string, error) {
+	out, err := v.versionHandles(ctx, scope, item, releases, false, partial)
 	if err != nil {
 		return nil, err
 	}
-	if err := v.remember(ctx, item, out); err != nil {
-		return nil, err
+	if len(out) > 0 {
+		if err := v.remember(ctx, item, out); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
 
 func (v *versionHandles) PreviewVersionHandles(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string) (map[string]string, error) {
-	return v.versionHandles(ctx, scope, item, releases, true)
+	return v.versionHandles(ctx, scope, item, releases, true, false)
 }
 
-func (v *versionHandles) versionHandles(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string, preview bool) (map[string]string, error) {
+func (v *versionHandles) versionHandles(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string, preview, partial bool) (map[string]string, error) {
 	if len(releases) == 0 || len(releases) > 128 {
 		return nil, core.ErrNotAvailable
 	}
@@ -227,13 +238,14 @@ func (v *versionHandles) versionHandles(ctx context.Context, scope frontend.Vers
 	if err != nil {
 		return nil, err
 	}
-	for _, release := range releases {
-		if release == "" || len(release) > 512 || !offered[release] {
-			return nil, core.ErrNotFound
-		}
-	}
 	out := make(map[string]string, len(releases))
 	for _, release := range releases {
+		if release == "" || len(release) > 512 || !offered[release] {
+			if partial {
+				continue
+			}
+			return nil, core.ErrNotFound
+		}
 		out[release] = versionID(v.key, v.protocol, item, release)
 	}
 	return out, nil

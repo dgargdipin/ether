@@ -60,8 +60,14 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 		if !ok {
 			return nil, nil, frontend.ErrSourceGone
 		}
-		handles, err := batch.IssueBatch(r.Context(), scope, detail.Title.Key, releases)
-		if errors.Is(err, frontend.ErrNotFound) {
+		var handles map[string]string
+		var err error
+		if available, ok := batch.(frontend.AvailableVersionHandleBatch); ok {
+			handles, err = available.IssueAvailable(r.Context(), scope, detail.Title.Key, releases)
+			if errors.Is(err, frontend.ErrNotFound) {
+				err = nil
+			}
+		} else if handles, err = batch.IssueBatch(r.Context(), scope, detail.Title.Key, releases); errors.Is(err, frontend.ErrNotFound) {
 			// The batch refuses every version when one is not in the
 			// authorization listing, and that listing is built from this
 			// surface's play caps while the detail's comes from the device

@@ -3,7 +3,6 @@ package stremio
 import (
 	"context"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
 )
 
 const catalogKeyPrefix = "ether:"
@@ -118,7 +118,9 @@ func (i *instance) stream(w http.ResponseWriter, r *http.Request) {
 	if web {
 		plan.Intent.Options.HTTPContainer = "fmp4"
 	}
+	finishOffer := frontend.MeasureWait(ctx, "stremio.issue_offer")
 	lazy, err := i.host.LazyStreams.Issue(ctx, credential, plan)
+	finishOffer()
 	if err != nil {
 		if frontend.WritePlaybackPending(w, err, r.Header.Get("Accept-Language")) || frontend.WritePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
 			return
@@ -161,9 +163,10 @@ const autoVersionLabelBudget = 1500 * time.Millisecond
 // Plex, Jellyfin, Emby and Silo show, "Auto · 1080p WEB-DL · DD+ 5.1 ·
 // FLUX"), or "" when no version is known yet.
 func (i *instance) autoVersionName(r *http.Request, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey) string {
+	defer frontend.MeasureWait(r.Context(), "stremio.auto_label")()
 	ctx, cancel := context.WithTimeout(r.Context(), autoVersionLabelBudget)
 	defer cancel()
-	detail, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: viewer, Device: device, Key: key})
+	detail, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: viewer, Device: device, Key: key, OmitArtwork: true})
 	if err != nil || len(detail.Versions) == 0 {
 		return ""
 	}

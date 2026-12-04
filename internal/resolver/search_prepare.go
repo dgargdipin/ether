@@ -27,6 +27,7 @@ type searchPreparation struct {
 	search     core.SearchRequest
 	profile    core.QualityProfile
 	disabled   bool
+	autoSlot   bool
 	checks     candidateChecks
 	byID       map[string]*candidateCheck
 	byIdentity map[string]*candidateCheck
@@ -36,6 +37,7 @@ type searchPreparation struct {
 	seen       map[string]bool
 	ranked     []candidate
 	first      time.Time
+	ordered    time.Time
 	closed     bool        // set by close; no check starts after it
 	partial    atomic.Bool // set before returning an early Play start
 	hedge      *time.Timer // pumps again when a held-back grab may start
@@ -46,9 +48,11 @@ type searchPreparation struct {
 // indexer's answer is worked through without waiting for slow ones.
 const earlyCheckLimit = 32
 
-func newSearchPreparation(ctx context.Context, s *Service, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, pin string) *searchPreparation {
+func newSearchPreparation(ctx context.Context, s *Service, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, fixedChoice bool) *searchPreparation {
+	autoSlot := req.Prefer == core.KindAutoVersionID
 	return &searchPreparation{ctx: ctx, svc: s, req: req, search: search, profile: profile,
-		disabled:   pin != "" || req.Prefer != "" || s.resolverCfg().OptimisticStart || usesPluginRanking(profile),
+		disabled:   backgroundNextEpisode(ctx) || fixedChoice || (req.Prefer != "" && !autoSlot) || s.resolverCfg().OptimisticStart || usesPluginRanking(profile),
+		autoSlot:   autoSlot,
 		byID:       map[string]*candidateCheck{},
 		byIdentity: map[string]*candidateCheck{},
 		identities: map[string]bool{},
@@ -68,7 +72,7 @@ func discoveryIdentity(rel core.Release) string {
 func (p *searchPreparation) arrived(batch []core.Release) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.disabled || p.ctx.Err() != nil {
+	if p.closed || p.disabled || p.ctx.Err() != nil {
 		return
 	}
 	batch = expandReleaseFallbacks(batch)
@@ -109,6 +113,7 @@ func (p *searchPreparation) arrived(batch []core.Release) {
 		return
 	}
 	p.ranked = p.svc.orderCandidates(p.ranked, p.req.Title, nil)
+	p.ordered = time.Now()
 	// Allow concurrent indexers to contribute before spending probe budget.
 	// A completed search proceeds directly to normal ranked validation.
 	if time.Since(p.first) >= discoveryWindow {
@@ -254,6 +259,9 @@ const (
 	// Usenet health wave held Play to a 25–30 s timeout, past the client's
 	// decision budget.
 	playStartDeadline = 5 * time.Second
+	// Discovery callbacks reorder immediately. Refresh between callbacks to
+	// pick up independent cache and provider status changes.
+	discoveryOrderRefresh = 250 * time.Millisecond
 )
 
 func (p *searchPreparation) readyResults() []core.Release {
@@ -266,10 +274,16 @@ func (p *searchPreparation) readyResultsAfter(window time.Duration) []core.Relea
 	if p.disabled || p.first.IsZero() || time.Since(p.first) < window {
 		return nil
 	}
-	if len(p.ranked) > 1 {
+	if len(p.ranked) > 1 && time.Since(p.ordered) >= discoveryOrderRefresh {
 		p.ranked = p.svc.orderCandidates(p.ranked, p.req.Title, nil)
+		p.ordered = time.Now()
 	}
 	p.pumpLocked()
+	if p.autoSlot {
+		// Explicit Auto prepares candidates as they arrive, then picks from
+		// the completed search with the regular slot ranking.
+		return nil
+	}
 	margin := p.svc.resolverCfg().SourceScoreMargin
 	if margin <= 0 {
 		margin = defaultSourceScoreMargin
@@ -332,7 +346,8 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 	// Detach from Play cancel so a first healthy hit can start while the
 	// remaining indexers finish into the search cache (better versions and
 	// failover). Close still cancels and joins via bgCtx/bgWG.
-	searchCtx, cancel := context.WithCancel(core.CarrySearchLog(core.CarrySearchCoverage(core.InheritIndexerPurpose(p.svc.bgCtx, ctx), ctx), ctx))
+	parent := core.CarryWaitProfile(p.svc.bgCtx, ctx)
+	searchCtx, cancel := context.WithCancel(core.CarrySearchLog(core.CarrySearchCoverage(core.InheritIndexerPurpose(parent, ctx), ctx), ctx))
 	coverage := core.SearchCoverageFrom(ctx)
 	type answer struct {
 		releases []core.Release
@@ -363,7 +378,7 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 		if e == nil && len(r) > 0 {
 			norm = p.svc.normalizeSearchResults(req, append([]core.Release(nil), r...))
 			if !coverage.Incomplete() {
-				p.svc.storeSearchCache(req, norm)
+				p.svc.storeSearchCache(searchCtx, req, norm)
 			}
 		}
 		p.svc.finishLiveSearch(ls, norm)
@@ -441,18 +456,27 @@ func (refill searchRefill) wait(ctx context.Context, req core.SearchRequest, p *
 	}
 }
 
-// overdueResults hands a viewer's Play everything that has arrived once
-// playStartDeadline has passed with no early check healthy (early checks run
-// on the background budget, so an uncached torrent waits for foreground
-// validation). Speculative and background work keeps waiting for the fleet.
+// overdueResults hands Play everything that has arrived at its discovery
+// deadline. A cached primary-tier leader can enter ordinary ranked validation
+// sooner. Remaining indexers still finish in the background.
 func (p *searchPreparation) overdueResults(ctx context.Context) []core.Release {
 	if core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) {
 		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.disabled || p.first.IsZero() || len(p.all) == 0 || time.Since(p.first) < playStartDeadline {
+	if p.disabled || p.autoSlot || p.first.IsZero() || len(p.all) == 0 {
 		return nil
+	}
+	elapsed := time.Since(p.first)
+	if elapsed < playStartDeadline {
+		if elapsed < rankedSourceGrace || len(p.ranked) == 0 {
+			return nil
+		}
+		lead := p.ranked[0]
+		if lead.policy.Fallback > 0 || protocolOf(lead.rel) != core.ProtocolTorrent || !p.svc.candidateKnownCached(lead) {
+			return nil
+		}
 	}
 	return append([]core.Release(nil), p.all...)
 }

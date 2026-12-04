@@ -217,6 +217,7 @@ func (s *Service) applyFallbackValidations(ctx context.Context, tr *Trace, fbs [
 // Losing checks are cancelled and joined, except an already-running fallback
 // retained by ready-source validation under the service shutdown lifecycle.
 func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr *Trace, race int) (int, []byte, error) {
+	defer core.MeasureWait(ctx, "resolver.validation")()
 	if core.PlaybackAudioSearch(ctx) != nil {
 		race = 1
 	} else if !core.IsSpeculative(ctx) && !channelAvailabilityCheck(ctx) {

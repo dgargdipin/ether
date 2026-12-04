@@ -252,6 +252,19 @@ func normalizeEpisodeTitle(title string) string {
 // an episode title or after a season/episode/air-date boundary must not be
 // mistaken for the show's premiere year.
 func EpisodeSeriesYear(name string, parsedYear int) int {
+	if name != "" {
+		key := name + "\x00" + strconv.Itoa(parsedYear)
+		if year, ok := releaseYears.get(key); ok {
+			return year
+		}
+		year := episodeSeriesYear(name, parsedYear)
+		releaseYears.put(key, year)
+		return year
+	}
+	return episodeSeriesYear(name, parsedYear)
+}
+
+func episodeSeriesYear(name string, parsedYear int) int {
 	normName := normalizeSpanishCapRange(name)
 	spaced := spacify(normName)
 	cut := -1

@@ -81,6 +81,108 @@ func refillEpisode(episode int) *core.Title {
 		ShowIDs: core.IDs{TMDB: 400063}, ShowTitle: "Taskmaster", Title: "Taskmaster", Season: 3, Episode: episode, Runtime: 45 * time.Minute}
 }
 
+type playableRefillIndexer struct{ *refillIndexer }
+
+func (i playableRefillIndexer) FetchNZB(_ context.Context, r core.Release) ([]byte, error) {
+	i.fetches.Add(1)
+	return []byte(r.ID), nil
+}
+
+func TestColdPlayJoinsEpisodePrefetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		title := refillEpisode(5)
+		release := rel("episode", "Taskmaster.S03E05.1080p.WEB-DL.x264-GROUP", 2000)
+		open := make(chan struct{})
+		idx := playableRefillIndexer{&refillIndexer{
+			started: make(chan refillSearch, 2), release: open, results: []core.Release{release},
+		}}
+		s := New(idx, fakeHealth{}, nil, testCfg(), Options{})
+		defer s.Close()
+
+		s.PrefetchSearchCache(title)
+		call := startedRefill(t, idx.refillIndexer)
+		if !call.req.Fresh || call.req.Episode != 5 || core.IndexerPurpose(call.ctx) != core.IndexerPurposeDetail {
+			t.Fatalf("unexpected episode prefetch request: %+v", call.req)
+		}
+		if idx.fetches.Load() != 0 {
+			t.Fatal("detail prefetch fetched a playback descriptor")
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+			got, err := s.Resolve(ctx, core.ResolveRequest{Title: title, Client: appleTVCaps(), Prefer: core.KindAutoVersionID})
+			if err != nil || got.Release.ID != release.ID {
+				t.Errorf("play: %+v %v", got, err)
+			}
+		}()
+		synctest.Wait()
+		if idx.searches.Load() != 1 {
+			t.Errorf("Play duplicated the active indexer search")
+		}
+		close(open)
+		<-done
+	})
+}
+
+type continuationRefillIndexer struct {
+	playableRefillIndexer
+	foreground core.Release
+}
+
+func (i continuationRefillIndexer) Search(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+	if core.IndexerPurpose(ctx) == core.IndexerPurposePlayback {
+		i.started <- refillSearch{ctx, req}
+		return []core.Release{i.foreground}, nil
+	}
+	return i.playableRefillIndexer.Search(ctx, req)
+}
+
+func TestColdPlayDoesNotWaitForContinuationPrefetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		title := refillEpisode(5)
+		playRelease := rel("play", "Taskmaster.S03E05.1080p.WEB-DL.x264-GROUP", 2000)
+		warmRelease := rel("warm", "Taskmaster.S03E05.720p.WEB-DL.x264-GROUP", 1000)
+		respond := make(chan struct{})
+		idx := continuationRefillIndexer{
+			playableRefillIndexer: playableRefillIndexer{&refillIndexer{
+				started: make(chan refillSearch, 2), release: respond, results: []core.Release{warmRelease},
+			}},
+			foreground: playRelease,
+		}
+		s := New(idx, fakeHealth{}, nil, testCfg(), Options{})
+		defer s.Close()
+
+		prefetch := s.PrefetchContinuationSearch(title)
+		call := startedRefill(t, idx.refillIndexer)
+		if core.IndexerPurpose(call.ctx) != core.IndexerPurposeWarmup {
+			t.Fatalf("continuation search used the wrong budget: %v", core.IndexerPurpose(call.ctx))
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+			got, err := s.Resolve(ctx, core.ResolveRequest{Title: title, Client: appleTVCaps(), Prefer: core.KindAutoVersionID})
+			if err != nil || got.Release.ID != playRelease.ID {
+				t.Errorf("play: %+v %v", got, err)
+			}
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Error("foreground search blocked on unattended continuation prefetch")
+		}
+		close(respond)
+		<-done
+		waitRefill(t, prefetch)
+		got, ok := s.peekSearchCacheFor(searchRequestFor(title))
+		if !ok || len(got) != 1 || got[0].ID != playRelease.ID {
+			t.Errorf("continuation search overwrote the foreground cache: %+v", got)
+		}
+	})
+}
+
 func TestRefillSearchCacheDedupCapacityAndNoQueue(t *testing.T) {
 	idx := &refillIndexer{started: make(chan refillSearch, 8), release: make(chan struct{}), results: variantReleases()}
 	var health atomic.Int64

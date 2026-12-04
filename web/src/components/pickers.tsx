@@ -457,6 +457,7 @@ export function TitleSearch({
   excludeKeys,
   action,
   includeUnbrowsable,
+  clearOnPick,
   placeholder = t("Search the catalogue…"),
   label,
 }: {
@@ -467,6 +468,7 @@ export function TitleSearch({
   action?: TitleSearchAction;
   /** Include non-adult titles currently hidden by catalogue rules or release gates. */
   includeUnbrowsable?: boolean;
+  clearOnPick?: boolean;
   /** Accessible name for the search box. Defaults to "Search titles". */
   label?: string;
   placeholder?: string;
@@ -474,13 +476,13 @@ export function TitleSearch({
   const resolvedAction: TitleSearchAction = action ?? (excludeKeys ? "add" : "select");
   const [q, setQ] = useState("");
   const debounced = useDebouncedValue(q, 250);
-  const [items, setItems] = useState<TitleCard[]>([]);
+  const [result, setResult] = useState<{ query: string; items: TitleCard[] }>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     const needle = debounced.trim();
     if (needle.length < 2) {
-      setItems([]);
+      setResult(undefined);
       return;
     }
     const ctl = new AbortController();
@@ -488,7 +490,9 @@ export function TitleSearch({
     setError(null);
     api
       .searchCatalog(needle, type, 12, ctl.signal, includeUnbrowsable)
-      .then(setItems)
+      .then((results) => {
+        if (!ctl.signal.aborted) setResult({ query: needle, items: results });
+      })
       .catch((e) => {
         if (!isAbort(e)) setError(errorMessage(e));
       })
@@ -497,6 +501,8 @@ export function TitleSearch({
       });
     return () => ctl.abort();
   }, [debounced, type, includeUnbrowsable]);
+  const showResults = !clearOnPick || (q.trim().length >= 2 && q === debounced);
+  const items = result && (!clearOnPick || result.query === q.trim()) ? result.items : [];
   const actionHint =
     resolvedAction === "open"
       ? t("Open title details")
@@ -519,14 +525,14 @@ export function TitleSearch({
           aria-label={label ?? t("Search titles")}
         />
       </div>
-      {loading ? <p className="text-xs text-fg-muted">{t("Searching…")}</p> : null}
-      {error ? <p className="text-xs text-danger">{error}</p> : null}
-      {!loading && !error && debounced.trim().length >= 2 && items.length === 0 ? (
+      {showResults && loading ? <p className="text-xs text-fg-muted">{t("Searching…")}</p> : null}
+      {showResults && error ? <p className="text-xs text-danger">{error}</p> : null}
+      {showResults && !loading && !error && debounced.trim().length >= 2 && items.length === 0 ? (
         <p className="text-xs text-fg-muted">
           {t("No titles match “{query}”.", { query: debounced })}
         </p>
       ) : null}
-      {items.length ? (
+      {showResults && items.length ? (
         <ul className="max-h-72 space-y-1 overflow-auto" aria-label={t("Search results")}>
           {items.map((item) => {
             const added = excludeKeys?.has(item.key);
@@ -536,7 +542,13 @@ export function TitleSearch({
                   type="button"
                   disabled={added}
                   title={added ? undefined : actionHint}
-                  onClick={() => onPick(item)}
+                  onClick={() => {
+                    onPick(item);
+                    if (clearOnPick) {
+                      setQ("");
+                      setResult(undefined);
+                    }
+                  }}
                   className="flex w-full items-center gap-2.5 rounded-md p-1.5 text-left text-sm hover:bg-surface-hover disabled:opacity-60"
                 >
                   <Artwork

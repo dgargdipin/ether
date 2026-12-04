@@ -263,7 +263,15 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 	return v
 }
 
+func backgroundNextEpisode(ctx context.Context) bool {
+	previous, _ := core.NextEpisodePreparation(ctx)
+	return previous != 0 && core.IsBackgroundCheck(ctx)
+}
+
 func (s *Service) fetchPlaybackCandidate(ctx context.Context, rel core.Release) ([]byte, error) {
+	if backgroundNextEpisode(ctx) && protocolOf(rel) != core.ProtocolTorrent {
+		return nil, core.ErrForegroundOnly
+	}
 	if !core.PlaybackAudioSearch(ctx).Admit() {
 		return nil, errHealthBudget
 	}
@@ -288,7 +296,9 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) validation 
 	}
 	v := validation{rel: rel}
 	at := time.Now()
+	finishFetch := core.MeasureWait(ctx, "resolver.fetch_descriptor")
 	v.nzb, v.err = s.fetchPlaybackCandidate(ctx, rel)
+	finishFetch()
 	v.fetchDuration = time.Since(at)
 	if v.err == nil {
 		if len(v.nzb) > 0 {

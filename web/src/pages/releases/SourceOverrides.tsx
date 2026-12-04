@@ -105,8 +105,12 @@ export function SourceOverrides() {
     <>
       <Section title={t("Add or replace a source override")}>
         <fieldset className="space-y-4" disabled={busy}>
-          <TitlePicker onPick={pick} onPickPack={pick} />
-          {target ? <p className="text-sm font-medium">{target.title}</p> : null}
+          <TitlePicker onPick={pick} onPickPack={pick} selectedKey={target?.key} />
+          {target ? (
+            <p className="text-sm font-medium">
+              {t("Selected target: {title}", { title: target.title })}
+            </p>
+          ) : null}
           <Field label={t("Magnet link")} htmlFor={`${id}-magnet`}>
             <Input
               id={`${id}-magnet`}

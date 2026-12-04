@@ -25,6 +25,8 @@ func (a *App) buildPrefetch(ctx context.Context, cfg config.Config) error {
 		Logger:   log.With("component", "prefetch"),
 		Events:   a.eventBus,
 		PostPlay: a.personalize, Prewarmer: prewarmer, Markers: a.markers,
+		WarmResumeLink:  a.debrid.WarmExistingTorBoxLink,
+		ResolveNextSilo: func() bool { return a.cfg.Read().Debrid.DirectToClient },
 		PostPlayEnabled: func() bool {
 			c := a.cfg.Get().Personalize
 			return c.PostPlay && c.PostPlayPrebuffer

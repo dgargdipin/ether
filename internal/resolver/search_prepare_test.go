@@ -25,6 +25,43 @@ type slowTailIndexer struct {
 	joined atomic.Bool
 }
 
+func TestSearchPreparationIgnoresBatchesAfterClose(t *testing.T) {
+	s := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	t.Cleanup(func() { s.Close() })
+	req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps(), Prefer: core.KindAutoVersionID}
+	prep := newSearchPreparation(t.Context(), s, req, searchRequestFor(req.Title), core.QualityProfile{}, false)
+	prep.close()
+	prep.arrived([]core.Release{rel("late", "The.Signal.1999.1080p.BluRay.x264-GROUP", 6000)})
+	if len(prep.all) != 0 {
+		t.Fatal("late indexer results still entered the completed play's ranking pipeline")
+	}
+}
+
+func TestCachedLeaderCanStartForegroundValidationSooner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+		defer s.Close()
+		torrent := rel("cached", "The.Signal.1999.1080p.BluRay.x264-GROUP", 6000)
+		torrent.Protocol = core.ProtocolTorrent
+		other := rel("other", "The.Signal.1999.720p.BluRay.x264-GROUP", 4000)
+		prep := &searchPreparation{svc: s, first: time.Now(), all: []core.Release{torrent, other},
+			ranked: []candidate{{rel: torrent, knownCachedHint: true}, {rel: other}}}
+		time.Sleep(rankedSourceGrace)
+		if got := prep.overdueResults(t.Context()); len(got) != 2 || got[0].ID != torrent.ID {
+			t.Fatalf("cached leader should start normal validation with all arrived candidates: %v", got)
+		}
+		prep.ranked[0], prep.ranked[1] = prep.ranked[1], prep.ranked[0]
+		if got := prep.overdueResults(t.Context()); len(got) != 0 {
+			t.Fatal("a cached lower-ranked candidate shortened discovery")
+		}
+		prep.ranked[0], prep.ranked[1] = prep.ranked[1], prep.ranked[0]
+		prep.autoSlot = true
+		if got := prep.overdueResults(t.Context()); len(got) != 0 {
+			t.Fatal("explicit Auto shortened discovery")
+		}
+	})
+}
+
 func (p *slowTailIndexer) SearchWith(ctx context.Context, _ core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
 	arrived(p.releases)
 	<-ctx.Done() // Represents an indexer whose trailing response never finishes.
@@ -130,6 +167,34 @@ func TestSearchPreparationOverlapsAndReusesHealth(t *testing.T) {
 		cached, ok := s.peekSearchCache(searchCacheKey(searchRequestFor(matrixTitle())))
 		if !ok || len(cached) != 1 || cached[0].ID != "a" {
 			t.Fatalf("completed search was not retained: %+v, cached=%v", cached, ok)
+		}
+	})
+}
+
+func TestAutoSlotOverlapsHealthAndKeepsLateHigherQuality(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first := rel("first", "The.Signal.1999.1080p.BluRay.x264-GROUP", 6000)
+		late := rel("late", "The.Signal.1999.2160p.UHD.BluRay.HEVC-GROUP", 20000)
+		idx := &stagedIndexer{first: []core.Release{first}, rest: []core.Release{late}, gap: 4 * time.Second}
+		checked := make(chan struct{})
+		health := &pipelineHealth{checked: checked}
+		s := New(idx, health, nil, testCfg(), Options{})
+		defer s.Close()
+
+		start := time.Now()
+		checkedEarly := make(chan time.Duration, 1)
+		go func() {
+			<-checked
+			checkedEarly <- time.Since(start)
+		}()
+		result, err := s.Resolve(t.Context(), core.ResolveRequest{
+			Title: matrixTitle(), Client: appleTVCaps(), Prefer: core.KindAutoVersionID,
+		})
+		if err != nil || result.Release.ID != "late" || result.VersionSelector != core.KindAutoVersionID {
+			t.Fatalf("auto selection: %v %v", result, err)
+		}
+		if firstCheck := <-checkedEarly; firstCheck >= idx.gap || health.calls.Load() != 2 {
+			t.Fatalf("first health check finished at %s, ran %d checks", firstCheck, health.calls.Load())
 		}
 	})
 }

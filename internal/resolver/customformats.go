@@ -4,11 +4,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
+	"slices"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/dlclark/regexp2"
 )
@@ -34,11 +38,28 @@ type compiledSpec struct {
 }
 type compiledFormat struct {
 	def      core.CustomFormat
-	specs    []compiledSpec
+	groups   []compiledSpecGroup
 	revision bool
+}
+
+type compiledSpecGroup struct {
+	required []compiledSpec
+	optional []compiledSpec
+	regex    bool
 }
 type FormatScorer struct {
 	formats []compiledFormat
+	matchMu sync.Mutex
+	matches *lru.Cache[formatMatchKey, []FormatMatch]
+}
+
+// Matches depend on release facts and original language. Profile points are
+// applied to a copy, so the same matches can serve different client profiles.
+type formatMatchKey struct {
+	name, title, group, edition, original, languages string
+	height                                           int
+	source                                           core.Source
+	size                                             int64
 }
 
 // maxFormatSpecs bounds one format's specifications.
@@ -50,7 +71,14 @@ func NewFormatScorer(defs []core.CustomFormat) (*FormatScorer, error) {
 	if len(defs) > 1000 {
 		return nil, fmt.Errorf("custom formats: maximum 1000 definitions")
 	}
-	s := &FormatScorer{}
+	s := &FormatScorer{matches: lru.New(lru.Options[formatMatchKey, []FormatMatch]{
+		MaxEntries: 2048,
+		MaxCost:    2 << 20,
+		Cost: func(key formatMatchKey, matches []FormatMatch) int64 {
+			return int64(len(key.name) + len(key.title) + len(key.group) + len(key.edition) +
+				len(key.original) + len(key.languages) + 48*cap(matches) + 192)
+		},
+	})}
 	seen := map[string]bool{}
 	for _, d := range defs {
 		if d.ID == "" {
@@ -78,6 +106,8 @@ func NewFormatScorer(defs []core.CustomFormat) (*FormatScorer, error) {
 			maxSource = 7 // Sonarr's BlurayRaw
 		}
 		f := compiledFormat{def: d}
+		groupIndex := make(map[string]int)
+		var specs []compiledSpec
 		for _, spec := range d.Specifications {
 			c := compiledSpec{def: spec, sonarr: d.App == AppSonarr}
 			switch spec.Implementation {
@@ -114,9 +144,25 @@ func NewFormatScorer(defs []core.CustomFormat) (*FormatScorer, error) {
 			default:
 				return nil, fmt.Errorf("custom format %q: unsupported specification %q", d.Name, spec.Implementation)
 			}
-			f.specs = append(f.specs, c)
+			specs = append(specs, c)
+			index, ok := groupIndex[spec.Implementation]
+			if !ok {
+				index = len(f.groups)
+				groupIndex[spec.Implementation] = index
+				f.groups = append(f.groups, compiledSpecGroup{regex: c.re != nil})
+			}
+			g := &f.groups[index]
+			if spec.Required {
+				g.required = append(g.required, c)
+			} else {
+				g.optional = append(g.optional, c)
+			}
 		}
-		f.revision = recognisesRevision(f.specs)
+		// Native facts can disqualify a format before it needs any regex.
+		sort.SliceStable(f.groups, func(i, j int) bool {
+			return !f.groups[i].regex && f.groups[j].regex
+		})
+		f.revision = recognisesRevision(specs)
 		s.formats = append(s.formats, f)
 	}
 	return s, nil
@@ -146,7 +192,6 @@ func fieldNumber(s core.FormatSpecification, k string) float64 {
 	return v
 }
 func specMatch(s compiledSpec, r core.Release, original string) (bool, error) {
-	value := fieldNumber(s.def, "value")
 	switch s.def.Implementation {
 	case "ReleaseTitleSpecification":
 		return s.re.MatchString(r.Name)
@@ -154,6 +199,9 @@ func specMatch(s compiledSpec, r core.Release, original string) (bool, error) {
 		return s.re.MatchString(r.Info.Group)
 	case "EditionSpecification":
 		return s.re.MatchString(r.Info.Edition)
+	}
+	value := fieldNumber(s.def, "value")
+	switch s.def.Implementation {
 	case "ResolutionSpecification":
 		return r.Info.Height == int(value), nil
 	case "SourceSpecification":
@@ -265,12 +313,47 @@ func (s *FormatScorer) ScoreForProfile(r core.Release, scores map[string]int, t 
 	return s.scoreFormats(r, scores, originalLanguage(t))
 }
 
-// scoreFormats is the scoring loop.
 func (s *FormatScorer) scoreFormats(r core.Release, scores map[string]int, original string) (int, []FormatMatch, error) {
+	if len(s.formats) == 0 {
+		return 0, nil, nil
+	}
+	var languages []byte
+	for _, language := range r.Info.Languages {
+		languages = strconv.AppendQuote(languages, language)
+	}
+	key := formatMatchKey{
+		name: r.Name, title: r.Info.Title, group: r.Info.Group, edition: r.Info.Edition,
+		original: original, languages: string(languages),
+		height: r.Info.Height, source: r.Info.Source, size: r.Size,
+	}
+	s.matchMu.Lock()
+	matches, ok := s.matches.Get(key)
+	s.matchMu.Unlock()
+	if !ok {
+		var err error
+		matches, err = s.matchFormats(r, original)
+		if err != nil {
+			return 0, nil, err
+		}
+		s.matchMu.Lock()
+		s.matches.Add(key, matches)
+		s.matchMu.Unlock()
+	}
+
 	total := 0
+	scored := slices.Clone(matches)
+	for i := range scored {
+		scored[i].Score = scores[scored[i].ID]
+		total += scored[i].Score
+	}
+	return total, scored, nil
+}
+
+func (s *FormatScorer) matchFormats(r core.Release, original string) ([]FormatMatch, error) {
 	var matches []FormatMatch
 	// Each app's release-title form, built once per app.
 	byApp := map[string]*core.Release{}
+formats:
 	for _, f := range s.formats {
 		in := byApp[f.def.App]
 		if in == nil {
@@ -278,43 +361,39 @@ func (s *FormatScorer) scoreFormats(r core.Release, scores map[string]int, origi
 			in = &rel
 			byApp[f.def.App] = in
 		}
-		type group struct {
-			requiredOK bool
-			anyOK      bool
-		}
-		groups := map[string]*group{}
-		for _, spec := range f.specs {
-			g := groups[spec.def.Implementation]
-			if g == nil {
-				g = &group{requiredOK: true}
-				groups[spec.def.Implementation] = g
-			}
-			match, err := specMatch(spec, *in, original)
+		for _, group := range f.groups {
+			match, err := group.matches(*in, original)
 			if err != nil {
-				return 0, nil, fmt.Errorf("custom format %q: %w", f.def.Name, errFormatTimeout)
+				return nil, fmt.Errorf("custom format %q: %w", f.def.Name, errFormatTimeout)
 			}
-			if spec.def.Negate {
-				match = !match
-			}
-			g.anyOK = g.anyOK || match
-			if spec.def.Required {
-				g.requiredOK = g.requiredOK && match
+			if !match {
+				continue formats
 			}
 		}
-		ok := true
-		for _, g := range groups {
-			if !g.requiredOK || !g.anyOK {
-				ok = false
-			}
-		}
-		if !ok {
-			continue
-		}
-		score := scores[f.def.ID]
-		total += score
-		matches = append(matches, FormatMatch{ID: f.def.ID, Name: f.def.Name, Score: score, revision: f.revision})
+		matches = append(matches, FormatMatch{ID: f.def.ID, Name: f.def.Name, revision: f.revision})
 	}
-	return total, matches, nil
+	return matches, nil
+}
+
+func (g compiledSpecGroup) matches(r core.Release, original string) (bool, error) {
+	// All required specs must match. When there are no required specs, one
+	// optional match is enough for the group.
+	if len(g.required) > 0 {
+		for _, spec := range g.required {
+			match, err := specMatch(spec, r, original)
+			if err != nil || match == spec.def.Negate {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+	for _, spec := range g.optional {
+		match, err := specMatch(spec, r, original)
+		if err != nil || match != spec.def.Negate {
+			return err == nil, err
+		}
+	}
+	return false, nil
 }
 
 // scoresRevision reports whether a profile scores a format that recognises

@@ -969,6 +969,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.load.Run(ctx) })
 	background.start(func() { a.cache.Run(ctx) })
 	background.start(func() { a.cachefill.Run(ctx) })
+	background.start(func() { a.cluster.RunAsLeader(ctx, "continuation search prefetch", a.runContinuationSearchPrefetch) })
 
 	background.start(func() { a.housekeeping(ctx) })
 	background.start(func() { a.checkpointWAL(ctx) })

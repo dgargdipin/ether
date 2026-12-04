@@ -817,7 +817,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	d, err := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), key), frontend.ItemRequest{Viewer: v, Device: device(r), Key: key})
+	watch := strings.HasPrefix(r.URL.Path, "/api/v2/watch/")
+	versionsOnly := strings.HasSuffix(r.URL.Path, "/versions")
+	d, err := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), key), frontend.ItemRequest{Viewer: v, Device: device(r), Key: key, OmitArtwork: versionsOnly})
 	if err != nil {
 		notFound(w)
 		return
@@ -838,56 +840,11 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	if d.Title.IDs.TVDB > 0 {
 		out["tvdb_id"] = strconv.FormatInt(d.Title.IDs.TVDB, 10)
 	}
-	portraits := i.creditPortraits(r, v, credential, d)
-	personIDs := i.creditIDs(r, v, d)
-	cast := make([]any, 0, len(d.Title.Cast))
-	for n, p := range d.Title.Cast {
-		credit := map[string]any{"name": p.Name, "character": p.Role, "order": n}
-		if p.IMDB != "" {
-			credit["imdb_id"] = p.IMDB
-		}
-		if id := personIDs[p.TMDB]; id != "" {
-			credit["person_id"] = id
-		}
-		if p.TMDB > 0 {
-			if !frontend.IsPluginPersonID(p.TMDB) {
-				credit["tmdb_id"] = strconv.FormatInt(p.TMDB, 10)
-			}
-			if portrait := portraits[p.TMDB]; portrait.url != "" {
-				credit["photo_url"] = portrait.url
-				if portrait.thumbHash != "" {
-					credit["photo_thumbhash"] = portrait.thumbHash
-				}
-			}
-		}
-		cast = append(cast, credit)
+	if !watch && !versionsOnly {
+		finishCredits := frontend.MeasureWait(r.Context(), "silo.detail.credits")
+		i.detailCredits(r, v, credential, d, out)
+		finishCredits()
 	}
-	crew := make([]any, 0, len(d.Title.Crew)+len(d.Title.Directors)+len(d.Title.Writers))
-	for _, people := range [][]frontend.Person{d.Title.Crew, d.Title.Directors, d.Title.Writers} {
-		for _, p := range people {
-			credit := map[string]any{"name": p.Name, "job": p.Role}
-			if p.IMDB != "" {
-				credit["imdb_id"] = p.IMDB
-			}
-			if id := personIDs[p.TMDB]; id != "" {
-				credit["person_id"] = id
-			}
-			if p.TMDB > 0 {
-				if !frontend.IsPluginPersonID(p.TMDB) {
-					credit["tmdb_id"] = strconv.FormatInt(p.TMDB, 10)
-				}
-				if portrait := portraits[p.TMDB]; portrait.url != "" {
-					credit["photo_url"] = portrait.url
-					if portrait.thumbHash != "" {
-						credit["photo_thumbhash"] = portrait.thumbHash
-					}
-				}
-			}
-			crew = append(crew, credit)
-		}
-	}
-	out["cast"] = cast
-	out["crew"] = crew
 	// Plex metadata has a theme attribute, and nothing in Ether fills or
 	// serves that audio. The set stays empty until a theme file exists.
 	out["themes"] = map[string]any{"owner_id": out["content_id"], "items": []any{}}
@@ -948,7 +905,11 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		}
 		out["user_data"] = rollup
 	}
-	i.artwork(r, v, credential, key, out)
+	if !versionsOnly {
+		finishArtwork := frontend.MeasureWait(r.Context(), "silo.detail.artwork_grants")
+		i.detailArtwork(r, v, credential, key, d, out, watch)
+		finishArtwork()
+	}
 	out["versions"] = []any{}
 	if (d.Title.Type == "movie" || d.Title.Type == "episode") && i.host.Sessions != nil && i.host.Capabilities != nil {
 		dev := device(r)
@@ -959,7 +920,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 			warmer.WarmDetail(i.identityContext(r), frontend.PlanRequest{Viewer: v, Device: dev, Protocol: "silo", Item: key, Caps: capability.Client})
 		}
 		if e == nil {
+			finishOffers := frontend.MeasureWait(r.Context(), "silo.detail.source_offers")
 			versions, offers, e := i.sourceVersions(r, frontend.VersionScope{Viewer: v, Device: dev, Protocol: "silo", Caps: capability.Client}, d)
+			finishOffers()
 			if e != nil {
 				if writePlaybackSourceProblem(w, e, r.Header.Get("Accept-Language")) {
 					return
@@ -969,6 +932,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 			}
 			items := make([]any, 0, len(versions))
 			groups := make([]any, 0, len(versions))
+			langs, ordered := i.audioPreference(r.Context(), v, d.Title.Language)
 			for n, version := range versions {
 				id := offers[n].ID
 				fileMarkers[id] = version.Markers
@@ -986,7 +950,6 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				if estimated {
 					streams = nil
 				}
-				langs, ordered := i.audioPreference(r.Context(), v, d.Title.Language)
 				wantedAudio := -1
 				if ordered && i.host.PickAudio != nil {
 					wantedAudio = i.host.PickAudio(frontend.MediaInfo{Streams: streams}, langs)
@@ -1200,6 +1163,59 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	i.finishDetailResponse(w, r, v, d, fileMarkers, out)
 }
 
+func (i *instance) detailCredits(r *http.Request, v *frontend.Viewer, credential string, d frontend.ItemDetail, out map[string]any) {
+	portraits := i.creditPortraits(r, v, credential, d)
+	personIDs := i.creditIDs(r, v, d)
+	cast := make([]any, 0, len(d.Title.Cast))
+	for n, p := range d.Title.Cast {
+		credit := map[string]any{"name": p.Name, "character": p.Role, "order": n}
+		if p.IMDB != "" {
+			credit["imdb_id"] = p.IMDB
+		}
+		if id := personIDs[p.TMDB]; id != "" {
+			credit["person_id"] = id
+		}
+		if p.TMDB > 0 {
+			if !frontend.IsPluginPersonID(p.TMDB) {
+				credit["tmdb_id"] = strconv.FormatInt(p.TMDB, 10)
+			}
+			if portrait := portraits[p.TMDB]; portrait.url != "" {
+				credit["photo_url"] = portrait.url
+				if portrait.thumbHash != "" {
+					credit["photo_thumbhash"] = portrait.thumbHash
+				}
+			}
+		}
+		cast = append(cast, credit)
+	}
+	crew := make([]any, 0, len(d.Title.Crew)+len(d.Title.Directors)+len(d.Title.Writers))
+	for _, people := range [][]frontend.Person{d.Title.Crew, d.Title.Directors, d.Title.Writers} {
+		for _, p := range people {
+			credit := map[string]any{"name": p.Name, "job": p.Role}
+			if p.IMDB != "" {
+				credit["imdb_id"] = p.IMDB
+			}
+			if id := personIDs[p.TMDB]; id != "" {
+				credit["person_id"] = id
+			}
+			if p.TMDB > 0 {
+				if !frontend.IsPluginPersonID(p.TMDB) {
+					credit["tmdb_id"] = strconv.FormatInt(p.TMDB, 10)
+				}
+				if portrait := portraits[p.TMDB]; portrait.url != "" {
+					credit["photo_url"] = portrait.url
+					if portrait.thumbHash != "" {
+						credit["photo_thumbhash"] = portrait.thumbHash
+					}
+				}
+			}
+			crew = append(crew, credit)
+		}
+	}
+	out["cast"] = cast
+	out["crew"] = crew
+}
+
 func (i *instance) finishDetailResponse(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, d frontend.ItemDetail, fileMarkers map[string][]frontend.Marker, out map[string]any) {
 	if strings.HasPrefix(r.URL.Path, "/api/v2/watch/") {
 		watch := map[string]any{"content_id": r.PathValue("id"), "type": out["type"], "title": out["title"], "versions": []any{}, "subtitles": []any{}}
@@ -1215,6 +1231,7 @@ func (i *instance) finishDetailResponse(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 		versions := []any{}
+		hideIntro := i.introSkipMode(r, v) == "never"
 		for _, entry := range out["versions"].([]any) {
 			source := entry.(map[string]any)
 			item := map[string]any{}
@@ -1240,7 +1257,7 @@ func (i *instance) finishDetailResponse(w http.ResponseWriter, r *http.Request, 
 			if sec, ok := source["duration"].(int64); ok && sec > 0 {
 				segments = fileMarkerSegments(markers, time.Duration(sec)*time.Second)
 			}
-			segments = i.withoutSkippedIntros(r, v, segments)
+			segments = withoutSkippedIntros(segments, hideIntro)
 			item["marker_segments"] = segments
 			attachWatchMarkers(item, segments)
 			versions = append(versions, item)

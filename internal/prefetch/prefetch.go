@@ -69,6 +69,10 @@ type Deps struct {
 	PostPlayEnabled func() bool
 	// Events receives non-blocking cache.prefetch.* events when set.
 	Events *events.Bus
+	// WarmResumeLink refreshes a remembered file's link without opening it.
+	WarmResumeLink func(context.Context, []byte)
+	// ResolveNextSilo enables source preparation when the media cache is off.
+	ResolveNextSilo func() bool
 }
 
 // Options tune the prefetcher. Zero values take the defaults noted.
@@ -95,6 +99,15 @@ type Options struct {
 	// PostPlayBytes is how much of the #1 post-play pick to pre-buffer
 	// (default 40 MiB, inside the 32–48 MiB the countdown needs).
 	PostPlayBytes int64
+	// LandingInterval is how often the landing page's titles get their
+	// auto source prepared (default 30m).
+	LandingInterval time.Duration
+	// LandingSpacing separates one landing resolve from the next so the
+	// shared background admission never sees a burst (default 10s).
+	LandingSpacing time.Duration
+	// LandingLimit is how many titles of one landing page a cycle prepares
+	// (default 60).
+	LandingLimit int
 	// Now is the clock (tests).
 	Now func() time.Time
 }
@@ -146,6 +159,15 @@ func (o *Options) defaults() {
 	}
 	if o.PostPlayBytes <= 0 {
 		o.PostPlayBytes = 40 << 20
+	}
+	if o.LandingInterval <= 0 {
+		o.LandingInterval = 30 * time.Minute
+	}
+	if o.LandingSpacing <= 0 {
+		o.LandingSpacing = 10 * time.Second
+	}
+	if o.LandingLimit <= 0 {
+		o.LandingLimit = 60
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -228,6 +250,12 @@ type Prefetcher struct {
 	ppMu       sync.Mutex
 	ppSessions map[string]*ppSession
 
+	// Landing pages (landing.go): the last titles each owner page delivered.
+	landingMu   sync.Mutex
+	landing     map[int64]*landingPage
+	landingLast time.Time
+	landingWake chan struct{}
+
 	jobs   chan job
 	warmC  chan struct{}
 	ctx    context.Context
@@ -251,15 +279,17 @@ func New(deps Deps, cfg config.Cache, opts Options) (*Prefetcher, error) {
 		deps.Logger = slog.Default()
 	}
 	p := &Prefetcher{
-		deps:       deps,
-		opts:       opts,
-		log:        deps.Logger.With("component", "prefetch"),
-		now:        opts.Now,
-		cfg:        cfg,
-		seen:       map[string]*entry{},
-		ppSessions: map[string]*ppSession{},
-		jobs:       make(chan job, opts.QueueSize),
-		warmC:      make(chan struct{}, 1),
+		deps:        deps,
+		opts:        opts,
+		log:         deps.Logger.With("component", "prefetch"),
+		now:         opts.Now,
+		cfg:         cfg,
+		seen:        map[string]*entry{},
+		ppSessions:  map[string]*ppSession{},
+		landing:     map[int64]*landingPage{},
+		landingWake: make(chan struct{}, 1),
+		jobs:        make(chan job, opts.QueueSize),
+		warmC:       make(chan struct{}, 1),
 	}
 	p.idle = sync.NewCond(&p.mu)
 	p.ctx, p.cancel = context.WithCancel(context.Background())
@@ -269,6 +299,8 @@ func New(deps Deps, cfg config.Cache, opts Options) (*Prefetcher, error) {
 	}
 	p.wg.Add(1)
 	go p.warmLoop()
+	p.wg.Add(1)
+	go p.landingLoop()
 	return p, nil
 }
 
@@ -312,11 +344,61 @@ func (p *Prefetcher) Stats() Stats {
 	return s
 }
 
-// OnTimeline is called by the Plex front end for every timeline update. It
+const (
+	resumeLinkJobKind  = "resume_link"
+	nextResolveJobKind = "next_episode_resolve"
+)
+
+// QueueResumeLink prepares the top Continue Watching card without reserving a
+// playback session or touching the media cache.
+func (p *Prefetcher) QueueResumeLink(userID int64, key core.RatingKey) {
+	if userID <= 0 || p.deps.WarmResumeLink == nil || p.deps.State == nil || p.deps.Hints == nil ||
+		(key.Kind() != core.KindMovie && key.Kind() != core.KindEpisode) {
+		return
+	}
+	if cfg := p.config(); cfg.DisableSpeculation || cfg.SpeculativeWarming == "off" {
+		return
+	}
+	p.enqueue(job{
+		id:       fmt.Sprintf("%s:%d", resumeLinkJobKind, userID),
+		kind:     resumeLinkJobKind,
+		titleKey: key,
+		ttl:      2 * time.Minute,
+		run: func(ctx context.Context) error {
+			if p.config().SpeculativeWarming == "off" {
+				return nil
+			}
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			state, err := p.deps.State.Get(ctx, userID, key)
+			if err != nil || state.ViewOffset <= 0 {
+				return err
+			}
+			if _, live, _ := p.deps.Hints.ClientCaps(userID, key); live {
+				return nil
+			}
+			point, err := p.deps.Hints.ResumePoint(ctx, userID, key)
+			if err == nil && point != nil && len(point.NZB) > 0 {
+				p.deps.WarmResumeLink(ctx, point.NZB)
+			}
+			return err
+		},
+	})
+}
+
+// OnTimeline is called for accepted playback timeline updates. It
 // never blocks: past Cache.NextEpisodeAt of an episode it queues the next
 // episode's prefetch (once per user and episode).
 func (p *Prefetcher) OnTimeline(user *core.User, key core.RatingKey, offset, duration time.Duration, state string) {
-	if cfg := p.config(); cfg.DisableSpeculation || cfg.Mode == "off" {
+	cfg := p.config()
+	if cfg.DisableSpeculation {
+		return
+	}
+	if cfg.Mode == "off" {
+		if cfg.SpeculativeWarming != "off" && user != nil && user.IsOwner && p.deps.ResolveNextSilo != nil &&
+			p.deps.ResolveNextSilo() && p.deps.Hints != nil && nextEpisodeThreshold(cfg, key, offset, duration, state) {
+			p.queueNextEpisodeResolve(user, key)
+		}
 		return
 	}
 	// Resume warming reuses the played source; permanent failure may replace it.
@@ -335,18 +417,7 @@ func (p *Prefetcher) OnTimeline(user *core.User, key core.RatingKey, offset, dur
 	if p.config().SpeculativeWarming != "off" {
 		p.onTimelinePostPlay(user, key, offset, duration, state)
 	}
-	if user == nil || key.Kind() != core.KindEpisode || state != "playing" || duration <= 0 || offset <= 0 {
-		return
-	}
-	cfg := p.config()
-	if !cfg.PrefetchNextEpisode || cfg.PrefetchBytes <= 0 {
-		return
-	}
-	at := cfg.NextEpisodeAt
-	if at <= 0 || at >= 1 {
-		at = 0.8
-	}
-	if float64(offset)/float64(duration) < at {
+	if user == nil || !cfg.PrefetchNextEpisode || cfg.PrefetchBytes <= 0 || !nextEpisodeThreshold(cfg, key, offset, duration, state) {
 		return
 	}
 	u := *user
@@ -357,6 +428,17 @@ func (p *Prefetcher) OnTimeline(user *core.User, key core.RatingKey, offset, dur
 		ttl:      p.opts.DoneTTL,
 		run:      func(ctx context.Context) error { return p.nextEpisode(ctx, &u, key) },
 	})
+}
+
+func nextEpisodeThreshold(cfg config.Cache, key core.RatingKey, position, duration time.Duration, state string) bool {
+	if key.Kind() != core.KindEpisode || state != "playing" || duration <= 0 || position <= 0 {
+		return false
+	}
+	at := cfg.NextEpisodeAt
+	if at <= 0 || at >= 1 {
+		at = 0.8
+	}
+	return float64(position)/float64(duration) >= at
 }
 
 // WarmNow triggers a keep-warm pass without waiting for the interval.
@@ -436,7 +518,7 @@ func (p *Prefetcher) runJob(j job) {
 	ctx, cancel := context.WithTimeout(p.ctx, p.opts.JobTimeout)
 	var err error
 	ran := false
-	if cfg := p.config(); !cfg.DisableSpeculation && cfg.Mode != "off" {
+	if cfg := p.config(); j.kind == nextResolveJobKind || j.kind == landingResolveJobKind || (!cfg.DisableSpeculation && (cfg.Mode != "off" || j.kind == resumeLinkJobKind)) {
 		ran = true
 		err = j.run(context.WithValue(core.WithUnattendedSearch(ctx), jobOutcomeKey{}, outcome))
 	}
