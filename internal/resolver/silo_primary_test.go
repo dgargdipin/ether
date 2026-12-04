@@ -26,6 +26,8 @@ func (i *primarySiloTestIndexer) SearchWithOptions(ctx context.Context, req core
 	}
 	if i.timeout {
 		<-ctx.Done()
+		core.NoteSearchIncomplete(ctx)
+		core.SearchGatherFrom(ctx).MarkIncomplete()
 		return core.IndexerSearchResult{}, ctx.Err()
 	}
 	return core.IndexerSearchResult{Releases: i.primary}, nil
@@ -90,6 +92,8 @@ func TestSiloPrimaryIndexerPlayback(t *testing.T) {
 			caps.Containers = []string{"mkv"}
 			viewer := &core.User{ID: 1, IsOwner: tc.owner, PreferOriginal: true}
 			ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+			ctx, fleetCoverage := core.WithSearchCoverage(ctx)
+			ctx, fleetGather, _ := core.WithSearchGather(ctx)
 			got, err := svc.Resolve(ctx, core.ResolveRequest{Title: title, Client: caps, User: viewer, Prefer: tc.selector})
 			wantID := primary.ID
 			if tc.wantFleet {
@@ -100,6 +104,9 @@ func TestSiloPrimaryIndexerPlayback(t *testing.T) {
 			}
 			if (idx.primaryCalls == 1) != tc.wantPrimary || (idx.searches.Load() > 0) != tc.wantFleet {
 				t.Fatalf("primary calls=%d fleet calls=%d", idx.primaryCalls, idx.searches.Load())
+			}
+			if fleetCoverage.Incomplete() || fleetGather.Incomplete() {
+				t.Fatal("the primary lookup marked the full fleet search incomplete")
 			}
 			if !tc.wantFleet {
 				if _, ok := svc.peekSearchCacheFor(searchRequestFor(title)); ok {

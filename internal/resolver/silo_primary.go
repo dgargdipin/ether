@@ -22,20 +22,29 @@ const (
 func (s *Service) resolveSiloPrimary(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, trace *Trace) *core.Resolution {
 	indexer := s.siloPrimaryIndexer
 	if indexer == "" || req.Client.Protocol != "silo" || req.User == nil || !req.User.IsOwner ||
-		!playbackSearch(ctx) || core.IsSpeculative(ctx) || req.Client.Download || req.PreferredOnly ||
-		!core.IsAutoVersionSelector(req.Prefer) || req.PlayedRelease != "" || !s.cachedOnly() ||
-		(req.Title.Type != core.TypeMovie && req.Title.Type != core.TypeEpisode) ||
-		search.AttachedKey != 0 || core.DiscNavigation(ctx) || usesPluginRanking(profile) ||
-		s.resolverCfg().SourcePreference == PreferUsenet {
+		!playbackSearch(ctx) || core.IsSpeculative(ctx) || req.Client.Download ||
+		(req.Title.Type != core.TypeMovie && req.Title.Type != core.TypeEpisode) {
 		return nil
 	}
-	if existing, _ := s.peekSearchCacheFor(search); len(existing) > 0 {
-		return nil // the full fleet has already answered
+	var skip string
+	previous, final := core.ValidationPass(ctx)
+	switch {
+	case req.PreferredOnly || !core.IsAutoVersionSelector(req.Prefer) || req.PlayedRelease != "":
+		skip = "selected_version"
+	case !s.cachedOnly() || search.AttachedKey != 0 || core.DiscNavigation(ctx) || usesPluginRanking(profile) ||
+		s.resolverCfg().SourcePreference == PreferUsenet:
+		skip = "source_policy"
+	case s.siloPrimaryLookup == nil || s.health == nil:
+		skip = "lookup_unavailable"
+	case previous != nil || final:
+		skip = "validation_retry"
+	default:
+		if existing, _ := s.peekSearchCacheFor(search); len(existing) > 0 {
+			skip = "full_search_ready"
+		}
 	}
-	if s.siloPrimaryLookup == nil || s.health == nil {
-		return nil
-	}
-	if previous, final := core.ValidationPass(ctx); previous != nil || final {
+	if skip != "" {
+		s.log.Info("silo primary indexer skipped", "item", req.Title.Key, "indexer", indexer, "reason", skip)
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, siloPrimaryBudget)
@@ -48,10 +57,11 @@ func (s *Service) resolveSiloPrimary(ctx context.Context, req core.ResolveReques
 		s.log.Info("silo primary indexer finished", "item", req.Title.Key, "indexer", indexer, "outcome", outcome,
 			"candidates", candidates, "attempted", attempted, "discovery", discovery, "validation", validation, "elapsed", time.Since(started))
 	}()
-	// Use the indexer's own cache. Keep filtered coverage and detached work
-	// out of the parent resolve and the full-fleet search cache.
+	// Use the indexer's cache and keep a filtered timeout out of fallback coverage.
 	queryCtx, cancelQuery := context.WithTimeout(ctx, siloPrimarySearchBudget)
-	queryCtx, _ = core.WithSearchCoverage(queryCtx)
+	isolated, _ := core.WithSearchCoverage(context.Background())
+	isolated, _, _ = core.WithSearchGather(isolated)
+	queryCtx = core.CarrySearchGather(core.CarrySearchCoverage(queryCtx, isolated), isolated)
 	finishDiscovery := core.MeasureWait(queryCtx, "resolver.primary_indexer.discovery")
 	result, err := s.siloPrimaryLookup.SearchWithOptions(queryCtx, search, core.IndexerSearchOptions{
 		OnlyIndexers: []string{indexer},
@@ -67,13 +77,12 @@ func (s *Service) resolveSiloPrimary(ctx context.Context, req core.ResolveReques
 	if err != nil {
 		return nil
 	}
-	releases := slices.DeleteFunc(slices.Clone(result.Releases), func(r core.Release) bool {
+	releases := slices.DeleteFunc(s.normalizeSearchResults(search, result.Releases), func(r core.Release) bool {
 		return !strings.EqualFold(r.IndexerID, indexer) || r.Protocol != core.ProtocolTorrent || r.InfoHash == "" || r.OpensOnDemand()
 	})
 	candidates = len(releases)
 	local := Trace{}
-	releases = s.normalizeSearchResults(search, releases)
-	ranked, _, err := s.rankCandidatesLocal(ctx, req, search, profile, releases, &local, "", false)
+	ranked, _, err := s.rankCandidatesLocal(core.WithLocalResponse(ctx), req, search, profile, releases, &local, "", false)
 	if err != nil {
 		outcome = "ranking_failed"
 		return nil
@@ -104,6 +113,12 @@ func (s *Service) resolveSiloPrimary(ctx context.Context, req core.ResolveReques
 		outcome = "no_qualifying_release"
 		return nil
 	}
+	// Keep grouped siblings and inconclusive checks out of the short attempt.
+	// The full search can rank and validate them with its ordinary budget.
+	for i := range ranked {
+		ranked[i].fallbacks = nil
+	}
+	ctx = context.WithValue(ctx, unverifiedPoolKey{}, (*unverifiedPool)(nil))
 	validationStarted := time.Now()
 	finishValidation := core.MeasureWait(ctx, "resolver.primary_indexer.validation")
 	idx, payload, err := s.validateCandidates(ctx, ranked[:min(len(ranked), 2)], &local, 1)

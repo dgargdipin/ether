@@ -1363,7 +1363,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		return hit, nil
 	}
 	if !hasOverride && titleVC == nil && pin == nil && failedPreference == "" && showVC == nil &&
-		!hasExclude && !retry && !forgotten && prepared == nil && len(library) == 0 {
+		!hasExclude && !retry && !forgotten && prepared == nil {
 		if res := s.resolveSiloPrimary(ctx, req, sreq, profile, &trace); res != nil {
 			selector, slotRelease = req.Prefer, res.Release.ID
 			return res, nil

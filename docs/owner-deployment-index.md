@@ -62,6 +62,15 @@ playback check can reject the candidate, and a Direct Play decision can
 still end up relaying bytes. Confirm the final chosen release and the
 actual media response separately.
 
+Set `ETHER_SILO_PRIMARY_INDEXER=torrentdb` to give the configured TorrentDB
+indexer the first attempt for a fresh owner Silo Auto play in cached-only
+mode. A release must meet the effective resolution, audio, and other source
+requirements and pass normal health checks with a direct TorBox file. The
+lookup has a 450 ms budget and the attempt has a 1.5 s budget. Ether falls back
+to the configured indexer fleet on a miss and reuses a full result when it is
+already available. `silo primary indexer finished` logs the decision and phase
+timings. Existing detail and next-episode warmups can search the full fleet.
+
 ## Custom patch map
 
 | Patch | What to keep in mind |
