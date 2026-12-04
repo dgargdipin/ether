@@ -22,7 +22,7 @@ func (a *App) buildPrefetch(ctx context.Context, cfg config.Config) error {
 	a.prefetch, err = prefetch.New(prefetch.Deps{
 		Catalog: a.catalog, Resolver: a.resolver, Engine: a.media,
 		Cache: a.cache, State: a.state, Auth: a.users, Hints: a.playback,
-		Logger:   log.With("component", "prefetch"),
+		Logger:   log,
 		Events:   a.eventBus,
 		PostPlay: a.personalize, Prewarmer: prewarmer, Markers: a.markers,
 		WarmResumeLink:  a.debrid.WarmExistingTorBoxLink,

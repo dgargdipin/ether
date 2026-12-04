@@ -99,15 +99,6 @@ type Options struct {
 	// PostPlayBytes is how much of the #1 post-play pick to pre-buffer
 	// (default 40 MiB, inside the 32–48 MiB the countdown needs).
 	PostPlayBytes int64
-	// LandingInterval is how often the landing page's titles get their
-	// auto source prepared (default 30m).
-	LandingInterval time.Duration
-	// LandingSpacing separates one landing resolve from the next so the
-	// shared background admission never sees a burst (default 10s).
-	LandingSpacing time.Duration
-	// LandingLimit is how many titles of one landing page a cycle prepares
-	// (default 60).
-	LandingLimit int
 	// Now is the clock (tests).
 	Now func() time.Time
 }
@@ -159,15 +150,6 @@ func (o *Options) defaults() {
 	}
 	if o.PostPlayBytes <= 0 {
 		o.PostPlayBytes = 40 << 20
-	}
-	if o.LandingInterval <= 0 {
-		o.LandingInterval = 30 * time.Minute
-	}
-	if o.LandingSpacing <= 0 {
-		o.LandingSpacing = 10 * time.Second
-	}
-	if o.LandingLimit <= 0 {
-		o.LandingLimit = 60
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -250,12 +232,6 @@ type Prefetcher struct {
 	ppMu       sync.Mutex
 	ppSessions map[string]*ppSession
 
-	// Landing pages (landing.go): the last titles each owner page delivered.
-	landingMu   sync.Mutex
-	landing     map[int64]*landingPage
-	landingLast time.Time
-	landingWake chan struct{}
-
 	jobs   chan job
 	warmC  chan struct{}
 	ctx    context.Context
@@ -279,17 +255,15 @@ func New(deps Deps, cfg config.Cache, opts Options) (*Prefetcher, error) {
 		deps.Logger = slog.Default()
 	}
 	p := &Prefetcher{
-		deps:        deps,
-		opts:        opts,
-		log:         deps.Logger.With("component", "prefetch"),
-		now:         opts.Now,
-		cfg:         cfg,
-		seen:        map[string]*entry{},
-		ppSessions:  map[string]*ppSession{},
-		landing:     map[int64]*landingPage{},
-		landingWake: make(chan struct{}, 1),
-		jobs:        make(chan job, opts.QueueSize),
-		warmC:       make(chan struct{}, 1),
+		deps:       deps,
+		opts:       opts,
+		log:        deps.Logger.With("component", "prefetch"),
+		now:        opts.Now,
+		cfg:        cfg,
+		seen:       map[string]*entry{},
+		ppSessions: map[string]*ppSession{},
+		jobs:       make(chan job, opts.QueueSize),
+		warmC:      make(chan struct{}, 1),
 	}
 	p.idle = sync.NewCond(&p.mu)
 	p.ctx, p.cancel = context.WithCancel(context.Background())
@@ -299,8 +273,6 @@ func New(deps Deps, cfg config.Cache, opts Options) (*Prefetcher, error) {
 	}
 	p.wg.Add(1)
 	go p.warmLoop()
-	p.wg.Add(1)
-	go p.landingLoop()
 	return p, nil
 }
 
@@ -518,7 +490,7 @@ func (p *Prefetcher) runJob(j job) {
 	ctx, cancel := context.WithTimeout(p.ctx, p.opts.JobTimeout)
 	var err error
 	ran := false
-	if cfg := p.config(); j.kind == nextResolveJobKind || j.kind == landingResolveJobKind || (!cfg.DisableSpeculation && (cfg.Mode != "off" || j.kind == resumeLinkJobKind)) {
+	if cfg := p.config(); j.kind == nextResolveJobKind || (!cfg.DisableSpeculation && (cfg.Mode != "off" || j.kind == resumeLinkJobKind)) {
 		ran = true
 		err = j.run(context.WithValue(core.WithUnattendedSearch(ctx), jobOutcomeKey{}, outcome))
 	}

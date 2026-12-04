@@ -21,19 +21,9 @@ func (a *App) warmSiloResumeLink(viewer *core.User, rows []core.NeutralImpressio
 	for _, row := range rows {
 		if row.Purpose == frontend.RowContinue && row.Placement == string(frontend.PlacementHome) && len(row.Items) > 0 {
 			a.prefetch.QueueResumeLink(viewer.ID, row.Items[0])
-			break
+			return
 		}
 	}
-	// The periodic landing cycle prepares the auto source of what this page
-	// just showed, so a later Play does not repeat discovery and linking.
-	keys := make([]core.RatingKey, 0, len(rows))
-	for _, row := range rows {
-		if row.Placement != string(frontend.PlacementHome) {
-			continue
-		}
-		keys = append(keys, row.Items...)
-	}
-	a.prefetch.NoteLandingPage(viewer, keys)
 }
 
 func (a *App) runContinuationSearchPrefetch(ctx context.Context) {
