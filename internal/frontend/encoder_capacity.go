@@ -10,26 +10,26 @@ import (
 
 // In playbackErrorLocaleMatcher order. Keep viewer names off client responses.
 var videoEncoderCapacityText = [...]string{
-	"The server is already converting video for %d other viewers. Try again in a few minutes, or pick a lower quality.",
-	"Der Server konvertiert bereits Videos für %d andere Zuschauer. Versuche es in ein paar Minuten erneut oder wähle eine niedrigere Qualität.",
-	"El servidor ya está convirtiendo vídeo para otros espectadores (%d). Vuelve a intentarlo en unos minutos o elige una calidad inferior.",
-	"Le serveur convertit déjà des vidéos pour d’autres spectateurs (%d). Réessaie dans quelques minutes ou choisis une qualité inférieure.",
-	"Il server sta già convertendo video per altri spettatori (%d). Riprova tra qualche minuto o scegli una qualità inferiore.",
-	"サーバーはすでに他の視聴者（%d 人）向けに動画を変換しています。数分後に再試行するか、画質を下げてください。",
-	"서버가 이미 다른 시청자 %d명을 위해 동영상을 변환 중입니다. 몇 분 후 다시 시도하거나 화질을 낮추세요.",
-	"De server zet al video om voor %d andere kijkers. Probeer het over een paar minuten opnieuw of kies een lagere kwaliteit.",
-	"Serveren konverterer allerede video for %d andre seere. Prøv igjen om noen minutter, eller velg lavere kvalitet.",
-	"Serwer konwertuje już wideo dla innych widzów (%d). Spróbuj ponownie za kilka minut lub wybierz niższą jakość.",
-	"O servidor já está convertendo vídeo para outros espectadores (%d). Tente novamente em alguns minutos ou escolha uma qualidade menor.",
-	"Сервер уже преобразует видео для других зрителей (%d). Попробуйте через несколько минут или выберите более низкое качество.",
-	"Servern konverterar redan video för %d andra tittare. Försök igen om några minuter eller välj lägre kvalitet.",
-	"Sunucu şu anda başka izleyiciler (%d kişi) için video dönüştürüyor. Birkaç dakika sonra tekrar deneyin veya daha düşük görüntü kalitesi seçin.",
-	"Сервер уже перетворює відео для інших глядачів (%d). Спробуйте за кілька хвилин або виберіть нижчу якість.",
-	"服务器正在为其他 %d 位观众转换视频。请几分钟后重试，或选择较低画质。",
-	"伺服器正在為其他 %d 位觀眾轉換影片。請幾分鐘後再試，或選擇較低畫質。",
-	"Serveren konverterer allerede video for %d andre seere. Prøv igen om et par minutter, eller vælg en lavere kvalitet.",
-	"Palvelin muuntaa jo videota muille katsojille (%d). Yritä uudelleen muutaman minuutin päästä tai valitse heikompi kuvanlaatu.",
-	"Server už převádí video pro jiné diváky (%d). Zkuste to znovu za několik minut nebo vyberte nižší kvalitu.",
+	"The server is already converting video for %d other streams. " + transcode.VideoEncoderCapacityAdvice,
+	"Der Server konvertiert bereits Video für %d andere Streams. Versuche es gleich noch einmal oder wähle eine niedrigere Qualität.",
+	"El servidor ya está convirtiendo vídeo para otras transmisiones (%d). Vuelve a intentarlo en un momento o elige una calidad inferior.",
+	"Le serveur convertit déjà des vidéos pour d’autres flux (%d). Réessaie dans un instant ou choisis une qualité inférieure.",
+	"Il server sta già convertendo video per altri flussi (%d). Riprova tra poco o scegli una qualità inferiore.",
+	"サーバーはすでに他の %d 本のストリームの動画を変換しています。少し待ってから再試行するか、画質を下げてください。",
+	"서버가 이미 다른 스트림 %d개의 동영상을 변환 중입니다. 잠시 후 다시 시도하거나 화질을 낮추세요.",
+	"De server zet al video om voor %d andere streams. Probeer het zo opnieuw of kies een lagere kwaliteit.",
+	"Serveren konverterer allerede video for %d andre strømmer. Prøv igjen om et øyeblikk, eller velg lavere kvalitet.",
+	"Serwer konwertuje już wideo dla innych strumieni (%d). Spróbuj ponownie za chwilę lub wybierz niższą jakość.",
+	"O servidor já está convertendo vídeo para outras transmissões (%d). Tente novamente em instantes ou escolha uma qualidade menor.",
+	"Сервер уже преобразует видео для других потоков (%d). Попробуйте чуть позже или выберите более низкое качество.",
+	"Servern konverterar redan video för %d andra strömmar. Försök igen om en stund eller välj lägre kvalitet.",
+	"Sunucu zaten diğer yayınlar (%d) için video dönüştürüyor. Biraz sonra tekrar deneyin veya daha düşük görüntü kalitesi seçin.",
+	"Сервер уже перетворює відео для інших потоків (%d). Спробуйте за мить або виберіть нижчу якість.",
+	"服务器正在为其他 %d 路视频流转换视频。请稍后重试，或选择较低画质。",
+	"伺服器正在為其他 %d 路串流轉換影片。請稍後再試，或選擇較低畫質。",
+	"Serveren konverterer allerede video for %d andre streams. Prøv igen om et øjeblik, eller vælg en lavere kvalitet.",
+	"Palvelin muuntaa jo videota muille suoratoistoille (%d). Yritä hetken kuluttua uudelleen tai valitse heikompi kuvanlaatu.",
+	"Server už převádí video pro jiné streamy (%d). Zkuste to znovu za chvíli nebo vyberte nižší kvalitu.",
 }
 
 // VideoEncoderCapacityMessage localizes an exhausted local video budget.
@@ -40,7 +40,7 @@ func VideoEncoderCapacityMessage(err error, languages ...string) string {
 	}
 	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
 	if locale == 0 && capacity.Running == 1 {
-		return "The server is already converting video for 1 other viewer. Try again in a few minutes, or pick a lower quality."
+		return "The server is already converting video for 1 other stream. " + transcode.VideoEncoderCapacityAdvice
 	}
 	return fmt.Sprintf(videoEncoderCapacityText[locale], capacity.Running)
 }

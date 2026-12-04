@@ -268,9 +268,6 @@ func (s *Servers) runHeldPass(ctx context.Context, serverID int64) (bool, error)
 				if err != nil {
 					return err
 				}
-				if key == 0 {
-					continue
-				}
 				switch key.Kind() {
 				case core.KindMovie:
 					held[key] = pmsHeldRow{ratingKey: key}
@@ -297,6 +294,15 @@ func (s *Servers) runHeldPass(ctx context.Context, serverID int64) (bool, error)
 						}
 					}
 					matchedShows[showKey] = struct{}{}
+				}
+				if len(held) < pmsHeldCap {
+					movie, err := s.heldSpecialMovie(ctx, md)
+					if err != nil {
+						return err
+					}
+					if movie != 0 {
+						held[movie] = pmsHeldRow{ratingKey: movie}
+					}
 				}
 			}
 			if err := s.flushHeldItems(ctx, p); err != nil {
@@ -400,6 +406,49 @@ func (s *Servers) loadHeldItems(ctx context.Context, serverID int64) (map[int64]
 }
 
 var errHeldLookupDeferred = errors.New("plexwatch: held lookup budget exhausted")
+
+type heldProviderIndex interface {
+	KeysByProviderID(ctx context.Context, source, id string, types []core.MediaType) ([]core.RatingKey, error)
+}
+
+// Some season-zero specials also have a standalone movie entry. An exact
+// IMDb ID on the PMS episode can verify that both entries are the same work.
+// Use the local movie index and keep the alias out of the watch-sync cache.
+func (s *Servers) heldSpecialMovie(ctx context.Context, md pmsMetadata) (core.RatingKey, error) {
+	index, ok := s.catalog.(heldProviderIndex)
+	if !ok || md.Type != "episode" || md.RatingKey <= 0 || !episodeNumbersFit(int(md.ParentIndex), int(md.Index)) || md.ParentIndex != 0 {
+		return 0, nil
+	}
+	var imdb string
+	for _, id := range pmsIDs(md) {
+		if id.source != "imdb" {
+			continue
+		}
+		if imdb != "" && imdb != id.value {
+			return 0, nil
+		}
+		imdb = id.value
+	}
+	if imdb == "" {
+		return 0, nil
+	}
+	year := int(md.Year)
+	if year == 0 {
+		aired, err := time.Parse(time.DateOnly, md.OriginallyAvailableAt)
+		if err != nil {
+			return 0, nil
+		}
+		year = aired.Year()
+	}
+	keys, err := index.KeysByProviderID(ctx, "imdb", imdb, []core.MediaType{core.TypeMovie})
+	if err != nil {
+		return 0, err
+	}
+	if len(keys) == 1 && keys[0].Kind() == core.KindMovie && s.heldTitleYearAgrees(ctx, keys[0], core.TypeMovie, year) {
+		return keys[0], nil
+	}
+	return 0, nil
+}
 
 // matchHeldMetadata uses the watch-sync identifier matcher with a separate,
 // year-validated eligibility cache for step-aside.
@@ -728,10 +777,14 @@ func (s *Servers) heldYearAgrees(ctx context.Context, md pmsMetadata, key core.R
 	default:
 		return false
 	}
+	return s.heldTitleYearAgrees(ctx, key, core.MediaType(md.Type), int(md.Year))
+}
+
+func (s *Servers) heldTitleYearAgrees(ctx context.Context, key core.RatingKey, typ core.MediaType, year int) bool {
 	stored, ok := s.catalog.(storedTitleCatalog)
-	if !ok || md.Year <= 0 {
+	if !ok || year <= 0 {
 		return false
 	}
 	t, err := stored.StoredTitle(ctx, key)
-	return err == nil && t != nil && !t.Adult && t.Key == key && string(t.Type) == md.Type && t.Year > 0 && int(md.Year) >= t.Year-1 && int(md.Year) <= t.Year+1
+	return err == nil && t != nil && !t.Adult && t.Key == key && t.Type == typ && t.Year > 0 && year >= t.Year-1 && year <= t.Year+1
 }

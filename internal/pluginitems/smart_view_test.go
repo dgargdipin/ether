@@ -284,6 +284,101 @@ func TestSmartViewViewerFiltersHistoryPaginationAndIsolation(t *testing.T) {
 		})
 	}
 
+	t.Run("liked shelf reads ratings and favorites", func(t *testing.T) {
+		// d005 is favorite-only; d007 qualifies at the threshold; d008
+		// qualifies by both signals; d009 is below the threshold.
+		exec(`INSERT INTO state_watch(user_id,rating_key,user_rating) VALUES (1,?,8),(1,?,10),(1,?,7.9)`,
+			keyFor("d007"), keyFor("d008"), keyFor("d009"))
+		exec(`UPDATE state_watch SET user_rating=10 WHERE user_id=2 AND rating_key=?`, keyFor("d010"))
+		exec(`INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at) VALUES (1,'title',?,1700000000)`, fmt.Sprint(keyFor("d008")))
+
+		var shelf plugins.KindLibraryShelf
+		if err := json.Unmarshal([]byte(`{
+			"key":"liked-songs","level":"doc","purpose":"liked",
+			"filters":{"match":"any","rules":[
+				{"field":"viewer","value":{"favorite":true}},
+				{"field":"viewer","value":{"ratingAtLeast":8}}
+			]}}`), &shelf); err != nil {
+			t.Fatal(err)
+		}
+		rules, fallback := shelf.EffectiveTabFilter().ToPolicy("")
+		policy, err := s.CompilePolicy(ctx, libID, rules, fallback)
+		if err != nil {
+			t.Fatal(err)
+		}
+		query := BrowseQuery{LibraryID: libID, Level: shelf.Level, Sort: "title", Limit: 20, NoTotal: true, TabPolicy: policy}
+		for _, tc := range []struct {
+			viewer int64
+			want   string
+		}{{1, "d005,d007,d008"}, {2, "d010,d011"}, {3, ""}, {0, ""}} {
+			query.ViewerID = tc.viewer
+			page, err := s.Browse(ctx, query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(collectIDs(page.Items), ","); got != tc.want {
+				t.Errorf("viewer %d: got %q, want %q", tc.viewer, got, tc.want)
+			}
+		}
+
+		favorites := query
+		favorites.ViewerID = 1
+		favorites.TabPolicy = compileSmartViewTab(t, ctx, s, libID, `{"rules":[{"field":"viewer","op":"is","value":{"favorite":true}}]}`)
+		page, err := s.Browse(ctx, favorites)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(collectIDs(page.Items), ","); got != "d005,d008" {
+			t.Fatalf("favourite-only filter: got %q, want d005,d008", got)
+		}
+
+		exec(`UPDATE state_watch SET user_rating=0 WHERE user_id=1 AND rating_key IN (?,?)`, keyFor("d007"), keyFor("d008"))
+		query.ViewerID = 1
+		generic := BrowseQuery{LibraryID: libID, Level: shelf.Level, Sort: "title", Limit: 1, NoTotal: true}
+		batch, err := s.BrowseBatch(ctx, []BrowseQuery{generic, query})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(collectIDs(batch[1].Items), ","); got != "d005,d008" {
+			t.Fatalf("batch after clearing ratings: got %q, want d005,d008", got)
+		}
+
+		if store.DialectOf(db) == store.SQLite {
+			plan, err := s.buildBrowsePlan(ctx, query, "", shelf.Level, "sort_title", "str", false, false, 20, browseTallyInfo{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan.driver == nil {
+				t.Fatal("liked shelf must drive from viewer state")
+			}
+			sql, args := plan.pageSQLAndArgs(false, "i.item_ref", plan.baseWhere, plan.baseArgs, "i.sort_title ASC, i.item_ref ASC", 20)
+			rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+sql, args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var itemLookup, seqLookup bool
+			for rows.Next() {
+				var id, parent, unused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+					t.Fatal(err)
+				}
+				itemLookup = itemLookup || strings.HasPrefix(detail, "SEARCH i ") && strings.Contains(detail, "item_ref=?")
+				seqLookup = seqLookup || strings.HasPrefix(detail, "SEARCH p ") && strings.Contains(detail, "seq=?")
+				if strings.HasPrefix(detail, "SCAN i") || strings.HasPrefix(detail, "SCAN p") {
+					t.Errorf("liked shelf must seek into plugin_items, got %q", detail)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if !itemLookup || !seqLookup {
+				t.Fatalf("expected indexed item_ref and seq lookups, got item_ref=%v seq=%v", itemLookup, seqLookup)
+			}
+		}
+	})
+
 	// Unwatched excludes the 3 watched items (d001, d003, d004) for viewer 1.
 	unwatchedPolicy := compileSmartViewTab(t, ctx, s, libID, `{"match":"all","rules":[{"field":"viewer","op":"is","value":{"unwatched":true}}]}`)
 	unwatchedV1, err := s.Browse(ctx, BrowseQuery{LibraryID: libID, Level: "doc", ViewerID: 1, TabPolicy: unwatchedPolicy, Sort: "title", Limit: 10})

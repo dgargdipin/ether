@@ -248,7 +248,8 @@ func traceSecretQuery(k string) bool {
 // parse attaches the parsed request context.
 func (s *Server) parse(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		pr := ParseRequest(r, clientnet.ProxyPrefixes(s.cfg().Server.TrustedProxyCIDRs)...)
+		server := s.cfg().Server
+		pr := parseRequest(r, clientnet.ProxyPrefixes(server.EffectiveTrustedProxyCIDRs()), server.HomeNetworks)
 		if pr.pagingInvalid {
 			writeHTTPError(w, http.StatusInternalServerError)
 			return
@@ -285,6 +286,12 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			return
 		}
 		pr := FromContext(r.Context())
+		if pr.Token == "" && r.URL.Path == "/photo/:/transcode" {
+			if u, err := url.Parse(photoQueryValue(r.URL.Query(), "url")); err == nil && signedLiveLogoMatch(u) != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
 		if pr.Token != "" && s.getHost().Identity != nil {
 			u, receipt, err := s.acceptToken(r.Context(), pr.Token)
 			switch {
@@ -527,7 +534,9 @@ func (s *Server) encodeResponse(r *http.Request, v any) ([]byte, error) {
 			}
 		}
 		if mc.AllowSync != nil {
-			if mc.HasSyncProjection() {
+			if !s.downloadsAllowedByOperator() {
+				*mc.AllowSync = false
+			} else if mc.HasSyncProjection() {
 				if policy, ok := s.policy().(frontend.DownloadAccessPolicy); ok && !policy.AllowDownloads(pr.User) {
 					*mc.AllowSync = false
 				}

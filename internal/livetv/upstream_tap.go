@@ -146,6 +146,10 @@ const tapBusyHeader = "X-Ether-Provider-Busy"
 // use by other channels.
 var ErrProviderBusy = fmt.Errorf("every connection this IPTV provider allows is in use: %w", core.ErrStreamLimit)
 
+// ErrProviderAccountInactive reports that the provider says every login
+// of this source is disabled or expired, so no connection can open.
+var ErrProviderAccountInactive = fmt.Errorf("the IPTV provider reports this account as disabled or expired: %w", core.ErrNotAvailable)
+
 // ErrProviderPaced reports that the source's hourly allowance of new
 // provider streams is spent.
 var ErrProviderPaced = fmt.Errorf("this IPTV source has started as many streams this hour as its owner allows: %w", core.ErrStreamLimit)
@@ -1235,6 +1239,7 @@ func (s *Service) serveTapped(w http.ResponseWriter, r *http.Request, g *inputGr
 			if errors.Is(err, ErrProviderBusy) && limit > 0 {
 				s.emitProviderLimitReached(source, limit, limit, g.histChannel)
 			}
+			g.sweepEvidence.noteRootStatus(http.StatusServiceUnavailable)
 			w.Header().Set(tapBusyHeader, "1")
 			http.Error(w, "provider connections in use", http.StatusServiceUnavailable)
 			return true
@@ -1273,9 +1278,11 @@ func (s *Service) serveTapped(w http.ResponseWriter, r *http.Request, g *inputGr
 			if errors.Is(t.openErr, context.DeadlineExceeded) {
 				code = http.StatusGatewayTimeout
 			}
+			g.sweepEvidence.noteRootStatus(code)
 			http.Error(w, "upstream unavailable", code)
 			return true
 		}
+		g.sweepEvidence.noteRootStatus(t.status)
 		if t.isManifest {
 			if cm := g.consumeManifest(raw); cm != nil {
 				s.serveRelayManifest(w, g, raw, cm.base, bytes.NewReader(cm.body), cm.hls)
@@ -1427,7 +1434,7 @@ func (s *Service) openTap(t *upstreamTap, g *inputGrant, raw string, hdr http.He
 	}
 	var res *http.Response
 	if err == nil {
-		res, err = s.relayFetch(reqCtx, connCancel, g, raw, &http.Request{Header: hdr})
+		res, err = s.fetchTap(reqCtx, connCancel, g, raw, &http.Request{Header: hdr})
 	}
 	if ctx.Err() != nil && err == nil {
 		// The opener left while headers arrived; nobody asked for this stream.

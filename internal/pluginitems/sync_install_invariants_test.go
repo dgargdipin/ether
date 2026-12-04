@@ -257,6 +257,41 @@ func TestUpsertKindIndexShapeChangeReindexesInBackground(t *testing.T) {
 	}
 }
 
+func TestUpsertKindRulesVisibilityPreservesIndex(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTestService(t, Options{})
+	defer s.Close()
+
+	decl := musicAlbumDecl()
+	decl.Fields = append(decl.Fields, plugins.KindField{Key: "externalID", Type: "string", Label: "External ID", Indexed: true})
+	if _, err := s.UpsertKind(ctx, "music.plugin", 22, decl, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpsertItems(ctx, "music.plugin", decl.Key, []core.KindItem{
+		{ID: "a1", Level: "album", Title: "Album", Playable: true, Fields: map[string]json.RawMessage{"externalID": rawJSON(t, "ext1")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	updated := musicAlbumDecl()
+	updated.Fields = append(updated.Fields, plugins.KindField{
+		Key: "externalID", Type: "string", Label: "External ID", Indexed: true, Rules: new(false),
+	})
+	if indexShapeChanged(decl, updated) {
+		t.Fatal("hiding a field should not trigger a reindex")
+	}
+	if _, err := s.UpsertKind(ctx, "music.plugin", 22, updated, false); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.Browse(ctx, BrowseQuery{LibraryID: 22, Level: "album", Facets: map[string][]string{"externalID": {"ext1"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].ID != "a1" || string(page.Items[0].Fields["externalID"]) != `"ext1"` {
+		t.Fatalf("hidden field lookup returned %+v", page.Items)
+	}
+}
+
 // TestExtractGenresExcludesPeopleAndNonGenreFacets proves that when a kind
 // declares an explicit genres field alongside people/enum browse facets (such
 // as artists and record_type), Title.Genres contains only the real genres.

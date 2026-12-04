@@ -238,7 +238,7 @@ func (f velaExtraStreamsFake) PrewarmBytes() int64 { return 0 }
 func TestCapabilitiesExtrasAvailability(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		inst := &instance{host: frontend.Host{ExtraStreams: velaExtraStreamsFake{enabled: enabled}}}
-		got := inst.capabilities()["features"].(object)["extras"].(object)["available"]
+		got := inst.capabilitiesForLive(false)["features"].(object)["extras"].(object)["available"]
 		if got != enabled {
 			t.Fatalf("extras.available = %v, want %v", got, enabled)
 		}

@@ -2,15 +2,10 @@ package mediabrowser
 
 import (
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"strings"
 )
 
-// versionSourceFacts uses only source-provided facts; names that resemble
-// paths are rejected even though the host contract promises a basename.
+// versionSourceFacts adds source revision facts to the media source.
 func (i *instance) versionSourceFacts(source map[string]any, version frontend.Version) {
-	if version.FileName != "" && !strings.ContainsAny(version.FileName, "/\\\r\n") && version.FileName != "." && version.FileName != ".." {
-		source["Name"] = version.FileName
-	}
 	if i.protocol == "jellyfin" && version.ETag != "" {
 		source["ETag"] = version.ETag
 	}

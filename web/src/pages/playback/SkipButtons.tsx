@@ -9,11 +9,13 @@ import { SettingsRow } from "../../components/SettingsRow";
 import { t, tx } from "../../i18n";
 import { api } from "../../lib/api";
 import { textOf, useRegistry } from "../../lib/extend";
+import { SchemaField } from "../settings/SchemaForm";
 import { useAsync } from "../../lib/hooks";
 
 type Draft = {
   theIntroDb: boolean;
   skipDb: boolean;
+  skipDbApiKey: string;
   skipIntro: boolean;
   skipCredits: boolean;
   sourceOrder: string[];
@@ -31,6 +33,7 @@ export function SkipButtons({ hidden = false }: { hidden?: boolean }) {
     return {
       theIntroDb: Boolean(markers?.theIntroDb),
       skipDb: Boolean(markers?.skipDb),
+      skipDbApiKey: markers?.skipDbApiKey ?? "",
       skipIntro: markers?.skipIntro !== false,
       skipCredits: markers?.skipCredits !== false,
       sourceOrder: markers?.sourceOrder ?? ["chapter", "theintrodb"],
@@ -140,6 +143,17 @@ export function SkipButtons({ hidden = false }: { hidden?: boolean }) {
               onChange={(e) => setDraft({ ...draft, skipDb: e.currentTarget.checked })}
             />
           }
+        />
+        <SchemaField
+          def={{
+            key: "skipDbApiKey",
+            label: t("Optional SkipDB key"),
+            kind: "secret",
+            help: t("Reading SkipDB is open; a key only raises its rate limit."),
+          }}
+          path="markers.skipDbApiKey"
+          value={draft.skipDbApiKey}
+          onChange={(value) => setDraft({ ...draft, skipDbApiKey: String(value) })}
         />
         <SettingsRow
           title={t("Chapter titles")}

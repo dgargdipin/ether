@@ -66,3 +66,35 @@ func TestPassThroughAndUnlimitedCacheDoNotReopenSetup(t *testing.T) {
 		}
 	}
 }
+
+func TestUsenetParallelismValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*config.Usenet)
+		field  string
+	}{
+		{"oversized read-ahead", func(u *config.Usenet) { u.ReadAheadParallel = config.MaxUsenetReadAheadParallel + 1 }, "usenet.readAheadParallel"},
+		{"negative read", func(u *config.Usenet) { u.ReadParallel = -1 }, "usenet.readParallel"},
+		{"oversized prefetch", func(u *config.Usenet) { u.PrefetchParallel = config.MaxUsenetPrefetchParallel + 1 }, "usenet.prefetchParallel"},
+		{"oversized share", func(u *config.Usenet) { u.PrefetchSharePercent = 91 }, "usenet.prefetchSharePercent"},
+		{"share below the minimum", func(u *config.Usenet) { u.PrefetchSharePercent = config.MinUsenetPrefetchSharePercent - 1 }, "usenet.prefetchSharePercent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults(t.TempDir())
+			tc.mutate(&cfg.Usenet)
+			for _, e := range admin.ValidateConfig(cfg) {
+				if e.Field == tc.field {
+					return
+				}
+			}
+			t.Fatalf("missing validation for %s", tc.field)
+		})
+	}
+	cfg := config.Defaults(t.TempDir())
+	cfg.Usenet.ReadAheadParallel, cfg.Usenet.ReadParallel, cfg.Usenet.PrefetchParallel, cfg.Usenet.PrefetchSharePercent = 32, 32, 16, 50
+	for _, e := range admin.ValidateConfig(cfg) {
+		if len(e.Field) > 7 && e.Field[:7] == "usenet." && e.Field != "usenet.providers" {
+			t.Errorf("valid parallelism rejected: %+v", e)
+		}
+	}
+}

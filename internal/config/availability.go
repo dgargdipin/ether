@@ -20,6 +20,10 @@ type Availability struct {
 	PluginUsenetChecks       int      `json:"pluginUsenetChecks"` // per-plugin background usenet_check allowance per UTC day (0 disables)
 	CheckBytes               int64    `json:"checkBytes"`         // conservative wire reservations for validation
 	ReservePercent           int      `json:"reservePercent"`     // preserve this share of configured indexer caps
+	// PinUpkeep checks preferred pins' torrents on the debrid accounts once
+	// a day while nothing plays, and shows the answer on the Pinned page.
+	// It only reads account torrent lists. Off by default.
+	PinUpkeep bool `json:"pinUpkeep,omitempty"`
 	// Effort is gentle, normal, unlimited, or custom. Empty means the
 	// v0.2.57 default budgets still apply and should scale; any other
 	// stored budget is a custom choice.

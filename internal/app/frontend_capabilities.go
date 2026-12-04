@@ -10,7 +10,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
-	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -33,7 +32,7 @@ func (s surfaceCapabilities) Build(ctx context.Context, req frontend.CapabilityR
 	if !ok || ip.IsUnspecified() || ip.IsMulticast() {
 		return frontend.CapabilityResult{}, core.ErrUnauthorized
 	}
-	req.Device.Remote = !identity.LAN(ip)
+	req.Device.Remote = !s.app.playbackLAN(ip)
 	declared, err := (caps.Builder{}).Build(ctx, req.Device, req.Profile, req.ProtocolInfo, req.UserAgent)
 	if err != nil {
 		return frontend.CapabilityResult{}, err

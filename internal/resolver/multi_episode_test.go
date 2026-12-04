@@ -56,3 +56,12 @@ func TestCombinedEpisodeReleaseAcceptedForEachCoveredEpisode(t *testing.T) {
 		t.Errorf("single-episode release of the same size: %q", got)
 	}
 }
+
+func TestAbsoluteEpisodeTitleIsNotRejectedAsSibling(t *testing.T) {
+	local := localIdentity{core.EpisodeIdentity{Episodes: map[int]string{89: "The Price of Power", 90: "A Shinobi's Resolve"}}}
+	req := core.SearchRequest{Type: core.TypeEpisode, Title: "Naruto Shippuden", Season: 5, Episode: 1, AbsoluteEpisode: 89, Anime: true, EpisodeTitle: "Compensation for Power"}
+	rel := core.Release{Name: "Naruto Shippuden - 089 - The Price of Power", Info: core.ReleaseInfo{Title: "Naruto Shippuden", AbsoluteEpisodes: []int{89}}}
+	if got := local.otherEpisode(rel, nil, req); got != "" {
+		t.Fatalf("absolute episode title rejected as sibling: %q", got)
+	}
+}

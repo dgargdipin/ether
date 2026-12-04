@@ -10,10 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/stremio"
 )
 
@@ -77,6 +79,80 @@ func findTraceCandidate(t *testing.T, tr Trace, idOrName string) CandidateTrace 
 	}
 	t.Fatalf("candidate %q not found in trace: %+v", idOrName, tr.Candidates)
 	return CandidateTrace{}
+}
+
+func TestOnePieceDubWithUpcomingAnimatedNamesake(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	premiere := time.Date(2027, 2, 4, 0, 0, 0, 0, time.UTC)
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cfg := testCfg()
+	cat, err := catalog.New(db, nil, cfg.Catalog, nil, catalog.WithNow(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	anime := onePieceAnimeEpisode()
+	anime.Key = core.EpisodeKey(37854, 18, 767)
+	anime.Season, anime.Episode, anime.AbsoluteEpisode = 18, 767, 767
+	anime.Title = "A Volatile Situation! The Dog and the Cat and the Samurai!"
+	anime.Released = time.Date(2016, 12, 4, 0, 0, 0, 0, time.UTC)
+	for _, show := range []core.Title{
+		{Key: anime.ShowKey, Type: core.TypeShow, Title: anime.ShowTitle, Year: anime.ShowYear, Genres: anime.Genres},
+		{Key: core.ShowKey(111110), Type: core.TypeShow, Title: "One Piece", Year: 2023, Language: "en", Genres: []string{"Action & Adventure"}},
+		{Key: core.ShowKey(241709), Type: core.TypeShow, Title: "THE ONE PIECE", Year: 2027, Released: premiere, Language: "ja", Genres: []string{"Animation"}},
+	} {
+		if err := cat.UpsertTitle(ctx, show, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dub := parsedEpisodeRel("dub", "One Piece - 767 - ENG UNCUT 1080p WEB H.264 -NanDesuKa (FUNi)", 900)
+	original := parsedEpisodeRel("original", "One.Piece.E767.1080p.WEB.x264-ANiURL-Obfuscated", 900)
+	live := parsedEpisodeRel("live", "One.Piece.2023.S18E767.1080p.WEB-DL.English-GRP", 900)
+	remake := parsedEpisodeRel("remake", "The.One.Piece.2027.S18E767.1080p.WEB-DL.English-GRP", 900)
+	for _, tc := range []struct {
+		name       string
+		now        time.Time
+		wantWinner string
+	}{
+		{"before premiere", now, dub.ID},
+		{"after premiere with no local episode", premiere.Add(24 * time.Hour), original.ID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cat.SetNow(func() time.Time { return tc.now })
+			svc := New(&fakeIndexer{releases: []core.Release{original, dub, live, remake}}, fakeHealth{}, nil, cfg, Options{
+				EpisodeIdentity: cat.EpisodeIdentity,
+				SeriesNamesake:  cat.SeriesNamesake,
+			})
+			defer svc.Close()
+			got, err := svc.Resolve(ctx, core.ResolveRequest{
+				Title: anime, Client: webCaps(), User: &core.User{ID: 2, AudioLanguages: []string{"en", "ja"}},
+			})
+			if err != nil {
+				t.Fatalf("Resolve failed: %v (traces=%+v)", err, svc.Traces())
+			}
+			tr := svc.Traces()[0]
+			ct := findTraceCandidate(t, tr, dub.ID)
+			if got.Release.ID != tc.wantWinner {
+				t.Fatalf("picked %q, want %q (dub trace=%+v)", got.Release.ID, tc.wantWinner, ct)
+			}
+			if tc.wantWinner == dub.ID {
+				if ct.Rejected || !strings.Contains(ct.CompatibilityReason, AnimeReleaseStyleIdentityReason) {
+					t.Fatalf("dub should have anime release style evidence: %+v", ct)
+				}
+			} else if !ct.Rejected || !strings.HasPrefix(ct.Reason, "identity ambiguous: conflicting namesake audio/region") {
+				t.Fatalf("dub should be ambiguous after the remake premieres: %+v", ct)
+			}
+			for _, id := range []string{live.ID, remake.ID} {
+				if ct := findTraceCandidate(t, tr, id); !ct.Rejected || ct.Reason != "release names another show's premiere year" {
+					t.Fatalf("explicit namesake release should be rejected: %+v", ct)
+				}
+			}
+		})
+	}
 }
 
 func TestOnePieceAnimeNamesakeAndEnglishDubProfile(t *testing.T) {

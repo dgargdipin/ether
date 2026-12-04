@@ -86,3 +86,34 @@ func TestCountWatchedMatchesStatePredicate(t *testing.T) {
 		}
 	}
 }
+
+func TestFilteredLetterCountMatchesIndexedTitleSeek(t *testing.T) {
+	c := largeCatalogue(t, 0)
+	ctx := context.Background()
+	for n, title := range []string{"Alpha", "Beta", "Bravo", "Charlie"} {
+		year := 2000
+		if title == "Beta" {
+			year = 1980
+		}
+		if err := c.UpsertTitle(ctx, core.Title{Key: core.MovieKey(int64(n + 1)), Type: core.TypeMovie,
+			Title: title, Year: year, Released: time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC)}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	filter := core.Filter{Type: core.TypeMovie, Group: &core.FilterGroup{Operator: "and", Children: []core.FilterGroup{
+		{Filter: &core.Filter{YearFrom: 2000}},
+	}}}
+	for _, initial := range []string{"A", "B", "C"} {
+		f := filter
+		f.FirstCharacter = initial
+		page, err := c.Browse(ctx, core.BrowseQuery{Filter: f, Sort: core.SortTitle, Limit: 1, NoTotal: true, CheapTotal: true})
+		if err != nil || !page.TotalExact || page.Total != 1 || len(page.Items) != 1 {
+			t.Fatalf("%s letter count %+v %v", initial, page, err)
+		}
+	}
+	filter.NameStartsWithOrGreater = "B"
+	page, err := c.Browse(ctx, core.BrowseQuery{Filter: filter, Sort: core.SortTitle, Limit: 2, NoTotal: true})
+	if err != nil || len(page.Items) != 2 || page.Items[0].Title != "Bravo" || page.Items[1].Title != "Charlie" {
+		t.Fatalf("seek page %+v %v", page, err)
+	}
+}

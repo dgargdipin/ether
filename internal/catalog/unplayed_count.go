@@ -86,8 +86,8 @@ func (c *Catalog) CountUnplayedAired(ctx context.Context, userID int64, keys []c
 			}
 		}
 		rows, err := c.db.QueryContext(ctx, scope+`SELECT e.show_key,e.season_key,COUNT(*)
- FROM scoped_episodes e JOIN catalog_titles t ON t.key=e.key
- WHERE t.adult=0 AND `+scopedAired+`
+`+scopedEpisodeTitles+`
+ WHERE t.key=e.key AND t.adult=0 AND `+scopedAired+`
  AND NOT EXISTS (SELECT 1 FROM state_watch w WHERE w.user_id=? AND w.rating_key=e.key AND w.view_count>0)`+ratingSQL+`
  GROUP BY e.show_key,e.season_key`, args...)
 		if err != nil {

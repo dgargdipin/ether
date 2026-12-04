@@ -39,10 +39,12 @@ import {
   holidayGroupLabel,
   holidays,
   monthNames,
+  newRowId,
   presetOf,
   presetSchedule,
   sourceGroupLabel,
   withMode,
+  type CollectionPageRow,
   type Daypart,
   type Experience,
   type FacetValueOption,
@@ -55,6 +57,7 @@ import {
   type RowLook,
   type RowParam,
   type RowPlacement,
+  type RowPreview,
   type RowStyle,
   type Schedule,
   type SchedulePreset,
@@ -622,9 +625,9 @@ function ParamControl({
   }
   if (param.type === "text") {
     return (
-      <Line label={t("Collection name starts with")}>
+      <Line label={param.label}>
         <Input
-          aria-label={t("Collection name starts with")}
+          aria-label={param.label}
           value={value}
           maxLength={param.max}
           disabled={disabled}
@@ -1583,6 +1586,272 @@ function PlacementSection({
   );
 }
 
+function collectionPageSources(): PageSource[] {
+  const media: RowParam = {
+    key: "media",
+    label: t("Titles"),
+    type: "choice",
+    default: "all",
+    choices: [
+      { value: "all", label: t("Movies and series") },
+      { value: "movie", label: t("Movies") },
+      { value: "show", label: t("Series") },
+    ],
+  };
+  return [
+    {
+      kind: "collection-recent",
+      title: t("Recent"),
+      params: [
+        {
+          key: "date",
+          label: t("Date to use"),
+          type: "choice",
+          default: "release",
+          choices: [
+            { value: "release", label: t("Release date") },
+            { value: "added", label: t("Date added to Ether") },
+          ],
+        },
+        { key: "days", label: t("Days"), type: "count", default: "30", min: 1, max: 365 },
+      ],
+    },
+    { kind: "collection-popular", title: t("Popular"), params: [] },
+    {
+      kind: "collection-rated",
+      title: t("Top rated"),
+      params: [
+        {
+          key: "rating",
+          label: t("Minimum rating out of 10"),
+          type: "count",
+          default: "7",
+          min: 1,
+          max: 10,
+        },
+      ],
+    },
+    {
+      kind: "collection-genre",
+      title: t("Genre"),
+      params: [{ key: "genre", label: t("Genre"), type: "text", required: true, max: 80 }],
+    },
+  ].map((source) => ({
+    ...source,
+    group: "collections",
+    available: true,
+    used: 0,
+    description: "",
+    personal: false,
+    look: {},
+    params: [...(source.params as RowParam[]), media],
+  }));
+}
+
+function CollectionPagePreview({ row, ctx }: { row: PageRow; ctx: DrawerContext }) {
+  const [result, setResult] = useState<RowPreview>();
+  const [error, setError] = useState<unknown>(null);
+  const {
+    pageKey,
+    preview: { viewer, device, at },
+  } = ctx;
+  useEffect(() => {
+    const ctl = new AbortController();
+    api
+      .previewPageRow(
+        pageKey,
+        { row, viewer, device, at, count: 1, collectionPage: true },
+        ctl.signal,
+      )
+      .then(setResult)
+      .catch((e) => {
+        if (!isAbort(e)) setError(e);
+      });
+    return () => ctl.abort();
+  }, [pageKey, row, viewer, device, at]);
+  if (error) return <p className="text-sm text-danger">{errorMessage(error)}</p>;
+  if (!result) return <Spinner size={18} label={t("Loading the titles")} />;
+  const page = result.collectionPage;
+  if (!page)
+    return <p className="text-sm text-fg-muted">{t("No collections are available to preview.")}</p>;
+  return (
+    <div className="space-y-4">
+      <h4 className="text-base font-semibold">{page.name}</h4>
+      {page.rows.map((previewRow) => {
+        const source = row.collectionPage?.rows.find((r) => r.id === previewRow.rowId)?.source;
+        const days = Number(source?.params?.days || 30);
+        return (
+          <section key={previewRow.hubId} aria-label={previewRow.title} className="space-y-2">
+            <h5 className="text-sm font-semibold">{previewRow.title}</h5>
+            {previewRow.items?.length ? (
+              <RowGrid row={previewRow} />
+            ) : (
+              <p className="rounded-lg border border-border-subtle px-3 py-2 text-sm text-fg-muted">
+                {source?.kind === "collection-recent"
+                  ? tn(
+                      days,
+                      "No titles in the last {count} day",
+                      "No titles in the last {count} days",
+                    )
+                  : t("No titles match this row.")}
+              </p>
+            )}
+          </section>
+        );
+      })}
+      <p className="text-sm font-medium text-fg">{t("See all")}</p>
+    </div>
+  );
+}
+
+function CollectionOpening({
+  row,
+  ctx,
+  disabled,
+  onChange,
+}: {
+  row: PageRow;
+  ctx: DrawerContext;
+  disabled: boolean;
+  onChange: (row: PageRow) => void;
+}) {
+  const [previewing, setPreviewing] = useState(false);
+  const page = row.collectionPage;
+  const rows = page?.rows ?? [];
+  const sources = collectionPageSources();
+  const update = (rows: CollectionPageRow[]) => onChange({ ...row, collectionPage: { rows } });
+  const makeRow = (
+    kind: string,
+    params?: Record<string, string>,
+    name?: string,
+  ): CollectionPageRow => ({ id: newRowId(rows.map((r) => r.id)), name, source: { kind, params } });
+  const replace = (next: CollectionPageRow) =>
+    update(rows.map((r) => (r.id === next.id ? next : r)));
+  const move = (from: number, to: number) => {
+    const next = [...rows];
+    const entry = next[from];
+    const adjacent = next[to];
+    if (!entry || !adjacent) return;
+    next[from] = adjacent;
+    next[to] = entry;
+    update(next);
+  };
+  return (
+    <Section title={t("When a collection card opens in Vela")}>
+      <Segmented
+        ariaLabel={t("When a collection card opens in Vela")}
+        size="sm"
+        value={page ? "page" : "grid"}
+        options={[
+          { value: "grid", label: t("Open the full grid"), disabled },
+          { value: "page", label: t("Open as a page of rows"), disabled },
+        ]}
+        onChange={(mode) => {
+          if (mode === (page ? "page" : "grid")) return;
+          setPreviewing(false);
+          if (mode === "grid") onChange({ ...row, collectionPage: undefined });
+          else update([makeRow("collection-recent"), makeRow("collection-popular")]);
+        }}
+      />
+      {page ? (
+        <>
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-sm font-semibold">
+              {previewing ? t("Page preview") : t("Rows on the collection page")}
+            </h4>
+            <Button variant="outline" size="sm" onClick={() => setPreviewing(!previewing)}>
+              {previewing ? t("Edit page rows") : t("Preview collection page")}
+            </Button>
+          </div>
+          {previewing ? (
+            <CollectionPagePreview row={row} ctx={ctx} />
+          ) : (
+            <>
+              {rows.map((entry, i) => {
+                const source = sources.find((s) => s.kind === entry.source.kind);
+                if (!source) return null;
+                return (
+                  <fieldset
+                    key={entry.id}
+                    className="min-w-0 space-y-2 rounded-lg border border-border p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <ToolbarPicker
+                        ariaLabel={t("Row source")}
+                        value={entry.source.kind}
+                        options={sources.map((s) => ({ value: s.kind, label: s.title }))}
+                        disabled={disabled}
+                        onChange={(kind) => {
+                          if (kind !== entry.source.kind) replace({ ...entry, source: { kind } });
+                        }}
+                      />
+                      <div className="flex items-center gap-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          aria-label={t("Move up")}
+                          disabled={disabled || i === 0}
+                          onClick={() => move(i, i - 1)}
+                        >
+                          <ArrowUp size={14} />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          aria-label={t("Move down")}
+                          disabled={disabled || i === rows.length - 1}
+                          onClick={() => move(i, i + 1)}
+                        >
+                          <ArrowDown size={14} />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          aria-label={t("Remove row")}
+                          disabled={disabled || rows.length === 1}
+                          onClick={() => update(rows.filter((r) => r.id !== entry.id))}
+                        >
+                          <X size={14} />
+                        </Button>
+                      </div>
+                    </div>
+                    {source.params?.map((param) => (
+                      <ParamControl
+                        key={param.key}
+                        param={param}
+                        source={source}
+                        library={null}
+                        value={entry.source.params?.[param.key] ?? ""}
+                        disabled={disabled}
+                        onChange={(value) => {
+                          const params = { ...entry.source.params, [param.key]: value };
+                          if (!value) delete params[param.key];
+                          replace({ ...entry, source: { ...entry.source, params } });
+                        }}
+                      />
+                    ))}
+                  </fieldset>
+                );
+              })}
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={disabled || rows.length >= 50}
+                onClick={() => update([...rows, makeRow("collection-recent")])}
+              >
+                <Plus size={14} /> {t("Add page row")}
+              </Button>
+              <p className="text-xs text-fg-muted">
+                {t("See all opens the full collection grid.")}
+              </p>
+            </>
+          )}
+        </>
+      ) : null}
+    </Section>
+  );
+}
+
 // ---------------------------------------------------------------- content tab
 
 /** How many titles the Content tab asks for (the preview's cap). */
@@ -2006,6 +2275,15 @@ export function RowDrawer({
                   libraries={ctx.libraries}
                   onChange={onChange}
                   disabled={viewerOnly}
+                />
+              ) : null}
+              {source?.kind === "collection-cards" ? (
+                <CollectionOpening
+                  key={row.id}
+                  row={row}
+                  ctx={ctx}
+                  disabled={Boolean(viewerOnly)}
+                  onChange={onChange}
                 />
               ) : null}
               {source ? (

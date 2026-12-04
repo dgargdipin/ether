@@ -28,6 +28,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 // Retrieval pattern constants (spec §4.1, §4.3).
@@ -778,10 +779,14 @@ func openRangeSource(ctx context.Context, src core.PlayableSource, deps Deps) (B
 		return nil, fmt.Errorf("kindstream: range connections must be 1 to 6")
 	}
 	client := deps.HTTP
+	if client == nil {
+		client = defaultStreamingHTTPClient()
+	}
+	var closeIdleConnections func()
+	if src.Connections > 1 {
+		client, closeIdleConnections = safefetch.CloneRangeHTTPClient(client, src.Connections)
+	}
 	if src.Connections > 1 && deps.LimitRangeTransport != nil {
-		if client == nil {
-			client = defaultStreamingHTTPClient()
-		}
 		limited := *client
 		limited.Transport = deps.LimitRangeTransport(client.Transport)
 		client = &limited
@@ -796,6 +801,7 @@ func openRangeSource(ctx context.Context, src core.PlayableSource, deps Deps) (B
 		KnownSize:             knownSize,
 		MIME:                  src.MIME,
 		Client:                client,
+		CloseIdleConnections:  closeIdleConnections,
 		AllowHost:             deps.AllowHost,
 		Backoff:               deps.Backoff,
 	})

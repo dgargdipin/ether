@@ -3,7 +3,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import { AddonSettings } from "./AddonSettings";
 import type { PluginDetail } from "../types";
 import { apiFetch } from "../../../lib/api";
-vi.mock("../../../lib/api", () => ({ apiFetch: vi.fn(), errorMessage: String }));
+vi.mock(import("../../../lib/api"), async (original) => ({
+  ...(await original()),
+  apiFetch: vi.fn(),
+  errorMessage: String,
+}));
 vi.mock("../../../lib/extend", () => ({ invalidateRegistry: vi.fn() }));
 vi.mock("./liveForm", () => ({ useLiveForm: () => ({ status: "idle" }), LiveFields: () => null }));
 afterEach(cleanup);

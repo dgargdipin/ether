@@ -284,6 +284,9 @@ func (s hubDiscoverySource) Rows(ctx context.Context, viewer *core.User, limit i
 
 func (a *App) experienceAdditionalRows(ctx context.Context, req frontend.RowRequest, playlists core.Playlists, visibility experience.Visibility) ([]frontend.Row, error) {
 	composer := experience.AdditionalRows{Visibility: visibility, Restricted: a.safety.Restricted, Now: time.Now}
+	if a.availability != nil {
+		composer.Availability = hubDiscoverySource{a.newlyAvailableHomeHubs}
+	}
 	if playlists != nil {
 		composer.Playlists = playlists
 	}

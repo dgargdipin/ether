@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -101,6 +103,38 @@ func TestPrepareKindProbesAndServes(t *testing.T) {
 	want := expected("K1", 100, 100)
 	if string(body) != string(want) {
 		t.Fatalf("range bytes mismatch")
+	}
+}
+
+func TestPrepareKindTimelineNamesIndexer(t *testing.T) {
+	rel := mkv("K1", 200000, 100*time.Second)
+	h := newHarness(t, []*fakeRelease{rel}, nil)
+	events := make(chan TimelineEvent, 32)
+	h.m.deps.Timeline = func(ev TimelineEvent) {
+		select {
+		case events <- ev:
+		default:
+		}
+	}
+	in := kindInput(rel)
+	in.OpenCandidate = func(ctx context.Context, _ []string) (core.MediaSource, core.Release, error) {
+		if got := core.SearchClientFrom(ctx); got != "music-device" {
+			return nil, core.Release{}, fmt.Errorf("search client = %q", got)
+		}
+		return &kindSource{rel: rel}, core.Release{ID: rel.ID, Name: "Artist - Album", Indexer: "Music Indexer"}, nil
+	}
+	ps, err := h.m.PrepareKind(t.Context(), owner, in, defaultCaps("music-device"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recorded []TimelineEvent
+	for len(events) > 0 {
+		recorded = append(recorded, <-events)
+	}
+	if !slices.ContainsFunc(recorded, func(ev TimelineEvent) bool {
+		return ev.SessionID == ps.ID && strings.Contains(ev.Message, "Resolved Artist - Album via Music Indexer")
+	}) {
+		t.Fatalf("play timeline missing the release attribution: %+v", recorded)
 	}
 }
 

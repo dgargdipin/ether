@@ -54,6 +54,7 @@ type directClients struct {
 	guard   *safefetch.Guard
 	primary *http.Client
 	hedge   *http.Client
+	open    *http.Client
 }
 
 func (d *directClients) init() {
@@ -62,8 +63,14 @@ func (d *directClients) init() {
 		if g == nil {
 			g = &safefetch.Guard{}
 		}
-		mk := func() *http.Client {
+		mk := func(acquisition bool) *http.Client {
 			tr := streamingTransport(nil, egress.CapStremio)
+			if acquisition {
+				// The request deadline bounds the add-on's preparation.
+				// A fresh connection also avoids HTTP retries on stale pooled connections.
+				tr.ResponseHeaderTimeout = 0
+				tr.DisableKeepAlives = true
+			}
 			// Xtream VOD shares these guarded stream pools with addon files.
 			tr.Proxy = func(req *http.Request) (*url.URL, error) {
 				cap := egress.CapStremio
@@ -74,13 +81,18 @@ func (d *directClients) init() {
 			}
 			return g.Client(&http.Client{Transport: tr, CheckRedirect: dropHeadersAcrossOrigins})
 		}
-		d.primary, d.hedge = mk(), mk()
+		d.primary, d.hedge, d.open = mk(false), mk(false), mk(true)
 	})
 }
 
 // dropHeadersAcrossOrigins keeps the addon's request headers on redirects
 // within its link's origin only; elsewhere only Range and User-Agent go.
 func dropHeadersAcrossOrigins(req *http.Request, via []*http.Request) error {
+	if p, _ := req.Context().Value(directKey{}).(Payload); p.OnDemand && p.Link != "" {
+		if link, err := url.Parse(p.Link); err == nil && strings.EqualFold(req.URL.Host, link.Host) && req.URL.Path == link.Path {
+			return http.ErrUseLastResponse
+		}
+	}
 	if len(via) > 0 && !safefetch.SameOrigin(via[0].URL.String(), req.URL.String()) {
 		for k := range req.Header {
 			if k != "Range" && k != "User-Agent" {
@@ -113,20 +125,11 @@ func prepareDirect(req *http.Request, p Payload) *http.Request {
 }
 
 // DirectPayload probes an HTTP stream release and returns its payload:
-// one ranged request learns the file's exact size and final location and
-// rejects what is not the release (an error page, a "downloading" clip, a
-// server without range requests or a size). Every answer the addon gives
-// is transient (core.ErrNotCached or core.ErrSourceUnavailable): an addon
-// that is still fetching a file, or behind a misbehaving proxy, may serve
-// it properly later, so none marks the release bad. Only a release whose
-// own link is malformed is rejected (core.ErrReleaseRejected).
-//
-// An on-demand link (core.Release.OpensOnDemand) makes the add-on fetch the
-// release, so work nobody is waiting to watch (a warm-up, a prefetch, an
-// availability check) never opens one: it answers core.ErrForegroundOnly.
-// A probe the add-on does not answer in time also wraps core.ErrPrepareSlow:
-// it may still be preparing the release.
-func (s *Service) DirectPayload(ctx context.Context, rel core.Release) ([]byte, error) {
+// a ranged request learns the file's size and final location. Opening a
+// Stremio play URL can submit a download. Once preparation starts, poll
+// the response's status URL if available and hold this candidate until
+// media is ready, playback is cancelled, or its deadline expires.
+func (s *Service) DirectPayload(ctx context.Context, rel core.Release) (_ []byte, retErr error) {
 	link, err := url.Parse(rel.StreamURL)
 	if err != nil || (link.Scheme != "http" && link.Scheme != "https") || link.Host == "" {
 		return nil, fmt.Errorf("debrid: %q has no HTTP stream link: %w", rel.Name, core.ErrReleaseRejected)
@@ -136,49 +139,127 @@ func (s *Service) DirectPayload(ctx context.Context, rel core.Release) ([]byte, 
 	}
 	base := Payload{Key: payloadKey(rel), ReleaseID: rel.ID, Kind: KindHTTP, Link: rel.StreamURL, URL: rel.StreamURL,
 		PluginStream: rel.PluginStream, StreamProvider: rel.StreamProvider, Headers: rel.StreamHeaders, Origin: rel.StreamOrigin, Release: rel.Name, Target: rel.Target}
-	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(pctx, http.MethodGet, rel.StreamURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("debrid: %q: invalid stream link: %w", rel.Name, core.ErrReleaseRejected)
+	if err := s.checkMediaPaused("", base.URL); err != nil {
+		return nil, err
 	}
-	req.Header.Set("Range", "bytes=0-0")
-	req.Header.Set("User-Agent", httpclient.UserAgent())
-	s.direct.init()
-	resp, err := s.directRequest(s.direct.primary, prepareDirect(req, base), base)
-	if err != nil {
-		if errors.Is(err, core.ErrStreamLimit) {
+	budget := probeTimeout
+	pending := false
+	if rel.OpensOnDemand() {
+		if s.Config().CachedOnly && rel.AddonMarkedUncached() {
+			return nil, core.ErrNotCached
+		}
+		var finish func(bool)
+		ctx, finish, err = core.BeginOnDemandOpen(ctx, rel)
+		if err != nil {
 			return nil, err
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		defer func() { finish(retErr != nil && (pending || errors.Is(retErr, core.ErrPreparing))) }()
+		// Use the caller's normal validation or playback deadline.
+		if end, bounded := ctx.Deadline(); bounded {
+			budget = time.Until(end)
 		}
-		var timeout net.Error
-		if pctx.Err() != nil || errors.As(err, &timeout) && timeout.Timeout() {
-			return nil, fmt.Errorf("debrid: stream from %s did not answer in time: %w: %w", link.Host, core.ErrSourceUnavailable, core.ErrPrepareSlow)
+	}
+	pctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	s.direct.init()
+	client := *s.direct.primary
+	if rel.OpensOnDemand() {
+		client = *s.direct.open
+	}
+	previous := client.CheckRedirect
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if rel.OpensOnDemand() && strings.EqualFold(next.URL.Host, link.Host) && next.URL.Path == link.Path {
+			return http.ErrUseLastResponse
 		}
-		return nil, fmt.Errorf("debrid: stream from %s: %w: %v", link.Host, core.ErrSourceUnavailable, sanitize(err))
+		if err := s.checkMediaPaused("", next.URL.String()); err != nil {
+			return err
+		}
+		return previous(next, via)
 	}
-	defer drain(resp)
-	host := link.Host
-	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("debrid: stream from %s: HTTP %d: %w", host, resp.StatusCode, core.ErrSourceUnavailable)
-	}
-	ctype, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if strings.HasPrefix(ctype, "text/") || strings.Contains(ctype, "json") || strings.Contains(ctype, "xml") {
-		return nil, fmt.Errorf("debrid: stream from %s answered %s, not media: %w", host, ctype, core.ErrNotCached)
-	}
-	if resp.StatusCode == http.StatusOK {
-		return nil, fmt.Errorf("debrid: stream from %s answered without range support: %w", host, core.ErrSourceUnavailable)
-	}
-	size := contentRangeTotal(resp.Header.Get("Content-Range"))
-	if size <= 0 {
-		return nil, fmt.Errorf("debrid: stream from %s gave no file size: %w", host, core.ErrSourceUnavailable)
-	}
-	if size < minDirectBytes || (rel.Size > 0 && size < rel.Size/2) {
-		return nil, fmt.Errorf("debrid: stream from %s is %d bytes, not the %d byte release (still downloading?): %w", host, size, rel.Size, core.ErrNotCached)
+	target := link
+	var resp *http.Response
+	var ctype string
+	var size int64
+	for {
+		if pctx.Err() != nil {
+			if rel.OpensOnDemand() && errors.Is(pctx.Err(), context.DeadlineExceeded) {
+				return nil, fmt.Errorf("debrid: stream from %s: %w", link.Host, core.ErrPreparing)
+			}
+			return nil, pctx.Err()
+		}
+		req, err := http.NewRequestWithContext(pctx, http.MethodGet, target.String(), nil)
+		if err != nil {
+			return nil, core.ErrReleaseRejected
+		}
+		req.Header.Set("Range", "bytes=0-0")
+		req.Header.Set("User-Agent", httpclient.UserAgent())
+		resp, err = s.directRequest(&client, prepareDirect(req, base), base)
+		if err != nil {
+			if errors.Is(err, ErrRateLimited) || errors.Is(err, core.ErrStreamLimit) {
+				return nil, sanitize(err)
+			}
+			if ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, ctx.Err()
+			}
+			var timeout net.Error
+			if pctx.Err() != nil || errors.As(err, &timeout) && timeout.Timeout() {
+				reason := core.ErrPrepareSlow
+				if rel.OpensOnDemand() {
+					reason = core.ErrPreparing
+				}
+				return nil, fmt.Errorf("debrid: stream from %s did not answer in time: %w: %w", link.Host, core.ErrSourceUnavailable, reason)
+			}
+			return nil, fmt.Errorf("debrid: stream from %s: %w: %v", link.Host, core.ErrSourceUnavailable, sanitize(err))
+		}
+		ctype, _, _ = mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		size = contentRangeTotal(resp.Header.Get("Content-Range"))
+		short := size > 0 && (size < minDirectBytes || rel.Size > 0 && size < rel.Size/2)
+		text := strings.HasPrefix(ctype, "text/") || strings.Contains(ctype, "json") || strings.Contains(ctype, "xml")
+		if rel.OpensOnDemand() && (resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusTooEarly ||
+			short || resp.StatusCode == http.StatusOK && resp.ContentLength > 0 && resp.ContentLength < minDirectBytes &&
+			(strings.HasPrefix(ctype, "video/") || videoFile(resp.Request.URL.Path)) ||
+			text && preparingBody(resp)) {
+			pending = true
+			next, delay := pendingDirectLocation(resp, link)
+			resp.Body.Close()
+			if next == nil {
+				// A terminal wait clip (or an inline status with no monitor)
+				// cannot be polled without resubmitting the acquisition.
+				<-pctx.Done()
+			} else {
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-pctx.Done():
+				}
+				timer.Stop()
+				target = next
+			}
+			continue
+		}
+		if err := s.pauseDirectMedia(base.URL, resp); err != nil {
+			resp.Body.Close()
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusPartialContent || text || size <= 0 || short {
+			if pending {
+				resp.Body.Close()
+				return nil, fmt.Errorf("debrid: stream from %s: %w", link.Host, core.ErrPreparing)
+			}
+			resp.Body.Close()
+			reason := core.ErrSourceUnavailable
+			if short || text && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) {
+				reason = core.ErrNotCached
+			}
+			return nil, fmt.Errorf("debrid: stream from %s gave no playable range (HTTP %d): %w", link.Host, resp.StatusCode, reason)
+		}
+		resp.Body.Close()
+		break
 	}
 	base.Size = size
+	if rel.OpensOnDemand() {
+		base.OnDemand = true
+	}
 	base.Path = directFileName(rel.Name, resp, ctype)
 	// If the HTTP server supplies no filename, directFileName uses our
 	// catalogue-renumbered release label, rather than an IMDb filename.
@@ -191,6 +272,40 @@ func (s *Service) DirectPayload(ctx context.Context, rel core.Release) ([]byte, 
 		base.URL = final // the addon's redirect target; the link stays in Link
 	}
 	return base.Encode(), nil
+}
+
+func preparingBody(resp *http.Response) bool {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	msg := strings.ToLower(string(body))
+	for _, marker := range []string{"preparing", "downloading", "processing", "not ready", "please wait", `"queued"`} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// pendingDirectLocation follows an explicit monitor, or a separate wait
+// endpoint. Static clips have no status to poll.
+func pendingDirectLocation(resp *http.Response, original *url.URL) (*url.URL, time.Duration) {
+	next := resp.Request.URL
+	if loc, err := resp.Location(); err == nil {
+		next = loc
+	} else if videoFile(next.Path) {
+		return nil, 0
+	}
+	if strings.EqualFold(next.Host, original.Host) && next.Path == original.Path {
+		return nil, 0
+	}
+	delay := time.Second
+	if v := resp.Header.Get("Retry-After"); v != "" {
+		if seconds, err := strconv.Atoi(v); err == nil && seconds > 0 {
+			delay = time.Duration(min(seconds, 3600)) * time.Second
+		} else if when, err := http.ParseTime(v); err == nil {
+			delay = max(delay, time.Until(when))
+		}
+	}
+	return next, delay
 }
 
 // contentRangeTotal is the complete length in "bytes 0-0/12345", or 0.

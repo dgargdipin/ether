@@ -30,12 +30,11 @@ import { FavoriteEpisodeAlerts } from "../me/FavoriteEpisodeAlerts";
 import { NotInterested, type NotInterestedEntry } from "../me/NotInterested";
 import { getToken } from "../../lib/api";
 import { api, apiFetch, errorMessage } from "../../lib/api";
-import type { Device, Viewer, ViewerDetail } from "../../lib/contract";
-import { Segmented } from "../../components/fields";
+import type { Viewer, ViewerDetail } from "../../lib/contract";
 import { formatDateTime, formatPercent, relativeTime } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import { titlePosterURL } from "../../lib/titles";
-import { PAGE_HOME, deviceLabel } from "../../lib/pages";
+import { PAGE_HOME } from "../../lib/pages";
 import { RowBody } from "../recommendations/RowVisuals";
 import { ViewerWatchlist } from "./sections/ViewerWatchlist";
 import { TasteView } from "./TasteView";
@@ -319,7 +318,7 @@ export default function ViewerProfile() {
           )}
         </div>
       ) : tab === "home" ? (
-        <TheirHome viewer={v} />
+        <TheirHome key={v.id} viewer={v} />
       ) : tab === "activity" ? (
         <Activity viewer={v} />
       ) : tab === "taste" ? (
@@ -464,29 +463,20 @@ function Activity({ viewer }: { viewer: ViewerDetail }) {
 }
 
 function TheirHome({ viewer }: { viewer: Viewer }) {
-  const [device, setDevice] = useState<Device>("tv");
   const home = useAsync(
     (signal) =>
       api.previewPage(
         PAGE_HOME,
-        { viewer: viewer.id, device, at: new Date().toISOString() },
+        { viewer: viewer.id, device: "tv", at: new Date().toISOString() },
         signal,
       ),
-    [viewer.id, device],
+    [viewer.id],
   );
+  const current = home.data;
+
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Segmented
-          ariaLabel={t("Device")}
-          size="sm"
-          value={device}
-          onChange={setDevice}
-          options={(["tv", "mobile", "desktop", "web"] as const).map((d) => ({
-            value: d,
-            label: deviceLabel(d),
-          }))}
-        />
+      <div className="flex justify-end">
         <Link
           to={`/recommendations?page=home&as=${viewer.id}`}
           className="text-sm font-medium text-primary hover:underline"
@@ -496,16 +486,16 @@ function TheirHome({ viewer }: { viewer: Viewer }) {
       </div>
       {home.error ? (
         <ErrorPanel error={home.error} onRetry={() => void home.reload()} />
-      ) : !home.data ? (
+      ) : !current ? (
         <Spinner size={20} label={t("Building their Home")} />
       ) : (
         <div className="space-y-5">
-          {(home.data.rows ?? [])
+          {(current.rows ?? [])
             .filter((r) => !r.ghost)
             .map((r) => (
               <section key={r.hubId} aria-label={r.title} className="space-y-2">
                 <h3 className="text-sm font-semibold text-fg">{r.title}</h3>
-                <RowBody row={r} showRating={Boolean(home.data?.access)} />
+                <RowBody row={r} showRating={Boolean(current.access)} />
               </section>
             ))}
         </div>

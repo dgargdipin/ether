@@ -112,6 +112,16 @@ END $$;
 }
 
 func init() {
+	// The warm-up queue per type: popularity order within one type's
+	// undetailed titles. WarmDetails reads it when only one type has a
+	// TMDB library, so a type with no library, however many titles it
+	// holds, is never walked to find the other type's next ten.
+	store.Register("catalog", 89, `CREATE INDEX IF NOT EXISTS catalog_titles_warm_queue_movie ON catalog_titles(popularity DESC, vote_count DESC, key) WHERE detail=0 AND browsable=1 AND adult=0 AND type='movie';
+CREATE INDEX IF NOT EXISTS catalog_titles_warm_queue_show ON catalog_titles(popularity DESC, vote_count DESC, key) WHERE detail=0 AND browsable=1 AND adult=0 AND type='show';
+CREATE INDEX IF NOT EXISTS catalog_titles_rating_sweep ON catalog_titles(type, key) WHERE detail=1 AND tmdb_id>0 AND manual_type='';`)
+}
+
+func init() {
 	// Returning series by when their details were fetched, so WarmDetails
 	// reads only the stale ones.
 	store.Register("catalog", 49, `CREATE INDEX IF NOT EXISTS catalog_titles_warm_stale ON catalog_titles(detail_at) WHERE type='show' AND status='Returning Series' AND detail=1 AND browsable=1 AND adult=0;`)

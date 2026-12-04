@@ -21,6 +21,21 @@ import (
 
 const fakeNZB = `<?xml version="1.0"?><nzb><file poster="a" date="1" subject="x"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="10" number="1">m1@test</segment></segments></file></nzb>`
 
+func TestPluginReleaseIndexerFromLegacyDownload(t *testing.T) {
+	m := NewManager(nil, []config.Indexer{
+		{ID: "test-indexer", Name: "Test indexer", URL: "https://indexer.example", Enabled: true},
+	}, Options{})
+	t.Cleanup(m.Close)
+
+	id, name := m.PluginReleaseIndexer(t.Context(), core.Release{
+		Protocol: core.ProtocolUsenet,
+		NZBURL:   "https://indexer.example/api?t=get&id=release",
+	})
+	if id != "test-indexer" || name != "Test indexer" {
+		t.Fatalf("indexer = (%q, %q), want the configured indexer", id, name)
+	}
+}
+
 type fakeClock struct {
 	mu sync.Mutex
 	t  time.Time

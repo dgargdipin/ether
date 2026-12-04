@@ -3,6 +3,9 @@ package admin
 import "net/http"
 
 func (h *Handler) ownerCreateDLNAGuest(w http.ResponseWriter, r *http.Request) {
+	if !h.deps.Config.OperatorPolicy().AdmitHTTP(w, "frontend:dlna") {
+		return
+	}
 	access, ok := RequestAccess(r.Context())
 	if !ok || !access.Owner || !h.isOwner(r, tokenFromRequest(r)) {
 		writeError(w, 403, "forbidden", "owner required")

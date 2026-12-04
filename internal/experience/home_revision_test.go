@@ -1,6 +1,7 @@
 package experience
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -73,4 +74,92 @@ func TestHomeRevisionBumpsOnHideContinue(t *testing.T) {
 	if afterA.Viewer == beforeA.Viewer || afterB != beforeB {
 		t.Fatalf("hide continue revision: a %v→%v b %v→%v", beforeA, afterA, beforeB, afterB)
 	}
+}
+
+// Playback on another device persists progress about once a second. Those
+// playhead-only writes move Viewer (Plex Home caches resume positions) but not
+// Listing, which every list change still moves.
+func TestHomeRevisionListingIgnoresPlayheadOnly(t *testing.T) {
+	db := store.OpenTest(t)
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	st := state.New(db, state.Options{Now: func() time.Time { return now }})
+	viewer, other := &core.User{ID: 1}, &core.User{ID: 2}
+	ctx := t.Context()
+	read := func(u *core.User) HomeRevision {
+		t.Helper()
+		r, err := ReadHomeRevision(ctx, db, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Listing == "" {
+			t.Fatal("empty listing revision")
+		}
+		return r
+	}
+	tick := func() { now = now.Add(time.Second) }
+	older, playing := core.MovieKey(1), core.MovieKey(2)
+	position := 10 * time.Minute
+	play := func(key core.RatingKey, state string) {
+		t.Helper()
+		tick()
+		position += time.Second
+		notify, err := st.AcceptProgress(ctx, viewer.ID, key, position, time.Hour, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		notify()
+	}
+	step := func(name string, wantListing bool, change func()) {
+		t.Helper()
+		before, otherBefore := read(viewer), read(other)
+		change()
+		after := read(viewer)
+		if after.Viewer == before.Viewer {
+			t.Fatalf("%s: viewer revision did not move: %v", name, after)
+		}
+		if moved := after.Listing != before.Listing; moved != wantListing {
+			t.Fatalf("%s: listing moved=%t, want %t (%v -> %v)", name, moved, wantListing, before, after)
+		}
+		if read(other) != otherBefore {
+			t.Fatalf("%s: another viewer's revision moved", name)
+		}
+	}
+	step("older title starts", true, func() { play(older, "playing") })
+	step("title starts", true, func() { play(playing, "playing") })
+	for n := range 3 {
+		step(fmt.Sprintf("playhead %d", n), false, func() { play(playing, "playing") })
+	}
+	step("pause", false, func() { play(playing, "paused") })
+	// Resuming the older title reorders Continue Watching.
+	step("older title resumes", true, func() { play(older, "playing") })
+	step("older playhead", false, func() { play(older, "playing") })
+	step("rating", true, func() {
+		tick()
+		if err := st.Rate(ctx, viewer.ID, older, 8); err != nil {
+			t.Fatal(err)
+		}
+	})
+	step("playhead after rating", false, func() { play(older, "playing") })
+	step("finished", true, func() {
+		tick()
+		if err := st.Scrobble(ctx, viewer.ID, older); err != nil {
+			t.Fatal(err)
+		}
+	})
+	step("playing title becomes newest", true, func() { play(playing, "playing") })
+	step("playhead after finish", false, func() { play(playing, "playing") })
+	step("hidden", true, func() {
+		tick()
+		if err := st.HideContinue(ctx, viewer.ID, playing); err != nil {
+			t.Fatal(err)
+		}
+	})
+	play(playing, "playing")
+	// A writer outside the watch-state path (imports, re-keys) always counts.
+	step("direct write", true, func() {
+		tick()
+		if _, err := db.ExecContext(ctx, `UPDATE state_watch SET updated_at=? WHERE user_id=? AND rating_key=?`, now.UnixNano(), viewer.ID, int64(older)); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

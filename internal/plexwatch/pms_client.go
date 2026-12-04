@@ -117,13 +117,14 @@ func (f *flexInt) UnmarshalJSON(b []byte) error {
 }
 
 type pmsMetadata struct {
-	Year             flexInt `json:"year"`
-	RatingKey        flexInt `json:"ratingKey"`
-	Type             string  `json:"type"`
-	Title            string  `json:"title"`
-	GrandparentTitle string  `json:"grandparentTitle"`
-	GUID             string  `json:"guid"`
-	GUIDs            []struct {
+	Year                  flexInt `json:"year"`
+	RatingKey             flexInt `json:"ratingKey"`
+	Type                  string  `json:"type"`
+	Title                 string  `json:"title"`
+	OriginallyAvailableAt string  `json:"originallyAvailableAt"`
+	GrandparentTitle      string  `json:"grandparentTitle"`
+	GUID                  string  `json:"guid"`
+	GUIDs                 []struct {
 		ID string `json:"id"`
 	} `json:"Guid"`
 	GrandparentRatingKey flexInt `json:"grandparentRatingKey"`

@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
 func (a *App) warmSiloResumeLink(viewer *core.User, rows []core.NeutralImpression) {
@@ -115,6 +116,9 @@ func (a *App) registerWarmingControls(mux interface {
 		_ = json.NewEncoder(w).Encode(map[string]any{"titles": titles, "speculative": cfg.SpeculativeWarming != "off"})
 	})
 	mux.HandleFunc("POST /warming", func(w http.ResponseWriter, r *http.Request) {
+		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.PersistentCache) {
+			return
+		}
 		var body struct {
 			Key         core.RatingKey `json:"key"`
 			Pinned      *bool          `json:"pinned"`

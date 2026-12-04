@@ -187,6 +187,48 @@ func TestSessionReadAuth(t *testing.T) {
 	}
 }
 
+func TestRokuSessionRetryRestoresMediaCapabilities(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	f.trans.decision = core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264", AudioCopy: true, Container: "mpegts"}
+	headers := map[string]string{
+		"X-Plex-Product": "Plex for Roku", "X-Plex-Platform": "Roku",
+		"X-Plex-Client-Identifier": "roku-retry", "X-Plex-Session-Identifier": "roku-playback",
+	}
+	startPath := "/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2F1000000000000550&session=roku-retry-session&subtitleStreamID=-1"
+	f.request(t, http.MethodGet, decisionPath(startPath), headers)
+	start := f.request(t, http.MethodGet, startPath, headers)
+	if start.Code != http.StatusOK {
+		t.Fatal(start.Code, start.Body.String())
+	}
+	entry, _ := f.srv.transcodes.get("roku-retry-session")
+	readToken := f.srv.readCaps.token(entry.id)
+	segment := "/video/:/transcode/universal/session/roku-retry-session/base/00000.ts"
+	oldGrant := streamGrantURL(segment, entry.streamToken)
+	oldRead := readCapURL(segment, readToken)
+	if rec := f.request(t, http.MethodGet, oldGrant, map[string]string{"X-Plex-Token": ""}); rec.Code != http.StatusOK {
+		t.Fatalf("initial grant: %d", rec.Code)
+	}
+	if rec := f.request(t, http.MethodGet, "/video/:/transcode/universal/stop?session=roku-retry-session", headers); rec.Code != http.StatusOK {
+		t.Fatalf("stop: %d", rec.Code)
+	}
+	if rec := f.request(t, http.MethodGet, oldGrant, map[string]string{"X-Plex-Token": ""}); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("stopped grant remained live: %d", rec.Code)
+	}
+
+	f.request(t, http.MethodGet, decisionPath(startPath), headers)
+	if rec := f.request(t, http.MethodGet, startPath, headers); rec.Code != http.StatusOK {
+		t.Fatalf("restart: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := f.request(t, http.MethodGet, oldGrant, map[string]string{"X-Plex-Token": ""}); rec.Code != http.StatusOK {
+		t.Fatalf("pre-retry segment grant after restart: %d", rec.Code)
+	}
+	readHeaders := map[string]string{"X-Plex-Token": "", "X-Plex-Client-Identifier": "roku-retry"}
+	if rec := f.request(t, http.MethodGet, oldRead, readHeaders); rec.Code != http.StatusOK {
+		t.Fatalf("pre-retry read capability after restart: %d", rec.Code)
+	}
+}
+
 func TestExpireRevokesReadCapability(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()

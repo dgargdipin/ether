@@ -1039,6 +1039,16 @@ export function createLiveTVMock(titles: FakeTitle[], empty = false) {
       return { body: sources.map(source) };
     }
     if (route === "GET /sources") return { body: sources.map(source) };
+    if (
+      (method === "GET" || method === "PUT") &&
+      seg[1] === "sources" &&
+      seg[3] === "playback-cdn-domains"
+    ) {
+      const s = sources.find((x) => x.id === seg[2]);
+      if (!s) return { status: 404, body: { error: { message: "Source not found" } } };
+      if (method === "PUT") s.playbackCdnDomains = body;
+      return { body: s.playbackCdnDomains ?? [] };
+    }
     if (route === "POST /guide") {
       const from = Date.parse(q.get("from") ?? "") || now;
       const until = Date.parse(q.get("until") ?? "") || now + 86400e3;

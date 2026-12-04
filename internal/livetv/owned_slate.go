@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -192,6 +193,9 @@ var errNoSlateEncoder = errors.New("livetv: no ffmpeg for slate encoding")
 // encodeSlate renders the channel's reconnecting screen and encodes one
 // slate segment of exactly p.segment with a keyframe at its start.
 func (s *Service) encodeSlate(ctx context.Context, c Channel, p slateProfile) (*slateClip, error) {
+	if err := s.o.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
+		return nil, err
+	}
 	ffmpeg := s.ffmpegPath()
 	if ffmpeg == "" {
 		return nil, errNoSlateEncoder

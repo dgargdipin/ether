@@ -17,7 +17,7 @@ import (
 // (docs/quality-ranking.md):
 //
 //	gates       Only-play fallback tier, accepted audio language, fits the connection
-//	standard    quality position, revision, custom format score, preferred
+//	standard    quality position, viewer subtitle priority, revision, custom format score, preferred
 //	            protocol, soft source-delivery hint, indexer priority, seeders
 //	            and peers (torrents) or age (Usenet), size
 //	tie-breaks  played fine recently, indexer reliability, a single episode
@@ -111,11 +111,17 @@ func compareCandidates(a, b candidate) bool {
 	if x.position != y.position {
 		return x.position > y.position
 	}
+	if a.subtitlePriority != b.subtitlePriority {
+		return a.subtitlePriority
+	}
 	if x.revision != y.revision {
 		return x.revision > y.revision
 	}
 	if a.cf != b.cf {
 		return a.cf > b.cf
+	}
+	if a.rangeFit != b.rangeFit {
+		return a.rangeFit > b.rangeFit
 	}
 	if x.protocol != y.protocol {
 		return x.protocol
@@ -168,7 +174,7 @@ type rankContext struct {
 	priority          map[string]int  // indexer id → priority
 	addonOrder        map[string]bool // indexer id → keep add-on result order
 	sourceBand        map[string]int  // indexer id → priority band (nil when no source uses add-on order)
-	defaultSourceBand int             // band for sources outside cfg.Indexers (e.g. plugin add-ons)
+	defaultSourceBand int             // band for sources outside cfg.Indexers
 	reliability       func(indexer string) float64
 }
 
@@ -231,9 +237,11 @@ func computeSourceBands(indexers []config.Indexer) (addonOrder map[string]bool, 
 			bands[e.id] = band
 		}
 	}
-	// Sources not in cfg.Indexers (such as plugin-contributed add-on rows
-	// appended at priority 1<<20) join the trailing profile band, or sit in a
-	// band after the last add-on-ordered source.
+	// Sources not in cfg.Indexers (plugin source rows arrive in it, in the
+	// one search order, but a release can still name a source the list
+	// does not: a plugin installed since the last config push) join the
+	// trailing profile band, or sit in a band after the last add-on-ordered
+	// source.
 	if lastWasProfile {
 		defaultBand = band
 	} else {
@@ -381,7 +389,7 @@ func preferredSource(mode string) string {
 	return ""
 }
 
-// prioritizeOwnerTracks restores track preference after soft quality and
+// prioritizeOwnerTracks restores audio preference after soft quality and
 // delivery promotions, keeping identity and required-audio checks first.
 func prioritizeOwnerTracks(cands []candidate) {
 	if len(cands) < 2 || !slices.ContainsFunc(cands[1:], func(c candidate) bool {
@@ -407,7 +415,21 @@ func prioritizeOwnerTracks(cands []candidate) {
 }
 
 func samePreferenceTier(a, b candidate) bool {
-	return a.trackPreference == b.trackPreference && a.audioUnverified == b.audioUnverified && a.localFirst == b.localFirst && a.belowScore == b.belowScore && a.fallback == b.fallback &&
+	return sameProfilePreferenceTier(a, b) && a.subtitlePriority == b.subtitlePriority
+}
+
+// weakerTrackPreference reports when playback history would undo a current
+// track preference. Subtitle priority applies within the same quality group.
+func weakerTrackPreference(played, lead candidate) bool {
+	if played.trackPreference != lead.trackPreference {
+		return played.trackPreference < lead.trackPreference
+	}
+	return played.keys.position == lead.keys.position && sameProfilePreferenceTier(played, lead) &&
+		lead.subtitlePriority && !played.subtitlePriority
+}
+
+func sameProfilePreferenceTier(a, b candidate) bool {
+	return a.rangeFit == b.rangeFit && a.videoPenalty == b.videoPenalty && a.audioPenalty == b.audioPenalty && a.trackPreference == b.trackPreference && a.audioUnverified == b.audioUnverified && a.localFirst == b.localFirst && a.belowScore == b.belowScore && a.fallback == b.fallback &&
 		(!a.belowScore || a.counted == b.counted) && (!a.fallback || a.keys.height == b.keys.height)
 }
 

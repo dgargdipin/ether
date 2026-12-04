@@ -371,7 +371,7 @@ func (s *DurableStore) Promote(plugin string, ref Ref) (Ref, error) {
 	// platforms or filesystems that cannot sync directory entries.
 	for _, path := range []string{dir, filepath.Dir(dir), s.root, filepath.Dir(s.root)} {
 		if err := atomicfile.SyncDir(path); err != nil {
-			slog.Warn("plugin storage: could not sync durable blob directory", "err", err)
+			slog.Default().With("component", "blobcache").Warn("plugin storage: could not sync durable blob directory", "err", err)
 			break
 		}
 	}
@@ -404,7 +404,7 @@ func (s *DurableStore) Delete(plugin string, ref Ref) (bool, error) {
 	usage.files--
 	s.usage[plugin] = usage
 	if err := atomicfile.SyncDir(filepath.Dir(target)); err != nil {
-		slog.Warn("plugin storage: could not sync durable blob deletion", "err", err)
+		slog.Default().With("component", "blobcache").Warn("plugin storage: could not sync durable blob deletion", "err", err)
 	}
 	return true, nil
 }

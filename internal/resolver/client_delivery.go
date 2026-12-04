@@ -28,7 +28,12 @@ type clientDeliverySample struct {
 
 type clientDeliveryState struct {
 	mu      sync.Mutex
-	samples map[clientDeliveryKey][clientSampleCount]clientDeliverySample
+	samples map[clientDeliveryKey]clientDeliveryEvidence
+}
+
+type clientDeliveryEvidence struct {
+	rates   [clientSampleCount]clientDeliverySample
+	stallAt time.Time
 }
 
 func clientDeliveryIdentity(viewerID int64, caps core.ClientCaps) (clientDeliveryKey, bool) {
@@ -38,8 +43,18 @@ func clientDeliveryIdentity(viewerID int64, caps core.ClientCaps) (clientDeliver
 }
 
 func (s *Service) ObserveClientThroughput(viewerID int64, caps core.ClientCaps, bps float64) {
+	if core.ValidClientThroughput(bps) {
+		s.observeClientDelivery(viewerID, caps, bps)
+	}
+}
+
+func (s *Service) ObserveClientStall(viewerID int64, caps core.ClientCaps) {
+	s.observeClientDelivery(viewerID, caps, 0)
+}
+
+func (s *Service) observeClientDelivery(viewerID int64, caps core.ClientCaps, bps float64) {
 	key, ok := clientDeliveryIdentity(viewerID, caps)
-	if !ok || !core.ValidClientThroughput(bps) {
+	if !ok {
 		return
 	}
 	now := s.now()
@@ -47,12 +62,12 @@ func (s *Service) ObserveClientThroughput(viewerID int64, caps core.ClientCaps, 
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	recent, exists := state.samples[key]
-	if exists && now.Sub(recent[0].at) < clientSampleInterval {
+	if bps > 0 && now.Sub(recent.rates[0].at) < clientSampleInterval {
 		return
 	}
 	if !exists && len(state.samples) >= maxClientEstimates {
 		for k, v := range state.samples {
-			if now.Sub(v[0].at) >= clientSampleLifetime {
+			if now.Sub(v.rates[0].at) >= clientSampleLifetime && now.Sub(v.stallAt) >= clientSampleLifetime {
 				delete(state.samples, k)
 			}
 		}
@@ -61,10 +76,14 @@ func (s *Service) ObserveClientThroughput(viewerID int64, caps core.ClientCaps, 
 		}
 	}
 	if state.samples == nil {
-		state.samples = make(map[clientDeliveryKey][clientSampleCount]clientDeliverySample)
+		state.samples = make(map[clientDeliveryKey]clientDeliveryEvidence)
 	}
-	copy(recent[1:], recent[:len(recent)-1])
-	recent[0] = clientDeliverySample{at: now, bps: bps}
+	if bps > 0 {
+		copy(recent.rates[1:], recent.rates[:len(recent.rates)-1])
+		recent.rates[0] = clientDeliverySample{at: now, bps: bps}
+	} else {
+		recent.stallAt = now
+	}
 	state.samples[key] = recent
 }
 
@@ -78,9 +97,14 @@ func (s *Service) ClientDeliveryBudgetKbps(viewerID int64, caps core.ClientCaps)
 	recent := state.samples[key]
 	state.mu.Unlock()
 	now := s.now()
+	// Cache fill can be paced by the player or encoder. A low rate only
+	// becomes actionable alongside a recent mid-play stall on this device.
+	if recent.stallAt.IsZero() || now.Sub(recent.stallAt) >= clientSampleLifetime {
+		return 0
+	}
 	var rates [clientSampleCount]float64
 	n := 0
-	for _, sample := range recent {
+	for _, sample := range recent.rates {
 		if !sample.at.IsZero() && now.Sub(sample.at) < clientSampleLifetime {
 			rates[n] = sample.bps
 			n++
@@ -92,7 +116,11 @@ func (s *Service) ClientDeliveryBudgetKbps(viewerID int64, caps core.ClientCaps)
 	slices.Sort(rates[:n])
 	// Use the lower median for an even window, reserve 25% for bitrate
 	// bursts, and bucket the budget for stable resolver/detail cache keys.
-	return max(1, int(rates[(n-1)/2]*.75/500_000)*500)
+	floorKbps := 3500
+	if caps.MaxHeight >= 2160 || caps.MaxHeight == 0 {
+		floorKbps = 8000
+	}
+	return max(floorKbps, int(rates[(n-1)/2]*.75/500_000)*500)
 }
 
 func (s *Service) withClientDeliveryBudget(req core.ResolveRequest) core.ResolveRequest {

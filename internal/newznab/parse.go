@@ -2,6 +2,7 @@ package newznab
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -27,6 +28,18 @@ func releaseID(indexer, guid, fallback string) string {
 	return hex.EncodeToString(h[:])
 }
 
+// An invalid positive enclosure length must not fall back to the size attribute.
+func enclosureLength(raw string) int64 {
+	raw = strings.TrimSpace(raw)
+	if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		return max(n, 0)
+	}
+	if n, _ := strconv.ParseFloat(raw, 64); n > 0 {
+		return 1 << 53
+	}
+	return 0
+}
+
 func parseDate(s string) time.Time {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -49,15 +62,16 @@ type rawItem struct {
 	title, guid, link, pubDate string
 	// enclosure is the item's <enclosure url>. Newznab clients (Sonarr,
 	// Radarr) download from it; many indexers put a details page in <link>.
-	enclosure  string
-	size       int64
-	grabs      int
-	subs       []string
-	password   bool
-	private    bool
-	category   int
-	poster     string
-	usenetDate string
+	enclosure       string
+	enclosureLength int64
+	size            int64
+	grabs           int
+	subs            []string
+	password        bool
+	private         bool
+	category        int
+	poster          string
+	usenetDate      string
 	// Torznab
 	infoHash, magnet, encType string
 	seeders, peers, files     int
@@ -82,7 +96,7 @@ func (r rawItem) toRelease(indexer string) core.Release {
 	}
 	rel := core.Release{
 		GUID: r.guid, Indexer: indexer, Name: name, NZBURL: nzbURL,
-		Size: r.size, PubDate: pub, UsenetDate: usenetDate, Poster: strings.TrimSpace(r.poster),
+		Size: r.size, EnclosureLength: r.enclosureLength, PubDate: pub, UsenetDate: usenetDate, Poster: strings.TrimSpace(r.poster),
 		Grabs: r.grabs, Password: r.password, Category: r.category,
 		IndexerSubtitles: r.subs,
 		TitleIDs:         r.ids,
@@ -119,6 +133,9 @@ func (r rawItem) toRelease(indexer string) core.Release {
 		rel.Private = r.private
 		if rel.Private {
 			rel.MagnetURL = BareMagnet(rel.InfoHash)
+			// Every completed item counts for the process-wide record
+			// as it is parsed, whatever later happens to the response.
+			core.NotePrivate(context.Background(), []core.Release{rel})
 		}
 	}
 	return rel
@@ -182,6 +199,7 @@ func parseXMLStream(reader io.Reader, indexer string, arrived func([]core.Releas
 							cur.enclosure = a.Value
 						}
 						if a.Name.Local == "length" {
+							cur.enclosureLength = enclosureLength(a.Value)
 							if n, err := strconv.ParseInt(a.Value, 10, 64); err == nil && cur.size == 0 {
 								cur.size = n
 							}
@@ -383,8 +401,13 @@ var cachedOnKinds = map[string]string{
 
 func parseJSONFeed(body []byte, indexer string) ([]core.Release, error) {
 	var root any
-	if err := json.Unmarshal(body, &root); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil {
 		return nil, fmt.Errorf("newznab: parse json response: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("newznab: unexpected data after JSON response")
 	}
 	if m, ok := root.(map[string]any); ok {
 		if e, ok := m["error"]; ok {
@@ -429,6 +452,7 @@ func jsonItemReleases(items []map[string]any, indexer string) []core.Release {
 				if u := asString(attrs["url"]); u != "" && r.enclosure == "" {
 					r.enclosure = u
 				}
+				r.enclosureLength = enclosureLength(asString(attrs["length"]))
 				if n, err := strconv.ParseInt(asString(attrs["length"]), 10, 64); err == nil && r.size == 0 {
 					r.size = n
 				}
@@ -518,8 +542,9 @@ func asString(v any) string {
 	switch vv := v.(type) {
 	case string:
 		return vv
-	case float64:
-		return strconv.FormatInt(int64(vv), 10)
+	case json.Number:
+		// Preserve the original token so sizes cannot round into integers.
+		return vv.String()
 	case nil:
 		return ""
 	default:

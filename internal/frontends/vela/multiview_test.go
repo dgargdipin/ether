@@ -37,6 +37,7 @@ type mvBrokerLiveFake struct {
 	seq     int
 	active  map[string]core.ClientCaps
 	stopped []string
+	touched string
 	capErr  func(channel string, caps core.ClientCaps) error
 	windows map[string]frontend.LiveWindow
 	onTune  func(id, channel string, caps core.ClientCaps)
@@ -94,6 +95,16 @@ func (l *mvBrokerLiveFake) Stop(_ context.Context, _ *core.Viewer, id string) er
 	defer l.mu.Unlock()
 	delete(l.active, id)
 	l.stopped = append(l.stopped, id)
+	return nil
+}
+
+func (l *mvBrokerLiveFake) TouchLiveSession(_ context.Context, _ *core.Viewer, id string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.active[id]; !ok {
+		return core.ErrNotFound
+	}
+	l.touched = id
 	return nil
 }
 
@@ -206,6 +217,11 @@ func (mvMultiIdentityFake) GrantScopeCurrent(_ context.Context, scope string, _ 
 
 func newVelaMultiviewHarness(t *testing.T, live *mvBrokerLiveFake) (http.Handler, *sessions.Broker) {
 	t.Helper()
+	return newVelaLiveHarness(t, live, mvLiveGuideFake{})
+}
+
+func newVelaLiveHarness(t *testing.T, live *mvBrokerLiveFake, liveTV frontend.LiveTV) (http.Handler, *sessions.Broker) {
+	t.Helper()
 	ctx := context.Background()
 	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
 	events := sessions.NewEventBus(nil, active)
@@ -242,7 +258,7 @@ func newVelaMultiviewHarness(t *testing.T, live *mvBrokerLiveFake) (http.Handler
 		Identity:     mvMultiIdentityFake{},
 		Experience:   frontendtest.Experience{},
 		Sessions:     sessions.BindSurface(broker, "vela"),
-		LiveTV:       mvLiveGuideFake{},
+		LiveTV:       liveTV,
 		Capabilities: frontendtest.Capabilities{},
 		Now:          func() time.Time { return time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC) },
 	}
@@ -1021,18 +1037,26 @@ func TestVelaMultiviewReplanKeepsLiveEdgeAndPositionAligned(t *testing.T) {
 	sessID := playDoc["sessionId"].(string)
 	assertAligned("initial 480p join", playDoc, 168, 336, 360)
 
-	// Player observes playback 3.4 s behind the 360 s live edge.
+	// Player observes playback 3.4 s behind the 360 s live edge, with no
+	// active download sample. The broker must still renew the live lease.
 	w, _ = do(http.MethodPost, "/vela/v0/sessions/"+sessID+"/observations", map[string]any{
 		"idempotencyKey":   "obs-1",
 		"sourceGeneration": 1,
 		"seekGeneration":   1,
 		"sequence":         1,
 		"positionSeconds":  356.6,
+		"throughputBps":    0,
 		"state":            "playing",
 		"selectedPathId":   "primary",
 	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("observe 480p = %d %s", w.Code, w.Body.String())
+	}
+	live.mu.Lock()
+	touched := live.touched
+	live.mu.Unlock()
+	if touched != "live-1" {
+		t.Fatalf("observation with zero throughput renewed lease %q, want live-1", touched)
 	}
 
 	// 2. Replan 480p -> 720p (fresh rendition [0, 6]): edge, window start and

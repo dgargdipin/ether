@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/atomicfile"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/segcache"
 )
 
@@ -120,6 +121,7 @@ type ByteSource interface {
 
 // Options configures a Cache.
 type Options struct {
+	Disabled     bool // keep the cache interface available without opening disk storage
 	CheckVolume  func() error
 	Unified      bool
 	Shared       bool
@@ -141,6 +143,7 @@ type Cache struct {
 
 	dir                 string
 	logger              *slog.Logger
+	gateDebug           bool // logger is the process default: ask debuggate, not just the logger
 	sharedCap           int64
 	configuredSharedCap func() int64
 	now                 func() time.Time
@@ -172,6 +175,7 @@ func Open(dir string, opts ...Options) (*Cache, error) {
 	if o.Shared {
 		o.Unified = true
 	}
+	gateDebug := o.Logger == nil
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
@@ -182,17 +186,10 @@ func Open(dir string, opts ...Options) (*Cache, error) {
 	if sharedCap <= 0 {
 		sharedCap = DefaultSharedCap
 	}
-	if o.CheckVolume != nil {
-		if err := o.CheckVolume(); err != nil {
-			return nil, err
-		}
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("blobcache: mkdir %s: %w", dir, err)
-	}
 	c := &Cache{
 		options: o, dir: dir,
 		logger:              o.Logger.With("component", "blobcache"),
+		gateDebug:           gateDebug,
 		sharedCap:           sharedCap,
 		configuredSharedCap: o.ConfiguredSharedCap,
 		now:                 o.Now,
@@ -201,6 +198,18 @@ func Open(dir string, opts ...Options) (*Cache, error) {
 		pluginLibs:          make(map[string]map[string]bool),
 		stopCh:              make(chan struct{}),
 		doneCh:              make(chan struct{}),
+	}
+	if o.Disabled {
+		close(c.doneCh)
+		return c, nil
+	}
+	if o.CheckVolume != nil {
+		if err := o.CheckVolume(); err != nil {
+			return nil, err
+		}
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("blobcache: mkdir %s: %w", dir, err)
 	}
 	if o.Shared {
 		for _, name := range []string{".allocation.lock", ".staging.lock"} {
@@ -407,6 +416,9 @@ func (c *Cache) totalAccounted() int64 {
 // EffectiveSharedCap computes the global cap across all plugin libraries,
 // applying the free-space reserve to both automatic and owner-configured caps.
 func (c *Cache) EffectiveSharedCap() int64 {
+	if c.options.Disabled {
+		return 0
+	}
 	if c.options.Unified {
 		if c.options.PoolCapacity != nil {
 			return c.options.PoolCapacity()
@@ -758,6 +770,9 @@ func newEmptyNamespace(c *Cache, key string, quota Quota) *Namespace {
 }
 
 func (c *Cache) openNamespaceLocked(key string, quota Quota) (*Namespace, error) {
+	if c.options.Disabled {
+		return newEmptyNamespace(c, key, quota), nil
+	}
 	if c.options.CheckVolume != nil {
 		if err := c.options.CheckVolume(); err != nil {
 			return nil, err
@@ -851,6 +866,9 @@ func (n *Namespace) flushIndex() {
 	}
 }
 func (n *Namespace) saveIndex() (err error) {
+	if n.cache.options.Disabled {
+		return nil
+	}
 	n.saveMu.Lock()
 	defer n.saveMu.Unlock()
 	defer func() {
@@ -990,10 +1008,21 @@ func (n *Namespace) LookupKey(key string) (Ref, bool) {
 	return Ref("blob:" + h), true
 }
 
+func blobKeyHash(key string) string {
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:6])
+}
+
 // OpenByKey opens a blob previously stored under key, touching its LRU atime.
 func (n *Namespace) OpenByKey(key string) (ByteSource, error) {
 	ref, ok := n.LookupKey(key)
 	if !ok {
+		if n.cache.debugOn(context.Background()) {
+			n.cache.logger.Debug("blobcache: miss", "namespace_hash", blobKeyHash(n.key), "key_hash", blobKeyHash(key), "reason", "key_not_found")
+		}
 		return nil, ErrNotFound
 	}
 	return n.Open(ref)
@@ -1162,6 +1191,9 @@ func (n *Namespace) PutWithExpectedSHA256(ctx context.Context, key string, r io.
 	}
 	n.cache.enforceGlobalLimitProtected(0, n, digest)
 	n.flushIndex()
+	if n.cache.debugOn(ctx) {
+		n.cache.logger.Debug("blobcache: put", "namespace_hash", blobKeyHash(n.key), "ref", Ref("blob:"+digest), "size", written, "key_hash", blobKeyHash(key))
+	}
 	return Ref("blob:" + digest), nil
 }
 
@@ -1239,6 +1271,9 @@ func (n *Namespace) open(ref Ref, recordAccess bool) (ByteSource, error) {
 	e := n.blobs[hash]
 	if e == nil {
 		n.mu.Unlock()
+		if recordAccess && n.cache.debugOn(context.Background()) {
+			n.cache.logger.Debug("blobcache: miss", "namespace_hash", blobKeyHash(n.key), "ref", ref, "reason", "not_found")
+		}
 		return nil, ErrNotFound
 	}
 	if n.isExpiredLocked(e, now) {
@@ -1247,6 +1282,9 @@ func (n *Namespace) open(ref Ref, recordAccess bool) (ByteSource, error) {
 		if recordAccess && !isOpen {
 			n.evictHash(hash)
 			n.flushIndex()
+		}
+		if recordAccess && n.cache.debugOn(context.Background()) {
+			n.cache.logger.Debug("blobcache: miss", "namespace_hash", blobKeyHash(n.key), "ref", ref, "reason", "expired")
 		}
 		return nil, ErrNotFound
 	}
@@ -1280,6 +1318,9 @@ func (n *Namespace) open(ref Ref, recordAccess bool) (ByteSource, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			if recordAccess {
 				n.flushIndex()
+				if n.cache.debugOn(context.Background()) {
+					n.cache.logger.Debug("blobcache: miss", "namespace_hash", blobKeyHash(n.key), "ref", ref, "reason", "file_missing")
+				}
 			}
 			return nil, ErrNotFound
 		}
@@ -1314,6 +1355,9 @@ func (n *Namespace) open(ref Ref, recordAccess bool) (ByteSource, error) {
 
 	if shouldFlush || (recordAccess && n.cache.options.Shared) {
 		n.flushIndex()
+	}
+	if recordAccess && n.cache.debugOn(context.Background()) {
+		n.cache.logger.Debug("blobcache: hit", "namespace_hash", blobKeyHash(n.key), "ref", ref, "size", size)
 	}
 	return &fileSource{
 		lease: lease, f: f,
@@ -1375,10 +1419,13 @@ func (n *Namespace) dropEntryLocked(hash string) int64 {
 
 func (n *Namespace) evictHash(hash string) int64 {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	size, err := n.removeFileLocked(hash)
+	n.mu.Unlock()
 	if err != nil && !errors.Is(err, ErrFileInUse) && !errors.Is(err, ErrNotFound) {
 		n.cache.logger.Warn("remove cache file", "err", err)
+	}
+	if size > 0 && n.cache.debugOn(context.Background()) {
+		n.cache.logger.Debug("blobcache: evict", "namespace_hash", blobKeyHash(n.key), "hash", hash, "freed_bytes", size)
 	}
 	return size
 }
@@ -1577,4 +1624,15 @@ func (s *fileSource) Close() error {
 		}
 	})
 	return s.closeErr
+}
+
+// debugOn reports whether a debug record is worth building. A cache on the
+// process default logger also defers to the configured level (debuggate): the
+// console buffer behind that logger enables Debug at every level. A logger
+// passed in Options is used as given.
+func (c *Cache) debugOn(ctx context.Context) bool {
+	if c.gateDebug {
+		return debuggate.Enabled(ctx, c.logger)
+	}
+	return c.logger.Enabled(ctx, slog.LevelDebug)
 }

@@ -3,6 +3,7 @@ package plex
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -32,7 +33,7 @@ func (f *fakeTrickplay) TrickplayBIF(string) ([]byte, bool) {
 	return append([]byte(nil), f.bif...), len(f.bif) > 0
 }
 
-func TestTimelineStartsTrickplayForConsumedPlayback(t *testing.T) {
+func TestTimelineDoesNotStartTrickplayForConsumedPlayback(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()
 	provider := &fakeTrickplay{}
@@ -40,11 +41,8 @@ func TestTimelineStartsTrickplayForConsumedPlayback(t *testing.T) {
 	addIndexSession(f, fightClub.Key)
 	f.playback.sessions["index-session"].BytesServed = 1000 // consumed source, not just prepared
 	rec := f.get(t, "/:/timeline?ratingKey="+fightClub.Key.String()+"&time=30000&duration=8340000&state=playing")
-	if rec.Code != http.StatusOK || provider.ensured != 1 {
+	if rec.Code != http.StatusOK || provider.ensured != 0 {
 		t.Fatalf("timeline: status=%d Ensure calls=%d", rec.Code, provider.ensured)
-	}
-	if provider.source.ReleaseID != core.TrickplayCacheKey(f.playback.sessions["index-session"]) || provider.source.AvailableUntil != 30*time.Second || provider.source.InputURL == "" {
-		t.Fatalf("trickplay source=%+v", provider.source)
 	}
 }
 func (f *fakeTrickplay) TrickplayFrame(string, time.Duration) ([]byte, bool) {
@@ -142,8 +140,8 @@ func TestPlexOnlyTrickplayIdleCancelParity(t *testing.T) {
 			f.srv.setTrickplay(provider)
 			addIndexSession(f, fightClub.Key)
 			playing := f.get(t, "/:/timeline?ratingKey="+fightClub.Key.String()+"&time=30000&duration=8340000&state=playing")
-			if raw.ensured != 1 {
-				t.Fatal("Ensure changed")
+			if raw.ensured != 0 {
+				t.Fatal("playback started preview generation")
 			}
 			// A second active source preserves the historical idle decision, even if it
 			// has not sent a timeline and therefore has no thumbnail lease yet.
@@ -230,5 +228,25 @@ func TestSharedTrickplayPlexExactWireParity(t *testing.T) {
 			t.Fatalf("idle cancellation changed: shared=%v calls=%d", shared, raw.cancels)
 		}
 		f.srv.Close()
+	}
+}
+
+func TestPreviewIndexRangesStayStableWhileFramesArrive(t *testing.T) {
+	dur := 90 * time.Second
+	cold := newPreviewIndex(dur, time.Minute)
+	warm := newPreviewIndex(dur, time.Minute)
+	jpeg := []byte{0xff, 0xd8, 0xff, 0xd9}
+	warm.frames[0], warm.frames[1] = jpeg, jpeg
+
+	if !bytes.Equal(cold.header, warm.header) || cold.size != warm.size {
+		t.Fatal("warming changed the published BIF byte offsets")
+	}
+	data, err := io.ReadAll(warm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := transcode.ParseBIF(data)
+	if err != nil || index.Len() != 2 || index.Time(1) != time.Minute || !bytes.HasPrefix(index.Frame(1), jpeg) {
+		t.Fatalf("invalid BIF with padded image records: index=%v err=%v", index, err)
 	}
 }

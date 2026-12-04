@@ -427,6 +427,9 @@ export function indexerUsage() {
       usage("i2", "Indexer Two", 25, 25, 10),
       usage("i3", "Torrent Tracker", 60, 0, 0),
       usage("i4", "Stream Addon", 90, 0, 0),
+      // Plugin sources are search-manager rows too (internal/plugins/adapters).
+      usage("plugin:community.easynews.source", "Easynews", 70, 0, 0),
+      usage("plugin:org.ether.examples.anime-tosho", "Anime Tosho", 12, 1000, 300),
     ],
   };
 }

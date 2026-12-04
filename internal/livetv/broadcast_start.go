@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/onair"
 	"github.com/braedonsaunders/ether/internal/onair/raster"
 	"github.com/braedonsaunders/ether/internal/onair/signal"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -394,6 +395,12 @@ func (s *Service) startBroadcast(ctx context.Context, ss *session) error {
 	ss.mu.Lock()
 	c, user, caps, refused := ss.info.Channel, ss.user, ss.caps, ss.steadyRefused
 	ss.mu.Unlock()
+	if !s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode) {
+		if c.Kind == "iptv" {
+			return fmt.Errorf("%w: %w", errSteadyRefused, core.ErrVideoTranscodingDisabled)
+		}
+		return core.ErrVideoTranscodingDisabled
+	}
 	runner, ok := s.transcoder().(transcode.ContinuousRunner)
 	if !ok {
 		if c.Kind == "iptv" && refused == "" {
@@ -519,7 +526,11 @@ func (s *Service) startBroadcast(ctx context.Context, ss *session) error {
 			return err
 		}
 	}
-	if err := awaitBroadcastCushion(startCtx, lease, c.Kind == "iptv"); err != nil {
+	minSegments := 1
+	if c.Kind == "iptv" && browserRelayStartup(caps) {
+		minSegments = browserOpeningSegments
+	}
+	if err := awaitBroadcastCushion(startCtx, lease, c.Kind == "iptv", minSegments); err != nil {
 		ss.mu.Lock()
 		if ss.broadcast == lease {
 			ss.broadcast = nil

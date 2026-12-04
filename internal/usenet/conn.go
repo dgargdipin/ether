@@ -12,18 +12,22 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/yenc"
 )
 
 // Default timeouts for a single connection.
 const (
-	DefaultDialTimeout     = 15 * time.Second
-	DefaultCommandTimeout  = 60 * time.Second
-	DefaultIdleReadTimeout = 5 * time.Second
-	readBufferSize         = 64 << 10
+	DefaultDialTimeout         = 15 * time.Second
+	DefaultCommandTimeout      = 60 * time.Second
+	DefaultIdleReadTimeout     = 5 * time.Second
+	DefaultStatIdleReadTimeout = 15 * time.Second
+	readBufferSize             = 64 << 10
 )
 
 // maxBodyLine bounds one line of a multi-line response. yEnc lines are a
@@ -57,22 +61,26 @@ type DialOptions struct {
 	OnStatus func(string)
 	// OnCommand receives a protocol command before it is sent. AUTHINFO
 	// credentials are redacted so trace logging cannot expose them.
-	OnCommand func(string)
+	OnCommand    func(string)
+	traceEnabled func() bool
 }
 
 // Conn is one NNTP client connection. It is not safe for concurrent use;
 // the pool hands each connection to one request at a time.
 type Conn struct {
-	nc             net.Conn
-	r              *bufio.Reader
-	w              *bufio.Writer
-	commandTimeout time.Duration
-	onPhase        func(string, time.Duration)
-	onStatus       func(string)
-	onCommand      func(string)
+	nc              net.Conn
+	paced           *idleReadConn
+	r               *bufio.Reader
+	w               *bufio.Writer
+	commandTimeout  time.Duration
+	statIdleTimeout time.Duration
+	onPhase         func(string, time.Duration)
+	onStatus        func(string)
+	onCommand       func(string)
+	traceEnabled    func() bool
 
-	recoveryProbe bool // pool-owned half-open breaker lease
-	bodyStarted   bool // current command or pipeline reply accepted BODY (222)
+	recoveryProbe uint64 // pool-owned half-open breaker lease: the probe ID, 0 when none
+	bodyStarted   bool   // current command or pipeline reply accepted BODY (222)
 	broken        bool
 	inBody        bool
 	group         string
@@ -85,10 +93,65 @@ type Conn struct {
 	uses      int           // requests served (maintained by the pool)
 	lastRTT   time.Duration // command-to-status-line latency of the last command
 	wire      *atomic.Int64 // bytes read off this socket, including TLS framing
+	wireConn  *countingConn
 }
 
 // aLongTimeAgo is a deadline in the past, used to interrupt blocked I/O.
 var aLongTimeAgo = time.Unix(1, 0)
+
+// shouldFallbackIPv4 reports whether a failed "tcp" dial should be retried
+// explicitly over "tcp4" within the remaining dial deadline. This handles
+// IPv4-only environments where dual-stack hostnames fail immediately on an
+// unreachable IPv6 address. IP literals (v4 or v6) and already-expired dial
+// deadlines never retry.
+func shouldFallbackIPv4(dialCtx context.Context, host string, err error) bool {
+	if err == nil || dialCtx.Err() != nil {
+		return false
+	}
+	if _, parseErr := netip.ParseAddr(host); parseErr == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.EAFNOSUPPORT) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "network is unreachable") ||
+		strings.Contains(msg, "no route to host") ||
+		strings.Contains(msg, "address family not supported")
+}
+
+type triedIPv4Key struct{}
+
+// triedIPv4 records the IPv4 addresses one Dial has attempted.
+type triedIPv4 struct {
+	mu  sync.Mutex
+	set map[netip.Addr]struct{}
+}
+
+func withTriedIPv4(ctx context.Context) context.Context {
+	return context.WithValue(ctx, triedIPv4Key{}, &triedIPv4{set: make(map[netip.Addr]struct{})})
+}
+
+func noteTriedIPv4(ctx context.Context, ip netip.Addr) {
+	if t, ok := ctx.Value(triedIPv4Key{}).(*triedIPv4); ok && ip.Is4() {
+		t.mu.Lock()
+		t.set[ip] = struct{}{}
+		t.mu.Unlock()
+	}
+}
+
+func wasTriedIPv4(ctx context.Context, ip netip.Addr) bool {
+	t, ok := ctx.Value(triedIPv4Key{}).(*triedIPv4)
+	if !ok {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, tried := t.set[ip]
+	return tried
+}
 
 // Dial connects, reads the greeting and authenticates if credentials are
 // given. Errors wrap ErrAuthFailed, ErrServiceUnavailable, a *tls error or a
@@ -117,8 +180,17 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 		d := &net.Dialer{KeepAlive: 30 * time.Second}
 		dial = d.DialContext
 	}
+	// The address planner behind DialContext may already have tried IPv4
+	// addresses during the "tcp" dial; remember them so the fallback does
+	// not dial the same address twice.
+	dctx = withTriedIPv4(dctx)
 	phaseStart := time.Now()
 	raw, err := dial(dctx, "tcp", addr)
+	if err != nil && shouldFallbackIPv4(dctx, o.Host, err) {
+		if fbConn, fbErr := dial(dctx, "tcp4", addr); fbErr == nil {
+			raw, err = fbConn, nil
+		}
+	}
 	if o.OnPhase != nil {
 		o.OnPhase("tcp", time.Since(phaseStart))
 	}
@@ -139,7 +211,8 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 		}
 	}
 	wire := new(atomic.Int64)
-	var nc net.Conn = &countingConn{Conn: raw, n: o.BytesRead, own: wire}
+	wireConn := &countingConn{Conn: raw, n: o.BytesRead, own: wire}
+	var nc net.Conn = wireConn
 	if o.TLS {
 		cfg := &tls.Config{MinVersion: tls.VersionTLS12}
 		if o.TLSConfig != nil {
@@ -162,8 +235,10 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 	}
 
 	commandIdle := o.IdleReadTimeout
+	statIdle := o.IdleReadTimeout
 	if commandIdle == 0 {
 		commandIdle = DefaultIdleReadTimeout
+		statIdle = DefaultStatIdleReadTimeout
 	}
 	// The welcome shares the dial deadline. A short idle window would
 	// expire that read when the suite is busy, before any command runs.
@@ -174,17 +249,21 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 	}
 	now := time.Now()
 	c := &Conn{
-		nc:             nc,
-		r:              bufio.NewReaderSize(nc, readBufferSize),
-		w:              bufio.NewWriterSize(nc, 4096),
-		commandTimeout: o.CommandTimeout,
-		onPhase:        o.OnPhase,
-		onStatus:       o.OnStatus,
-		onCommand:      o.OnCommand,
-		remoteIP:       remoteIP,
+		nc:              nc,
+		paced:           paced,
+		r:               bufio.NewReaderSize(nc, readBufferSize),
+		w:               bufio.NewWriterSize(nc, 4096),
+		commandTimeout:  o.CommandTimeout,
+		statIdleTimeout: statIdle,
+		onPhase:         o.OnPhase,
+		onStatus:        o.OnStatus,
+		onCommand:       o.OnCommand,
+		traceEnabled:    o.traceEnabled,
+		remoteIP:        remoteIP,
 
-		used: now,
-		wire: wire,
+		used:     now,
+		wire:     wire,
+		wireConn: wireConn,
 	}
 	if err := c.handshake(dctx, o.Username, o.Password); err != nil {
 		c.Close()
@@ -327,7 +406,7 @@ func (c *Conn) cmdTimeout(ctx context.Context, verb, line string, timeout time.D
 }
 
 func (c *Conn) roundTrip(line string) (int, string, error) {
-	if c.onCommand != nil {
+	if c.onCommand != nil && (c.traceEnabled == nil || c.traceEnabled()) {
 		if strings.HasPrefix(line, "AUTHINFO USER ") {
 			c.onCommand("AUTHINFO USER [redacted]")
 		} else if strings.HasPrefix(line, "AUTHINFO PASS ") {
@@ -361,7 +440,7 @@ func (c *Conn) readStatus() (int, string, error) {
 		}
 		return 0, "", err
 	}
-	if c.onStatus != nil {
+	if c.onStatus != nil && (c.traceEnabled == nil || c.traceEnabled()) {
 		c.onStatus(strings.TrimRight(string(line), "\r\n"))
 	}
 	s := strings.TrimRight(string(line), "\r\n")
@@ -394,8 +473,28 @@ func normalizeMessageID(id string) (string, error) {
 	return "<" + id + ">", nil
 }
 
+// withStatIdle temporarily raises the per-read inactivity window for
+// background prefetch STAT / StatMany (default 15s vs 5s) so high-latency
+// retention lookups do not false-timeout while keeping live start-up and BODY
+// stall detection tight at 5s.
+func (c *Conn) withStatIdle(ctx context.Context) func() {
+	if c.paced == nil || c.statIdleTimeout <= 0 || commandPriority(ctx) != core.PriorityPrefetch {
+		return func() {}
+	}
+	c.paced.mu.Lock()
+	prev := c.paced.idle
+	c.paced.idle = c.statIdleTimeout
+	c.paced.mu.Unlock()
+	return func() {
+		c.paced.mu.Lock()
+		c.paced.idle = prev
+		c.paced.mu.Unlock()
+	}
+}
+
 // Stat reports whether the server has the article (223) or not (430).
 func (c *Conn) Stat(ctx context.Context, messageID string) (bool, error) {
+	defer c.withStatIdle(ctx)()
 	id, err := normalizeMessageID(messageID)
 	if err != nil {
 		return false, err
@@ -404,19 +503,33 @@ func (c *Conn) Stat(ctx context.Context, messageID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	return c.statReply(id, code, msg)
+}
+
+func (c *Conn) statReply(id string, code int, msg string) (bool, error) {
 	switch code {
-	case 223:
-		return true, nil
-	case 430, 423, 451:
-		return false, nil
+	case 223, 430, 423, 451:
+		// A success must echo the message ID. A miss may be plain text,
+		// but any ID the server supplies must match the request.
+		if _, echoed, ok := strings.Cut(msg, "<"); ok {
+			if value, _, closed := strings.Cut(echoed, ">"); closed && value == id[1:len(id)-1] {
+				return code == 223, nil
+			}
+		} else if code != 223 {
+			return false, nil
+		}
+		c.broken = true
+		return false, fmt.Errorf("nntp: STAT reply message ID does not match %s: %q", id, msg)
+	default:
+		return false, &ProtocolError{Cmd: "STAT", Code: code, Msg: msg}
 	}
-	return false, &ProtocolError{Cmd: "STAT", Code: code, Msg: msg}
 }
 
 // StatMany pipelines STAT commands on this connection: all commands are
 // flushed before any response is read. The connection is discarded by the
 // pool if a pipeline is interrupted or its replies become desynchronised.
 func (c *Conn) StatMany(ctx context.Context, messageIDs []string) (map[string]bool, error) {
+	defer c.withStatIdle(ctx)()
 	out := make(map[string]bool, len(messageIDs))
 	if len(messageIDs) == 0 {
 		return out, nil
@@ -438,7 +551,7 @@ func (c *Conn) StatMany(ctx context.Context, messageIDs []string) (map[string]bo
 	}
 	start := time.Now()
 	for _, id := range ids {
-		if c.onCommand != nil {
+		if c.onCommand != nil && (c.traceEnabled == nil || c.traceEnabled()) {
 			c.onCommand("STAT " + id)
 		}
 		if _, err = c.w.WriteString("STAT " + id + "\r\n"); err != nil {
@@ -456,17 +569,14 @@ func (c *Conn) StatMany(ctx context.Context, messageIDs []string) (map[string]bo
 		code, msg, readErr := c.readStatus()
 		if readErr != nil {
 			c.broken = true
-			return nil, fmt.Errorf("nntp: STAT pipeline reply %d/%d: %w", i+1, len(ids), end(readErr))
+			return out, fmt.Errorf("nntp: STAT pipeline reply %d/%d: %w", i+1, len(ids), end(readErr))
 		}
-		switch code {
-		case 223:
-			out[messageIDs[i]] = true
-		case 430, 423, 451:
-			out[messageIDs[i]] = false
-		default:
+		present, replyErr := c.statReply(ids[i], code, msg)
+		if replyErr != nil {
 			c.broken = true
-			return nil, fmt.Errorf("nntp: STAT pipeline: %w", end(&ProtocolError{Cmd: "STAT", Code: code, Msg: msg}))
+			return out, fmt.Errorf("nntp: STAT pipeline reply %d/%d: %w", i+1, len(ids), end(replyErr))
 		}
+		out[messageIDs[i]] = present
 	}
 	c.lastRTT = time.Since(start)
 	if err := end(nil); err != nil {
@@ -720,11 +830,19 @@ func (c *Conn) wireBytes() int64 { return c.wire.Load() }
 // for this connection alone (own).
 type countingConn struct {
 	net.Conn
-	n   *atomic.Int64
-	own *atomic.Int64
+	n         *atomic.Int64
+	own       *atomic.Int64
+	readLimit func(int) (int, error) // set only while one bounded BODY owns the socket
 }
 
 func (c *countingConn) Read(p []byte) (int, error) {
+	if c.readLimit != nil && len(p) > 0 {
+		size, err := c.readLimit(len(p))
+		if err != nil {
+			return 0, err
+		}
+		p = p[:size]
+	}
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		if c.n != nil {

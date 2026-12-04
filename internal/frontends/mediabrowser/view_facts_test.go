@@ -12,10 +12,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 )
 
-func TestUserViewsStayFastWhileRowsFillALargeLibrary(t *testing.T) {
+func TestUserViewsDoNotBrowseLargeLibrariesToPublishDesignerRows(t *testing.T) {
 	var counts atomic.Int32
-	rowBlock := make(chan struct{})
-	defer close(rowBlock)
 	title := frontend.Title{Key: 4, Type: "show", Title: "Shown"}
 	exp := frontendtest.Experience{
 		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
@@ -30,7 +28,6 @@ func TestUserViewsStayFastWhileRowsFillALargeLibrary(t *testing.T) {
 			return 27000, nil
 		},
 		RowsFunc: func(context.Context, frontend.RowRequest) ([]frontend.Row, error) {
-			<-rowBlock
 			return []frontend.Row{{ID: "home.trending", Title: "Trending", Kind: "trending", Purpose: frontend.RowRecommendation, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &title}}}}, nil
 		},
 	}
@@ -59,7 +56,7 @@ func TestUserViewsStayFastWhileRowsFillALargeLibrary(t *testing.T) {
 		t.Fatalf("cold UserViews: %d %s", cold.Code, cold.Body.String())
 	}
 	var listed struct{ Items []map[string]any }
-	if json.Unmarshal(cold.Body.Bytes(), &listed) != nil || len(listed.Items) == 0 || listed.Items[len(listed.Items)-1]["ChildCount"] != float64(27000) {
+	if json.Unmarshal(cold.Body.Bytes(), &listed) != nil || len(listed.Items) != 2 || listed.Items[0]["Name"] != "Trending" || listed.Items[len(listed.Items)-1]["ChildCount"] != float64(27000) {
 		t.Fatal(cold.Body.String())
 	}
 	if _, ok := listed.Items[len(listed.Items)-1]["DateCreated"]; ok {

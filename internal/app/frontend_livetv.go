@@ -26,6 +26,7 @@ type surfaceLiveTV struct {
 	channelArtwork   func(*core.Viewer, livetv.Channel) frontend.Image
 	programmeArtwork func(*core.Viewer, livetv.Programme) []frontend.Image
 	artwork          frontend.Artwork
+	guideArtwork     frontend.ItemArtworkPage
 }
 
 func (s surfaceLiveTV) withApp(ctx context.Context) context.Context {
@@ -35,22 +36,29 @@ func (s surfaceLiveTV) withApp(ctx context.Context) context.Context {
 	return core.WithLiveApp(ctx, s.surface)
 }
 
+func (s surfaceLiveTV) appsOffered() bool {
+	return s.app != nil && s.app.livetv != nil && s.app.cfg.Read().LiveTV.AppsOffered()
+}
+
 func (s surfaceLiveTV) Enabled() bool {
-	return s.app != nil && s.app.livetv != nil && s.app.livetv.Enabled()
+	return s.appsOffered() && s.app.livetv.Enabled()
 }
 
 func (s surfaceLiveTV) LiveGuideWindowAvailable() bool {
-	return s.app != nil && s.app.livetv != nil
+	return s.appsOffered()
 }
 
 func (s surfaceLiveTV) host() frontend.LiveTV {
-	if s.app == nil || s.app.livetv == nil {
+	if !s.appsOffered() {
 		return nil
 	}
 	return s.app.livetv.Frontend()
 }
 
 func (s surfaceLiveTV) viewer(ctx context.Context, v *core.Viewer) (*core.User, error) {
+	if !s.appsOffered() {
+		return nil, core.ErrNotAvailable
+	}
 	if v == nil || v.ID <= 0 {
 		return nil, core.ErrUnauthorized
 	}
@@ -76,6 +84,9 @@ func (s surfaceLiveTV) liveChannel(ctx context.Context, viewer *core.Viewer, c l
 }
 
 func (s surfaceLiveTV) Channels(ctx context.Context, v *core.Viewer) ([]frontend.LiveChannel, error) {
+	if !s.appsOffered() {
+		return nil, nil
+	}
 	viewer, err := s.viewer(ctx, v)
 	if err != nil {
 		return nil, err
@@ -84,6 +95,9 @@ func (s surfaceLiveTV) Channels(ctx context.Context, v *core.Viewer) ([]frontend
 }
 
 func (s surfaceLiveTV) ReadChannelSelection(ctx context.Context, v *core.Viewer, ids []string) ([]frontend.LiveChannel, error) {
+	if !s.appsOffered() {
+		return nil, nil
+	}
 	if v == nil || v.ID <= 0 {
 		return nil, core.ErrUnauthorized
 	}
@@ -98,6 +112,7 @@ func (s surfaceLiveTV) ChannelSelectionRevision(ctx context.Context) (frontend.L
 	var rev frontend.LiveChannelRevision
 	err := s.app.db.QueryRowContext(ctx, `SELECT v.generation, c.generation
 		FROM viewer_policy_epoch v CROSS JOIN livetv_channel_epoch c WHERE v.id=1 AND c.id=1`).Scan(&rev.Policy, &rev.Lineup)
+	rev.Hidden = !s.appsOffered()
 	return rev, err
 }
 
@@ -132,15 +147,16 @@ func (s surfaceLiveTV) channels(ctx context.Context, viewer *core.Viewer, ids []
 }
 
 func (s surfaceLiveTV) Groups(ctx context.Context, u *frontend.User) ([]frontend.LiveGroup, error) {
+	h, ok := s.host().(frontend.LiveTVGroups)
+	if !ok {
+		return []frontend.LiveGroup{}, nil
+	}
 	ctx = s.withApp(ctx)
 	viewer, err := s.viewer(ctx, u)
 	if err != nil {
 		return nil, err
 	}
-	if h, ok := s.host().(frontend.LiveTVGroups); ok {
-		return h.Groups(ctx, viewer)
-	}
-	return []frontend.LiveGroup{}, nil
+	return h.Groups(ctx, viewer)
 }
 
 func (s surfaceLiveTV) GroupChannels(ctx context.Context, u *frontend.User, id string) ([]frontend.LiveTVChannel, error) {
@@ -544,8 +560,11 @@ func (s surfaceLiveTV) ResolveProgrammeGUID(ctx context.Context, v *core.Viewer,
 }
 
 func (s surfaceLiveTV) VisibleTo(ctx context.Context, u *frontend.User) bool {
-	h := s.host()
-	return h != nil && h.VisibleTo(s.withApp(ctx), u)
+	if !s.appsOffered() {
+		return false
+	}
+	visible, _ := s.app.livetv.AppAvailability(s.withApp(ctx), u)
+	return visible
 }
 func (s surfaceLiveTV) ServeXMLTV(w http.ResponseWriter, r *http.Request, u *frontend.User) {
 	if h := s.host(); h != nil {
@@ -664,6 +683,13 @@ func (s surfaceLiveTV) GuideChannelLogo(ctx context.Context, c frontend.LiveTVCh
 		return h.GuideChannelLogo(ctx, c)
 	}
 	return ""
+}
+
+func (s surfaceLiveTV) ChannelLogoContext(ctx context.Context, c frontend.LiveTVChannel, rawURL string, guide bool) context.Context {
+	if h, ok := s.host().(frontend.LiveTVLogoContext); ok {
+		return h.ChannelLogoContext(ctx, c, rawURL, guide)
+	}
+	return ctx
 }
 func (s surfaceLiveTV) TuneWithSession(ctx context.Context, u *frontend.User, id string, caps frontend.ClientCaps, sessionID string) (frontend.LiveTVSessionInfo, error) {
 	h := s.host()
@@ -801,14 +827,11 @@ func (s surfaceLiveTV) ServeCatchUpTS(w http.ResponseWriter, r *http.Request, id
 var _ frontend.LiveCatchUp = surfaceLiveTV{}
 
 func (s surfaceLiveTV) LiveCatchUpMaxDays(ctx context.Context, v *frontend.Viewer) (int, error) {
-	if !s.Enabled() {
+	if !s.appsOffered() {
 		return 0, nil
 	}
-	viewer, err := s.viewer(ctx, v)
-	if err != nil {
-		return 0, err
-	}
-	return s.app.livetv.CatchUpMaxDays(s.withApp(ctx), viewer)
+	_, days := s.app.livetv.AppAvailability(s.withApp(ctx), v)
+	return days, nil
 }
 
 func (s surfaceLiveTV) LiveTimeshiftMinutes(ctx context.Context, id string) int {

@@ -27,13 +27,16 @@ func playlistURL(value string) bool {
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil && !strings.ContainsAny(value, "\r\n\x00")
 }
 
-func writePlaylist(w io.Writer, entries []playlistEntry) error {
+func writePlaylist(w io.Writer, guideURL string, entries []playlistEntry) error {
+	if !playlistURL(guideURL) {
+		return fmt.Errorf("m3u: invalid guide URL")
+	}
 	for _, entry := range entries {
 		if !playlistURL(entry.StreamURL) || (entry.LogoURL != "" && !playlistURL(entry.LogoURL)) {
 			return fmt.Errorf("m3u: invalid scoped URL")
 		}
 	}
-	if _, err := io.WriteString(w, "#EXTM3U\n"); err != nil {
+	if _, err := fmt.Fprintf(w, "#EXTM3U url-tvg=\"%s\" x-tvg-url=\"%s\"\n", playlistText(guideURL), playlistText(guideURL)); err != nil {
 		return err
 	}
 	for _, entry := range entries {

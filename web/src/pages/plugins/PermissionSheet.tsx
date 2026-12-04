@@ -172,10 +172,12 @@ function operatorGrantCovers(approved: string[], candidate: string): boolean {
 export function OperatorHostGrantsPicker({
   value,
   pending = [],
+  revokeOnly = false,
   onChange,
 }: {
   value: string[];
   pending?: string[];
+  revokeOnly?: boolean;
   onChange: (next: string[]) => void;
 }) {
   const [draft, setDraft] = useState("");
@@ -197,17 +199,20 @@ export function OperatorHostGrantsPicker({
     }
   };
 
-  const waiting = pending.filter((host) => !operatorGrantCovers(value, host));
+  const waiting = revokeOnly ? [] : pending.filter((host) => !operatorGrantCovers(value, host));
+  const title = revokeOnly ? t("Unused address approvals") : t("Approved addresses");
 
   return (
     <div className="space-y-2.5 rounded-lg border border-border bg-bg-subtle p-3.5">
       <div className="flex items-center gap-2 text-xs font-medium text-fg">
         <Globe size={14} className="text-fg-muted" aria-hidden />
-        <span>{t("Approved addresses")}</span>
+        <span>{title}</span>
       </div>
-      <p className="text-xs text-fg-muted">
-        {t("Lets this plugin connect to the server addresses you set and approve.")}
-      </p>
+      {!revokeOnly && (
+        <p className="text-xs text-fg-muted">
+          {t("Lets this plugin connect to the server addresses you set and approve.")}
+        </p>
+      )}
       {waiting.length > 0 ? (
         <ul className="space-y-1.5" aria-label={t("Addresses waiting for approval")}>
           {waiting.map((host) => (
@@ -226,7 +231,7 @@ export function OperatorHostGrantsPicker({
         </ul>
       ) : null}
       {value.length > 0 ? (
-        <ul className="space-y-1.5" aria-label={t("Approved addresses")}>
+        <ul className="space-y-1.5" aria-label={title}>
           {value.map((host) => (
             <li
               key={host}
@@ -245,24 +250,26 @@ export function OperatorHostGrantsPicker({
           ))}
         </ul>
       ) : null}
-      <div className="flex items-center gap-2">
-        <Input
-          value={draft}
-          onChange={(e) => setDraft(e.currentTarget.value)}
-          placeholder={t("api.example.com")}
-          aria-label={t("Server address")}
-          className="flex-1 font-mono text-xs"
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              addHost();
-            }
-          }}
-        />
-        <Button type="button" variant="outline" size="sm" onClick={addHost}>
-          <Plus size={14} /> {t("Approve address")}
-        </Button>
-      </div>
+      {!revokeOnly && (
+        <div className="flex items-center gap-2">
+          <Input
+            value={draft}
+            onChange={(e) => setDraft(e.currentTarget.value)}
+            placeholder={t("api.example.com")}
+            aria-label={t("Server address")}
+            className="flex-1 font-mono text-xs"
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                addHost();
+              }
+            }}
+          />
+          <Button type="button" variant="outline" size="sm" onClick={addHost}>
+            <Plus size={14} /> {t("Approve address")}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

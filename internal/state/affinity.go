@@ -2,7 +2,7 @@ package state
 
 import (
 	"context"
-	"strconv"
+	"encoding/json"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -30,43 +30,63 @@ func (s *State) Familiar(ctx context.Context, userID int64, keys []core.RatingKe
 		return out, nil
 	}
 	const touched = `(view_count>0 OR view_offset_ns>0 OR user_rating>0)`
-	type probe struct {
-		sql  string
-		args []any
-	}
-	var probes []probe
-	for _, k := range keys {
-		switch k.Kind() {
-		case core.KindMovie:
-			probes = append(probes, probe{`SELECT CAST(? AS BIGINT) AS k, CASE
-				WHEN EXISTS (SELECT 1 FROM state_watch WHERE user_id=? AND rating_key=? AND ` + touched + `) THEN 2
-				WHEN EXISTS (SELECT 1 FROM state_watch WHERE rating_key=? AND ` + touched + `) THEN 1 ELSE 0 END AS level`,
-				[]any{int64(k), userID, int64(k), int64(k)}})
-		case core.KindShow:
+	const affinitySQL = `
+SELECT wanted.key, CASE WHEN wanted.series=0 THEN CASE
+ WHEN EXISTS (SELECT 1 FROM state_watch WHERE user_id=? AND rating_key=wanted.key AND ` + touched + `) THEN 2
+ WHEN EXISTS (SELECT 1 FROM state_watch WHERE rating_key=wanted.key AND ` + touched + `) THEN 1 ELSE 0 END
+ ELSE CASE
+ WHEN EXISTS (SELECT 1 FROM state_watch WHERE user_id=? AND rating_key>=wanted.lo AND rating_key<wanted.hi AND ` + touched + `
+   UNION ALL SELECT 1 FROM catalog_allocated_child a JOIN state_watch w ON w.rating_key=a.key
+   WHERE a.show_key=wanted.key AND a.kind=4 AND w.user_id=? AND ` + touched + `) THEN 2
+ WHEN EXISTS (SELECT 1 FROM state_watch WHERE rating_key>=wanted.lo AND rating_key<wanted.hi AND ` + touched + `
+   UNION ALL SELECT 1 FROM catalog_allocated_child a JOIN state_watch w ON w.rating_key=a.key
+   WHERE a.show_key=wanted.key AND a.kind=4 AND ` + touched + `) THEN 1 ELSE 0 END END
+FROM wanted`
+	for chunk := range store.Chunks(keys, 100) {
+		values := make([]string, 0, len(chunk))
+		args := make([]any, 0, 4*len(chunk)+3)
+		var packed [][4]int64
+		for _, k := range chunk {
+			show := 0
 			var lo, hi core.RatingKey
-			if !k.Allocated() {
-				lo, hi = core.EpisodeKey(k.TMDB(), 0, 0), core.EpisodeKey(k.TMDB()+1, 0, 0)
+			switch k.Kind() {
+			case core.KindMovie:
+			case core.KindShow:
+				show = 1
+				if !k.Allocated() {
+					lo, hi = core.EpisodeKey(k.TMDB(), 0, 0), core.EpisodeKey(k.TMDB()+1, 0, 0)
+				}
+			default:
+				continue
 			}
-			probes = append(probes, probe{`SELECT CAST(? AS BIGINT) AS k,CASE
- WHEN EXISTS (SELECT 1 FROM state_watch WHERE user_id=? AND rating_key>=? AND rating_key<? AND ` + touched + `
- UNION ALL SELECT 1 FROM catalog_allocated_child a JOIN state_watch w ON w.rating_key=a.key
- WHERE a.show_key=? AND a.kind=4 AND w.user_id=? AND ` + touched + `) THEN 2
- WHEN EXISTS (SELECT 1 FROM state_watch WHERE rating_key>=? AND rating_key<? AND ` + touched + `
- UNION ALL SELECT 1 FROM catalog_allocated_child a JOIN state_watch w ON w.rating_key=a.key
- WHERE a.show_key=? AND a.kind=4 AND ` + touched + `) THEN 1 ELSE 0 END AS level`,
-				[]any{k, userID, lo, hi, k, userID, lo, hi, k}})
+			values = append(values, "(CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS INTEGER))")
+			args = append(args, int64(k), int64(lo), int64(hi), show)
+			packed = append(packed, [4]int64{int64(k), int64(lo), int64(hi), int64(show)})
 		}
-	}
-	for start := 0; start < len(probes); start += 100 {
-		var parts []string
-		var args []any
-		for i, p := range probes[start:min(start+100, len(probes))] {
-			// Only titles someone touched come back: most candidates have
-			// no history, and the result is one row per familiar title.
-			parts = append(parts, "SELECT k, level FROM ("+p.sql+") AS p"+strconv.Itoa(i)+" WHERE level>0")
-			args = append(args, p.args...)
+		if len(values) == 0 {
+			continue
 		}
-		rows, err := s.db.QueryContext(ctx, strings.Join(parts, " UNION ALL "), args...)
+		// Keep the probes in one query plan. Repeating the entire CASE and
+		// correlated subqueries per title made statement compilation dominate.
+		query := "WITH wanted(key, lo, hi, series) AS (VALUES " + strings.Join(values, ",") + ") " + affinitySQL
+		// SQLite can read the bounded key window from one JSON parameter.
+		// Keep one cached plan across window sizes instead of compiling a
+		// different VALUES statement for every candidate count. JSON integer
+		// values retain the full signed rating key precision. Materializing
+		// extracts each field once rather than inside every correlated probe.
+		if store.DialectOf(s.db) == store.SQLite {
+			raw, err := json.Marshal(packed)
+			if err != nil {
+				return nil, err
+			}
+			query = `WITH wanted(key, lo, hi, series) AS MATERIALIZED (
+                SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
+                       json_extract(value, '$[2]'), json_extract(value, '$[3]')
+                FROM json_each(?)) ` + affinitySQL
+			args = []any{string(raw)}
+		}
+		args = append(args, userID, userID, userID)
+		rows, err := s.db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}

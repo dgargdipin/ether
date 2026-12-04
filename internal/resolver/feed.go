@@ -285,7 +285,6 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 	}
 	var extraKeys []string
 	r, extraKeys = s.learnReleaseContent(ctx, r, payload)
-	var ok bool
 	reusedVerdict := false
 	if protocolOf(r) == core.ProtocolUsenet && s.usenetVerdicts != nil {
 		urlKey, nzbHash, contentID := s.usenetVerdictKeys(r, payload)
@@ -296,12 +295,11 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 				}
 				return core.ErrSourceUnavailable
 			}
-			ok = true
 			reusedVerdict = true
 		}
 	}
 	if !reusedVerdict {
-		ok, err = core.CheckReleaseHealth(ctx, s.health, r.ID, payload)
+		ok, err := core.CheckReleaseHealth(ctx, s.health, r.ID, payload)
 		if err != nil {
 			if permanentFailure(err) {
 				s.recordUsenetVerdict(r, payload, false, err.Error())

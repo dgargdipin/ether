@@ -12,9 +12,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 )
+
+// DefaultBaseURL is the default MDBList API base URL.
+const DefaultBaseURL = "https://api.mdblist.com"
+
+// BaseURLEnv overrides the MDBList API base URL for this process.
+const BaseURLEnv = config.MDBListBaseURLEnv
+
+// EffectiveBaseURL returns the validated ETHER_MDBLIST_BASE_URL override, or
+// DefaultBaseURL when unset or invalid.
+func EffectiveBaseURL() string {
+	return config.EffectiveMetadataBaseURL(BaseURLEnv, DefaultBaseURL)
+}
 
 func metadataClient() *http.Client { return egress.Client(egress.CapMetadata, 30*time.Second) }
 
@@ -37,7 +50,7 @@ type Client struct {
 func (c Client) base() string {
 	base := strings.TrimRight(c.BaseURL, "/")
 	if base == "" {
-		base = "https://api.mdblist.com"
+		base = EffectiveBaseURL()
 	}
 	return base
 }

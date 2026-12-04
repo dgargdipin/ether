@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -30,6 +31,12 @@ func TestLiveHomeProjectionPreservesHub(t *testing.T) {
 	r := httptest.NewRequest("GET", "/hubs", nil)
 	r = r.WithContext(withRequest(r.Context(), &Request{User: &core.User{ID: 1, IsOwner: true}}))
 	h, row := f.srv.liveTVHubProjection(r)
+	// A cold discovery build can outlast the frontend's short join window.
+	deadline := time.Now().Add(5 * time.Second)
+	for h == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		h, row = f.srv.liveTVHubProjection(r)
+	}
 	legacy := f.srv.liveTVHub(r)
 	if h == nil || legacy == nil || h.HubIdentifier != liveHomeHubID || row.ID != liveHomeHubID || legacy.HubIdentifier != "livetv.onnow" {
 		t.Fatalf("Home serves the one live row, the provider keeps On Now: %+v %+v", h, legacy)

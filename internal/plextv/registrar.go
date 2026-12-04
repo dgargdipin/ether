@@ -72,8 +72,9 @@ type Status struct {
 	Reachability *remote.Reachability `json:"reachability,omitempty"`
 	UPnP         remote.MappingStatus `json:"upnp"`
 
-	Cert      CertInfo `json:"cert"`
-	CertError string   `json:"certError,omitempty"`
+	Cert                    CertInfo `json:"cert"`
+	CertError               string   `json:"certError,omitempty"`
+	PlexDirectCertNotNeeded bool     `json:"plexDirectCertNotNeeded,omitempty"`
 
 	// Presence is the plex.tv pubsub stream that marks the server online.
 	Presence PresenceStatus `json:"presence"`
@@ -148,10 +149,13 @@ type RegistrarOptions struct {
 // Registrar runs Ether's plex.tv presence: claim, connection publishing,
 // friend sync, certificate renewal, port mapping and reachability.
 type Registrar struct {
-	claimMu sync.Mutex // serializes claim and device release
-	o       RegistrarOptions
-	client  *Client
-	log     *slog.Logger
+	claimMu         sync.Mutex // serializes claim and device release
+	nextTokenRepair time.Time  // guarded by claimMu
+	exchangedToken  string     // guarded by claimMu
+
+	o      RegistrarOptions
+	client *Client
+	log    *slog.Logger
 
 	wake               chan struct{}
 	mapWake            chan struct{} // RunPortMapping
@@ -514,7 +518,8 @@ func (r *Registrar) Status() Status {
 		st.Claimed = cfg.Plex.Claimed && cfg.Plex.Token != ""
 		st.OwnerUsername = cfg.Plex.OwnerUsername
 		st.MachineIdentifier = cfg.Server.MachineIdentifier
-		st.RemoteAccess = cfg.Plex.RemoteAccess
+		st.RemoteAccess = cfg.Plex.EffectiveRemoteAccess()
+		st.PlexDirectCertNotNeeded = cfg.Plex.SkipPlexDirectCert()
 	}
 	age := r.o.Now().Sub(st.RemoteClientLastSeen)
 	st.RemoteClientReachable = !st.RemoteClientLastSeen.IsZero() && age >= 0 && age < 5*time.Minute
@@ -524,7 +529,10 @@ func (r *Registrar) Status() Status {
 	st.ResourceConnections = slices.Clone(st.ResourceConnections)
 	st.OwnerFeatures = slices.Clone(st.OwnerFeatures)
 	st.UPnP = r.o.Mapper.Status()
-	if r.o.Certs != nil {
+	if st.PlexDirectCertNotNeeded {
+		st.Cert = CertInfo{}
+		st.CertError = ""
+	} else if r.o.Certs != nil {
 		st.Cert = r.o.Certs.Info()
 	}
 	st.Presence = r.presence.Status()
@@ -650,7 +658,7 @@ func (r *Registrar) refreshConfigStatus(cfg config.Config) {
 	r.st.Claimed = cfg.Plex.Claimed && cfg.Plex.Token != ""
 	r.st.OwnerUsername = cfg.Plex.OwnerUsername
 	r.st.MachineIdentifier = cfg.Server.MachineIdentifier
-	r.st.RemoteAccess = cfg.Plex.RemoteAccess
+	r.st.RemoteAccess = cfg.Plex.EffectiveRemoteAccess()
 	r.mu.Unlock()
 }
 
@@ -701,11 +709,13 @@ func (r *Registrar) runDue(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	if r.o.Certs != nil && r.due(taskCert, r.o.CertInterval) {
-		_ = r.RenewCertificate(ctx, false)
-		r.scheduleCertCheck()
-	}
-	if r.o.Certs != nil {
+	// An https ETHER_PUBLIC_URL is TLS-terminated by the proxy in front:
+	// no plex.direct certificate is ever requested for it.
+	if r.o.Certs != nil && !cfg.Plex.SkipPlexDirectCert() {
+		if r.due(taskCert, r.o.CertInterval) {
+			_ = r.RenewCertificate(ctx, false)
+			r.scheduleCertCheck()
+		}
 		r.refreshCertTrust(ctx)
 	}
 	claimed := cfg.Plex.Claimed && cfg.Plex.Token != ""
@@ -745,7 +755,7 @@ func (r *Registrar) runDue(ctx context.Context) {
 	}
 	// Custom URLs are published with remote access off too; check them, and
 	// re-check at once when the public routes change (a new public host).
-	if cfg.Plex.RemoteAccess || len(cfg.Plex.CustomURLs) > 0 {
+	if cfg.Plex.EffectiveRemoteAccess() || len(cfg.Plex.EffectiveCustomURLs()) > 0 {
 		uris := r.reachURIs(cfg)
 		r.mu.Lock()
 		if !slices.Equal(uris, r.reachTargets) {
@@ -759,7 +769,7 @@ func (r *Registrar) runDue(ctx context.Context) {
 }
 
 func (r *Registrar) ensureMapping(ctx context.Context, cfg config.Config) {
-	want := plexAppsEnabled(cfg) && cfg.Plex.RemoteAccess && cfg.Plex.UseUPnP
+	want := plexAppsEnabled(cfg) && cfg.Plex.EffectiveRemoteAccess() && cfg.Plex.EffectiveUseUPnP()
 	r.mu.Lock()
 	on := r.mappingOn
 	r.mu.Unlock()
@@ -819,6 +829,9 @@ func publicPort(cfg config.Config) int {
 // the requested port would then advertise a dead address. Otherwise it is
 // publicPort.
 func (r *Registrar) wanPort(cfg config.Config) int {
+	if config.EnvPublicURLSet() {
+		return cfg.Plex.EffectivePublicPort()
+	}
 	if cfg.Plex.RemoteAccess && cfg.Plex.UseUPnP {
 		if m := r.o.Mapper.Status(); m.Active && m.ExternalPort > 0 {
 			return m.ExternalPort
@@ -831,16 +844,21 @@ func (r *Registrar) refreshAddresses(ctx context.Context, cfg config.Config) {
 	r.addrMu.Lock()
 	defer r.addrMu.Unlock()
 	r.addrRefresh = r.o.Now()
+	// With ETHER_PUBLIC_URL the proxy address is the only published
+	// route: collect no LAN/pod addresses and probe no WAN address.
+	envPublic := config.EnvPublicURLSet()
 	var lan []string
-	if ips, err := r.o.LAN(); err == nil {
-		for _, ip := range ips {
-			lan = append(lan, ip.String())
+	if !envPublic {
+		if ips, err := r.o.LAN(); err == nil {
+			for _, ip := range ips {
+				lan = append(lan, ip.String())
+			}
+		} else {
+			r.log.Warn("lan address enumeration failed", "err", err)
 		}
-	} else {
-		r.log.Warn("lan address enumeration failed", "err", err)
 	}
 	wan, wanErr := "", ""
-	if plexAppsEnabled(cfg) && cfg.Plex.RemoteAccess {
+	if plexAppsEnabled(cfg) && cfg.Plex.EffectiveRemoteAccess() {
 		switch {
 		case strings.TrimSpace(cfg.Plex.PublicHost) != "":
 			wan = strings.TrimSpace(cfg.Plex.PublicHost)
@@ -875,6 +893,19 @@ func (r *Registrar) refreshAddresses(ctx context.Context, cfg config.Config) {
 
 // connections builds the connection list from the latest addresses.
 func (r *Registrar) connections(cfg config.Config) []remote.Connection {
+	if config.EnvPublicURLSet() {
+		// Only the proxy address: no LAN/WAN entries and no plex.direct
+		// variants of it. The saved secure-connections mode must not
+		// filter the operator's URL out of its own publish set.
+		secure := cfg.Plex.SecureConnections
+		if cfg.Plex.SkipPlexDirectCert() && secure == remote.SecureDisabled {
+			secure = remote.SecurePreferred
+		}
+		return remote.BuildConnections(remote.BuildOptions{
+			LocalPort: serverPort(cfg), PublicPort: r.wanPort(cfg),
+			Secure: secure, CustomURLs: cfg.Plex.EffectiveCustomURLs(),
+		})
+	}
 	r.mu.Lock()
 	lanS, wanS := slices.Clone(r.lastLAN), r.lastWAN
 	r.mu.Unlock()
@@ -989,7 +1020,7 @@ func publishable(cs []remote.Connection, includePlexDirect bool) []string {
 func (r *Registrar) publishSet(cfg config.Config) ([]remote.Connection, []string) {
 	conns := r.connections(cfg)
 	published := conns
-	if !cfg.Plex.RemoteAccess {
+	if !cfg.Plex.EffectiveRemoteAccess() {
 		// Only LAN and custom URLs when remote access is off.
 		published = nil
 		for _, c := range conns {
@@ -1085,11 +1116,12 @@ func (r *Registrar) PublishNow(ctx context.Context) error {
 	r.mu.Lock()
 	haveAddrs := r.lastLAN != nil || r.lastWAN != ""
 	r.mu.Unlock()
-	if !haveAddrs {
+	envPublic := config.EnvPublicURLSet()
+	if !haveAddrs && !envPublic {
 		r.refreshAddresses(ctx, cfg)
 	}
 	conns, uris := r.publishSet(cfg)
-	if r.o.PeerURIs != nil {
+	if r.o.PeerURIs != nil && !envPublic {
 		for _, peerURI := range r.o.PeerURIs() {
 			if remote.IsPublishableURI(peerURI) {
 				uris = mergeURIs(uris, []string{peerURI})
@@ -1148,7 +1180,7 @@ func (r *Registrar) PublishNow(ctx context.Context) error {
 	r.log.Info("published connections", "count", len(uris))
 
 	mapping := "unknown"
-	if cfg.Plex.RemoteAccess {
+	if cfg.Plex.EffectiveRemoteAccess() {
 		if m := r.o.Mapper.Status(); m.Active || cfg.Plex.PublicPort > 0 {
 			mapping = "mapped"
 		}
@@ -1161,22 +1193,32 @@ func (r *Registrar) PublishNow(ctx context.Context) error {
 			localAddrs = append(localAddrs, addr)
 		}
 	}
+	peerLAN := r.peerLANAddrs()
+	if envPublic {
+		peerLAN = nil
+	}
 	reg := ServerRegistration{
-		Name: cfg.Server.FriendlyName, Version: r.o.Version, LocalAddresses: mergeURIs(localAddrs, r.peerLANAddrs()), MappingState: mapping,
+		Name: cfg.Server.FriendlyName, Version: r.o.Version, LocalAddresses: mergeURIs(localAddrs, peerLAN), MappingState: mapping,
 		PrivatePort: serverPort(cfg),
 		Libraries:   libraries,
 	}
 	if len(localAddrs) > 0 {
 		reg.PrivateAddress = localAddrs[0]
 	}
-	if cfg.Plex.RemoteAccess {
-		reg.Port = r.wanPort(cfg)
+	// servers.xml always carries a port, and with no address plex.tv pairs
+	// it with the request's source IP. Falling back to the listener port
+	// while remote access is off registered 32400 whatever plex.publicPort
+	// said, so an Ether sharing its public IP with a real PMS on the same
+	// account claimed that server's public address and port. wanPort is
+	// plex.publicPort (else the listener port) when remote access is off.
+	reg.Port = r.wanPort(cfg)
+	if cfg.Plex.EffectiveRemoteAccess() {
 		if ip := net.ParseIP(wan); ip != nil && !remote.IsCGNAT(ip) {
 			reg.Address = wan
 		}
 	}
 	regErr := r.client.RegisterServer(ctx, cfg.Plex.Token, reg)
-	if regErr == nil && cfg.Plex.RemoteAccess {
+	if regErr == nil && cfg.Plex.EffectiveRemoteAccess() {
 		var id string
 		id, regErr = r.client.ReportConnectivity(ctx, cfg.Plex.Token)
 		if regErr == nil {
@@ -1223,23 +1265,31 @@ func (r *Registrar) SyncFriendsNow(ctx context.Context) error {
 	friends, err := r.client.Friends(ctx, cfg.Plex.Token)
 	if serverTokenRequired(err) {
 		r.diagnoseServerToken(ctx, cfg, diagnosticOwner)
-		// Old installs could persist the PIN account token. Repair once per
-		// scheduled sync, never in a loop, and serialize with claim/unclaim.
+		// Old installs could persist the PIN account token. Syncs can also
+		// be triggered by clients and admin actions. Keep a separate repair
+		// cooldown even when the claim exchange returns a different token.
 		r.claimMu.Lock()
 		current := r.o.Config.Get()
-		if current.Plex.Token == cfg.Plex.Token && current.Plex.Claimed {
+		// A fresh exchange has already tried to mint a server credential.
+		// Repeating it on every 1080 can keep rewriting the Plex device.
+		if current.Plex.Token == cfg.Plex.Token && current.Plex.Claimed && cfg.Plex.Token != r.exchangedToken && !r.o.Now().Before(r.nextTokenRepair) {
 			acct, repairErr := r.client.User(ctx, cfg.Plex.Token)
 			if repairErr == nil && acct.ID != cfg.Plex.OwnerPlexID {
 				repairErr = errors.New("plex.tv token does not belong to the saved server owner")
 			}
 			if repairErr == nil {
-				_, repairErr = r.claim(ctx, cfg.Plex.Token)
+				_, repairErr = r.claim(ctx, cfg.Plex.Token, false)
 			}
+			r.nextTokenRepair = r.o.Now().Add(rejectedRetry)
 			if repairErr != nil {
 				r.log.Warn("server token repair failed", "err", repairErr)
 			} else {
 				cfg = r.o.Config.Get()
 				friends, err = r.client.Friends(ctx, cfg.Plex.Token)
+				if serverTokenRequired(err) {
+					r.diagnoseServerToken(ctx, cfg, "")
+					r.log.Warn("plex.tv rejected the replacement server token; automatic claim repair stopped")
+				}
 			}
 		}
 		r.claimMu.Unlock()
@@ -1380,13 +1430,18 @@ func (r *Registrar) reachURIs(cfg config.Config) []string {
 	return uris
 }
 
-// RenewCertificate runs the certificate manager; force bypasses the
-// failure back-off (admin "retry now").
+// RenewCertificate runs the certificate manager. The admin "retry now"
+// action bypasses ordinary failure backoff and honors Plex rate limits.
 func (r *Registrar) RenewCertificate(ctx context.Context, force bool) error {
 	if r.o.Certs == nil {
 		return errors.New("plextv: certificate management disabled")
 	}
 	cfg := r.o.Config.Get()
+	if cfg.Plex.SkipPlexDirectCert() {
+		// The proxy in front of the https public URL provides TLS, so
+		// no plex.direct certificate is requested.
+		return nil
+	}
 	r.mu.Lock()
 	hosts := slices.Clone(r.lastLAN)
 	r.mu.Unlock()
@@ -1543,11 +1598,45 @@ func (r *Registrar) scheduleCertCheck() {
 func (r *Registrar) Claim(ctx context.Context, userToken string) (*ClaimResult, error) {
 	r.claimMu.Lock()
 	defer r.claimMu.Unlock()
-	return r.claim(ctx, userToken)
+	return r.claim(ctx, userToken, true)
+}
+
+// ClaimWithCode exchanges a short-lived Plex claim code for the first owner.
+func (r *Registrar) ClaimWithCode(ctx context.Context, code string, fromEnvironment bool) error {
+	r.claimMu.Lock()
+	defer r.claimMu.Unlock()
+	if !strings.HasPrefix(code, "claim-") || len(code) <= len("claim-") {
+		return errors.New("enter a Plex claim code from plex.tv/claim")
+	}
+	if !claimEligible(r.o.Config.Get().Plex) {
+		return errors.New("a Plex owner is already configured")
+	}
+	_, err := r.completeClaim(ctx, true, "", fromEnvironment, func() (*ClaimResult, error) {
+		token, err := r.client.ExchangeClaim(ctx, code)
+		if err != nil {
+			return nil, errors.New("Plex could not exchange the claim code")
+		}
+		owner, err := r.client.User(ctx, token)
+		if err != nil || owner.ID == 0 {
+			return nil, errors.New("Plex could not verify the claim owner")
+		}
+		return &ClaimResult{ServerToken: token, Owner: *owner}, nil
+	})
+	return err
+}
+
+func claimEligible(p config.Plex) bool {
+	return !p.Claimed && p.OwnerPlexID == 0 && p.Token == ""
 }
 
 // claim requires claimMu.
-func (r *Registrar) claim(ctx context.Context, userToken string) (*ClaimResult, error) {
+func (r *Registrar) claim(ctx context.Context, userToken string, explicit bool) (*ClaimResult, error) {
+	return r.completeClaim(ctx, explicit, userToken, false, func() (*ClaimResult, error) {
+		return r.client.Claim(ctx, userToken)
+	})
+}
+
+func (r *Registrar) completeClaim(ctx context.Context, explicit bool, userToken string, fromEnvironment bool, exchange func() (*ClaimResult, error)) (*ClaimResult, error) {
 	// Persist before the remote operation so a crash after claim cannot lose
 	// the need to bind a managed certificate to the new device record.
 	if r.o.Certs != nil {
@@ -1555,19 +1644,26 @@ func (r *Registrar) claim(ctx context.Context, userToken string) (*ClaimResult, 
 			return nil, fmt.Errorf("plextv: prepare certificate for claim: %w", err)
 		}
 	}
-	res, err := r.client.Claim(ctx, userToken)
+	res, err := exchange()
 	if err != nil {
 		return nil, err
 	}
 	if err := r.o.Config.Update(func(c *config.Config) error {
+		if userToken == "" && !claimEligible(c.Plex) {
+			return errors.New("a Plex owner is already configured")
+		}
 		c.Plex.Token = res.ServerToken
 		c.Plex.OwnerPlexID = res.Owner.ID
 		c.Plex.OwnerUsername = res.Owner.Username
 		c.Plex.Claimed = true
+		if explicit {
+			c.Plex.ClaimedFromEnvironment = fromEnvironment
+		}
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("plextv: persist claim: %w", err)
 	}
+	r.exchangedToken = res.ServerToken
 	if r.o.Users != nil {
 		if err := r.o.Users.SetOwner(ctx, res.Owner, res.ServerToken); err != nil {
 			return nil, fmt.Errorf("plextv: set owner: %w", err)
@@ -1575,8 +1671,11 @@ func (r *Registrar) claim(ctx context.Context, userToken string) (*ClaimResult, 
 	}
 	r.mu.Lock()
 	r.claimedToken = res.ServerToken
-	r.diagnosticOwnerToken = userToken
-	r.diagnosticOwnerUntil = r.o.Now().Add(time.Minute)
+	r.diagnosticOwnerToken = ""
+	if explicit && userToken != "" && userToken != res.ServerToken {
+		r.diagnosticOwnerToken = userToken
+		r.diagnosticOwnerUntil = r.o.Now().Add(time.Minute)
+	}
 	r.st.ServerTokenRequired = false
 	r.st.TokenRejected = false
 	r.st.PlexPass = res.Owner.Subscription.Active
@@ -1604,7 +1703,8 @@ func (r *Registrar) claim(ctx context.Context, userToken string) (*ClaimResult, 
 		r.mu.Unlock()
 	}
 	r.refreshConfigStatus(r.o.Config.Get())
-	r.log.Info("server claimed", "owner", res.Owner.Username)
+	r.log.Info("server claimed", "owner", res.Owner.Username, "automaticRepair", !explicit,
+		"exchangeReturnedInputCredential", res.ServerToken == userToken)
 	r.Trigger()
 	r.notifyChange()
 	return res, nil
@@ -1627,6 +1727,7 @@ func (r *Registrar) Unclaim(ctx context.Context) error {
 	r.mu.Unlock()
 	if err := r.o.Config.Update(func(c *config.Config) error {
 		c.Plex.Claimed = false
+		c.Plex.ClaimedFromEnvironment = false
 		return nil
 	}); err != nil {
 		return err

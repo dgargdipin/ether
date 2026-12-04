@@ -54,6 +54,7 @@ func ToFrontendChannel(c Channel) frontend.LiveTVChannel {
 		ID:            c.ID,
 		Number:        c.Number,
 		Name:          c.Name,
+		Health:        c.Health,
 		Kind:          c.Kind,
 		Enabled:       c.Enabled,
 		Logo:          c.Logo,
@@ -411,6 +412,10 @@ func (h liveTVHost) GuideChannelLogos(ctx context.Context, channels []frontend.L
 
 func (h liveTVHost) GuideChannelLogo(ctx context.Context, c frontend.LiveTVChannel) string {
 	return h.s.GuideChannelLogo(ctx, FromFrontendChannel(c))
+}
+
+func (h liveTVHost) ChannelLogoContext(ctx context.Context, c frontend.LiveTVChannel, rawURL string, guide bool) context.Context {
+	return h.s.ChannelLogoContext(ctx, FromFrontendChannel(c), rawURL, guide)
 }
 
 func (h liveTVHost) TuneWithSession(ctx context.Context, u *frontend.User, id string, caps frontend.ClientCaps, sessionID string) (frontend.LiveTVSessionInfo, error) {

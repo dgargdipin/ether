@@ -122,12 +122,14 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 			ct   string
 		)
 		if src != "" {
-			data, ct, err = logos.GetUntrustedURL(r.Context(), src)
+			fetchCtx := s.ChannelLogoContext(r.Context(), c, src, false)
+			data, ct, err = logos.GetUntrustedURL(fetchCtx, src)
 		}
 		if (src == "" || err != nil || len(data) == 0) && c.GuideID != "" {
 			if guideLogo := s.GuideChannelLogo(r.Context(), c); guideLogo != "" && guideLogo != c.Logo {
 				src = guideLogo
-				data, ct, err = logos.GetUntrustedURL(r.Context(), src)
+				fetchCtx := s.ChannelLogoContext(r.Context(), c, src, true)
+				data, ct, err = logos.GetUntrustedURL(fetchCtx, src)
 			}
 		}
 		if err != nil || len(data) == 0 {
@@ -305,6 +307,18 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 	}
 	r.Post("/sources", importSource)
 	r.Put("/sources/{id}", importSource)
+	r.Get("/sources/{id}/playback-cdn-domains", func(w http.ResponseWriter, r *http.Request) {
+		src, err := s.storedSourceByID(r.Context(), chi.URLParam(r, "id"))
+		ownerResult(w, append([]string{}, src.PlaybackCDNDomains...), err)
+	})
+	r.Put("/sources/{id}/playback-cdn-domains", func(w http.ResponseWriter, r *http.Request) {
+		var domains []string
+		if !ownerBody(w, r, &domains) {
+			return
+		}
+		v, err := s.setPlaybackDomains(r.Context(), chi.URLParam(r, "id"), domains)
+		ownerResult(w, v, err)
+	})
 	upload := func(part string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			max := int64(maxPlaylistBytes)

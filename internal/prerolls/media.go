@@ -14,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/mediaproc"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
 // Converter probes a source clip and converts it for direct play.
@@ -264,6 +265,7 @@ func (s *Service) convert(ctx context.Context, seq int64, input string) videoUpd
 
 // FFmpeg converts with the bundled FFmpeg (internal/transcode discovery).
 type FFmpeg struct {
+	OperatorPolicy operatorpolicy.Policy
 	// Path returns the ffmpeg executable; "" means unavailable.
 	Path func() string
 	// ProbeFunc reads media info (the transcoder's ffprobe).
@@ -321,6 +323,9 @@ func convertArgs(in, out string, info *core.MediaInfo) []string {
 
 // Convert implements Converter.
 func (f FFmpeg) Convert(ctx context.Context, in, out string, info *core.MediaInfo) error {
+	if err := f.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
+		return err
+	}
 	bin, err := f.bin()
 	if err != nil {
 		return err

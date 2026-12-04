@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
@@ -169,6 +170,7 @@ func TestLoadCatalogueTemplateDir(t *testing.T) {
 func TestCatalogueInstallRevokeAndAutoUpdate(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)
+	now := time.Now().UTC()
 
 	var noticesMu sync.Mutex
 	var notices []string
@@ -280,6 +282,7 @@ func TestCatalogueInstallRevokeAndAutoUpdate(t *testing.T) {
 		PublicKey: pubB64,
 		Client:    srv.Client(),
 		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:       func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatalf("new catalogue: %v", err)
@@ -456,9 +459,37 @@ func TestCatalogueInstallRevokeAndAutoUpdate(t *testing.T) {
 			},
 		},
 	})
-	if _, err := cat.Refresh(ctx); err != nil {
-		t.Fatalf("refresh 1.2.0: %v", err)
+	checkUpdate := func(wantVersion string, wantUpdate, wantCached bool) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/community.plutotv.ether/update/check", nil)
+		resp := httptest.NewRecorder()
+		mgr.Handler().ServeHTTP(resp, req)
+		var result struct {
+			Version           string
+			UpdateAvailable   bool
+			CachedCatalogueAt *time.Time
+		}
+		if resp.Code != http.StatusOK {
+			t.Fatalf("POST update/check: %d %s", resp.Code, resp.Body)
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.Version != wantVersion || result.UpdateAvailable != wantUpdate || (result.CachedCatalogueAt != nil) != wantCached {
+			t.Fatalf("unexpected update check result: %+v", result)
+		}
 	}
+	checkUpdate("1.1.0", false, false)
+	now = now.Add(updateCheckMaxAge)
+	srvMu.Lock()
+	validSig := currentSig
+	currentSig = SignDetached([]byte("different index"), priv)
+	srvMu.Unlock()
+	checkUpdate("1.1.0", false, true)
+	srvMu.Lock()
+	currentSig = validSig
+	srvMu.Unlock()
+	checkUpdate("1.2.0", true, false)
 	rec, err = mgr.Get(ctx, "community.plutotv.ether")
 	if err != nil {
 		t.Fatalf("get after 1.2.0 refresh: %v", err)
@@ -575,6 +606,48 @@ func TestCatalogueInstallRevokeAndAutoUpdate(t *testing.T) {
 	if err := mgr.SetEnabled(ctx, "community.plutotv.ether", true); !errors.Is(err, plugins.ErrRevoked) {
 		t.Fatalf("expected ErrRevoked when re-enabling revoked plugin, got %v", err)
 	}
+}
+
+type updateCheckTransport func(*http.Request) (*http.Response, error)
+
+func (f updateCheckTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestUpdateCheckSharesBoundedRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		requests := make(chan struct{}, 2)
+		cat, err := New(Options{
+			IndexURL:  "https://example.com/index.json",
+			PublicKey: base64.StdEncoding.EncodeToString(make([]byte, ed25519.PublicKeySize)),
+			Client: &http.Client{Transport: updateCheckTransport(func(r *http.Request) (*http.Response, error) {
+				requests <- struct{}{}
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			})},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cat.fetchedAt = time.Now().Add(-updateCheckMaxAge)
+		start := time.Now()
+		results := make(chan bool, 2)
+		for range 2 {
+			go func() {
+				cached, err := cat.RefreshForUpdateCheck(t.Context())
+				results <- cached != nil && err != nil
+			}()
+		}
+		for range 2 {
+			if !<-results {
+				t.Fatal("expected timed-out refresh with cache fallback")
+			}
+		}
+		if elapsed := time.Since(start); elapsed != updateCheckTimeout {
+			t.Fatalf("refresh took %s, want %s", elapsed, updateCheckTimeout)
+		}
+		if count := len(requests); count != 1 {
+			t.Fatalf("concurrent checks made %d index requests, want 1", count)
+		}
+	})
 }
 
 func TestCacheRequiresCurrentSigningKey(t *testing.T) {

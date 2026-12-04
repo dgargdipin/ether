@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
@@ -316,6 +317,7 @@ type Catalog struct {
 
 	yearMu         sync.RWMutex
 	yearRunning    atomic.Bool
+	demandFn       atomic.Pointer[tmdbDemandSource]
 	yearState      MovieYearProgress
 	yearGap        time.Duration
 	yearAhead      chan core.RatingKey
@@ -349,14 +351,15 @@ type Catalog struct {
 	// that read them (queryListRows), so the page's image signer, which
 	// reads the same titles right after, does not read them again; and the
 	// rows an image grant read (ArtworkRows), for the image reads after it.
-	exportCache map[exportCacheKey]cachedStoredTitle
-	countCache  map[string]cachedCount
-	countReads  flight.Group[browseCountRead, int]
-	facetReads  flight.Group[browseCountRead, []core.FacetValue]
-	browseCache map[string]cachedBrowse
-	grandCache  map[core.RatingKey]cachedBrowse
-	facetCache  map[string]cachedFacet
-	statsCache  cachedStats
+	exportCache  map[exportCacheKey]cachedStoredTitle
+	countCache   map[string]cachedCount
+	countReads   flight.Group[browseCountRead, int]
+	facetReads   flight.Group[browseCountRead, []core.FacetValue]
+	browseCache  map[string]cachedBrowse
+	episodeWalks *lru.Cache[episodeWalkKey, episodeWalkCursor] // guarded by cacheMu
+	grandCache   map[core.RatingKey]cachedBrowse
+	facetCache   map[string]cachedFacet
+	statsCache   cachedStats
 
 	personMu       sync.Mutex
 	personHydrated map[int64]time.Time
@@ -600,6 +603,7 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 		genres: map[string]map[int]string{}, listCache: map[string]listEntry{},
 		titleCache: map[core.RatingKey]cachedStoredTitle{}, countCache: map[string]cachedCount{},
 		browseCache: map[string]cachedBrowse{}, grandCache: map[core.RatingKey]cachedBrowse{}, facetCache: map[string]cachedFacet{},
+		episodeWalks:   lru.New(lru.Options[episodeWalkKey, episodeWalkCursor]{MaxEntries: 512}),
 		personHydrated: map[int64]time.Time{}, listMirrored: map[string]time.Time{}}
 	c.setNow(time.Now)
 	c.SetTMDB(client)

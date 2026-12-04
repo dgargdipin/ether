@@ -327,12 +327,36 @@ scan:
 	if len(parsed) == 0 {
 		return nil
 	}
+	b.keepArchiveScan(vols, parsed)
 	if members, err := archive.ComposeRAR(parsed); err == nil {
 		return membersToReleaseMembers(members)
 	}
 	// Partial scan of a large multi-volume archive (stopped by volume or byte
 	// budget): return deduplicated non-directory members seen in scanned volumes.
 	return partialRARMembers(parsed)
+}
+
+// keepArchiveScan hands the headers a listing has just parsed to the open path
+// (see archive_scan_cache.go), so the first open of a member does not read them
+// again. Only a complete, untruncated scan of volumes with exact sizes is kept,
+// the same entries rarFullScan stores.
+func (b *builder) keepArchiveScan(vols []*postedFile, parsed []*archive.RARVolume) {
+	if len(parsed) != len(vols) {
+		return
+	}
+	for _, v := range parsed {
+		if v != nil && len(v.Files) >= archiveListMaxMembers {
+			return
+		}
+	}
+	sizes := make([]int64, len(vols))
+	for k, pf := range vols {
+		if !pf.SizeKnown() {
+			return
+		}
+		sizes[k] = pf.Size()
+	}
+	b.e.storeArchiveScan(archiveScanKey(vols, b.rel.doc.Password()), parsed, sizes)
 }
 
 func (b *builder) listConcatRARMembers(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) []core.ReleaseMember {

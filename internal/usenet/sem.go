@@ -154,6 +154,21 @@ func (s *prioSem) setSize(size int, prefetchFraction float64) bool {
 	return true
 }
 
+// setPrefetchFraction recomputes the prefetch cap for the current size.
+// Prefetch holders above a reduced cap keep their slots until they release
+// them. It reports whether the cap changed.
+func (s *prioSem) setPrefetchFraction(fraction float64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := min(prefetchSlots(s.size, fraction), s.size)
+	if s.prefetchMax == n {
+		return false
+	}
+	s.prefetchMax = n
+	s.dispatchLocked()
+	return true
+}
+
 // TryAcquire takes a slot without waiting.
 func (s *prioSem) TryAcquire(prio core.Priority) bool {
 	prio = clampPriority(prio)
@@ -333,6 +348,7 @@ func (s *prioSem) Close() {
 // semStats is a snapshot for statistics.
 type semStats struct {
 	InUse, Prefetching, Size int
+	PrefetchMax              int // max concurrent PriorityPrefetch slots
 	Live                     int // slots held at PriorityLive
 	Waiting                  [numPriorities]int
 }
@@ -340,7 +356,7 @@ type semStats struct {
 func (s *prioSem) stats() semStats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := semStats{InUse: s.inUse, Prefetching: s.prefetching, Size: s.size, Live: s.inUse - s.nonLive}
+	st := semStats{InUse: s.inUse, Prefetching: s.prefetching, Size: s.size, PrefetchMax: s.prefetchMax, Live: s.inUse - s.nonLive}
 	for p := range s.waiters {
 		st.Waiting[p] = s.waiters[p].Len()
 	}

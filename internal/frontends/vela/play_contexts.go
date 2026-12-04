@@ -32,6 +32,10 @@ func (i *instance) recordPlayContext(r *http.Request, v *frontend.Viewer, req pl
 	if !ok || len(req.ID) > 128 {
 		return
 	}
+	settings, _ := i.velaSettings()
+	if (req.Kind == "playlist" && !offersPlaylists(settings)) || (req.Kind == "favorites" && !offersFavorites(settings)) {
+		return
+	}
 	ref := frontend.PlayContextRef{Kind: req.Kind}
 	switch req.Kind {
 	case "title", "playlist":
@@ -72,13 +76,15 @@ func (i *instance) recentPlayContexts(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
+	settings, _ := i.velaSettings()
+	showPlaylists, showFavorites := offersPlaylists(settings), offersFavorites(settings)
 	var titles []frontend.Title
 	var playlists []frontend.Playlist
 	for _, c := range recent {
 		if c.Title != nil {
 			titles = append(titles, *c.Title)
 		}
-		if c.Playlist != nil {
+		if showPlaylists && c.Playlist != nil {
 			playlists = append(playlists, *c.Playlist)
 		}
 	}
@@ -100,10 +106,10 @@ func (i *instance) recentPlayContexts(w http.ResponseWriter, r *http.Request) {
 		case c.Title != nil:
 			items = append(items, object{"kind": "title", "title": wiredTitles[ti], "playedAt": played})
 			ti++
-		case c.Playlist != nil:
+		case showPlaylists && c.Playlist != nil:
 			items = append(items, object{"kind": "playlist", "playlist": wiredPlaylists[pi], "playedAt": played})
 			pi++
-		case c.Kind == "favorites":
+		case showFavorites && c.Kind == "favorites":
 			items = append(items, object{"kind": "favorites", "role": c.Role, "playedAt": played})
 		}
 	}

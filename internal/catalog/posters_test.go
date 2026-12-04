@@ -252,3 +252,23 @@ func TestLookupTitleDrawsPosterForCJKHit(t *testing.T) {
 		t.Fatalf("search and artwork disagree on the generated poster: %q vs %q", a, b)
 	}
 }
+
+func TestFillPostersOfflineUsesCacheWithoutProbingUnknownTitles(t *testing.T) {
+	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := core.MovieKey(12)
+	c.posters.put(key, posterInfo{Path: "/cached.jpg", expires: c.now().Add(time.Hour)})
+	page := []core.Title{
+		{Key: key, Type: core.TypeMovie},
+		{Key: core.MovieKey(13), Type: core.TypeMovie},
+	}
+	c.FillPosters(t.Context(), page, func(*core.Title) bool {
+		t.Fatal("offline search probed whether an uncached title can fetch artwork")
+		return false
+	}, posterWait)
+	if page[0].PosterPath != "/cached.jpg" || page[1].PosterPath != "" {
+		t.Fatalf("unexpected offline posters: %+v", page)
+	}
+}

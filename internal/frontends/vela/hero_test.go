@@ -19,17 +19,16 @@ func TestFeaturedHeroesPreserveReceiptsAndDeduplicate(t *testing.T) {
 		return object{"kind": "title", "title": object{"id": id, "name": id, "kind": "movie", "artwork": []object{{"kind": "backdrop", "sizes": []object{{"url": "/signed/" + id, "width": 1920, "height": 1080}}}}}, "receiptToken": receipt}
 	}
 	arbitrary := object{"id": "shelf", "style": "shelf", "continuation": "exhausted", "items": []object{entry("shelf-only", "issued-shelf")}}
-	if heroes, _ := heroesFromRows([]object{arbitrary}); len(heroes) != 0 {
+	if heroes := heroesFromRows([]object{arbitrary}); len(heroes) != 0 {
 		t.Fatal("arbitrary shelf became featured", heroes)
 	}
 	featured := object{"id": "featured", "style": "hero", "purpose": frontend.RowRecentlyReleased, "continuation": "more", "nextCursor": "original-page-end", "items": []object{entry("missing-receipt", ""), entry("A", "issued-A"), entry("A", "duplicate-A"), entry("B", "issued-B"), entry("C", "issued-C"), entry("D", "issued-D"), entry("E", "issued-E"), entry("F", "issued-F")}}
 	duplicateShelf := object{"id": "also", "continuation": "exhausted", "items": []object{entry("A", "shelf-A"), entry("G", "issued-G")}}
 	rows := []object{arbitrary, featured, duplicateShelf}
-	heroes, shelves := heroesFromRows(rows)
+	heroes := heroesFromRows(rows)
 	if len(heroes) != 6 {
 		t.Fatal("feature cap/order lost", heroes)
 	}
-	chosen := map[string]bool{}
 	for n, hero := range heroes {
 		id := hero["title"].(object)["id"].(string)
 		want := string(rune('A' + n))
@@ -39,20 +38,9 @@ func TestFeaturedHeroesPreserveReceiptsAndDeduplicate(t *testing.T) {
 		if _, invented := hero["trailer"]; invented {
 			t.Fatal("uncached trailer invented")
 		}
-		chosen[id] = true
-	}
-	for _, row := range shelves {
-		if row["id"] == "featured" && row["nextCursor"] != "original-page-end" {
-			t.Fatal("dedup altered issued page offset")
-		}
-		for _, entry := range row["items"].([]object) {
-			if title, ok := entry["title"].(object); ok && chosen[title["id"].(string)] {
-				t.Fatal("featured title repeated in rows", entry)
-			}
-		}
 	}
 	if len(featured["items"].([]object)) != 8 {
-		t.Fatal("dedup mutated source visit")
+		t.Fatal("hero selection mutated source visit")
 	}
 
 	seal, err := encryption(make([]byte, 32))
@@ -95,7 +83,7 @@ func TestHeroCompositionProvenance(t *testing.T) {
 		{"id": "recent", "purpose": frontend.RowRecentlyAdded, "items": []object{entry("recent", "movie", 0)}},
 	}
 	sources := map[string]heroSource{"personal": {kind: "top-10"}, "trends": {kind: "trending"}}
-	heroes, _ := heroesFromRows(rows, sources)
+	heroes := heroesFromRows(rows, sources)
 	wants := []string{"resume", "next", "trend", "personal", "recent", "trend2"}
 	reasons := []string{"resume", "nextEpisode", "trending", "forYou", "newRelease", "trending"}
 	if len(heroes) != 6 {
@@ -175,7 +163,7 @@ func TestHeroCompositionProvenance(t *testing.T) {
 		play(12250*time.Millisecond, 2)
 	})
 	sources["personal"] = heroSource{kind: "top-10", pinned: true}
-	heroes, _ = heroesFromRows(rows, sources)
+	heroes = heroesFromRows(rows, sources)
 	if heroes[0]["title"].(object)["id"] != "personal" || heroes[0]["reason"] != "forYou" {
 		t.Fatal("owner order or honest reason lost")
 	}

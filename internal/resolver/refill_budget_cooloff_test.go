@@ -58,8 +58,8 @@ func TestRefillAndSpeculativeSearchPauseAcrossTitlesWhenBudgetExhausted(t *testi
 
 	// Speculative detail searchCached also short-circuits without hitting the indexer.
 	detailCtx := core.WithIndexerPurpose(context.Background(), core.IndexerPurposeDetail)
-	if _, _, err := s.searchCached(detailCtx, searchRequestFor(&t2), false); !errors.Is(err, core.ErrBudgetExhausted) {
-		t.Fatalf("speculative searchCached err = %v, want ErrBudgetExhausted", err)
+	if _, _, err := s.searchCached(detailCtx, searchRequestFor(&t2), false); !errors.Is(err, errSpeculativePaused) {
+		t.Fatalf("speculative searchCached err = %v, want %v", err, errSpeculativePaused)
 	}
 	if got := idx.searches.Load(); got != 1 {
 		t.Fatalf("speculative searchCached during cooloff hit indexer (%d searches)", got)
@@ -67,7 +67,9 @@ func TestRefillAndSpeculativeSearchPauseAcrossTitlesWhenBudgetExhausted(t *testi
 
 	// Foreground playback is NEVER blocked by the speculative cooloff.
 	playCtx := core.WithIndexerPurpose(context.Background(), core.IndexerPurposePlayback)
-	_, _, _ = s.searchCached(playCtx, searchRequestFor(&t2), false)
+	if _, _, err := s.searchCached(playCtx, searchRequestFor(&t2), false); !errors.Is(err, core.ErrBudgetExhausted) {
+		t.Fatalf("actual indexer refusal = %v, want ErrBudgetExhausted", err)
+	}
 	<-idx.started
 	if got := idx.searches.Load(); got != 2 {
 		t.Fatalf("foreground playback did not reach indexer during speculative cooloff: searches=%d", got)

@@ -69,6 +69,11 @@ func prepareAcquire(ctx context.Context, p Provider, req AcquireRequest, knownCa
 	if !knownCached {
 		cached, err := p.CheckCached(ctx, []string{hash})
 		if err == nil {
+			if VerdictOf(cached, hash) == CacheUnknown {
+				// A private torrent is only touched when known cached;
+				// an unknown verdict skips it like a negative one.
+				return AcquireRequest{}, core.ErrPrivateUncached
+			}
 			if !cached[hash] {
 				return AcquireRequest{}, core.ErrPrivateUncached
 			}

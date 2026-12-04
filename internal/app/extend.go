@@ -9,6 +9,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/plugins/studio"
 )
 
@@ -55,8 +56,10 @@ func (a *App) buildExtensibility(ctx context.Context, cfg config.Config) error {
 		a.migrateLegacyStremio(mctx)
 		a.reapplyAddonIndexers()
 	}()
-	if err := studio.RegisterTools(a.extendRT.tools, studio.ToolDeps{Studio: a.pluginsRT.studio, Registry: a.extendRT.registry, TextResolver: a.pluginTextResolver(), Manager: a.pluginsRT.mgr}); err != nil {
-		return fmt.Errorf("Studio tools: %w", err)
+	if a.pluginsRT.studio != nil {
+		if err := studio.RegisterTools(a.extendRT.tools, studio.ToolDeps{Studio: a.pluginsRT.studio, Registry: a.extendRT.registry, TextResolver: a.pluginTextResolver(), Manager: a.pluginsRT.mgr}); err != nil {
+			return fmt.Errorf("Studio tools: %w", err)
+		}
 	}
 	if a.agentRT, err = a.buildAgent(ctx, cfg); err != nil {
 		return fmt.Errorf("agent: %w", err)
@@ -69,7 +72,7 @@ func (a *App) extensibilityHandlers(m map[string]http.Handler) {
 	if a.extendRT == nil {
 		return
 	}
-	m["extend/registry"] = extend.Handler(a.extendRT.registry, a.pluginTextResolver())
+	m["extend/registry"] = route.Leaf(extend.Handler(a.extendRT.registry, a.pluginTextResolver()))
 	a.consoleStreamHandlers(m)
 	a.pluginHandlers(m)
 	a.agentHandlers(m)
@@ -78,7 +81,7 @@ func (a *App) extensibilityHandlers(m map[string]http.Handler) {
 
 // mountExtensibility mounts routes that do not use owner-token auth: the MCP
 // endpoint (MCP grants) and the plugin tunnel and host API (plugin
-// credentials). Each is LAN-only like the console.
+// credentials). Hosted MCP machine endpoints bypass proxy SSO.
 func (a *App) mountExtensibility(mux *http.ServeMux) {
 	a.mountMCP(mux)
 	a.mountPlugins(mux)

@@ -3,28 +3,29 @@ package mediabrowser
 import (
 	"context"
 	"strconv"
+	"strings"
 )
 
-// Emby's NameLongIdPair uses a numeric ID; Jellyfin uses the Host's GUID.
-func (i *instance) namedFacetWireID(ctx context.Context, kind, id string) (any, bool) {
-	if i.protocol != "emby" {
-		return id, true
-	}
-	n, err := i.host.IDs.Compact(ctx, "emby", "facet-"+kind, id)
-	return n, err == nil && n > 0
+// Emby item links use one compact namespace for named facets. Storing the
+// name in the reference lets a detail lookup probe the vocabulary by name.
+const embyNamedFacetKind = "facet-named"
+
+func (i *instance) embyFacetNumber(ctx context.Context, kind, name string) (int32, error) {
+	return i.host.IDs.Compact(ctx, "emby", embyNamedFacetKind, kind+":"+name)
 }
 
-func (i *instance) resolveNamedFacetWireID(ctx context.Context, kind, id string) (string, error) {
-	if i.protocol != "emby" || (kind != "genre" && kind != "studio") {
-		return id, nil
-	}
+func (i *instance) embyFacetRef(ctx context.Context, id string) (kind, name string, err error) {
 	n, err := strconv.ParseInt(id, 10, 32)
+	if err != nil || n <= 0 || i.protocol != "emby" {
+		return "", "", strconv.ErrSyntax
+	}
+	ref, err := i.host.IDs.Resolve(ctx, "emby", embyNamedFacetKind, int32(n))
 	if err != nil {
-		// Preserve ordinary GUID-based filters from the facet list routes.
-		return id, nil
+		return "", "", err
 	}
-	if n <= 0 {
-		return "", strconv.ErrSyntax
+	kind, name, ok := strings.Cut(ref, ":")
+	if !ok || name == "" || (kind != "genre" && kind != "musicgenre" && kind != "studio") {
+		return "", "", strconv.ErrSyntax
 	}
-	return i.host.IDs.Resolve(ctx, "emby", "facet-"+kind, int32(n))
+	return kind, name, nil
 }

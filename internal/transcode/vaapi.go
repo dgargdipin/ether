@@ -200,7 +200,7 @@ func newVAAPIToneMapper(d hwDetector, f features, hw core.HWAccel, ffprobe, dir 
 						candidates := vaapiToneCandidates(f, hw, key)
 						if len(candidates) > 0 {
 							probes[key] = sync.OnceValue(func() vaapiToneMethod {
-								return probeVAAPIToneMap(d, hw, ffprobe, dir, key, candidates)
+								return probeVAAPIToneMap(context.Background(), d, hw, ffprobe, dir, key, candidates)
 							})
 						}
 					}
@@ -239,7 +239,7 @@ func vaapiToneCandidates(f features, hw core.HWAccel, key vaapiToneKey) []vaapiT
 	return candidates
 }
 
-func probeVAAPIToneMap(d hwDetector, hw core.HWAccel, ffprobe, dir string, key vaapiToneKey, candidates []vaapiToneMethod) vaapiToneMethod {
+func probeVAAPIToneMap(ctx context.Context, d hwDetector, hw core.HWAccel, ffprobe, dir string, key vaapiToneKey, candidates []vaapiToneMethod) vaapiToneMethod {
 	if d.vaapiVulkan.unavailable() && !slices.ContainsFunc(candidates, func(method vaapiToneMethod) bool {
 		return !method.usesVulkan()
 	}) {
@@ -250,7 +250,7 @@ func probeVAAPIToneMap(d hwDetector, hw core.HWAccel, ffprobe, dir string, key v
 		return ""
 	}
 	defer os.RemoveAll(tmp)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	sample, out := filepath.Join(tmp, "hdr.mkv"), filepath.Join(tmp, "sdr.mkv")
 	src := vaapiHDRSample(key, 320, 240, 1)

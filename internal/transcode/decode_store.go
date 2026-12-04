@@ -41,7 +41,7 @@ func (c *decodeProbeCache) identifyBuild() {
 // or how its output is judged changes: results recorded by older logic (for
 // example failures caused by libva banner lines before 0.3.16) must be probed
 // again rather than reused for as long as the FFmpeg binary stays the same.
-const decodeProbeVersion = 2
+const decodeProbeVersion = 3
 
 func (c *decodeProbeCache) storeKey(k decodeKey) string {
 	// A shared cluster store must not reuse another node's device capabilities.

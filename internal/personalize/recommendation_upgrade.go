@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -21,6 +22,13 @@ const (
 func init() {
 	store.Register("personalize", 8, `
 CREATE TABLE personalize_recommendation_upgrades (name TEXT PRIMARY KEY);
+`)
+	// The history upgrade walks these keys in day/time order. The original
+	// day-only and viewer-first indexes can re-sort an entire day per page.
+	store.Register("personalize", 10, `
+CREATE INDEX personalize_row_impr_history ON personalize_row_impressions(day,user_id,hub_id);
+CREATE INDEX personalize_item_impr_history ON personalize_item_impressions(day,user_id,item_key,hub_id);
+CREATE INDEX personalize_plays_history ON personalize_plays(started_at,id);
 `)
 	store.RegisterLocalTable("personalize_recommendation_upgrades")
 }
@@ -89,7 +97,11 @@ func (o Options) UpgradeRecommendationHistory(ctx context.Context) error {
 	stages := []func(context.Context, *sql.Tx, *recommendationHistoryCursor) (int, error){
 		backfillRecommendationRows, backfillRecommendationTitles, s.backfillRecommendationPlays,
 	}
+	if cursor.Stage < len(stages) {
+		store.WorkProgress(ctx, "personalize/8", cursor.Stage, len(stages))
+	}
 	for cursor.Stage < len(stages) {
+		stage := cursor.Stage
 		if err := recommendationHistoryTransaction(ctx, s.db, func(tx *sql.Tx) error {
 			count, err := stages[cursor.Stage](ctx, tx, &cursor)
 			if err != nil {
@@ -108,6 +120,9 @@ func (o Options) UpgradeRecommendationHistory(ctx context.Context) error {
 			return err
 		}); err != nil {
 			return err
+		}
+		if cursor.Stage != stage {
+			store.WorkProgress(ctx, "personalize/8", cursor.Stage, len(stages))
 		}
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO personalize_recommendation_upgrades(name) VALUES (?)
@@ -144,15 +159,30 @@ func recommendationHistoryPage[T any](ctx context.Context, tx *sql.Tx, query str
 	return page, rows.Err()
 }
 
+func (c *recommendationHistoryCursor) impressionStart() (int, int64) {
+	if c.Day < c.From {
+		// Start before every valid viewer on the first eligible day.
+		return c.From, math.MinInt64
+	}
+	return c.Day, c.User
+}
+
+const recommendationTitleHistorySQL = `SELECT i.day, i.user_id, i.item_key, i.hub_id, COALESCE(r.kind,'')
+		FROM personalize_item_impressions i LEFT JOIN personalize_row_impressions r
+		ON r.user_id=i.user_id AND r.day=i.day AND r.hub_id=i.hub_id
+		WHERE i.day <= ? AND (i.day,i.user_id,i.item_key,i.hub_id)>(?,?,?,?)
+		ORDER BY i.day,i.user_id,i.item_key,i.hub_id LIMIT ?`
+
 func backfillRecommendationRows(ctx context.Context, tx *sql.Tx, c *recommendationHistoryCursor) (int, error) {
 	type row struct {
 		day, position            int
 		user                     int64
 		hub, kind, title, device string
 	}
+	day, user := c.impressionStart()
 	page, err := recommendationHistoryPage(ctx, tx, `SELECT day, user_id, hub_id, kind, title, device, best_position
-		FROM personalize_row_impressions WHERE day BETWEEN ? AND ? AND (day,user_id,hub_id)>(?,?,?)
-		ORDER BY day,user_id,hub_id LIMIT ?`, []any{max(c.From, c.Day), c.Until, c.Day, c.User, c.Hub}, func(r *sql.Rows, v *row) error {
+		FROM personalize_row_impressions WHERE day <= ? AND (day,user_id,hub_id)>(?,?,?)
+		ORDER BY day,user_id,hub_id LIMIT ?`, []any{c.Until, day, user, c.Hub}, func(r *sql.Rows, v *row) error {
 		return r.Scan(&v.day, &v.user, &v.hub, &v.kind, &v.title, &v.device, &v.position)
 	})
 	if err != nil {
@@ -187,11 +217,8 @@ func backfillRecommendationTitles(ctx context.Context, tx *sql.Tx, c *recommenda
 		user, key int64
 		hub, kind string
 	}
-	page, err := recommendationHistoryPage(ctx, tx, `SELECT i.day, i.user_id, i.item_key, i.hub_id, COALESCE(r.kind,'')
-		FROM personalize_item_impressions i LEFT JOIN personalize_row_impressions r
-		ON r.user_id=i.user_id AND r.day=i.day AND r.hub_id=i.hub_id
-		WHERE i.day BETWEEN ? AND ? AND (i.day,i.user_id,i.item_key,i.hub_id)>(?,?,?,?)
-		ORDER BY i.day,i.user_id,i.item_key,i.hub_id LIMIT ?`, []any{max(c.From, c.Day), c.Until, c.Day, c.User, c.Item, c.Hub},
+	day, user := c.impressionStart()
+	page, err := recommendationHistoryPage(ctx, tx, recommendationTitleHistorySQL, []any{c.Until, day, user, c.Item, c.Hub},
 		func(r *sql.Rows, v *item) error { return r.Scan(&v.day, &v.user, &v.key, &v.hub, &v.kind) })
 	if err != nil {
 		return 0, err
@@ -216,9 +243,13 @@ func backfillRecommendationTitles(ctx context.Context, tx *sql.Tx, c *recommenda
 }
 
 func (s *sqlStore) backfillRecommendationPlays(ctx context.Context, tx *sql.Tx, c *recommendationHistoryCursor) (int, error) {
+	at, id := c.At, c.ID
+	if from := ms(dayTime(c.From, s.loc)); at < from {
+		at, id = from-1, math.MaxInt64
+	}
 	page, err := recommendationHistoryPage(ctx, tx, `SELECT id,user_id,item_key,hub_id,kind,started_at,duration_ms,start_fraction,max_fraction,completed
-		FROM personalize_plays WHERE started_at BETWEEN ? AND ? AND (started_at,id)>(?,?)
-		ORDER BY started_at,id LIMIT ?`, []any{max(ms(dayTime(c.From, s.loc)), c.At), c.End, c.At, c.ID}, func(r *sql.Rows, p *playRecord) error {
+		FROM personalize_plays WHERE started_at <= ? AND (started_at,id)>(?,?)
+		ORDER BY started_at,id LIMIT ?`, []any{c.End, at, id}, func(r *sql.Rows, p *playRecord) error {
 		var at, duration int64
 		var completed int
 		err := r.Scan(&p.id, &p.userID, &p.key, &p.hubID, &p.kind, &at, &duration, &p.startFraction, &p.maxFraction, &completed)

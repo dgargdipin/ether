@@ -48,11 +48,41 @@ func (h *Handler) pageRoutes(api func(pattern string, fn http.HandlerFunc)) {
 	api("PUT /api/pages/{key}", h.handlePutPage)
 	api("DELETE /api/pages/{key}", h.handleResetPage)
 	api("GET /api/pages/{key}/sources", h.handlePageSources)
+	api("GET /api/pages/{key}/template", h.handlePageTemplate)
 	api("POST /api/pages/{key}/preview", h.handlePagePreview)
 	api("POST /api/pages/{key}/rows/preview", h.handlePageRowPreview)
 	api("POST /api/pages/{key}/impact", h.handlePageImpact)
 	api("GET /api/collections/{id}/usage", h.handleCollectionUsage)
 	api("GET /api/row-sources/facets/{library}/{facet}", h.handleRowSourceFacets)
+}
+
+// pageTemplates gives a page's default rows (Reset to default).
+type pageTemplates interface {
+	TemplatePage(ctx context.Context, key core.PageKey) (core.RowPage, error)
+}
+
+// handlePageTemplate returns the page's default rows; the console puts them
+// in the draft, so nothing changes until the owner saves.
+func (h *Handler) handlePageTemplate(w http.ResponseWriter, r *http.Request) {
+	e, ok := h.pagesEngine(w)
+	if !ok {
+		return
+	}
+	key, ok := pageKey(w, r)
+	if !ok {
+		return
+	}
+	tp, ok := e.(pageTemplates)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "no_template", "this server has no default rows for pages")
+		return
+	}
+	p, err := tp.TemplatePage(r.Context(), key)
+	if err != nil {
+		writePageError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
 }
 
 // pagesEngine returns the engine, or writes 503 when there is none.
@@ -350,7 +380,11 @@ func (h *Handler) handlePageRowPreview(w http.ResponseWriter, r *http.Request) {
 		writePageError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"rows": previewRows(out.Rows), "total": out.Total})
+	response := map[string]any{"rows": previewRows(out.Rows), "total": out.Total}
+	if out.CollectionPage != nil {
+		response["collectionPage"] = map[string]any{"name": out.CollectionPage.Name, "rows": previewRows(out.CollectionPage.Rows)}
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 // handlePageImpact takes {page, device?, at?} and answers "Affects N

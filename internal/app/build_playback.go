@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/markers"
 	"github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -44,8 +45,9 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 	a.buildPlaybackPresentation()
 	// Playback and prefetch.
 	a.playback, err = playback.New(playback.Deps{
-		OpenResolution: a.openVaultResolution,
-		AugmentMedia:   a.enrichSubtitles,
+		OpenResolution:  a.openVaultResolution,
+		CheckResolution: a.checkReleaseResolution,
+		AugmentMedia:    a.enrichSubtitles,
 		NativeProbe: func(ctx context.Context, src core.MediaSource) (*core.MediaInfo, error) {
 			return transcode.ProbeSource(ctx, src, src.Size())
 		},
@@ -130,6 +132,9 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 	a.initMediaEventBridges()
 	if a.resolver != nil {
 		a.resolver.SetProbedMedia(a.playback.CachedReleaseProbe)
+		if video, ok := tc.(interface{ VideoTranscodingOff() bool }); ok {
+			a.resolver.SetVideoUnavailable(video.VideoTranscodingOff)
+		}
 		if a.cache != nil {
 			a.resolver.SetLocalCacheLookup(func(releaseID string) bool {
 				return releaseID != "" && a.cache.ReleaseBytes(releaseID) > 0
@@ -181,7 +186,11 @@ func (a *App) buildPlaybackPresentation() {
 				if err != nil || u == nil {
 					return nil, nil
 				}
-				return a.resolver.ProfileFor(core.ClientCaps{}, u).PreferredLanguages, nil
+				profile := a.resolver.ProfileFor(core.ClientCaps{}, u)
+				if lang := releaseparse.LanguageName(profile.Language); releaseparse.KnownLanguage(lang) {
+					return []string{lang}, nil
+				}
+				return profile.PreferredLanguages, nil
 			})
 			return langs
 		},
@@ -307,5 +316,8 @@ func playbackFetchNZB(a *App, dataDir string) func(context.Context, core.Release
 	if a.opts.FixtureMedia != nil {
 		return a.opts.FixtureMedia.FetchNZB
 	}
-	return parityIndexer(a.sources, dataDir).FetchNZB
+	fetch := parityIndexer(a.sources, dataDir).FetchNZB
+	return func(ctx context.Context, release core.Release) ([]byte, error) {
+		return a.resolver.FetchPlaybackNZB(ctx, release, fetch)
+	}
 }

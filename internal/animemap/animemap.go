@@ -207,14 +207,6 @@ func optionalNonNegInt(raw json.RawMessage) (int, bool) {
 	return v, true
 }
 
-func parse(r io.Reader) (*index, error) {
-	fribb, err := parseFribbRecords(r)
-	if err != nil {
-		return nil, err
-	}
-	return buildIndex(fribb, nil, nil), nil
-}
-
 func parseFribbRecords(r io.Reader) ([]*rawRecord, error) {
 	dec := json.NewDecoder(r)
 	dec.UseNumber()

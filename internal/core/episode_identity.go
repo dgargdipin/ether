@@ -20,4 +20,5 @@ type EpisodeNamesake struct {
 	Language     string
 	Genres       []string
 	Keywords     []string
+	Upcoming     bool // The locally known series premiere date is in the future.
 }

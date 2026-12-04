@@ -144,3 +144,80 @@ func (s *Service) PrefetchNamedFacetIDs(ctx context.Context, viewer *core.Viewer
 	}
 	return nil
 }
+
+// LookupNamedFacet resolves exact catalogue or plugin metadata for an active
+// viewer. Browse applies the viewer's policy to titles inside the facet.
+func (s *Service) LookupNamedFacet(ctx context.Context, viewer *core.Viewer, viewID, kind, name string) (core.FacetValue, error) {
+	v, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return core.FacetValue{}, err
+	}
+	music := kind == "musicgenre"
+	if music {
+		kind = "genre"
+	}
+	var libs []core.Library
+	if viewID != "" && s.d.PluginLibraries != nil {
+		lib, _, err := s.publishedLibraryByViewID(ctx, v, viewID)
+		if err != nil {
+			return core.FacetValue{}, err
+		}
+		libs = []core.Library{lib}
+		if lib.Source == core.LibraryPlugin {
+			return s.lookupPluginNamedFacet(ctx, libs, music, kind, name)
+		}
+	}
+	facet := core.FacetValue{ID: facetID(kind, name), Key: name, Title: name}
+	if !music && s.d.HasNamedFacet != nil {
+		catalogue, err := s.facetLibraries(v, "")
+		if err != nil {
+			return core.FacetValue{}, err
+		}
+		if len(catalogue) > 0 {
+			found, err := s.d.HasNamedFacet(ctx, kind, name)
+			if err != nil || found {
+				return facet, err
+			}
+		}
+	}
+	if viewID != "" || s.d.PluginLibraries == nil {
+		return core.FacetValue{}, core.ErrNotFound
+	}
+	libs, err = s.d.PluginLibraries.Libraries(ctx)
+	if err != nil {
+		return core.FacetValue{}, err
+	}
+	allowed := make([]core.Library, 0, len(libs))
+	for _, lib := range libs {
+		if v.AllowsLibrary(lib.ID) {
+			allowed = append(allowed, lib)
+		}
+	}
+	return s.lookupPluginNamedFacet(ctx, allowed, music, kind, name)
+}
+
+func (s *Service) lookupPluginNamedFacet(ctx context.Context, libs []core.Library, music bool, kind, name string) (core.FacetValue, error) {
+	probe, ok := s.d.PluginLibraries.(interface {
+		HasNamedFacet(context.Context, core.Library, string, string) (bool, error)
+	})
+	if !ok {
+		return core.FacetValue{}, core.ErrNotFound
+	}
+	for _, lib := range libs {
+		if lib.Source != core.LibraryPlugin {
+			continue
+		}
+		mt, native, published := s.publishedLibrary(ctx, lib)
+		if !published || (music && native != "music" && mt != "music") {
+			continue
+		}
+		found, err := probe.HasNamedFacet(ctx, lib, kind, name)
+		if err != nil {
+			return core.FacetValue{}, err
+		}
+		if found {
+			return core.FacetValue{ID: facetID(kind, name), Key: name, Title: name}, nil
+		}
+	}
+	return core.FacetValue{}, core.ErrNotFound
+}

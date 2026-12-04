@@ -16,8 +16,10 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/animemap"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/httpclient"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -393,7 +395,9 @@ func (s *Service) runSeaDexJob(job seaDexJob) {
 			boundMap(s.seaDexFail, maxSeaDexMem, func(t time.Time) bool { return fetchedAt.Sub(t) >= seaDexFailureBackoff })
 			s.seaDexFail[alID] = fetchedAt
 			s.mu.Unlock()
-			s.log.Debug("seadex lookup failed", "anilist_id", alID, "err", err)
+			if debuggate.Enabled(s.bgCtx, s.log) {
+				s.log.Debug("seadex lookup failed", "anilist_id", alID, "outcome", logredact.ErrorKind(err))
+			}
 		}
 		return
 	}

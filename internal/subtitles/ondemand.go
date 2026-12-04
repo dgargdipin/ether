@@ -50,7 +50,7 @@ type offer struct {
 }
 
 func sidecarStream(index int, lang string, sel selection) core.StreamInfo {
-	title := sidecarTitle(lang, sel.Release)
+	title := sidecarTitle(lang, sel.Release, sel.ProviderTitle)
 	if sel.SDH && !tokens(title)["sdh"] {
 		// trackprefs detects SDH from the track title; without this marker
 		// an SDH sidecar could never match an sdh style/memory choice.
@@ -435,18 +435,9 @@ func (s *Service) DownloadOnDemand(ctx context.Context, title *core.Title, fileI
 		return core.StreamInfo{}, core.ErrNotFound
 	}
 	id := cacheID(title, o.lang, fileID)
-	if o.cand.PluginID != "" {
-		s.mu.Lock()
-		p := s.pluginProviders[o.cand.PluginID]
-		s.mu.Unlock()
-		if p == nil {
-			return core.StreamInfo{}, core.ErrNotFound
-		}
-		var err error
-		ctx, err = p.Pick(ctx, title, o.cand)
-		if err != nil {
-			return core.StreamInfo{}, err
-		}
+	ctx, err := s.pickPluginSubtitle(ctx, title, o.cand)
+	if err != nil {
+		return core.StreamInfo{}, err
 	}
 	if _, err := s.fetchAndCache(ctx, id, o.cand, title.Key); err != nil {
 		return core.StreamInfo{}, err
@@ -462,7 +453,7 @@ func (s *Service) DownloadOnDemand(ctx context.Context, title *core.Title, fileI
 	}
 	b, _ := json.Marshal(sel)
 	s.pickMu.Lock()
-	err := s.writeIndexFile(p, b)
+	err = s.writeIndexFile(p, b)
 	s.pickMu.Unlock()
 	if err != nil {
 		return core.StreamInfo{}, err

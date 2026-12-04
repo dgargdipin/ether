@@ -122,7 +122,7 @@ type Presence struct {
 
 func NewPresence(o PresenceOptions) *Presence {
 	if o.StreamClient == nil {
-		tr := egress.Transport(egress.CapDirect)
+		tr := egress.Transport(egress.CapPlexTV)
 		tr.TLSClientConfig = &tls.Config{ServerName: PubsubTLSName, MinVersion: tls.VersionTLS12}
 		tr.ForceAttemptHTTP2 = false
 		tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}

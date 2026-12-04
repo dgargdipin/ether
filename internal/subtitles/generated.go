@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
@@ -15,6 +16,40 @@ import (
 // A later call with the same title, language and file ID returns the cached
 // track and does not rewrite it. It never contacts a provider.
 func (s *Service) StoreText(title *core.Title, lang, label, text string, fileID int64) (core.StreamInfo, error) {
+	st, err := s.CacheGeneratedText(title, lang, label, text, fileID)
+	if err != nil {
+		return core.StreamInfo{}, err
+	}
+	lang = st.Language
+	sel := selection{ID: cacheID(title, lang, fileID), FileID: fileID, Language: lang, Release: label, At: s.now().UTC()}
+	p := s.manualPath(title.Key, lang)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return core.StreamInfo{}, err
+	}
+	b, err := json.Marshal(sel)
+	if err != nil {
+		return core.StreamInfo{}, err
+	}
+	s.pickMu.Lock()
+	err = s.writeIndexFile(p, b)
+	s.pickMu.Unlock()
+	return st, err
+}
+
+// GeneratedText looks up a generated track by its exact language and cache ID.
+func (s *Service) GeneratedText(title *core.Title, lang, label string, fileID int64) (core.StreamInfo, bool) {
+	if s == nil || title == nil || s.dir == "" || lang == "" {
+		return core.StreamInfo{}, false
+	}
+	id := cacheID(title, lang, fileID)
+	if !s.cached(id, "srt") || !s.cached(id, "vtt") {
+		return core.StreamInfo{}, false
+	}
+	return generatedStream(id, lang, label), true
+}
+
+// CacheGeneratedText writes both formats without changing any viewer's selection.
+func (s *Service) CacheGeneratedText(title *core.Title, lang, label, text string, fileID int64) (core.StreamInfo, error) {
 	if title == nil || s == nil || s.dir == "" {
 		return core.StreamInfo{}, fmt.Errorf("subtitle cache unavailable")
 	}
@@ -48,22 +83,11 @@ func (s *Service) StoreText(title *core.Title, lang, label, text string, fileID 
 			}
 		}
 	}
-	sel := selection{ID: id, FileID: fileID, Language: lang, Release: label, At: s.now().UTC()}
-	p := s.manualPath(title.Key, lang)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return core.StreamInfo{}, err
-	}
-	b, err := json.Marshal(sel)
-	if err != nil {
-		return core.StreamInfo{}, err
-	}
-	s.pickMu.Lock()
-	err = s.writeIndexFile(p, b)
-	s.pickMu.Unlock()
-	if err != nil {
-		return core.StreamInfo{}, err
-	}
-	return sidecarStream(0, lang, sel), nil
+	return generatedStream(id, lang, label), nil
+}
+
+func generatedStream(id, lang, label string) core.StreamInfo {
+	return core.StreamInfo{Type: "subtitle", Codec: "srt", Language: lang, Title: label, External: true, ExternalURL: URLPrefix + id}
 }
 
 // StreamByFileID returns a generated or picked sidecar already on disk.
@@ -89,7 +113,7 @@ func (s *Service) SourceText(key core.RatingKey, except string) (lang, text stri
 	except = langtag.Normalize(except)
 	var fallbackLang, fallback string
 	for _, e := range s.titleSelections(key) {
-		if e.lang == except {
+		if langtag.MatchTier(e.lang, except) > 0 || e.sel.Release == "Translated (AI)" || e.sel.Release == "Translated from the existing subtitles" {
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join(s.dir, e.sel.ID+".srt"))
@@ -154,4 +178,20 @@ func (s *Service) ManualSidecars(title *core.Title, embedded []core.StreamInfo) 
 		}
 	}
 	return out
+}
+
+// CachedSourceText reads original cue timings from a local sidecar. It never
+// fetches an add-on URL or uses a correction made for another release.
+func (s *Service) CachedSourceText(url string) []byte {
+	id, ok := strings.CutPrefix(url, URLPrefix)
+	if !ok || len(id) != 20 || strings.Trim(id, "0123456789abcdef") != "" {
+		return nil
+	}
+	path := filepath.Join(s.dir, id+".srt")
+	st, err := os.Stat(path)
+	if err != nil || st.Size() > 2<<20 {
+		return nil
+	}
+	b, _ := os.ReadFile(path)
+	return b
 }

@@ -179,6 +179,7 @@ be overwritten or deleted by a plugin.
 | kind_resolver / matcher | kind resolve/match handlers | ResolveSources, CachePut/Open/Delete; sources permission |
 | stream_source / debrid_provider | Stremio stream; lazy open (`GET /ether/open/{id}`) / debrid routes; opt-in category search (`source.search` → `GET /ether/search`, `GET /ether/files/{id}`) | HTTPFetch, SecretGet |
 | debrid_cache_hints | `POST /ether/debrid/hints` on a viewer's Play: which listed torrents a debrid service holds ([plugin-debrid.md](../docs/plugin-debrid.md)) | HTTPFetch, SecretGet, KV |
+| debrid_cache_hints_search | the same route when a title's search results are gathered (up to 100 public torrents, deadline in `X-Ether-Deadline`); valid on its own, never asked at Play, also beside debrid_cache_hints | HTTPFetch, SecretGet, KV |
 | metadata | `/meta/{type}/{id}.json`, contributes.metadata | HTTPFetch, CatalogGet |
 | notify / events | notify send/test; event subscribe (`POST /ether/event`) + custom `events.publish` | HTTPFetch, SecretGet, KV, PublishEvent (`ether.events.publish`) |
 | flow_actions | `contributes.flowActions` + `POST /ether/v1/flow-actions/{key}` (with `X-Ether-Idempotency-Key`) | KV (idempotency deduplication), HTTPFetch, PublishEvent |
@@ -436,7 +437,7 @@ than billed as guest wall time):
 | `/ether/v1/kinds/*/resolve` | 12 s | 120,000 units |
 | `/ether/v1/kinds/*/live/resolve`, `/ether/v1/kinds/*/match` | 5 s | 50,000 units |
 | `/catalog/*`, `/meta/*`, `/ether/metadata/*`, `/ether/markers*`, `/ether/v1/kinds/*/search`, `/ether/v1/kinds/*/items/*` | 10 s (20 s for Stremio `/catalog/*`) | 100,000 units (200,000 for Stremio `/catalog/*`) |
-| `/ether/debrid/hints` | 500 ms | 5,000 units |
+| `/ether/debrid/hints` | 500 ms; up to 2 s at search time (debrid_cache_hints_search, within the granted deadline) | 5,000 units; 10,000 units per second of that deadline at search time (within the granted budget) |
 | `/ether/options/*`, `/ether/view/*` | 2 s | Owner-granted ceiling |
 | `/ether/configure`, `/ether/health` | 5 s | Owner-granted ceiling |
 | `/ether/test` | 15 s | Owner-granted ceiling |
@@ -529,6 +530,13 @@ To serve Music or Books searches too, declare
 `{files: [{path, size}]}`) and `openStream` with `file` / `fileIndex`. Declare
 the host the opened URL lives on in `permissions.network`. See
 "Source plugins that answer category searches" in docs/plugin-kinds.md.
+
+If your upstream answers a whole season in one request, set
+`contributes.source.season: true`: "Pin a release for every episode" then
+asks the season lookup (`/stream/series/{id}:{season}:1.json` with the
+`season` hint and no `episode` hint) once and fills every episode from it.
+Play still asks per episode. See "Source plugins that answer a whole season"
+in docs/plugin-kinds.md.
 
 ### 4. Notification channel
 
@@ -642,6 +650,14 @@ conformance, package, and check the visible result on your own development serve
 Never claim offline conformance proves playback on a real client. New host
 services belong in the generated reference source list and this service map;
 regenerate the reference instead of duplicating contracts in prose.
+
+## Resolver source exclusions
+
+Use stable `PlayableSource.id` values and omit IDs in `client.exclude` from
+`/resolve` results. Optional `client.host_refused` identifies the subset
+Ether refused while opening bytes. A same-press retry has at most three seconds,
+so offer an already-known alternative or return `{sources:[]}`. See
+[resolver source exclusions](../docs/plugin-kinds.md#resolver-source-exclusions).
 
 ## Slow resolution and remote verification
 

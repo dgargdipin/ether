@@ -10,6 +10,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/egress"
 )
 
 var pmsVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-[a-zA-Z0-9]+$`)
@@ -50,7 +53,7 @@ func NewerPMSVersion(a, b string) bool {
 // version metadata; it never downloads or executes a Plex server binary.
 func LatestPublicVersion(ctx context.Context, hc *http.Client, endpoint string) (string, error) {
 	if hc == nil {
-		hc = http.DefaultClient
+		hc = egress.Client(egress.CapPlexTV, 30*time.Second)
 	}
 	if endpoint == "" {
 		endpoint = "https://plex.tv/api/downloads/5.json"

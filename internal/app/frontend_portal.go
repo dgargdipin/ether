@@ -485,7 +485,7 @@ func (r *frontendRuntime) portalURLForAddr(ctx context.Context, req *http.Reques
 		interfaces, _ = remote.LANAddresses(remote.LANOptions{IncludeIPv6: true})
 	}
 	var connections []remote.Connection
-	for _, raw := range cfg.Plex.CustomURLs {
+	for _, raw := range cfg.Plex.EffectiveCustomURLs() {
 		connections = append(connections, remote.Connection{URI: raw, Custom: true})
 	}
 	if r.app != nil && r.app.registrar != nil {
@@ -571,7 +571,7 @@ func (r *frontendRuntime) portalSecureURLForAddr(ctx context.Context, req *http.
 	if r.app != nil && r.app.registrar != nil {
 		connections = append(connections, r.app.registrar.Status().Connections...)
 	}
-	for _, raw := range cfg.Plex.CustomURLs {
+	for _, raw := range cfg.Plex.EffectiveCustomURLs() {
 		connections = append(connections, remote.Connection{URI: raw, Custom: true})
 	}
 	return portalSecureAddress(ctx, ip, host, port, interfaces, connections)
@@ -582,7 +582,7 @@ func (r *frontendRuntime) portalSecureURLForAddr(ctx context.Context, req *http.
 func frontendPublishedOrigin(cfg config.Config, id string, requireHTTPS bool) (string, bool) {
 	var rawList []string
 	if id == "plex" {
-		rawList = cfg.Plex.CustomURLs
+		rawList = cfg.Plex.EffectiveCustomURLs()
 	} else {
 		rawList = cfg.Frontends[id].EffectivePublishedAddresses()
 	}
@@ -598,10 +598,13 @@ func frontendPublishedOrigin(cfg config.Config, id string, requireHTTPS bool) (s
 }
 
 func configuredOrigin(cfg config.Config, defaultPort string) (string, bool) {
-	for _, raw := range cfg.Plex.CustomURLs {
+	for _, raw := range cfg.Plex.EffectiveCustomURLs() {
 		if base, ok := parseConfiguredURL(raw); ok {
 			return base, true
 		}
+	}
+	if config.EnvPublicURLSet() {
+		return "", false
 	}
 	if host := strings.TrimSpace(cfg.Plex.PublicHost); host != "" {
 		if strings.HasPrefix(host, "http://") || strings.HasPrefix(host, "https://") {
@@ -856,12 +859,8 @@ func portalPublicAddress(ctx context.Context, connections []remote.Connection) (
 	return "", errors.New("public address unavailable")
 }
 
-// secureOrigins reads the same published snapshot as Plex resources. It does
+// secureOriginsFor reads the same published snapshot as Plex resources. It does
 // no reachability probes and never upgrades an untrusted request hostname.
-func (r *frontendRuntime) secureOrigins(ctx context.Context, req *http.Request) []string {
-	return r.secureOriginsFor(ctx, "", req)
-}
-
 func (r *frontendRuntime) secureOriginsFor(ctx context.Context, id frontend.Protocol, req *http.Request) []string {
 	if r.app == nil {
 		return nil

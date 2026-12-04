@@ -77,7 +77,7 @@ func (m *Manager) ReplaceWarmSource(ctx context.Context, user *core.User, key co
 		return err
 	}
 	if m.resume != nil {
-		rec := resumeRecord{userID: user.ID, key: key, release: res.Release, profile: profileKey(profile), originalLanguage: title.Language, size: g.src.Size(), duration: duration, updatedAt: m.now()}
+		rec := resumeRecord{userID: user.ID, key: key, release: res.Release, profile: profileKey(profile), originalLanguage: title.Language, size: g.src.Size(), duration: duration, healthVerified: res.HealthVerified, updatedAt: m.now()}
 		err = m.resume.putWithProbe(ctx, rec, res.NZB, keyframesOf(tm.Points), info)
 		if err != nil {
 			return err

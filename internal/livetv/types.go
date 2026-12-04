@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/livetv/guideprovider"
 	"github.com/braedonsaunders/ether/internal/markers"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
 const Provider = "tv.plex.providers.epg.xmltv:1"
@@ -181,6 +182,7 @@ type Channel struct {
 	Favorite              bool               `json:"favorite"`
 	Logo                  string             `json:"logo,omitempty"`
 	LogoMatched           bool               `json:"logoMatched,omitempty"`
+	CustomLogo            bool               `json:"customLogo,omitempty"` // preserve owner logo across provider refresh
 	ProviderAdult         bool               `json:"providerAdult,omitempty"`
 	Rating                string             `json:"rating,omitempty"`
 	SourceID              string             `json:"sourceId,omitempty"`
@@ -236,6 +238,12 @@ type Channel struct {
 	// makes them differ and sticks.
 	ProviderGuideID string `json:"providerGuideId,omitempty"`
 
+	// ProviderLogo is the logo the source (or logo index / guide fallback) gave
+	// this channel at the last import. While CustomLogo is false the channel
+	// follows provider logo updates; an owner edit sets CustomLogo and sticks
+	// across refreshes.
+	ProviderLogo string `json:"providerLogo,omitempty"`
+
 	archiveTimezone string // provider timezone for archive URL construction
 
 	// adult is the provider's own adult flag (Xtream is_adult); import only.
@@ -268,6 +276,8 @@ type Source struct {
 	// the playlist's #EXTM3U header (x-tvg-url / url-tvg) because the owner
 	// set no guide of their own.
 	PlaylistGuide bool `json:"playlistGuide,omitempty"`
+	// PlaybackCDNDomains are owner-approved HTTPS hosts for this plugin source.
+	PlaybackCDNDomains []string `json:"playbackCdnDomains,omitempty"`
 	// Inline uploads are supplied on import and are not returned by GET.
 	Playlist  string    `json:"playlist,omitempty"`
 	Guide     string    `json:"guide,omitempty"`
@@ -342,6 +352,10 @@ type ProviderAccount struct {
 	ActiveConnections int        `json:"activeConnections"`
 	Formats           []string   `json:"formats,omitempty"`
 	CheckedAt         time.Time  `json:"checkedAt"`
+	// Inferred is true when Ether synthesized Status locally (unreachable
+	// panel, failed playlist fetch, or stream-level auth refusal) rather than
+	// reading it from the provider's account info.
+	Inferred bool `json:"inferred,omitempty"`
 }
 
 // SourceGroup is one provider channel group.
@@ -361,6 +375,7 @@ type EventStreamRef struct {
 }
 
 type Programme struct {
+	xmltvFacts       *xmlProgrammeFacts
 	BlockID          string `json:"blockId,omitempty"`
 	SourceID         string `json:"sourceId,omitempty"`
 	Pinned           bool   `json:"pinned,omitempty"`
@@ -414,6 +429,7 @@ type Policy struct {
 	channelSet map[string]struct{} // Channels as a set for long lists; see indexChannels
 }
 type Options struct {
+	OperatorPolicy  operatorpolicy.Policy
 	ActivityChanged func(bool) // worker lifetime transition after channels appear or disappear
 	NewTimer        func(time.Duration) *time.Timer
 	NewTicker       func(time.Duration) *time.Ticker
@@ -450,7 +466,7 @@ type Options struct {
 	ConfirmAdmission     func(context.Context, *core.User, bool, time.Time) (*core.User, error)
 	CanPlay              func(*core.User, bool, time.Time) bool
 	StreamLimit          func(*core.User) int
-	RemoteUploadCap      func(ctx context.Context, sessionID string, remote bool, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool)
+	RemoteUploadCap      func(ctx context.Context, sessionID string, caps core.ClientCaps, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool)
 	DB                   *sql.DB
 	Catalog              core.Catalog
 	Collections          core.Collections

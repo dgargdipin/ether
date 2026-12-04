@@ -265,6 +265,34 @@ func (c *listCatalog) count(k core.RatingKey) int {
 	return c.gets[k]
 }
 
+func TestShowSectionPagesDoNotFetchDetails(t *testing.T) {
+	f := newFixture()
+	f.srv.Close()
+	lc := &listCatalog{fakeCatalog: f.catalog, gets: map[core.RatingKey]int{}}
+	next := breakingBad
+	next.Key, next.IDs.TMDB, next.Title = core.ShowKey(1397), 1397, "Second Show"
+	f.catalog.titles[next.Key] = next
+	d := f.srv.currentTestDeps()
+	d.Catalog = lc
+	f.srv = newTestServer(d)
+	defer f.srv.Close()
+
+	for start, show := range []core.Title{breakingBad, next} {
+		path := fmt.Sprintf("/library/sections/2/all?type=2&includeGuids=1&X-Plex-Container-Start=%d&X-Plex-Container-Size=1", start)
+		rec := f.get(t, path)
+		body := rec.Body.String()
+		for _, want := range []string{`totalSize="2"`, `ratingKey="` + show.Key.String() + `"`, fmt.Sprintf(`<Guid id="tmdb://%d"`, show.IDs.TMDB)} {
+			if rec.Code != http.StatusOK || !strings.Contains(body, want) {
+				t.Fatalf("page %d missing %s: HTTP %d %s", start, want, rec.Code, body)
+			}
+		}
+		f.srv.waitBackground()
+		if n := lc.count(show.Key); n != 0 {
+			t.Errorf("listing fetched details for %s %d times", show.Key, n)
+		}
+	}
+}
+
 func TestHubItemsEnrichedFromDetail(t *testing.T) {
 	f := newFixture()
 	f.srv.Close()

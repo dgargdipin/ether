@@ -63,14 +63,16 @@ func (i *instance) searchPage(r *http.Request, v *frontend.Viewer, term string, 
 			return result, err
 		}
 	}
-	collections, err := i.host.Experience.Collections(r.Context(), v, device(r), frontend.CollectionQuery{Query: term, Limit: window})
-	if err != nil && err != frontend.ErrNotAvailable {
-		return result, err
+	if q.Favorite == nil || !*q.Favorite {
+		collections, err := i.host.Experience.Collections(r.Context(), v, device(r), frontend.CollectionQuery{Query: term, Limit: window})
+		if err != nil && err != frontend.ErrNotAvailable {
+			return result, err
+		}
+		for _, c := range collections.Items {
+			result.Page.Items = append(result.Page.Items, frontend.Title{Key: c.Key, Title: c.Title, Summary: c.Summary, Type: "boxset"})
+		}
+		result.Page.Total += collections.Total
 	}
-	for _, c := range collections.Items {
-		result.Page.Items = append(result.Page.Items, frontend.Title{Key: c.Key, Title: c.Title, Summary: c.Summary, Type: "boxset"})
-	}
-	result.Page.Total += collections.Total
 	result.Page.Items = paging.Slice(result.Page.Items, start, window-start)
 	return result, nil
 }

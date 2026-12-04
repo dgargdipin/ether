@@ -159,6 +159,9 @@ func (s *Server) arrangeHomeRows(ctx context.Context, pr *Request, hc frontend.H
 // viewer's state already painted on each item: no lookup.
 func presentHub(h model.Hub, row frontend.NeutralHomeRow) model.Hub {
 	p := row.Present
+	if row.Title != "" {
+		h.Title = row.Title
+	}
 	if p.HideWatched {
 		h = hideWatched(h)
 	}
@@ -301,53 +304,27 @@ func keepHubMetadata(h model.Hub, keep func(model.Metadata) bool) (model.Hub, bo
 	return h, true
 }
 
-// heroReadyHomeHubs is the Home-only pass after stableHomeHubs. Plex iOS
-// draws the first hub, and any style=hero hub, as the large spotlight. A
-// cold or not-yet-warm row with no backdrop must not be sent: either the
-// next already-painted, art-ready shelf is promoted into that slot, or
-// the hero is omitted. Later shelves stay as they were.
-//
-// The owner's row style wins where it is set: a lead row the owner made
-// Standard or Wide keeps that style (it still needs hero art, as iOS
-// spotlights the lead hub), and an owner Hero row with no art-ready title
-// falls back to a shelf for this response instead of disappearing. Such a
-// row never takes the lead slot: it follows the first art-ready row.
+// heroReadyHomeHubs keeps Designer order and membership. If a shelf
+// cannot be drawn as a spotlight with all its cards, use the shelf style.
 func heroReadyHomeHubs(rows []model.Hub) []model.Hub {
 	out := make([]model.Hub, 0, len(rows))
-	var waiting []model.Hub
-	hasLead := false
+	lead := true
 	for _, h := range rows {
 		if h.Type == "collection" && len(h.Directory) > 0 {
 			h.Style = "shelf"
-			out = append(out, h)
-			continue
-		}
-		lead := !hasLead
-		if lead || strings.EqualFold(h.Style, "hero") {
-			painted, ok := paintHeroItems(h)
-			if !ok {
-				if h.Layout == frontend.RowStyleHero {
-					h.Style = "shelf"
-					if lead {
-						waiting = append(waiting, h)
-					} else {
-						out = append(out, h)
-					}
-				}
-				continue
+		} else if lead || strings.EqualFold(h.Style, "hero") {
+			lead = false
+			ready := len(h.Metadata) > 0
+			for _, item := range h.Metadata {
+				ready = ready && heroReadyItem(item)
 			}
-			if h.Layout == "" || h.Layout == frontend.RowStyleHero {
-				painted.Style = "hero"
+			if !ready {
+				h.Style = "shelf"
+			} else if h.Layout == "" || h.Layout == frontend.RowStyleHero {
+				h.Style = "hero"
 			}
-			out = append(out, painted)
-			hasLead = true
-		} else {
-			out = append(out, h)
 		}
-		if len(waiting) > 0 {
-			out = append(out, waiting...)
-			waiting = nil
-		}
+		out = append(out, h)
 	}
 	return out
 }

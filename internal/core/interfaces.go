@@ -91,6 +91,7 @@ type FilterGroup struct {
 	LastViewedBefore int64         `json:"lastViewedBefore,omitempty"`
 	OnWatchlist      *bool         `json:"onWatchlist,omitempty"`
 	Watchlist        *bool         `json:"watchlist,omitempty"`
+	RatingAtLeast    *float64      `json:"ratingAtLeast,omitempty"`
 	Favorite         *bool         `json:"favorite,omitempty"`
 	Watched          *bool         `json:"watched,omitempty"`
 	Unwatched        *bool         `json:"unwatched,omitempty"`
@@ -434,6 +435,7 @@ type Hub struct {
 }
 
 type Collection struct {
+	Folder         string    `json:"-"` // Existing collection folder used for client grouping.
 	RankedTop10    bool      `json:"rankedTop10,omitempty"`
 	PreviewOnFocus bool      `json:"previewOnFocus,omitempty"`
 	Key            RatingKey `json:"key"`
@@ -453,7 +455,8 @@ type Collection struct {
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 	// MembershipRevision identifies ordered source membership, including changes
 	// within one timestamp tick. Internal only; wire protocols choose their token.
-	MembershipRevision string `json:"-"`
+	MembershipRevision string    `json:"-"`
+	CreatedAt          time.Time `json:"-"`
 }
 
 // OwnedCollectionLister lists the collections the owner made or enabled,
@@ -476,12 +479,18 @@ type CollectionCardHeaders interface {
 }
 
 type CollectionCardMember struct {
-	Position int64
-	Key      RatingKey
+	Position       int64
+	Key            RatingKey
+	CatalogAddedAt time.Time
 }
 
 type CollectionCardMembers interface {
 	CollectionCardPage(ctx context.Context, viewer *User, key RatingKey, after int64, offset, limit int) ([]CollectionCardMember, string, error)
+}
+
+// CollectionLayoutMembers reads the bounded members of an owner collection card.
+type CollectionLayoutMembers interface {
+	CollectionLayoutMembers(context.Context, *User, RatingKey) (Collection, []CollectionCardMember, error)
 }
 
 // CollectionPlaceholder resolves a future title only through a visible,
@@ -730,7 +739,10 @@ type Indexer interface {
 }
 
 type ResolveRequest struct {
-	// ClientDeliveryBudgetKbps is an advisory measured last-mile budget, set by the resolver.
+	// RecoveryMaxHeight constrains fresh source discovery after repeated
+	// playback stalls, including when the original quality floor was higher.
+	RecoveryMaxHeight int
+	// ClientDeliveryBudgetKbps is an advisory last-mile budget based on recent device stalls and measurements.
 	ClientDeliveryBudgetKbps int
 	// PreferVideoCodec softly preserves the representation family during background replacement.
 	PreferVideoCodec string
@@ -934,6 +946,11 @@ type ResolvedMemberSource interface {
 // on the decoded member.
 type CompressedZipMemberSource interface {
 	CompressedZipMember() (name string, method uint16, uncompressedSize int64, expectedCRC32 uint32)
+}
+
+// NZBProbeOpener opens an NZB at background priority for bounded metadata reads.
+type NZBProbeOpener interface {
+	OpenForProbe(ctx context.Context, releaseID string, nzbData []byte) (MediaSource, error)
 }
 
 type Engine interface {
@@ -1194,7 +1211,7 @@ func (d *Decision) EncodesVideo(info MediaInfo) bool {
 }
 
 type HWAccel struct {
-	Name     string   `json:"name"` // "videotoolbox", "nvenc", "qsv", "vaapi", "none"
+	Name     string   `json:"name"` // "videotoolbox", "nvenc", "qsv", "vaapi", "amf", "none"
 	Encoders []string `json:"encoders"`
 	Device   string   `json:"device,omitempty"`
 	// NoGPUScale: the encoder works but the device's video processing
@@ -1208,11 +1225,23 @@ type HWAccel struct {
 	// QSV modes are ordered, successfully probed rate-control choices for Device.
 	QSVQualityModes map[string][]string `json:"qsvQualityModes,omitempty"`
 	QSVBitrateModes map[string][]string `json:"qsvBitrateModes,omitempty"`
+	QSVDeinterlace  bool                `json:"qsvDeinterlace,omitempty"`
+	// BitmapOverlay is the exact hardware overlay graph admitted by an
+	// execution probe for this device (overlay_vaapi/qsv/vulkan).
+	BitmapOverlay string `json:"bitmapOverlay,omitempty"`
 	// VAAPIQualityRC / VAAPIBitrateRC record the probed VAAPI rate-control
 	// modes ("QVBR", "VBR", "CBR", "CQP") per encoder ("h264_vaapi",
 	// "hevc_vaapi"); nil/empty falls back to the default QVBR/VBR modes.
 	VAAPIQualityRC map[string]string `json:"vaapiQualityRc,omitempty"`
 	VAAPIBitrateRC map[string]string `json:"vaapiBitrateRc,omitempty"`
+	// AMF processing filters are populated only after the installed Windows
+	// driver executes the corresponding D3D11 graph. Empty means that stage
+	// stays in software while the confirmed AMF encoder remains usable.
+	AMFScale       string `json:"amfScale,omitempty"`
+	AMFDeinterlace string `json:"amfDeinterlace,omitempty"`
+	AMFToneMap     string `json:"amfToneMap,omitempty"`
+	AMFOverlay     string `json:"amfOverlay,omitempty"`
+	AMFMain10      bool   `json:"amfMain10,omitempty"`
 }
 
 // DelegationAuth issues expiring, server-local casting credentials. Implementations

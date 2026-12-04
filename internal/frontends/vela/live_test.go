@@ -417,3 +417,23 @@ func TestVelaCacheETagsStayStable(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveTVCapabilityRequiresViewerVisibility(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 1}
+	visible := false
+	source := &livePageFake{LiveTV: frontendtest.LiveTV{
+		VisibleToFunc: func(_ context.Context, v *frontend.User) bool { return visible && v.ID == viewer.ID },
+	}}
+	i := &instance{host: frontend.Host{LiveTV: source, Experience: frontendtest.Experience{}}}
+	r := httptest.NewRequest(http.MethodGet, "/vela/v0/capabilities", nil)
+	available := func(v *frontend.Viewer) any {
+		return i.requestCapabilitiesFor(r, v, true)["features"].(object)["liveTV"].(object)["available"]
+	}
+	if available(viewer) != false {
+		t.Fatal("a guide pager without visible channels advertised Live TV")
+	}
+	visible = true
+	if available(viewer) != true || available(&frontend.Viewer{ID: 2}) != false || available(nil) != false {
+		t.Fatal("Live TV availability did not follow the authenticated viewer")
+	}
+}

@@ -231,3 +231,10 @@ export type PlayTimeline = {
   capped?: boolean;
   entries: TimelineEntry[];
 };
+
+export function networkReasonLabel(reason?: string): string {
+  const match = reason?.match(/^Home network \(source ([^,]+), listed in Home networks\)$/);
+  return match
+    ? t("Home network (source {ip}, listed in Home networks)", { ip: match[1] ?? "" })
+    : (reason ?? "");
+}

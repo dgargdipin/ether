@@ -2,8 +2,11 @@ package newznab
 
 import (
 	"context"
+	"errors"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
 type warmSearchKey struct{}
@@ -13,7 +16,7 @@ type warmSearchKey struct{}
 func (m *Manager) reuseWarmSearch(ctx context.Context, req core.SearchRequest, clients []*Client) context.Context {
 	if core.CachedIndexerSearch(ctx) {
 		// An explicit viewer detail refresh can still search live.
-		if !req.Fresh || core.IsUnattendedSearch(ctx) {
+		if core.IndexerSearchCacheOnly(ctx, req.Fresh) {
 			m.logNoLiveBackgroundSearch(ctx, "cache-only context")
 		}
 		return ctx
@@ -37,7 +40,7 @@ func (m *Manager) reuseWarmSearch(ctx context.Context, req core.SearchRequest, c
 		c.capsMu.Unlock()
 		if (animeOnly(cfg, caps) && !isAnimeSearch(req)) ||
 			(!cfg.UsesBackend() && len(routedCategories(cfg, caps, req)) == 0) ||
-			!c.supportsSearchCategory(ctx, cfg, req.Category, cats) {
+			c.checkSearchCategory(ctx, cfg, req.Category, cats) != nil {
 			continue
 		}
 		if !req.Fresh {
@@ -62,13 +65,28 @@ func (m *Manager) reuseWarmSearch(ctx context.Context, req core.SearchRequest, c
 }
 
 func (m *Manager) logNoLiveBackgroundSearch(ctx context.Context, reason string) {
-	m.log.DebugContext(ctx, "background search admitted no live indexer requests", "purpose", usagePurpose(ctx), "reason", reason)
+	if debuggate.Enabled(ctx, m.log) {
+		m.log.DebugContext(ctx, "background search admitted no live indexer requests", "purpose", usagePurpose(ctx), "reason", reason)
+	}
 }
 
-func cacheOnlySearch(ctx context.Context, c *Client) bool {
+func cacheOnlySearch(ctx context.Context, c *Client, req core.SearchRequest) bool {
 	if core.CachedIndexerSearch(ctx) {
-		return true
+		return core.IndexerSearchCacheOnly(ctx, req.Fresh)
 	}
 	allowed, ok := ctx.Value(warmSearchKey{}).(map[*Client]bool)
 	return ok && core.IsUnattendedSearch(ctx) && !allowed[c]
+}
+
+func (m *Manager) logSearchFailure(ctx context.Context, c *Client, req core.SearchRequest, err error) {
+	cacheOnly := cacheOnlySearch(ctx, c, req)
+	if cacheOnly && errors.Is(err, core.ErrForegroundOnly) {
+		// No request was admitted. The warm-up policy logs cache-only
+		// admission separately, and a cache miss is an expected result.
+		return
+	}
+	if debuggate.Enabled(ctx, m.log) {
+		m.log.DebugContext(ctx, "indexer search failed", "purpose", core.IndexerPurpose(ctx),
+			"cache_only", cacheOnly, "outcome", logredact.ErrorKind(err))
+	}
 }

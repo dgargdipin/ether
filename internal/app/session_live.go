@@ -25,6 +25,9 @@ type sessionLive struct {
 }
 
 func (l sessionLive) Allowed(ctx context.Context, viewer *core.Viewer, id string) error {
+	if l.app != nil && !l.app.cfg.Read().LiveTV.AppsOffered() {
+		return core.ErrNotAvailable
+	}
 	return l.service.AllowedChannelCached(ctx, viewer, id, l.cached)
 }
 func (l sessionLive) DirectAllowed(ctx context.Context, viewer *core.Viewer, target *frontend.DirectLiveTarget) error {
@@ -121,9 +124,16 @@ func (l sessionLive) Serve(w http.ResponseWriter, r *http.Request, viewer *core.
 	}
 	if normalizeLiveTail(tail) == "stream.ts" {
 		// Continuous MPEG-TS for IPTV apps that ask for ".ts". Timelines that
-		// are not MPEG-TS fall back to the HLS playlist beside it.
+		// are not MPEG-TS fall back to the HLS playlist beside it without
+		// resolving against the internal broker path on clean.URL.Path.
 		if !l.service.ServeContinuous(w, clean, id, viewer) {
-			http.Redirect(w, clean, "index.m3u8", http.StatusTemporaryRedirect)
+			target := "index.m3u8"
+			if base != "" && base != "./" {
+				target = base + "index.m3u8"
+			}
+			w.Header().Set("Location", target)
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusTemporaryRedirect)
 		}
 		return
 	}

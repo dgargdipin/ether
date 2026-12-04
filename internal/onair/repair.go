@@ -161,7 +161,7 @@ func repairLookMap(raw map[string]any) {
 			if role == "" {
 				continue
 			}
-			dur := 8.0
+			var dur float64
 			if cm, ok := v.(map[string]any); ok {
 				dur = snapDuration(numOr(cm["duration"], 8))
 			} else {
@@ -373,7 +373,7 @@ func repairSceneMap(sm map[string]any, roles map[string]float64, idx int, seenSc
 	}
 	sm["weight"] = w
 
-	dur := 8.0
+	var dur float64
 	if roles != nil {
 		if existing, ok := roles[role]; ok {
 			dur = existing
@@ -1230,9 +1230,7 @@ func repairBindingString(s string, isColor, isSrc bool, controls map[string]bool
 		repl, dropped := rewriteSlotPlaceholder(rawKey, isColor, isSrc, controls)
 		if dropped {
 			droppedAny = true
-			if alphaSuffix != "" && strings.HasPrefix(rem, "@") {
-				// Nothing to strip; rem already carries its own suffix.
-			}
+			// Nothing to strip from rem; any trailing @-suffix belongs to the next token.
 			continue
 		}
 		out.WriteString(repl)

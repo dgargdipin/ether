@@ -173,7 +173,11 @@ func New(db *sql.DB, o Options) *Service {
 		o.Client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
 	if o.Community == nil {
-		o.Community = &plextv.CommunityClient{Client: o.Client}
+		// Community is an account service; Discover watchlist metadata above
+		// remains on the independently selectable metadata route.
+		client := egress.Client(egress.CapPlexTV, 20*time.Second)
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		o.Community = &plextv.CommunityClient{Client: client}
 	}
 	if o.PlexBaseURL == "" {
 		o.PlexBaseURL = "https://discover.provider.plex.tv"

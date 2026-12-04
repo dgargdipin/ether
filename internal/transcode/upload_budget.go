@@ -228,7 +228,8 @@ func (s *Session) applyBudgetDecisionLocked(t int, d core.Decision) core.Decisio
 	if s.budgetCapKbps <= 0 || s.isDASH() {
 		return d
 	}
-	if s.container == ContainerMPEGTS && s.budgetRung > t && s.budgetRung < len(s.rungs) {
+	stepped := s.container == ContainerMPEGTS && s.budgetRung > t && s.budgetRung < len(s.rungs)
+	if stepped {
 		d = s.rungs[s.budgetRung].decision
 	}
 	if d.EncodesVideo(s.info) && (d.BitrateKbps == 0 || s.budgetCapKbps < d.BitrateKbps) {
@@ -237,6 +238,10 @@ func (s *Session) applyBudgetDecisionLocked(t int, d core.Decision) core.Decisio
 			capVal = 300
 		}
 		d.BitrateKbps = capVal
+		stepped = true
+	}
+	if stepped {
+		d.Reason = core.UploadBudgetReason(s.budgetCapKbps)
 	}
 	return d
 }

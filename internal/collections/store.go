@@ -99,6 +99,7 @@ type specRow struct {
 	spec      core.CollectionSpec
 	rawSpec   string
 	enabled   bool
+	createdAt time.Time
 	updatedAt time.Time
 	lastBuilt time.Time
 	itemCount int
@@ -168,6 +169,7 @@ func scanSpecRow(sc interface{ Scan(...any) error }, extra ...any) (*specRow, er
 	r.rawSpec = specJSON
 	r.builtin = builtin != 0
 	r.enabled = enabled != 0
+	r.createdAt = unixStamp(created)
 	r.updatedAt = unixStamp(updated)
 	r.lastBuilt = unixStamp(built)
 	r.changedAt = unixStamp(changed)
@@ -728,8 +730,6 @@ func specFromFilter(c core.Collection) core.CollectionSpec {
 	if sp.Sort == "" {
 		sp.Sort = "popularity"
 		sp.SortDesc = true
-	}
-	if c.OwnerUserID != 0 {
 	}
 	add := func(field, op string, v any) {
 		b, _ := json.Marshal(v)

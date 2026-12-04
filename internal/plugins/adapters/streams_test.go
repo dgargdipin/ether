@@ -3,6 +3,7 @@ package adapters_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"github.com/braedonsaunders/ether/internal/newznab"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,6 +65,11 @@ type streamTestEnv struct {
 	rts     map[string]*fakePluginRuntime
 	mu      sync.Mutex
 	nzb     *newznab.Manager
+	// skew moves the search manager's clock ahead.
+	skew atomic.Int64
+	db   *sql.DB
+	// observe, when set, sees what the resolver records from a search.
+	observe func(*core.Title, []core.Release)
 }
 
 // syncRows keeps one add-on indexer row per stream-capable plugin, as the
@@ -82,10 +89,10 @@ func (e *streamTestEnv) syncRows(ctx context.Context) {
 			rows = append(rows, config.Indexer{ID: "addon-" + r.ID, Name: r.Name, Kind: config.IndexerKindAddon, Plugin: r.ID, Enabled: true})
 		}
 	}
-	e.nzb.Reload(adapters.ExpandAddonIndexers(ctx, e.mgr, rows))
+	e.nzb.Reload(adapters.ExpandAddonIndexers(ctx, e.mgr, rows, nil))
 }
 
-func newStreamTestEnv(t *testing.T) *streamTestEnv {
+func newStreamTestEnv(t *testing.T, opts ...func(*resolver.Options)) *streamTestEnv {
 	t.Helper()
 	db := store.OpenTest(t)
 	reg := extend.New()
@@ -142,12 +149,13 @@ func newStreamTestEnv(t *testing.T) *streamTestEnv {
 	debSvc := debrid.NewService(cfg.Debrid, debrid.Options{DB: db, Logger: log})
 	// Add-on streams are indexer rows in the search manager, as in the app.
 	var ss *adapters.StreamSources
-	nzb := newznab.NewManager(db, nil, newznab.Options{Logger: log, Backend: func(ix config.Indexer) (newznab.Backend, error) {
+	nzb := newznab.NewManager(db, nil, newznab.Options{Logger: log, Now: func() time.Time { return time.Now().Add(time.Duration(env.skew.Load())) }, Backend: func(ix config.Indexer) (newznab.Backend, error) {
 		return ss.Backend(ix)
 	}})
 	ss = adapters.NewStreamSources(nzb)
 	ss.Bind(mgr, debSvc)
 	env.nzb = nzb
+	env.db = db
 	mgr.OnSync(func(ctx context.Context, _ plugins.Record) { env.syncRows(ctx) })
 	mgr.OnRemove(func(ctx context.Context, _ string) { env.syncRows(ctx) })
 	eng := ss.WrapEngine(nil)
@@ -162,7 +170,18 @@ func newStreamTestEnv(t *testing.T) *streamTestEnv {
 	debIdx.SetUsenetReady(func() bool {
 		return ss.HasEnabledPlugins(context.Background())
 	})
-	res := resolver.New(debIdx, media, db, cfg, resolver.Options{Logger: log})
+	ropts := resolver.Options{Logger: log, SearchObserved: func(_ context.Context, t *core.Title, rs []core.Release) {
+		env.mu.Lock()
+		observe := env.observe
+		env.mu.Unlock()
+		if observe != nil {
+			observe(t, rs)
+		}
+	}}
+	for _, o := range opts {
+		o(&ropts)
+	}
+	res := resolver.New(debIdx, media, db, cfg, ropts)
 	t.Cleanup(func() { res.Close() })
 
 	env.sources = ss

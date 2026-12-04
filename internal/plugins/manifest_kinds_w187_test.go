@@ -183,6 +183,11 @@ func TestKindLibraryShelfFiltersAllJSONShapes(t *testing.T) {
 			wantTab: true,
 		},
 		{
+			name:    "favorites or viewer rating",
+			json:    `{"match":"any","rules":[{"field":"viewer","value":{"favorite":true}},{"field":"viewer","value":{"ratingAtLeast":8}}]}`,
+			wantTab: true,
+		},
+		{
 			name:    "single viewer rule shorthand without op",
 			json:    `{"field": "viewer", "value": {"history": true}}`,
 			wantTab: true,
@@ -232,6 +237,16 @@ func TestKindLibraryShelfFiltersAllJSONShapes(t *testing.T) {
 	}
 	if err := badViewer.Validate(); err == nil || !strings.Contains(err.Error(), ".library.shelves[0].filters") {
 		t.Fatalf("empty viewer rule should fail validation, got %v", err)
+	}
+
+	for _, value := range []string{`0`, `-1`, `10.1`, `"8"`, `null`} {
+		m, err := ParseManifest(makeManifestJSON(`{"field":"viewer","value":{"ratingAtLeast":` + value + `}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Validate(); err == nil || !strings.Contains(err.Error(), ".library.shelves[0].filters") {
+			t.Errorf("ratingAtLeast %s should fail shelf validation, got %v", value, err)
+		}
 	}
 
 	// Undeclared field in rule-based shelf filters must fail validation.

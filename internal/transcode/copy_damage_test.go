@@ -3,6 +3,7 @@ package transcode
 import (
 	"context"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,11 +14,11 @@ type damageRunner struct {
 	Runner
 	log    string
 	cancel context.CancelFunc
-	calls  int
+	calls  atomic.Int32
 }
 
 func (r *damageRunner) Run(ctx context.Context, c Command) error {
-	r.calls++
+	r.calls.Add(1)
 	io.WriteString(c.Stderr, r.log)
 	if r.cancel != nil {
 		r.cancel()
@@ -48,8 +49,8 @@ func TestCopyDamageRequiresCompletedPositiveEvidence(t *testing.T) {
 			if got, _ := m.copyDamage(ctx, req, core.Decision{VideoCopy: true}, life); got != tc.want {
 				t.Fatalf("damage=%v want%v", got, tc.want)
 			}
-			if r.calls > 2 {
-				t.Fatalf("unbounded samples: %d", r.calls)
+			if calls := r.calls.Load(); calls > 2 {
+				t.Fatalf("unbounded samples: %d", calls)
 			}
 			if life.work != 0 {
 				t.Fatalf("sample work leaked: %d", life.work)

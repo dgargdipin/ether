@@ -2,6 +2,7 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -287,4 +288,501 @@ func TestPausedSourceDoesNotShrinkOthersReadAhead(t *testing.T) {
 	if got := a.playAheadBytes(); got != 1<<20 {
 		t.Fatalf("other viewer resumed: depth %d, want half again", got)
 	}
+}
+
+// slowArticleFetcher holds the first background (PriorityPrefetch) request
+// for article id until release or cancellation; every other article is
+// served at once.
+type slowArticleFetcher struct {
+	*fakeFetcher
+	id       string
+	release  chan struct{}
+	taken    atomic.Bool
+	stalled  atomic.Bool
+	canceled atomic.Bool
+}
+
+func (f *slowArticleFetcher) BodyPart(ctx context.Context, id string, groups []string, prio core.Priority) ([]byte, core.ArticlePart, error) {
+	if prio == core.PriorityPrefetch && id == f.id && f.taken.CompareAndSwap(false, true) {
+		f.stalled.Store(true)
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+			f.canceled.Store(true)
+			f.stalled.Store(false)
+			return nil, core.ArticlePart{}, ctx.Err()
+		}
+		f.stalled.Store(false)
+	}
+	return f.fakeFetcher.BodyPart(ctx, id, groups, prio)
+}
+
+// One slow article holds only its own chunk: the other read-ahead slots keep
+// fetching well past where a fixed 64 MiB batch would have waited for it, and
+// coverage (BufferedAhead) stops in front of the slow article until it lands.
+func TestPlaybackReadAheadSlowArticleDoesNotStallTheWindow(t *testing.T) {
+	const (
+		part = 1 << 20
+		size = 160 << 20
+	)
+	// The reader stops at 2 MiB with a 1 MiB in-memory window, so the buffer
+	// fill starts at 3 MiB: its first chunk begins with part 4, the slow one.
+	// (Stalling whichever background article comes first would depend on which
+	// of the parallel chunks reaches the provider first.)
+	f := &slowArticleFetcher{fakeFetcher: newFakeFetcher(), id: postID("window.mkv", 4), release: make(chan struct{})}
+	released := false
+	defer func() {
+		if !released {
+			close(f.release)
+		}
+	}()
+	doc := post(t, f.fakeFetcher, part, postFile{name: "window.mkv", data: mkvBytes(33, size)})
+	cache := openCache(t, 4<<30)
+	e := newTestEngine(t, f, cache, Options{
+		HotBufferBytes: 8 << 20, ReadAheadMin: 1 << 20, ReadAheadMax: 1 << 20,
+		// 1 MiB per minute of media: 120 minutes ahead is 120 MiB.
+		PlaybackReadAhead: 120 * time.Minute,
+		// Raised parallelism: the rolling window.
+		ReadAheadParallel: 16, PrefetchParallel: 8,
+	})
+	src := openSource(t, e, "window", doc).(*source)
+	src.SetPlaybackDuration(160 * time.Minute)
+	playRead(t, src, 2<<20)
+	waitFor(t, "the slow article to stall", f.stalled.Load)
+
+	// The window moves on: data from 80 MiB on (beyond any 64 MiB batch that
+	// starts after the reader) reaches the disk while the article still waits.
+	waitFor(t, "the window to pass the slow article", func() bool { return onDisk(src, cache, 80<<20, 16<<20) })
+	if !f.stalled.Load() {
+		t.Fatal("the slow article finished early; the test proved nothing")
+	}
+	if got := src.BufferedAhead(); got > 4<<20 {
+		t.Fatalf("coverage %d MiB passed the slow article", got>>20)
+	}
+
+	close(f.release)
+	released = true
+	waitFor(t, "coverage to pass the slow article once it lands", func() bool { return src.BufferedAhead() >= 96<<20 })
+}
+
+// staleRegionFetcher holds every background (PriorityPrefetch) article in
+// stall until its fetch is canceled; every other article is served at once.
+type staleRegionFetcher struct {
+	*fakeFetcher
+	stall    map[string]bool
+	stalled  atomic.Int64 // background articles waiting now
+	canceled atomic.Int64 // background articles abandoned by cancellation
+}
+
+func (f *staleRegionFetcher) BodyPart(ctx context.Context, id string, groups []string, prio core.Priority) ([]byte, core.ArticlePart, error) {
+	if prio == core.PriorityPrefetch && f.stall[id] {
+		f.stalled.Add(1)
+		<-ctx.Done()
+		f.stalled.Add(-1)
+		f.canceled.Add(1)
+		return nil, core.ArticlePart{}, ctx.Err()
+	}
+	return f.fakeFetcher.BodyPart(ctx, id, groups, prio)
+}
+
+// After a seek the buffer fill moves to the new position without waiting for
+// the chunks still in flight ahead of the old one: they are canceled, and the
+// new position is filled while the old position's articles would still hang.
+func TestPlaybackReadAheadSeekCancelsChunksOfTheOldPosition(t *testing.T) {
+	const (
+		part = 1 << 20
+		size = 160 << 20
+		seek = 100 << 20
+	)
+	f := &staleRegionFetcher{fakeFetcher: newFakeFetcher(), stall: map[string]bool{}}
+	for n := 1; n <= seek/part; n++ {
+		f.stall[postID("seek.mkv", n)] = true
+	}
+	doc := post(t, f.fakeFetcher, part, postFile{name: "seek.mkv", data: mkvBytes(37, size)})
+	cache := openCache(t, 4<<30)
+	e := newTestEngine(t, f, cache, Options{
+		HotBufferBytes: 8 << 20, ReadAheadMin: 1 << 20, ReadAheadMax: 1 << 20,
+		// 1 MiB per minute of media: 40 minutes ahead is 40 MiB.
+		PlaybackReadAhead: 40 * time.Minute,
+		// Raised parallelism: the rolling window.
+		ReadAheadParallel: 16, PrefetchParallel: 8,
+	})
+	src := openSource(t, e, "seek", doc).(*source)
+	src.SetPlaybackDuration(160 * time.Minute)
+	playRead(t, src, 2<<20)
+	waitFor(t, "the old position's buffer fill to hang", func() bool { return f.stalled.Load() >= 4 })
+
+	// Seek and play on: the new reader becomes the buffer fill's target.
+	buf := make([]byte, playPart)
+	for off := int64(seek); off < seek+2<<20; off += int64(len(buf)) {
+		if _, err := src.ReadAt(buf, off); err != nil {
+			t.Fatalf("read at %d: %v", off, err)
+		}
+	}
+	waitFor(t, "the new position's buffer fill", func() bool { return onDisk(src, cache, seek+8<<20, 16<<20) })
+	waitFor(t, "the old position's chunks to be canceled", func() bool { return f.stalled.Load() == 0 })
+	if f.canceled.Load() == 0 {
+		t.Fatal("no chunk of the old position was canceled")
+	}
+}
+
+// With the parallelism left at its defaults the fill keeps fetching in
+// batches, PrefetchParallel (4) background articles at once, even when the
+// whole fill is smaller than one rolling-window chunk.
+func TestPlaybackReadAheadDefaultParallelismKeepsTheBatchFill(t *testing.T) {
+	f := &stallFetcher{fakeFetcher: newFakeFetcher(), release: make(chan struct{})}
+	released := false
+	defer func() {
+		if !released {
+			close(f.release)
+		}
+	}()
+	doc := post(t, f.fakeFetcher, playPart, postFile{name: "batch.mkv", data: mkvBytes(38, playSize)})
+	e := playEngine(t, f, openCache(t, 1<<30))
+	if e.rollingPlayAhead() {
+		t.Fatal("the default parallelism fills through the rolling window")
+	}
+	src := openSource(t, e, "batch", doc).(*source)
+	src.SetPlaybackDuration(playDuration)
+	// 5 MiB ahead of a reader at 1 MiB with a 1 MiB window: a 4 MiB fill.
+	playRead(t, src, 1<<20)
+	waitFor(t, "the batch's background fetches", func() bool { return f.stalled.Load() >= defaultPrefetchParallel })
+	time.Sleep(50 * time.Millisecond)
+	if got := f.stalled.Load(); got != defaultPrefetchParallel {
+		t.Fatalf("%d background articles at once, want %d as before", got, defaultPrefetchParallel)
+	}
+	close(f.release)
+	released = true
+	waitFor(t, "the fill to cover the target", func() bool { return src.BufferedAhead() >= 4<<20 })
+}
+
+// A stalled chunk at the front of the rolling window bounds how far the
+// window runs ahead of it: at most playMaxSpans chunks are dispatched from
+// the stalled one, and the window moves on once it lands.
+func TestPlaybackReadAheadWindowIsBoundedBehindAStalledChunk(t *testing.T) {
+	const (
+		part  = 1 << 20
+		size  = 160 << 20
+		spans = 8
+	)
+	f := &slowArticleFetcher{fakeFetcher: newFakeFetcher(), id: postID("bound.mkv", 4), release: make(chan struct{})}
+	released := false
+	defer func() {
+		if !released {
+			close(f.release)
+		}
+	}()
+	doc := post(t, f.fakeFetcher, part, postFile{name: "bound.mkv", data: mkvBytes(39, size)})
+	cache := openCache(t, 4<<30)
+	e := newTestEngine(t, f, cache, Options{
+		HotBufferBytes: 8 << 20, ReadAheadMin: 1 << 20, ReadAheadMax: 1 << 20,
+		// 1 MiB per minute of media: 120 minutes ahead is 120 MiB.
+		PlaybackReadAhead: 120 * time.Minute,
+		ReadAheadParallel: 16, PrefetchParallel: 8,
+	})
+	e.playMaxSpans = spans
+	src := openSource(t, e, "bound", doc).(*source)
+	src.SetPlaybackDuration(160 * time.Minute)
+	// The fill starts at most 3 MiB in (the reader's 2 MiB plus its 1 MiB
+	// window; earlier if it starts while the reader is still reading), so
+	// part 4, the slow one, is in its first chunk, and 8 chunks of 4 MiB end
+	// at most 35 MiB in: part 35, or 36 when an article straddles the end.
+	playRead(t, src, 2<<20)
+	waitFor(t, "the slow article to stall", f.stalled.Load)
+	highest := func() int {
+		for n := size / part; n > 0; n-- {
+			if f.calls(postID("bound.mkv", n)) > 0 {
+				return n
+			}
+		}
+		return 0
+	}
+	// Wait until the window stops moving.
+	last, since := highest(), time.Now()
+	waitFor(t, "the window to stop behind the slow article", func() bool {
+		if h := highest(); h != last {
+			last, since = h, time.Now()
+		}
+		return time.Since(since) > 300*time.Millisecond
+	})
+	if !f.stalled.Load() {
+		t.Fatal("the slow article finished early; the test proved nothing")
+	}
+	if last > 36 {
+		t.Fatalf("fetched up to part %d while the front stalled, past the %d-chunk bound", last, spans)
+	}
+	if last < 30 {
+		t.Fatalf("fetched only up to part %d: the window did not run ahead of the slow article", last)
+	}
+	close(f.release)
+	released = true
+	waitFor(t, "coverage past the bound once the slow article lands", func() bool { return src.BufferedAhead() >= 96<<20 })
+}
+
+// A reader that plays past a chunk still in flight (a slow article) leaves it
+// behind: the chunk is canceled and no longer holds coverage back.
+func TestPlaybackReadAheadReaderPassingAStalledChunk(t *testing.T) {
+	const (
+		part = 1 << 20
+		size = 160 << 20
+	)
+	f := &slowArticleFetcher{fakeFetcher: newFakeFetcher(), id: postID("pass.mkv", 4), release: make(chan struct{})}
+	defer close(f.release)
+	doc := post(t, f.fakeFetcher, part, postFile{name: "pass.mkv", data: mkvBytes(41, size)})
+	cache := openCache(t, 4<<30)
+	e := newTestEngine(t, f, cache, Options{
+		HotBufferBytes: 8 << 20, ReadAheadMin: 1 << 20, ReadAheadMax: 1 << 20,
+		PlaybackReadAhead: 40 * time.Minute, // 40 MiB at 1 MiB per minute
+		ReadAheadParallel: 16, PrefetchParallel: 8,
+	})
+	src := openSource(t, e, "pass", doc).(*source)
+	src.SetPlaybackDuration(160 * time.Minute)
+	playRead(t, src, 2<<20)
+	waitFor(t, "the slow article to stall", f.stalled.Load)
+	// Play on past it: the viewer's own reads fetch part 4 on the live lane.
+	buf := make([]byte, playPart)
+	for off := int64(2 << 20); off < 12<<20; off += int64(len(buf)) {
+		if _, err := src.ReadAt(buf, off); err != nil {
+			t.Fatalf("read at %d: %v", off, err)
+		}
+	}
+	waitFor(t, "coverage ahead of the reader", func() bool { return src.BufferedAhead() >= 8<<20 })
+	waitFor(t, "the passed chunk to be canceled", f.canceled.Load)
+}
+
+// scriptedFetcher scripts background (PriorityPrefetch) articles: those in
+// fail wait for failNow and then fail with a transient provider error, those
+// in stall wait for cancellation. Everything else is served at once.
+type scriptedFetcher struct {
+	*fakeFetcher
+	fail, stall map[string]bool
+	failNow     chan struct{}
+	waiting     atomic.Int64 // articles of fail waiting for failNow
+	stalled     atomic.Int64 // articles of stall waiting now
+	canceled    atomic.Int64
+}
+
+func newScriptedFetcher() *scriptedFetcher {
+	return &scriptedFetcher{fakeFetcher: newFakeFetcher(), fail: map[string]bool{}, stall: map[string]bool{}, failNow: make(chan struct{})}
+}
+
+func (f *scriptedFetcher) BodyPart(ctx context.Context, id string, groups []string, prio core.Priority) ([]byte, core.ArticlePart, error) {
+	if prio == core.PriorityPrefetch && f.fail[id] {
+		f.waiting.Add(1)
+		defer f.waiting.Add(-1)
+		select {
+		case <-f.failNow:
+			return nil, core.ArticlePart{}, errors.New("provider down")
+		case <-ctx.Done():
+			f.canceled.Add(1)
+			return nil, core.ArticlePart{}, ctx.Err()
+		}
+	}
+	if prio == core.PriorityPrefetch && f.stall[id] {
+		f.stalled.Add(1)
+		<-ctx.Done()
+		f.stalled.Add(-1)
+		f.canceled.Add(1)
+		return nil, core.ArticlePart{}, ctx.Err()
+	}
+	return f.fakeFetcher.BodyPart(ctx, id, groups, prio)
+}
+
+func rollingEngine(t *testing.T, f core.ArticleFetcher, cache core.SegmentCache) *Engine {
+	t.Helper()
+	return newTestEngine(t, f, cache, Options{
+		HotBufferBytes: 8 << 20, ReadAheadMin: 1 << 20, ReadAheadMax: 1 << 20,
+		PlaybackReadAhead: 40 * time.Minute, // 40 MiB at 1 MiB per minute
+		ReadAheadParallel: 16, PrefetchParallel: 8, Retries: -1,
+	})
+}
+
+// A chunk that fails ends the run at once: the other chunks are canceled
+// instead of holding provider connections until they finish.
+func TestPlaybackReadAheadFailedChunkCancelsTheOthers(t *testing.T) {
+	const part = 1 << 20
+	f := newScriptedFetcher()
+	f.fail[postID("fail.mkv", 4)] = true
+	for n := 8; n <= 48; n++ {
+		f.stall[postID("fail.mkv", n)] = true
+	}
+	doc := post(t, f.fakeFetcher, part, postFile{name: "fail.mkv", data: mkvBytes(43, 160<<20)})
+	e := rollingEngine(t, f, openCache(t, 4<<30))
+	src := openSource(t, e, "fail", doc).(*source)
+	src.SetPlaybackDuration(160 * time.Minute)
+	playRead(t, src, 2<<20)
+	waitFor(t, "the failing chunk and stalled ones in flight", func() bool { return f.waiting.Load() == 1 && f.stalled.Load() >= 4 })
+	close(f.failNow)
+	waitFor(t, "the other chunks to be canceled", func() bool { return f.stalled.Load() == 0 })
+}
+
+// A reader that stops being read (paused past playIdle) releases its run's
+// chunks at once instead of holding the loop until they finish.
+func TestPlaybackReadAheadIdleReaderReleasesItsChunks(t *testing.T) {
+	const part = 1 << 20
+	f := &staleRegionFetcher{fakeFetcher: newFakeFetcher(), stall: map[string]bool{}}
+	for n := 1; n <= 64; n++ {
+		f.stall[postID("idle.mkv", n)] = true
+	}
+	doc := post(t, f.fakeFetcher, part, postFile{name: "idle.mkv", data: mkvBytes(46, 160<<20)})
+	e := rollingEngine(t, f, openCache(t, 4<<30))
+	src := openSource(t, e, "idle", doc).(*source)
+	src.SetPlaybackDuration(160 * time.Minute)
+	playRead(t, src, 2<<20)
+	waitFor(t, "the run's chunks to stall", func() bool { return f.stalled.Load() >= 4 })
+	src.mu.Lock()
+	for _, c := range src.cursors {
+		c.used = time.Now().Add(-2 * playIdle) // paused
+	}
+	src.mu.Unlock()
+	waitFor(t, "the paused reader's chunks to be canceled", func() bool { return f.stalled.Load() == 0 })
+}
+
+// A failure followed by a stalled article in the same chunk still ends the
+// run at once: the chunk stops at the failure instead of waiting for the
+// stalled article, and the run's other chunks are canceled.
+func TestPlaybackReadAheadFailureBeforeAStallInItsChunk(t *testing.T) {
+	const part = 1 << 20
+	f := newScriptedFetcher()
+	// The fill starts 3 MiB in: its first chunk is parts 4 to 7.
+	f.fail[postID("failstall.mkv", 4)] = true
+	f.stall[postID("failstall.mkv", 5)] = true
+	for n := 8; n <= 48; n++ {
+		f.stall[postID("failstall.mkv", n)] = true
+	}
+	doc := post(t, f.fakeFetcher, part, postFile{name: "failstall.mkv", data: mkvBytes(47, 160<<20)})
+	e := rollingEngine(t, f, openCache(t, 4<<30))
+	src := openSource(t, e, "failstall", doc).(*source)
+	src.SetPlaybackDuration(160 * time.Minute)
+	playRead(t, src, 2<<20)
+	waitFor(t, "the failing chunk and stalled ones in flight", func() bool { return f.waiting.Load() == 1 && f.stalled.Load() >= 4 })
+	close(f.failNow)
+	waitFor(t, "every chunk to end", func() bool { return f.stalled.Load() == 0 })
+	if n := f.calls(postID("failstall.mkv", 5)); n != 0 {
+		t.Fatalf("the article after the failure was fetched %d times", n)
+	}
+}
+
+// With the parallelism left at its defaults a seek cancels the batch of the
+// old position too: the new position is filled while the old position's
+// articles would still hang.
+func TestPlaybackReadAheadSeekCancelsTheBatchOfTheOldPosition(t *testing.T) {
+	const (
+		part = 1 << 20
+		size = 160 << 20
+		seek = 100 << 20
+	)
+	f := &staleRegionFetcher{fakeFetcher: newFakeFetcher(), stall: map[string]bool{}}
+	for n := 1; n <= seek/part; n++ {
+		f.stall[postID("seekbatch.mkv", n)] = true
+	}
+	doc := post(t, f.fakeFetcher, part, postFile{name: "seekbatch.mkv", data: mkvBytes(48, size)})
+	cache := openCache(t, 4<<30)
+	e := newTestEngine(t, f, cache, Options{
+		HotBufferBytes: 8 << 20, ReadAheadMin: 1 << 20, ReadAheadMax: 1 << 20,
+		PlaybackReadAhead: 40 * time.Minute, // 40 MiB at 1 MiB per minute
+	})
+	if e.rollingPlayAhead() {
+		t.Fatal("the default parallelism fills through the rolling window")
+	}
+	src := openSource(t, e, "seekbatch", doc).(*source)
+	src.SetPlaybackDuration(160 * time.Minute)
+	playRead(t, src, 2<<20)
+	waitFor(t, "the old position's batch to hang", func() bool { return f.stalled.Load() >= defaultPrefetchParallel })
+
+	buf := make([]byte, playPart)
+	for off := int64(seek); off < seek+2<<20; off += int64(len(buf)) {
+		if _, err := src.ReadAt(buf, off); err != nil {
+			t.Fatalf("read at %d: %v", off, err)
+		}
+	}
+	waitFor(t, "the new position's buffer fill", func() bool { return onDisk(src, cache, seek+8<<20, 16<<20) })
+	waitFor(t, "the old position's batch to be canceled", func() bool { return f.stalled.Load() == 0 })
+	if f.canceled.Load() == 0 {
+		t.Fatal("no article of the old position was canceled")
+	}
+}
+
+// heldCache holds the disk writes of the segments hold picks until release,
+// counting how many wait at once.
+type heldCache struct {
+	*segcache.Cache
+	hold          func(segment int) bool
+	release       chan struct{}
+	held, maxHeld atomic.Int64
+}
+
+func (c *heldCache) Put(releaseID string, segment int, data []byte) error {
+	if c.hold(segment) {
+		n := c.held.Add(1)
+		for m := c.maxHeld.Load(); n > m && !c.maxHeld.CompareAndSwap(m, n); m = c.maxHeld.Load() {
+		}
+		<-c.release
+		c.held.Add(-1)
+	}
+	return c.Cache.Put(releaseID, segment, data)
+}
+
+// A seek cancels the old position's article fetches, but not a cache write
+// already under way: the fill waits for it before its slot is free again, so
+// quick seeks over a slow disk never hold more writes than the fill's slots.
+func TestPlaybackReadAheadSeeksKeepCacheWritesInsideTheSlots(t *testing.T) {
+	const (
+		part = 1 << 20
+		size = 160 << 20
+	)
+	positions := []int64{0, 40 << 20, 80 << 20, 120 << 20}
+	f := newFakeFetcher()
+	doc := post(t, f, part, postFile{name: "writes.mkv", data: mkvBytes(49, size)})
+	cache := &heldCache{Cache: openCache(t, 4<<30), release: make(chan struct{})}
+	// Hold the buffer fill's writes: not what the reader itself reads at a
+	// position (with its in-memory window), and not the end of the file.
+	cache.hold = func(segment int) bool {
+		off := int64(segment) * part
+		for _, p := range positions {
+			if off >= p && off < p+4<<20 {
+				return false
+			}
+		}
+		return off < size-8<<20
+	}
+	released := false
+	defer func() {
+		if !released {
+			close(cache.release)
+		}
+	}()
+	e := newTestEngine(t, f, cache, Options{
+		HotBufferBytes: 8 << 20, ReadAheadMin: 1 << 20, ReadAheadMax: 1 << 20,
+		PlaybackReadAhead: 40 * time.Minute, // 40 MiB at 1 MiB per minute
+		// The rolling window with two slots.
+		ReadAheadParallel: 16, PrefetchParallel: 2,
+	})
+	src := openSource(t, e, "writes", doc).(*source)
+	slots := int64(max(1, min(e.prefetchParallel(), src.raLimit()/2)))
+	if slots != 2 {
+		t.Fatalf("the fill has %d slots, want 2", slots)
+	}
+	src.SetPlaybackDuration(160 * time.Minute)
+	playRead(t, src, 2<<20)
+	waitFor(t, "the fill's writes to be held", func() bool { return cache.held.Load() == slots })
+
+	buf := make([]byte, playPart)
+	for _, p := range positions[1:] {
+		for off := p; off < p+2<<20; off += int64(len(buf)) {
+			if _, err := src.ReadAt(buf, off); err != nil {
+				t.Fatalf("read at %d: %v", off, err)
+			}
+		}
+		// Long enough for a run to notice the seek (playReplan) and start
+		// the next one.
+		time.Sleep(playReplan + 200*time.Millisecond)
+	}
+	if got := cache.maxHeld.Load(); got > slots {
+		t.Fatalf("%d cache writes held at once across seeks, the fill has %d slots", got, slots)
+	}
+	close(cache.release)
+	released = true
+	last := positions[len(positions)-1]
+	waitFor(t, "the last position's buffer fill", func() bool { return onDisk(src, cache.Cache, last+8<<20, 16<<20) })
 }

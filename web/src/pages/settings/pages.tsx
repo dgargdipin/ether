@@ -1,7 +1,7 @@
 import { SubtabNav } from "../../components/layout";
 import { Button, SettingsSection, buttonVariants, toast } from "@braedonsaunders/appkit-ui";
-import { useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { useCallback, useState } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { ConfigSection } from "../../components/ConfigSection";
 import { DomainPage, useRouteTab } from "../../components/layout";
@@ -64,8 +64,11 @@ export function GeneralPage() {
 
 /** Server address (main port, local/remote/Tailscale, remote console). */
 function GeneralServerAddress() {
+  const { boot } = useApp();
   const state = useAsync((signal) => apiFetch<HubFrontendInfo[]>("/frontends", { signal }), []);
-  return <ServerAddressPanel frontends={state.data ?? []} />;
+  return (
+    <ServerAddressPanel frontends={state.data ?? []} proxyAuthEnabled={boot.proxyAuthEnabled} />
+  );
 }
 
 function RunSetupWizard() {
@@ -142,6 +145,19 @@ const MAINTENANCE_TABS = localized(
 
 function UpdatesTab() {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const [params, setParams] = useSearchParams();
+  const openAvailableNotes = params.get("notes") === "available";
+  const closeAvailableNotes = useCallback(() => {
+    setParams(
+      (prev) => {
+        if (!prev.has("notes")) return prev;
+        const next = new URLSearchParams(prev);
+        next.delete("notes");
+        return next;
+      },
+      { replace: true },
+    );
+  }, [setParams]);
   const cannotCheck = buildCannotCheckUpdates(status);
   const groups = cannotCheck
     ? S.UPDATES.map((group) => ({
@@ -164,19 +180,29 @@ function UpdatesTab() {
       endpoint="updates"
       groups={groups}
       label={t("Updates")}
-      before={() => <UpdatesStatus onStatus={setStatus} />}
+      before={() => (
+        <UpdatesStatus
+          onStatus={setStatus}
+          openAvailableNotes={openAvailableNotes}
+          onCloseAvailableNotes={closeAvailableNotes}
+        />
+      )}
     />
   );
 }
 
 export function MaintenancePage() {
-  const tab = useRouteTab(MAINTENANCE_TABS);
+  const { boot } = useApp();
+  const tabs = MAINTENANCE_TABS.filter(
+    (item) => item.key !== "updates" || boot.capabilities?.updates !== false,
+  );
+  const tab = useRouteTab(tabs);
   return (
     <DomainPage
       title={t("Maintenance")}
       actions={<RestartButton />}
       base="/maintenance"
-      tabs={MAINTENANCE_TABS}
+      tabs={tabs}
       active={tab}
     >
       {tab === "backups" ? <BackupsSettings /> : null}

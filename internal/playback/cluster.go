@@ -530,3 +530,32 @@ func (m *Manager) RemoteSessions(ctx context.Context) []*core.PlaySession {
 	}
 	return m.reg.remoteSessions(ctx)
 }
+
+// admitted reports whether another live node holds an admitted viewing unit
+// of any kind (a session, a Prepare still resolving or a live TV channel).
+func (r *registry) admitted(ctx context.Context) (bool, error) {
+	rows, err := r.remoteRows(ctx, r.db, r.liveNodes(ctx), false)
+	return len(rows) > 0, err
+}
+
+// Admitted reports whether playback holds an admission on this node or, in
+// a cluster, on another live node, as the stream limits count it: sessions,
+// Prepares still resolving and live TV channels reserved through
+// BeginChannel or JoinChannel. It errs when the other nodes' units could not
+// be read.
+func (m *Manager) Admitted(ctx context.Context) (bool, error) {
+	m.mu.Lock()
+	local := len(m.reservations) > 0 || len(m.externalGroups) > 0
+	now := m.now()
+	for _, s := range m.sessions {
+		if local {
+			break
+		}
+		local = m.sessionCountsForLimit(s, now)
+	}
+	m.mu.Unlock()
+	if local || m.reg == nil {
+		return local, nil
+	}
+	return m.reg.admitted(ctx)
+}

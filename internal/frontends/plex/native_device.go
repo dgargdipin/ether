@@ -74,6 +74,26 @@ func (pr *Request) adoptNativeDevice(r *http.Request) {
 	}
 }
 
+// nativePlayerClient names the session a clientless native player opened
+// for this app's title. Plezy plays through libmpv, whose part reads may
+// carry only the token, so the reads open a session under nativeDeviceID
+// while the app's timelines name its real client. The same viewer, token
+// and peer identify the pair; "" when no such session is live.
+func (s *Server) nativePlayerClient(pr *Request, key frontend.RatingKey) string {
+	pb := s.playback()
+	if pb == nil || pr == nil || pr.User == nil || pr.ClientID == "" || pr.Token == "" || !pr.RemoteIP.IsValid() {
+		return ""
+	}
+	id := nativeDeviceID(pr.User.ID, pr.Token, pr.RemoteIP.String())
+	if id == pr.ClientID {
+		return ""
+	}
+	if _, ok := pb.SessionFor(pr.User.ID, id, key); !ok {
+		return ""
+	}
+	return id
+}
+
 const (
 	recentPartClientTTL = 15 * time.Minute
 	recentPartTitleTTL  = 2 * time.Minute

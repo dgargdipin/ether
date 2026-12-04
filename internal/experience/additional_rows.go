@@ -17,13 +17,14 @@ type DiscoveryRowSource interface {
 // AdditionalRows composes viewer-owned playlists, discovery and live guide rows.
 // Sources are invoked in that order; a failure stops subsequent sources.
 type AdditionalRows struct {
-	Playlists  PlaylistRowSource
-	Watchlist  DiscoveryRowSource
-	Personal   DiscoveryRowSource
-	Live       LiveGuideSource
-	Visibility Visibility
-	Restricted func(*core.User) bool
-	Now        func() time.Time
+	Playlists    PlaylistRowSource
+	Availability DiscoveryRowSource
+	Watchlist    DiscoveryRowSource
+	Personal     DiscoveryRowSource
+	Live         LiveGuideSource
+	Visibility   Visibility
+	Restricted   func(*core.User) bool
+	Now          func() time.Time
 }
 
 func (a AdditionalRows) Rows(ctx context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
@@ -43,9 +44,14 @@ func (a AdditionalRows) Rows(ctx context.Context, req frontend.RowRequest) ([]fr
 		}
 	}
 	restricted := !req.Viewer.IsOwner && (req.Viewer.MaxContentRating != "" || len(req.Viewer.AllowedLibraries) > 0 || a.Restricted == nil || a.Restricted(req.Viewer))
-	sources := []DiscoveryRowSource{a.Watchlist, a.Personal}
-	if req.Purpose == frontend.RowWatchlist {
-		sources = sources[:1]
+	var sources []DiscoveryRowSource
+	switch req.Purpose {
+	case "", frontend.RowRecommendation:
+		sources = []DiscoveryRowSource{a.Availability, a.Watchlist, a.Personal}
+	case frontend.RowWatchlist:
+		sources = []DiscoveryRowSource{a.Watchlist}
+	default:
+		sources = []DiscoveryRowSource{a.Watchlist, a.Personal}
 	}
 	for _, source := range sources {
 		if source == nil {

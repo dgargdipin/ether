@@ -649,6 +649,51 @@ func TestCertManagerRetriesClientErrorsSoonerThanRateLimits(t *testing.T) {
 	}
 }
 
+func TestCertManagerBacksOffAfterRateLimits(t *testing.T) {
+	f := newFakePlexTV(t, testMachineID)
+	const token = "server-token-42"
+	f.addUser(token, owner())
+	f.csrStatus, f.csrRetryAfter = http.StatusTooManyRequests, "7200"
+	now := time.Now()
+	opts := CertManagerOptions{
+		Dir: t.TempDir(), Client: newServerClient(t, f),
+		Now: func() time.Time { return now }, RetryAfter: 10 * time.Minute,
+	}
+	m, err := NewCertManager(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	countUploads := func() int { return f.count("PUT /api/v2/devices/" + testMachineID + "/certificate/csr") }
+	for i, floor := range []time.Duration{2 * time.Hour, 20 * time.Minute, 40 * time.Minute, 80 * time.Minute, 80 * time.Minute} {
+		info, err := m.Ensure(ctx, token, nil, false)
+		if !errors.Is(err, ErrRateLimited) || countUploads() != i+1 {
+			t.Fatalf("attempt %d: uploads=%d err=%v", i+1, countUploads(), err)
+		}
+		delay := info.NextAttempt.Sub(now)
+		if delay < floor || delay > floor+floor/4 {
+			t.Fatalf("attempt %d: delay %s outside jitter window starting at %s", i+1, delay, floor)
+		}
+		if i == 0 {
+			f.mu.Lock()
+			f.csrRetryAfter = "0"
+			f.mu.Unlock()
+			if err := m.RequireReissue(ctx); err != nil {
+				t.Fatal(err)
+			}
+			m, err = NewCertManager(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		now = info.NextAttempt.Add(-time.Second)
+		if got, err := m.Ensure(ctx, token, nil, true); err == nil || !got.NextAttempt.Equal(info.NextAttempt) || countUploads() != i+1 {
+			t.Fatalf("attempt %d: forced retry escaped cooldown: uploads=%d info=%+v err=%v", i+1, countUploads(), got, err)
+		}
+		now = info.NextAttempt
+	}
+}
+
 func TestGenerateSelfSigned(t *testing.T) {
 	b, err := GenerateSelfSigned([]string{"192.168.1.5", "ether.lan", "192.168.1.5"}, "ABC", 0)
 	if err != nil {

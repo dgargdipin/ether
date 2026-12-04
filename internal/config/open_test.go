@@ -63,6 +63,21 @@ func TestOpenKeepsDefaultsForMissingKeys(t *testing.T) {
 	}
 }
 
+func TestExistingConfigWithoutDiscMenusKeepsMenusOn(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"server":{"port":32400}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	if !s.Read().DiscMenus.On() {
+		t.Fatal("disc menus defaulted off for an existing config without discMenus")
+	}
+}
+
 func TestOpenDropsPerAppServerNames(t *testing.T) {
 	dir := t.TempDir()
 	doc := `{"server":{"friendlyName":"Living Room"},"frontends":{"jellyfin":{"enabled":true,"settings":{"serverName":"House","discovery":true}},"emby":{"enabled":true,"settings":{"serverName":"Downstairs"}}}}`

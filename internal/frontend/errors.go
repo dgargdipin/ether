@@ -59,7 +59,7 @@ type RequiredAudioLanguageError = core.RequiredAudioLanguageError
 // The two wordings a viewer can be shown when a title would need its video
 // re-encoded: the server-wide switch, or the owner's switch for their account.
 const (
-	MsgVideoTranscodingOff       = "This title needs a video transcode to play on this device, and video transcoding is turned off."
+	MsgVideoTranscodingOff       = "No playable version for this device. This title needs a video transcode, and video transcoding is turned off."
 	MsgViewerVideoTranscodingOff = "This title would need converting to play on this device, and converting video is turned off for your account. Try another version or device, or ask the server owner."
 )
 

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -35,12 +37,24 @@ func (c *Catalog) syncChanges(ctx context.Context) error {
 		return nil
 	}
 	today := c.now().UTC().Truncate(24 * time.Hour)
-	since, err := time.Parse("2006-01-02", c.getMeta(ctx, "changes_since"))
-	if err != nil || since.After(today) {
-		return c.setMeta(ctx, "changes_since", today.Format("2006-01-02"))
-	}
-	c.setProgress(func(p *SyncProgress) { p.Phase = "changes" })
+	demand := c.tmdbDemand()
+	// Progress is kept per type: a type with no library stops advancing, so
+	// when a library brings it back the feed resumes from where it stopped
+	// and the edits made meanwhile are read.
 	for _, tv := range []bool{false, true} {
+		if !demand.of(tv) {
+			continue
+		}
+		since, ok := c.changesSince(ctx, tv)
+		if !ok || since.After(today) {
+			// The first pass only records today: the type's mirror was
+			// just filled.
+			if err := c.setMeta(ctx, changesKey(tv), today.Format("2006-01-02")); err != nil {
+				return err
+			}
+			continue
+		}
+		c.setProgress(func(p *SyncProgress) { p.Phase = "changes" })
 		ids, err := c.changedIDs(ctx, src, tv, since, today)
 		if err != nil {
 			return err
@@ -48,10 +62,27 @@ func (c *Catalog) syncChanges(ctx context.Context) error {
 		if err := c.refreshChanged(ctx, tv, ids); err != nil {
 			return err
 		}
+		// The start day is read again next time: its later edits are not
+		// missed, at the cost of re-reading one day's ids.
+		if err := c.setMeta(ctx, changesKey(tv), today.Format("2006-01-02")); err != nil {
+			return err
+		}
 	}
-	// The start day is read again next time: its later edits are not
-	// missed, at the cost of re-reading one day's ids.
-	return c.setMeta(ctx, "changes_since", today.Format("2006-01-02"))
+	return nil
+}
+
+// changesKey is the meta key holding one type's change-feed progress.
+func changesKey(tv bool) string { return "changes_since_" + demandKey(tv) }
+
+// changesSince is where one type's change feed resumes. A type with no
+// progress of its own inherits the single shared day older versions kept.
+func (c *Catalog) changesSince(ctx context.Context, tv bool) (time.Time, bool) {
+	for _, key := range []string{changesKey(tv), "changes_since"} {
+		if day, err := time.Parse("2006-01-02", c.getMeta(ctx, key)); err == nil {
+			return day, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // changedIDs pages /changes over [since, today] in windows of at most 14
@@ -127,6 +158,7 @@ func (c *Catalog) refreshChanged(ctx context.Context, tv bool, ids []int64) erro
 // refreshDetails refetches full details, fillWorkers at a time. A title
 // gone from TMDB keeps its stored row.
 func (c *Catalog) refreshDetails(ctx context.Context, tv bool, ids []int64) error {
+	start := debuggate.Start(ctx, c.log)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	jobs := make(chan int64)
@@ -171,6 +203,9 @@ func (c *Catalog) refreshDetails(ctx context.Context, tv bool, ids []int64) erro
 	}
 	close(jobs)
 	wg.Wait()
+	if !start.IsZero() {
+		c.log.DebugContext(ctx, "catalog: detail refresh batch", "tv", tv, "requested", len(ids), "failures", failures, "took", time.Since(start), "outcome", logredact.ErrorKind(firstErr))
+	}
 	if failures >= 20 || errors.Is(firstErr, tmdb.ErrUnavailable) {
 		return fmt.Errorf("catalog: refresh changed details: %w", firstErr)
 	}

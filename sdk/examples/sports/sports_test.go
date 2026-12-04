@@ -14,9 +14,31 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/plugins/screendoc"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/srwiley/oksvg"
 )
+
+func TestScorebugSurfaceCompilesAndServes(t *testing.T) {
+	raw, err := os.ReadFile("surfaces/scorebug.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := screendoc.Compile("surfaces/scorebug.json", raw, screendoc.Options{
+		Presentation: screendoc.PresentPlayerOverlay,
+		Feeds:        []string{"sports"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = doc.Serve(screendoc.ServeMeta{
+		Screen: "sports.scorebug", Page: "main", Presentation: screendoc.PresentPlayerOverlay,
+		Actions: map[string]string{"ether.reveal": ""},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 func loadSources(t *testing.T) map[string]string {
 	t.Helper()

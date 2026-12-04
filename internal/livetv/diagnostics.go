@@ -53,6 +53,8 @@ func (e *TuneError) Error() string {
 		return frontend.LiveTVNetworkDeniedMessage(e.BlockedHost)
 	case "provider_busy":
 		return "All connections allowed by this Live TV provider are in use."
+	case "provider_account_inactive":
+		return "The Live TV provider reports this account as disabled or expired."
 	case "provider_paced":
 		return "This Live TV source has reached its configured stream-start limit."
 	case "source_cooldown":
@@ -75,6 +77,8 @@ func (e *TuneError) Error() string {
 		return "The connection to the Live TV provider failed."
 	case "stream_limit":
 		return "The viewer has reached their simultaneous stream limit."
+	case "video_transcoding_off":
+		return frontend.MsgVideoTranscodingOff
 	case "playback_capacity":
 		return "The server has reached its concurrent transcode capacity."
 	case "forbidden":
@@ -109,12 +113,16 @@ func Diagnose(stage string, err error) *TuneError {
 		e.Code, e.RetryAfter = "timeout", time.Second
 	case errors.Is(err, errStreamDestination):
 		e.Code = "plugin_network_denied"
+	case errors.Is(err, ErrProviderAccountInactive):
+		e.Code = "provider_account_inactive"
 	case errors.Is(err, ErrProviderBusy):
 		e.Code, e.RetryAfter = "provider_busy", 5*time.Second
 	case errors.Is(err, ErrProviderPaced):
 		e.Code = "provider_paced"
 	case errors.Is(err, core.ErrStreamLimit):
 		e.Code, e.RetryAfter = "stream_limit", 5*time.Second
+	case errors.Is(err, core.ErrVideoTranscodingDisabled):
+		e.Code = "video_transcoding_off"
 	case errors.Is(err, transcode.ErrTooManyTranscodes):
 		e.Code, e.RetryAfter = "playback_capacity", 5*time.Second
 	case errors.Is(err, core.ErrUnauthorized):

@@ -3,6 +3,7 @@ package adapters
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -179,6 +180,27 @@ func (b *MarkerBridge) run(ctx context.Context) {
 }
 func (b *MarkerBridge) refresh(ctx context.Context, j markerJob) {
 	title, err := b.catalog.Get(ctx, j.key)
+	if errors.Is(err, core.ErrNotFound) {
+		// Catalog.Get also reports hidden titles as not found. Confirm
+		// absence from stored metadata before deleting refresh targets.
+		if stored, ok := b.catalog.(core.StoredTitleLookup); ok {
+			_, storedErr := stored.StoredTitle(ctx, j.key)
+			if errors.Is(storedErr, core.ErrNotFound) {
+				if err := b.svc.ForgetRefreshTarget(ctx, j.key); err != nil {
+					b.logOnce(slog.LevelDebug, j.key, "forget-refresh-target", "could not drop missing marker refresh target", "key", j.key, "err", err)
+					return
+				}
+				b.mu.Lock()
+				for r := range b.recent {
+					if r.key == j.key {
+						delete(b.recent, r)
+					}
+				}
+				b.mu.Unlock()
+				return
+			}
+		}
+	}
 	if err != nil || title == nil {
 		b.logOnce(slog.LevelDebug, j.key, "catalog-get", "marker refresh skipped: title unavailable", "key", j.key, "err", err)
 		return

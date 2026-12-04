@@ -133,10 +133,13 @@ func testAdaptiveHLSCopySwitchClock(t *testing.T, codec, audio, videoRange, chan
 				if !key {
 					t.Fatalf("%s starts without random access", name)
 				}
-				if videoRange == "hdr10" && name == "lower" {
+				if name == "lower" {
 					streams := e.probeFile(t, filepath.Join(e.dir, name+"."+segmentExt(container)))
-					if len(streams) != 2 || streams[0].ColorTransfer != "smpte2084" || streams[0].PixelFormat != "yuv420p10le" || streams[1].CodecName != "aac" {
-						t.Fatalf("expected 10-bit PQ and AAC: %+v", streams)
+					if len(streams) != 2 || streams[1].CodecName != "aac" || streams[1].Channels != info.Streams[1].Channels {
+						t.Fatalf("expected AAC with %d channels: %+v", info.Streams[1].Channels, streams)
+					}
+					if videoRange == "hdr10" && (streams[0].ColorTransfer != "smpte2084" || streams[0].PixelFormat != "yuv420p10le") {
+						t.Fatalf("expected 10-bit PQ video: %+v", streams[0])
 					}
 				}
 				audioStart, audioEnd := e.audioPacketSpan(t, append(append([]byte(nil), init...), body...), "audio-"+name+"."+segmentExt(container))
@@ -186,22 +189,24 @@ func TestAdaptiveHLSRetiresIdleRendition(t *testing.T) {
 	req.LazyStart, req.Continuous, req.AdaptiveHLS = true, true, true
 	s := startSession(t, m, req)
 	req.SessionID = "adaptive-waiting"
+	req.Decision.Container = ContainerFMP4
 	other := startSession(t, m, req)
 	rungs := s.AdaptiveRungs()
 	if len(rungs) < 2 || fr.startCount() != 0 {
 		t.Fatalf("expected lazy ladder, got %d rungs and %d starts", len(rungs), fr.startCount())
 	}
-	fetch := func(session *Session) int {
-		w := httptest.NewRecorder()
-		r := mediaRequest(session, httptest.NewRequest(http.MethodGet, "/", nil), 0)
-		session.ServeRungSegment(w, r, rungs[1].ID, 0)
-		return w.Code
+	w := httptest.NewRecorder()
+	r := mediaRequest(s, httptest.NewRequest(http.MethodGet, "/", nil), 0)
+	s.ServeRungSegment(w, r, rungs[1].ID, 0)
+	if w.Code != http.StatusOK {
+		t.Fatalf("first rendition fetch: %d", w.Code)
 	}
-	if code := fetch(s); code != http.StatusOK {
-		t.Fatalf("first rendition fetch: %d", code)
-	}
-	if code := fetch(other); code != http.StatusTooManyRequests {
-		t.Fatalf("concurrent rendition exceeded encoder capacity: %d", code)
+	w = httptest.NewRecorder()
+	r = mediaRequest(other, httptest.NewRequest(http.MethodGet, "/", nil), InitSegment)
+	r.Header.Set("Range", "bytes=0-")
+	other.ServeRungSegment(w, r, other.AdaptiveRungs()[0].ID, InitSegment)
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "5" {
+		t.Fatalf("concurrent rendition init = %d, Retry-After = %q", w.Code, w.Header().Get("Retry-After"))
 	}
 	s.mu.Lock()
 	retired := s.cur != nil && s.cur.track == 1 &&

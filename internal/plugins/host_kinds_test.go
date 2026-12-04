@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -434,8 +436,15 @@ func TestInstallMediaKindsUpgradeGateAndPurgeSetup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PreviewInstall shrunk: %v", err)
 	}
-	if _, err := env.m.Install(ctx, pShrunk, InstallOptions{AcceptAddedPermissions: true}); err == nil {
-		t.Fatal("expected non-additive kind upgrade to be refused without ReplaceLibraries")
+	_, err = env.m.Install(ctx, pShrunk, InstallOptions{AcceptAddedPermissions: true})
+	if err == nil {
+		t.Fatal("expected field removal to require replacement consent")
+	}
+	w := httptest.NewRecorder()
+	env.m.fail(w, err)
+	if body := w.Body.String(); w.Code != http.StatusBadRequest || !strings.Contains(body, `"code":"validation"`) ||
+		!strings.Contains(body, "fields.duration") || !strings.Contains(body, "field was removed") {
+		t.Fatalf("removing field without replacement consent: %d %s", w.Code, body)
 	}
 	if saved, err := env.m.Install(ctx, pShrunk, InstallOptions{AcceptAddedPermissions: true, ReplaceLibraries: true}); err != nil || !saved.ReplaceLibraries {
 		t.Fatalf("upgrade with ReplaceLibraries: approved=%t err=%v", saved.ReplaceLibraries, err)
@@ -448,6 +457,41 @@ func TestInstallMediaKindsUpgradeGateAndPurgeSetup(t *testing.T) {
 	state, err := env.m.store.setupState(ctx, rec.ID)
 	if err != nil || len(state) != 0 {
 		t.Fatalf("setup rows after purge: %+v %v", state, err)
+	}
+}
+
+func TestInstallMediaKindRulesVisibilityUpgrade(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	rec := installContent(t, env)
+
+	man := contentManifest()
+	man.Version = "1.1.0"
+	kind := &man.Ether.Contributes.MediaKinds[0]
+	kind.Sync = KindSyncDecl{Mode: KindSyncPush}
+	kind.Fields[0].Rules = new(false)
+	raw, err := json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := env.m.PreviewInstall(ctx, Source{Kind: "studio", Manifest: raw, Files: map[string][]byte{"dist/plugin.js": []byte("// v1.1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := env.m.Install(ctx, preview, InstallOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ID != rec.ID || saved.ReplaceLibraries || saved.Version != man.Version {
+		t.Fatalf("expected a compatible update, got %s %s (replace libraries: %t)", saved.ID, saved.Version, saved.ReplaceLibraries)
+	}
+	stored, err := env.m.store.record(ctx, rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	field := stored.Manifest.Ether.Contributes.MediaKinds[0].Fields[0]
+	if field.RulesVisible() || !field.Indexed {
+		t.Fatalf("expected a hidden, indexed field, got %+v", field)
 	}
 }
 
@@ -636,6 +680,8 @@ func TestKindVisibleAndBrowseGuardsAndHostedBridge(t *testing.T) {
 
 	man := contentManifest()
 	man.Ether.Contributes.Setup = nil
+	man.Ether.Contributes.MediaKinds[0].Fields[2].Indexed = true
+	man.Ether.Contributes.MediaKinds[0].Browse.Sorts = append(man.Ether.Contributes.MediaKinds[0].Browse.Sorts, "field:duration")
 	man.Ether.Capabilities = append(man.Ether.Capabilities, CapFrontendAdapter)
 	man.Ether.Contributes.FrontendAdapters = []FrontendAdapterMeta{{
 		Key:          "feed",
@@ -721,6 +767,13 @@ func TestKindVisibleAndBrowseGuardsAndHostedBridge(t *testing.T) {
 	}
 	if _, err := h.KindBrowse(WithViewer(ctx, 42), "recording", core.KindBrowseRequest{Total: "bogus"}); !errors.As(err, &valErr) {
 		t.Fatalf("KindBrowse invalid total: %v", err)
+	}
+	if _, err := h.KindBrowse(WithViewer(ctx, 42), "recording", core.KindBrowseRequest{Sort: "field:genre"}); !errors.As(err, &valErr) || valErr.Fields[0].Field != "sort" {
+		t.Fatalf("KindBrowse undeclared field sort: %v", err)
+	}
+	const fieldSort = "field:duration:desc"
+	if _, err := h.KindBrowse(WithViewer(ctx, 42), "recording", core.KindBrowseRequest{Sort: fieldSort}); err != nil || gotQuery.Sort != fieldSort {
+		t.Fatalf("KindBrowse field sort forwarded as %q, error %v", gotQuery.Sort, err)
 	}
 	for _, mode := range []string{"", "cheap", "none", "exact"} {
 		if _, err := h.KindBrowse(WithViewer(ctx, 42), "recording", core.KindBrowseRequest{Total: mode}); err != nil {
@@ -1326,7 +1379,7 @@ func TestHostUsenetCheckBackgroundPermissionAllowanceAndRevocation(t *testing.T)
 	var backendCalls int
 
 	env.m.SetKindBackends(KindBackends{
-		PeekUsenetCheck: func(q core.SourceQuery) (core.SourceCandidate, bool) {
+		PeekUsenetCheck: func(_ string, q core.SourceQuery) (core.SourceCandidate, bool) {
 			if q.NZBURL == cachedURL {
 				return core.SourceCandidate{
 					NZBURL: cachedURL,

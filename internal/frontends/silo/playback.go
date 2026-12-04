@@ -75,6 +75,7 @@ type startRequest struct {
 	Attempt          string   `json:"playback_attempt_id"`
 	Protocol         int      `json:"protocol_version"`
 	Quality          string   `json:"quality_preference"`
+	BandwidthKbps    int      `json:"bandwidth_estimate_kbps"`
 	Position         float64  `json:"start_position"`
 	Audio            *int     `json:"audio_track_index"`
 	Subtitle         *int     `json:"subtitle_track_index"`
@@ -168,7 +169,11 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		containers = appendUnique(containers, original.Containers...)
 		mergeHDR(original.HDRDetails)
 	}
-	cap, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "silo", ClientID: d.ID, Product: d.Client, Platform: d.Platform, Version: d.Version, DeviceName: d.DeviceName, VideoCodecs: videoCodecs, AudioCodecs: audioCodecs, Containers: containers, MaxHeight: height, HDR10: hdr10, DolbyVision: len(dvProfiles) > 0, DVProfiles: dvProfiles}, UserAgent: r.UserAgent()})
+	budget := 0
+	if (b.Quality == "" || b.Quality == "auto") && b.BandwidthKbps >= 100 && b.BandwidthKbps <= 1_000_000 {
+		budget = probeBudget(b.BandwidthKbps)
+	}
+	cap, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "silo", ClientID: d.ID, Product: d.Client, Platform: d.Platform, Version: d.Version, DeviceName: d.DeviceName, VideoCodecs: videoCodecs, AudioCodecs: audioCodecs, Containers: containers, MaxHeight: height, MaxBitrateKbps: budget, HDR10: hdr10, DolbyVision: len(dvProfiles) > 0, DVProfiles: dvProfiles}, UserAgent: r.UserAgent()})
 	if err != nil {
 		http.Error(w, "Unavailable", 503)
 		return
@@ -322,6 +327,9 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	media = siloMediaURL(session.ID, format)
+	if !liveFile {
+		frontend.AddStartupSubtitle(r.Context(), i.host.Sessions, access, session.ID, &plan)
+	}
 	source := map[string]any{"media_file_id": b.FileID, "hdr10_plus": false, "dv_enhancement_layer": "unknown"}
 	if !plan.Media.Estimated {
 		if plan.Media.Duration > 0 {
@@ -919,7 +927,21 @@ func (i *instance) playbackCapabilities(w http.ResponseWriter, r *http.Request) 
 	if i.host.WatchParty != nil {
 		features = append(features, "watch_party_coordinator_v1", "fixed_media_file_v1")
 	}
-	reply(w, 200, map[string]any{"revision": "ether-playback-v3", "state": state, "allowed": allowed, "installation_id": i.installationID(), "protocol_versions": []int{3}, "features": features, "deliveries": []string{"original_http", "server_transcode_hls", "server_remux_hls"}})
+	body := map[string]any{"revision": "ether-playback-v3", "state": state, "allowed": allowed, "installation_id": i.installationID(), "protocol_versions": []int{3}, "features": features, "deliveries": []string{"original_http", "server_transcode_hls", "server_remux_hls"}}
+	_, connectionKey := i.probePath(r)
+	if allowed && i.host.Preferences != nil && connectionKey != "" {
+		if origin, ok := i.host.Origin(r); ok {
+			body["features"] = append(features, "connection_speed_v1")
+			mount := ""
+			if r.Context().Value(sharedPrefix{}) != nil {
+				mount = "/silo"
+			}
+			body["bandwidth_probe_url"] = origin.BaseURL(mount) + playbackProbePath + "?media_path=true"
+			body["bandwidth_probe_automatic"] = true
+			body["bandwidth_probe_max_age_seconds"] = int(probeMaxAge / time.Second)
+		}
+	}
+	reply(w, http.StatusOK, body)
 }
 
 func (i *instance) playbackControlCapabilities(w http.ResponseWriter, r *http.Request) {

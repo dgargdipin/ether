@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	"github.com/braedonsaunders/ether/internal/identity"
@@ -109,36 +110,59 @@ func setupOpen(cfgSetupComplete bool, r *http.Request, trusted ...netip.Prefix) 
 	}
 	// If a forwarding peer loses trust (including during DNS refresh), its
 	// own LAN address is not evidence that the visitor is local.
-	if !identity.TrustedPeer(r, trusted...) {
-		for _, name := range []string{"X-Forwarded-For", "Forwarded", "X-Real-IP"} {
-			if len(r.Header.Values(name)) > 0 {
-				return false
+	hasForwardedClient := len(r.Header.Values("X-Forwarded-For")) > 0 ||
+		len(r.Header.Values("Forwarded")) > 0 || len(r.Header.Values("X-Real-IP")) > 0
+	if hasForwardedClient && !identity.TrustedPeer(r, trusted...) {
+		return false
+	}
+	if !hasForwardedClient && len(trusted) > 0 {
+		// An explicitly configured proxy with no client address is not
+		// evidence that the visitor is on the LAN.
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if peer, parseErr := netip.ParseAddr(host); err == nil && parseErr == nil {
+			for _, prefix := range trusted {
+				if prefix.Contains(peer.Unmap().WithZone("")) {
+					return false
+				}
 			}
 		}
 	}
 	return isLocalOrLAN(r, trusted...)
 }
 
+// setupAccess is shared by bootstrap, the claim endpoint and protected APIs.
+func (h *Handler) setupAccess(r *http.Request, closed bool) bool {
+	if closed {
+		return false
+	}
+	if h.deps.ProxyAuth != nil {
+		return ProxyAuthenticated(r)
+	}
+	return h.deps.SetupCode.hasSession(r) || setupOpen(false, r, h.proxyPrefixes()...)
+}
+
 // requireAuth implements the admin access policy:
 //
 //   - A valid owner token always passes, from anywhere.
-//   - Before setup is closed, requests from localhost/LAN that address a
-//     local hostname pass without a token. Setup closes when it is complete
-//     or a local owner exists. Remote requests and public DNS names do not.
+//   - Before setup closes, setupAccess also admits the configured proxy,
+//     a redeemed setup code, or a LAN client on a local hostname.
 //   - After setup is closed, a valid owner credential is mandatory.
 //   - Mutating requests additionally must pass the CSRF header check.
 func (h *Handler) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return requireCSRF(func(w http.ResponseWriter, r *http.Request) {
-		token := tokenFromRequest(r)
-		setupComplete := h.deps.Config.Get().SetupComplete
-		if owner, id := h.ownerAccess(r, token); owner {
-			next.ServeHTTP(w, withAccess(r, Access{Owner: true, OwnerID: id, SetupComplete: setupComplete}))
+		if access, ok := RequestAccess(r.Context()); ok && access.Owner {
+			h.serveOwnerAPI(w, r, next)
+			return
+		}
+		if owner, id := h.ownerAccess(r, tokenFromRequest(r)); owner {
+			setupComplete := h.deps.Config.Read().SetupComplete
+			h.serveOwnerAPI(w, withAccess(r, Access{Owner: true, OwnerID: id, SetupComplete: setupComplete}), next)
 			return
 		}
 		if !h.setupClosed(r) {
 			trusted := h.proxyPrefixes()
-			if setupOpen(false, r, trusted...) {
-				next.ServeHTTP(w, withAccess(r, Access{SetupPlayback: setupPlaybackHost(r)}))
+			if h.setupAccess(r, false) {
+				next.ServeHTTP(w, withAccess(r, Access{SetupPlayback: ProxyAuthenticated(r) || h.deps.SetupCode.hasSession(r) || setupPlaybackHost(r)}))
 				return
 			}
 			if !localHost(r) && isLocalOrLAN(r, trusted...) {
@@ -170,10 +194,8 @@ func withAccess(r *http.Request, a Access) *http.Request {
 }
 
 // RequestAccess reports how the admin API admitted the request whose
-// context is ctx. Only requireAuth sets it, from its own checks, so
-// extension handlers can demand more than admission (an owner token, a
-// finished setup); ok is false for a request that did not pass through
-// requireAuth.
+// context is ctx. Protected routes set it after checking owner credentials
+// or setup access, so extensions can require an owner or a finished setup.
 func RequestAccess(ctx context.Context) (a Access, ok bool) {
 	a, ok = ctx.Value(accessKey{}).(Access)
 	return a, ok
@@ -191,7 +213,8 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	cfg := h.deps.Config.Get()
 	token := tokenFromRequest(r)
 	authRequired := h.setupClosed(r)
-	authed := h.isOwner(r, token) || setupOpen(authRequired, r, h.proxyPrefixes()...)
+	setupAccess := h.setupAccess(r, authRequired)
+	authed := h.isOwner(r, token) || setupAccess
 	local, plex := h.portalSignInMethods(cfg.Plex.Claimed)
 	signInMethods := []string{}
 	if local {
@@ -200,17 +223,42 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	if plex {
 		signInMethods = append(signInMethods, "plex")
 	}
+	var debridDefaultURLs map[string]config.DebridDefaultURL
+	var sourcesFile config.SourceFileLocks
+	if authed {
+		debridDefaultURLs = config.EnvDebridDefaultURLs()
+		sourcesFile = cfg.SourceFileLocks()
+	}
+	environmentLocks := h.deps.Config.EnvironmentLocks()
+	if config.EnvPlexClaimSet() && !cfg.Plex.Claimed {
+		environmentLocks["plex.claimCode"] = config.PlexClaimEnv
+	}
+	viewerSignInMethods := signInMethods
+	if !plex && h.deps.SignIn != nil && h.deps.PlexOwnerConfigured != nil && h.deps.PlexOwnerConfigured() {
+		signInMethods = append(signInMethods, "plex")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":               true,
-		"version":          h.version,
-		"setupComplete":    cfg.SetupComplete,
-		"ownerConfigured":  h.deps.OwnerConfigured != nil && h.deps.OwnerConfigured(r.Context()),
-		"authenticated":    authed,
-		"authRequired":     authRequired,
-		"signInMethods":    signInMethods,
-		"serverName":       cfg.Server.FriendlyName,
-		"startupAnimation": cfg.Server.StartupAnimation,
-		"plexEnabled":      cfg.Frontends == nil || cfg.Frontends["plex"].Enabled,
+		"ok":                  true,
+		"version":             h.version,
+		"setupComplete":       cfg.SetupComplete,
+		"ownerConfigured":     h.deps.OwnerConfigured != nil && h.deps.OwnerConfigured(r.Context()),
+		"authenticated":       authed,
+		"authRequired":        authRequired,
+		"signInMethods":       signInMethods,
+		"ownerResetAvailable": !authed && h.deps.OwnerResetAvailable != nil && h.deps.OwnerResetAvailable(r),
+		"viewerSignInMethods": viewerSignInMethods,
+		"serverName":          cfg.Server.FriendlyName,
+		"startupAnimation":    cfg.Server.StartupAnimation,
+		"plexEnabled":         cfg.Frontends == nil || cfg.Frontends["plex"].Enabled,
+		"proxyAuthEnabled":    h.deps.ProxyAuth != nil,
+		"setupCodeRequired":   !authed && h.setupCodeAvailable(r),
+		"capabilities":        h.deps.Config.OperatorPolicy().Capabilities(),
+		"environmentLocks":    environmentLocks,
+		"locked":              h.environmentLockedSettings(),
+		"sourcesFile":         sourcesFile,
+		"setupPresets":        h.deps.Config.OperatorPolicy().SetupPresets(),
+		"debridKinds":         h.deps.Config.OperatorPolicy().DebridKinds(),
+		"debridDefaultUrls":   debridDefaultURLs,
 	})
 }
 

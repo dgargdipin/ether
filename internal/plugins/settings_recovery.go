@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
 var errInvalidStoredSettings = errors.New("invalid stored settings document")
@@ -33,8 +35,15 @@ func (m *Manager) settingsQuarantined(id string) bool {
 	return blocked
 }
 
+func (m *Manager) requireRuntimeAllowed(man Manifest) error {
+	if man.RunsCode() {
+		return m.deps.OperatorPolicy.Require(operatorpolicy.PluginCode)
+	}
+	return nil
+}
+
 func (m *Manager) effectiveRecord(r Record) Record {
-	if m.settingsQuarantined(r.ID) {
+	if m.requireRuntimeAllowed(r.Manifest) != nil || m.settingsQuarantined(r.ID) {
 		r.Enabled = false
 	}
 	return r

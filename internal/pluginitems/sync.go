@@ -1117,13 +1117,9 @@ ORDER BY external_id LIMIT ?`, pluginID, kindKey, after, upsertChunkSize)
 	return ids, rows.Err()
 }
 
-// walkBrowseTree walks /ether/v1/kinds/{kind}/browse starting at the root level
+// walkBrowseTreeStream walks /ether/v1/kinds/{kind}/browse starting at the root level
 // (parentId="") with limit=200, then breadth-first into child levels with bounded
 // concurrency (default MaxSyncConcurrency = 4).
-func (s *Service) walkBrowseTree(ctx context.Context, caller Caller, rec KindRecord, concurrency int) ([]core.KindItem, time.Duration, error) {
-	return s.walkBrowseTreeStream(ctx, caller, rec, concurrency, true, nil)
-}
-
 func (s *Service) walkBrowseTreeStream(ctx context.Context, caller Caller, rec KindRecord, concurrency int, collectAll bool, onPage func([]core.KindItem) error) ([]core.KindItem, time.Duration, error) {
 	if concurrency <= 0 {
 		concurrency = MaxSyncConcurrency
@@ -1275,10 +1271,6 @@ func (s *Service) walkBrowseTreeStream(ctx context.Context, caller Caller, rec K
 	}
 
 	return allItems, maxRetry, nil
-}
-
-func (s *Service) fetchAllBrowsePages(ctx context.Context, caller Caller, pluginID, kindKey, level, parentID string) ([]core.KindItem, time.Duration, error) {
-	return s.fetchAllBrowsePagesStream(ctx, caller, pluginID, kindKey, level, parentID, true, nil)
 }
 
 func (s *Service) fetchAllBrowsePagesStream(ctx context.Context, caller Caller, pluginID, kindKey, level, parentID string, collect bool, onPage func([]core.KindItem) error) ([]core.KindItem, time.Duration, error) {

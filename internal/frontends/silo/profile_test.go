@@ -58,6 +58,23 @@ func TestProfilePreferencesRoundTrip(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"show_forced_subtitles":true`) {
 		t.Fatalf("forced subtitle default: %s", w.Body.String())
 	}
+	if !strings.Contains(w.Body.String(), `"max_profiles":1`) || !strings.Contains(w.Body.String(), `"has_pin":false`) {
+		t.Fatalf("profile capabilities: %s", w.Body.String())
+	}
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{"POST", "/api/v2/profiles", `{"name":"New viewer"}`, 409},
+		{"POST", "/api/v2/profiles/7/verify-pin", `{"pin":"1234"}`, 501},
+		{"PATCH", "/api/v2/profiles/7", `{"pin":"1234","language":"fr"}`, 501},
+		{"POST", "/api/v2/profiles/8/verify-pin", `{"pin":"1234"}`, 404},
+	} {
+		res := call(tc.method, tc.path, tc.body)
+		if res.Code != tc.status || res.Header().Get("Content-Type") != "application/problem+json" || raw != nil {
+			t.Fatalf("%s %s: %d %s", tc.method, tc.path, res.Code, res.Body.String())
+		}
+	}
 	if doc := spectest.Document(t, "silo"); doc != nil {
 		if e := doc.Validate("GET", "/api/v2/profiles", w.Code, w.Header().Get("Content-Type"), w.Body.Bytes()); e != nil {
 			t.Errorf("profile spec: %v", e)

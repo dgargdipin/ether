@@ -94,6 +94,7 @@ type playSession struct {
 	lastActivityNano atomic.Int64
 
 	commandActive                    bool
+	goingLive                        bool
 	stopping                         bool
 	commandMu                        sync.Mutex
 	mu                               sync.Mutex
@@ -107,6 +108,7 @@ type playSession struct {
 	position                         time.Duration
 	cursor                           uint64
 	lastPlanEvent                    time.Time
+	lastObservationWarning           time.Time
 	events                           []object
 	signal                           chan struct{}
 	stream                           context.CancelFunc
@@ -134,35 +136,40 @@ func seconds(n float64) (time.Duration, bool) {
 func (i *instance) access(r *http.Request, v *frontend.Viewer) frontend.SessionAccess {
 	return frontend.SessionAccess{Viewer: v, Device: requestDevice(r), Protocol: "vela"}
 }
+
+type playbackRequest struct {
+	TitleID, ChannelID, ExtraID string
+	catchUpTarget
+	Kind            string
+	VersionID       string
+	IdempotencyKey  string
+	LiveMode        string
+	Client          client
+	PositionSeconds *float64
+	AllowTranscode  *bool
+	AudioTrackID    string
+	SubtitleTrackID json.RawMessage
+	Multiview       *multiviewPlaybackRequest `json:"multiview,omitempty"`
+	// Context: what this play started from (features.playContexts).
+	Context *playContextRequest `json:"context,omitempty"`
+	// Queued: the next item of the device's play queue, opened ahead of
+	// time for gapless audio (features.queuedPlayback).
+	Queued       bool `json:"queued,omitempty"`
+	discAuthored bool
+}
+
 func (i *instance) playback(w http.ResponseWriter, r *http.Request) {
 	v, token, e := i.viewer(r)
 	if e != nil {
 		fail(w, e, r)
 		return
 	}
-	var b struct {
-		TitleID, ChannelID, ExtraID string
-		catchUpTarget
-		Kind            string
-		VersionID       string
-		IdempotencyKey  string
-		LiveMode        string
-		Client          client
-		PositionSeconds *float64
-		AllowTranscode  *bool
-		AudioTrackID    string
-		SubtitleTrackID json.RawMessage
-		Multiview       *multiviewPlaybackRequest `json:"multiview,omitempty"`
-		// Context: what this play started from (features.playContexts).
-		Context *playContextRequest `json:"context,omitempty"`
-		// Queued: the next item of the device's play queue, opened ahead of
-		// time for gapless audio (features.queuedPlayback).
-		Queued bool `json:"queued,omitempty"`
-	}
+	var b playbackRequest
 	if body(r, &b) != nil || b.Client.Device.ID != requestDevice(r).ID {
 		problem(w, 400, "request", "invalid_target")
 		return
 	}
+	i.rememberNegotiatedClient(r, b.Client)
 	if b.Context != nil && b.TitleID != "" {
 		i.recordPlayContext(r, v, *b.Context)
 	}
@@ -319,6 +326,11 @@ func (i *instance) playback(w http.ResponseWriter, r *http.Request) {
 		i.failFor(w, v, e, r)
 		return
 	}
+	i.finishPlayback(w, r, v, scope, item, b, declared.Client, plan, options, subtitleSet, pos, mvTarget)
+}
+
+func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, scope string, item frontend.RatingKey, b playbackRequest, clientCaps frontend.ClientCaps, plan frontend.PlayPlan, options frontend.DecideOptions, subtitleSet bool, pos time.Duration, mvTarget *frontend.MultiviewTarget) {
+	started := time.Now()
 	if plan.Estimated {
 		problem(w, 502, "source", "source_unresolved")
 		return
@@ -347,6 +359,7 @@ func (i *instance) playback(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	openedAt := time.Now()
 	if b.ChannelID != "" && s.Media != nil && !s.Media.Estimated {
 		plan.Media = *s.Media
 	}
@@ -357,12 +370,16 @@ func (i *instance) playback(w http.ResponseWriter, r *http.Request) {
 		problem(w, 422, "decoder", "unsupported_transport")
 		return
 	}
-	url, e := i.host.Sessions.StartStream(r.Context(), i.access(r, v), s.ID, frontend.StreamRequest{Format: format, Position: pos, LazyStart: true, Continuous: true, AdaptiveHLS: b.Client.Features.AdaptiveHLS})
+	url, e := i.host.Sessions.StartStream(r.Context(), i.access(r, v), s.ID, frontend.StreamRequest{
+		Format: format, Position: pos, LazyStart: true, PrimeOpening: b.discAuthored && format == frontend.StreamHLS,
+		Continuous: true, AdaptiveHLS: b.Client.Features.AdaptiveHLS,
+	})
 	if e != nil {
 		_ = i.host.Sessions.Stop(r.Context(), i.access(r, v), s.ID)
 		i.failFor(w, v, e, r)
 		return
 	}
+	streamReady := time.Now()
 	kind := "direct"
 	if plan.Decision.Kind == frontend.DecisionRemux {
 		kind = "remux"
@@ -407,11 +424,15 @@ func (i *instance) playback(w http.ResponseWriter, r *http.Request) {
 	}
 	_, trackChanges := i.host.Sessions.(frontend.StreamDecisionReader)
 	canBurn := !audioOnly && trackChanges && plan.Transcoding && !plan.VideoTranscodingOff && plan.HLS && (b.Client.HLS || b.Client.MSE)
+	if !b.Queued && !b.discAuthored && item != 0 {
+		frontend.AddStartupSubtitle(r.Context(), i.host.Sessions, i.access(r, v), s.ID, &plan)
+	}
 	selectedSubIndex := plan.SubtitleStream()
 	if subtitleSet {
 		selectedSubIndex = options.SubtitleStream
 	}
 	audio, subs, selectedAudio, selectedSub := i.playbackTracks(r.Context(), i.access(r, v), s.ID, plan.Media, plan.Decision, selectedSubIndex, original, b.Client.SubtitleFormats, canBurn)
+	tracksReady := time.Now()
 	p := object{"sessionId": s.ID, "revision": uint64(1), "sourceGeneration": uint64(1), "seekGeneration": uint64(1), "state": "ready", "positionSeconds": pos.Seconds(), "durationSeconds": plan.Media.Duration.Seconds(), "paths": []object{path}, "selectedPathId": "primary", "audioTracks": audio, "subtitleTracks": subs, "selectedSubtitleTrackId": selectedSub, "chapters": chapters(plan.Media), "fallback": object{"state": "unsupported"}}
 	if audioOnly {
 		p["media"] = "audio"
@@ -473,7 +494,7 @@ func (i *instance) playback(w http.ResponseWriter, r *http.Request) {
 		mvGroup = s.Multiview.GroupID
 		mvTile = s.Multiview.Tile
 	}
-	ps := &playSession{id: s.ID, item: item, titleID: b.TitleID, channelID: b.ChannelID, client: b.Client, declaredCaps: declared.Client, active: planActiveVersion(plan), scope: scope, canBurn: canBurn, canHandoff: plan.Transcoding && !plan.VideoTranscodingOff, media: plan.Media, subtitleFormats: append([]string(nil), b.Client.SubtitleFormats...), mse: b.Client.MSE, viewer: v.ID, device: dev.ID, accessViewer: v, accessDevice: dev, plan: p, source: 1, seek: 1, revision: 1, cursor: 1, signal: make(chan struct{}), position: pos, multiviewGroup: mvGroup, multiviewTile: mvTile}
+	ps := &playSession{id: s.ID, item: item, titleID: b.TitleID, channelID: b.ChannelID, client: b.Client, declaredCaps: clientCaps, active: planActiveVersion(plan), scope: scope, canBurn: canBurn, canHandoff: plan.Transcoding && !plan.VideoTranscodingOff, media: plan.Media, subtitleFormats: append([]string(nil), b.Client.SubtitleFormats...), mse: b.Client.MSE, viewer: v.ID, device: dev.ID, accessViewer: v, accessDevice: dev, plan: p, source: 1, seek: 1, revision: 1, cursor: 1, signal: make(chan struct{}), position: pos, multiviewGroup: mvGroup, multiviewTile: mvTile}
 	if b.ChannelID != "" && i.host.LiveEventLink != nil {
 		if progKey, ref, err := i.host.LiveEventLink.LiveEventForChannel(r.Context(), v, b.ChannelID); err == nil {
 			ps.liveProgrammeKey = progKey
@@ -497,17 +518,31 @@ func (i *instance) playback(w http.ResponseWriter, r *http.Request) {
 	i.offerAdaptive(r.Context(), i.access(r, v), ps, format == frontend.StreamDirect, plan.HLS)
 	i.addQualityPaths(r.Context(), i.access(r, v), s.ID, ps)
 	i.refreshOutput(r.Context(), s.ID, ps)
+	outputReady := time.Now()
 	ps.updateServerHandoff()
 	if b.ChannelID != "" {
 		alignUnobservedLivePosition(ps)
 	}
 	if b.TitleID != "" {
-		ps.versionsCold = i.attachPlaybackVersions(r.Context(), v, dev, item, declared.Client, planActiveVersion(plan), p)
+		if b.discAuthored {
+			// The authored selection already pins the release. Populate the
+			// optional version menu on a subsequent session snapshot.
+			ps.versionsCold = i.versionsAvailable()
+		} else {
+			ps.versionsCold = i.attachPlaybackVersions(r.Context(), v, dev, item, clientCaps, ps.active, p)
+		}
 	}
 	i.refreshInitialTrickplay(r.Context(), i.access(r, v), s.ID, ps)
+	ps.updatePlaybackReleaseName()
 	i.registerPlaySession(ps)
 	send(w, 200, p)
+	projectedAt := time.Now()
 	i.watchSession(v, dev, s.ID, scope, ps)
+	if b.discAuthored {
+		slog.InfoContext(r.Context(), "Vela authored playback plan projected", "session", s.ID,
+			"open", openedAt.Sub(started), "stream", streamReady.Sub(openedAt), "tracks", tracksReady.Sub(streamReady),
+			"output", outputReady.Sub(tracksReady), "finalize", projectedAt.Sub(outputReady), "watch", time.Since(projectedAt))
+	}
 }
 
 func (i *instance) registerPlaySession(ps *playSession) {
@@ -582,12 +617,28 @@ func (s *playSession) snapshot() object {
 }
 func (s *playSession) revisePlan() {
 	s.updateServerHandoff()
+	s.updatePlaybackReleaseName()
 	s.revision++
 	s.plan["revision"] = s.revision
 	s.plan["sourceGeneration"] = s.source
 	s.plan["seekGeneration"] = s.seek
 	s.plan["positionSeconds"] = s.position.Seconds()
 	s.updateBehindLive()
+}
+
+func (s *playSession) updatePlaybackReleaseName() {
+	paths, _ := s.plan["paths"].([]object)
+	for _, path := range paths {
+		if path["id"] == s.plan["selectedPathId"] && s.active.releaseName != "" {
+			label, _ := s.plan["playingLabel"].(string)
+			if label == "" {
+				label, _ = formatVersionItem("", s.active.variant())["label"].(string)
+			}
+			path["releaseName"] = label
+		} else {
+			delete(path, "releaseName")
+		}
+	}
 }
 
 func (s *playSession) publish(kind string) {
@@ -1056,8 +1107,6 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case errors.Is(err, frontend.ErrPreparing), errors.Is(err, frontend.ErrPrepareSlow):
 				versionPreparing(w, err, requestDevice(r).Language)
-			case errors.Is(err, frontend.ErrVersionUnavailable):
-				problem(w, 409, "source", "version_unavailable")
 			case errors.Is(err, frontend.ErrNotFound):
 				problem(w, 400, "request", "invalid_version")
 			default:
@@ -1205,7 +1254,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.item != 0 {
 			item, caps, dev := s.item, s.declaredCaps, requestDevice(r)
-			active := planActiveVersion(plan)
+			active := s.active
 			versionPlan := object{}
 			cold := false
 			if !s.port(w, func() {
@@ -1339,12 +1388,10 @@ func (i *instance) observe(w http.ResponseWriter, r *http.Request) {
 	}
 	var b struct {
 		SourceGeneration, SeekGeneration, Sequence uint64
-		PositionSeconds                            float64
+		PositionSeconds                            *float64
 		ThroughputBps                              json.RawMessage
 		State, SelectedPathID                      string
-		AudioTrackID                               *string
-		SubtitleTrackID                            json.RawMessage
-		Error                                      *struct{ Class, Message string }
+		AudioTrackID, SubtitleTrackID, Error       json.RawMessage
 	}
 	if body(r, &b) != nil {
 		problem(w, 400, "request", "invalid_request")
@@ -1359,7 +1406,9 @@ func (i *instance) observe(w http.ResponseWriter, r *http.Request) {
 	if stale(w, s, b.SourceGeneration, b.SeekGeneration) {
 		return
 	}
-	if !s.ended.IsZero() || s.stopping {
+	// Go live replaces the archive tune before publishing the new generation.
+	// An observation for the retiring archive must not report a lost session.
+	if !s.ended.IsZero() || s.stopping || s.goingLive {
 		send(w, 200, object{"accepted": true})
 		return
 	}
@@ -1367,8 +1416,12 @@ func (i *instance) observe(w http.ResponseWriter, r *http.Request) {
 		send(w, 200, object{"accepted": true})
 		return
 	}
-	pos, ok := seconds(b.PositionSeconds)
-	if !ok || b.SelectedPathID != s.plan["selectedPathId"] {
+	if b.PositionSeconds == nil || b.SelectedPathID != s.plan["selectedPathId"] {
+		problem(w, 400, "request", "invalid_observation")
+		return
+	}
+	pos, ok := seconds(*b.PositionSeconds)
+	if !ok || pos < 0 {
 		problem(w, 400, "request", "invalid_observation")
 		return
 	}
@@ -1378,44 +1431,52 @@ func (i *instance) observe(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "request", "invalid_state")
 		return
 	}
+	var discarded []string
 	var throughput float64
 	if len(b.ThroughputBps) > 0 {
 		if json.Unmarshal(b.ThroughputBps, &throughput) != nil || !frontend.ValidClientThroughput(throughput) {
-			problem(w, 400, "request", "invalid_observation")
-			return
+			throughput = 0
+			discarded = append(discarded, "throughputBps")
 		}
 	}
 	var audioIndex, subtitleIndex *int
-	if b.AudioTrackID != nil {
-		n, ok := offeredTrack(s.plan, "audioTracks", *b.AudioTrackID)
-		if !ok {
-			problem(w, 400, "request", "invalid_audio_track")
-			return
+	if len(b.AudioTrackID) > 0 && string(b.AudioTrackID) != "null" {
+		var id string
+		if err := json.Unmarshal(b.AudioTrackID, &id); err != nil {
+			discarded = append(discarded, "audioTrackId")
+		} else if n, offered := offeredTrack(s.plan, "audioTracks", id); offered && id == s.plan["selectedAudioTrackId"] {
+			audioIndex = &n
+		} else {
+			discarded = append(discarded, "audioTrackId")
 		}
-		if b.AudioTrackID != nil && *b.AudioTrackID != s.plan["selectedAudioTrackId"] {
-			problem(w, 409, "conflict", "track_command_required")
-			return
-		}
-		audioIndex = &n
 	}
 	var subtitleID any
 	if len(b.SubtitleTrackID) > 0 {
-		n := -1
-		if string(b.SubtitleTrackID) != "null" {
+		if string(b.SubtitleTrackID) == "null" {
+			off := -1
+			subtitleIndex = &off
+		} else {
 			var id string
-			if json.Unmarshal(b.SubtitleTrackID, &id) != nil {
-				problem(w, 400, "request", "invalid_subtitle_track")
-				return
+			if err := json.Unmarshal(b.SubtitleTrackID, &id); err != nil {
+				discarded = append(discarded, "subtitleTrackId")
+			} else if n, offered := offeredTrack(s.plan, "subtitleTracks", id); offered {
+				subtitleIndex, subtitleID = &n, id
+			} else {
+				discarded = append(discarded, "subtitleTrackId")
 			}
-			var ok bool
-			n, ok = offeredTrack(s.plan, "subtitleTracks", id)
-			if !ok {
-				problem(w, 400, "request", "invalid_subtitle_track")
-				return
-			}
-			subtitleID = id
 		}
-		subtitleIndex = &n
+	}
+	var clientError *struct{ Class, Message string }
+	if len(b.Error) > 0 {
+		if err := json.Unmarshal(b.Error, &clientError); err != nil ||
+			clientError != nil && clientError.Class != "source" && clientError.Class != "decoder" && clientError.Class != "transient" {
+			clientError = nil
+			discarded = append(discarded, "error")
+		}
+	}
+	if now := time.Now(); len(discarded) > 0 && now.Sub(s.lastObservationWarning) >= time.Minute {
+		s.lastObservationWarning = now
+		slog.WarnContext(r.Context(), "vela observation discarded invalid optional fields", "session", s.id, "fields", discarded)
 	}
 	archive := s.archive != nil
 	saveInfo, save := s.catchUpToSave(b.State, i.catchUpNow())
@@ -1434,7 +1495,7 @@ func (i *instance) observe(w http.ResponseWriter, r *http.Request) {
 	if stale(w, s, b.SourceGeneration, b.SeekGeneration) {
 		return
 	}
-	if b.Sequence <= s.sequence || !s.ended.IsZero() || s.stopping {
+	if b.Sequence <= s.sequence || !s.ended.IsZero() || s.stopping || s.goingLive {
 		send(w, 200, object{"accepted": true})
 		return
 	}
@@ -1443,22 +1504,18 @@ func (i *instance) observe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if b.Error != nil {
-		switch b.Error.Class {
-		case "source", "decoder", "transient":
-			// Keep correlation without retaining arbitrary client text containing URLs.
-			digest := sha256.Sum256([]byte(b.Error.Message))
-			s.clientErrors = append(s.clientErrors, object{"at": time.Now().UTC(), "sourceGeneration": s.source, "seekGeneration": s.seek, "class": b.Error.Class, "messageHash": fmt.Sprintf("%x", digest), "positionSeconds": pos.Seconds()})
-			if len(s.clientErrors) > 8 {
-				s.clientErrors = s.clientErrors[len(s.clientErrors)-8:]
-			}
+	if clientError != nil {
+		// Keep correlation without retaining arbitrary client text containing URLs.
+		digest := sha256.Sum256([]byte(clientError.Message))
+		s.clientErrors = append(s.clientErrors, object{"at": time.Now().UTC(), "sourceGeneration": s.source, "seekGeneration": s.seek, "class": clientError.Class, "messageHash": fmt.Sprintf("%x", digest), "positionSeconds": pos.Seconds()})
+		if len(s.clientErrors) > 8 {
+			s.clientErrors = s.clientErrors[len(s.clientErrors)-8:]
 		}
 	}
 	// Decoder failures can arrive before delivery has produced enough samples
 	// to diagnose throughput. Use the same handoff, preserving source and seek
 	// fencing, when the player reports a startup stall.
-	playerFailed := b.Error != nil && (b.Error.Class == "decoder" ||
-		(b.Error.Class == "source" || b.Error.Class == "transient") && strings.HasPrefix(b.Error.Message, "Core startup made no "))
+	playerFailed := clientError != nil && (clientError.Class == "decoder" || strings.HasPrefix(clientError.Message, "Core startup made no "))
 	s.observeDirectDelivery(time.Now(), b.State, pos, throughput)
 	s.sequence = b.Sequence
 	s.observedSource = s.source
@@ -1468,17 +1525,14 @@ func (i *instance) observe(w http.ResponseWriter, r *http.Request) {
 		if !s.observedAt.IsZero() {
 			attrs = append(attrs, "after", time.Since(s.observedAt).Round(time.Millisecond))
 		}
-		if b.Error != nil {
-			attrs = append(attrs, "errorClass", b.Error.Class)
+		if clientError != nil {
+			attrs = append(attrs, "errorClass", clientError.Class)
 		}
 		slog.Info("vela player state", attrs...)
 		s.observedState, s.observedAt = b.State, time.Now()
 	}
-	if b.AudioTrackID != nil {
-		s.plan["selectedAudioTrackId"] = *b.AudioTrackID
-	}
-	tracksChanged := len(b.SubtitleTrackID) > 0 && s.plan["selectedSubtitleTrackId"] != subtitleID
-	if len(b.SubtitleTrackID) > 0 {
+	tracksChanged := subtitleIndex != nil && s.plan["selectedSubtitleTrackId"] != subtitleID
+	if subtitleIndex != nil {
 		s.plan["selectedSubtitleTrackId"] = subtitleID
 	}
 	if b.State == "ended" {

@@ -13,8 +13,15 @@ func (i *instance) embyMediaSourceDTO(source map[string]any, itemID string, medi
 		// the account credential in a query parameter. The same alias route
 		// backs Emby's direct-stream URL.
 		source["AddApiKeyToDirectStreamUrl"] = false
-		source["DirectStreamUrl"] = path
+		source["DirectStreamUrl"] = embyRelativeStreamPath(path)
 	}
+	// Emby clients prefix the server address and /emby to TranscodingUrl as
+	// they do to DirectStreamUrl; a mount prefix already on it doubled to
+	// /emby/emby/... and the stream 404'd.
+	if transcoding, ok := source["TranscodingUrl"].(string); ok && strings.HasPrefix(transcoding, "/") {
+		source["TranscodingUrl"] = embyRelativeStreamPath(transcoding)
+	}
+	embySubtitleDelivery(source)
 	if itemID != "" {
 		source["ItemId"] = itemID
 	}
@@ -97,4 +104,54 @@ func embySafeGrant(s string) bool {
 		}
 	}
 	return true
+}
+
+// embyRelativeStreamPath is the scoped media URL as a path under the Emby
+// mount, as Emby Server sends DirectStreamUrl: Emby clients pass it through
+// apiClient.getUrl, which prefixes the server address and /emby, so an
+// absolute URL became /emby/https://... and playback failed.
+func embyRelativeStreamPath(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	path := u.EscapedPath()
+	if path == "" || strings.HasPrefix(raw, "//") {
+		return raw
+	}
+	if len(path) > 5 && strings.EqualFold(path[:6], "/emby/") {
+		path = path[5:]
+	}
+	if u.ForceQuery || u.RawQuery != "" {
+		path += "?" + u.RawQuery
+	}
+	return path
+}
+
+// embySubtitleDelivery sets each subtitle track's delivery as Emby clients
+// read it. A text track's DeliveryUrl loses the /emby mount prefix (clients
+// add it through apiClient.getUrl). A track with no delivery method is one the
+// player cannot draw itself (an image subtitle such as PGS outside direct
+// play): "Encode", so Emby Web asks for it burned in when picked; without a
+// method it treated the pick as done and showed nothing.
+func embySubtitleDelivery(source map[string]any) {
+	streams, ok := source["MediaStreams"].([]any)
+	if !ok {
+		return
+	}
+	for _, raw := range streams {
+		dto, ok := raw.(map[string]any)
+		if !ok || dto["Type"] != "Subtitle" {
+			continue
+		}
+		if u, ok := dto["DeliveryUrl"].(string); ok && strings.HasPrefix(u, "/") {
+			dto["DeliveryUrl"] = embyRelativeStreamPath(u)
+		}
+		if method, _ := dto["DeliveryMethod"].(string); method == "" {
+			if codec, _ := dto["Codec"].(string); codec == "" || frontend.IsTextSubtitle(codec) || codec == "lrc" {
+				continue
+			}
+			dto["DeliveryMethod"] = "Encode"
+		}
+	}
 }

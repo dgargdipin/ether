@@ -26,6 +26,7 @@ interface Deps {
   libraries: () => PageLibrary[];
   viewers: () => { id: number; title: string }[];
   collections: () => { id?: string; name: string }[];
+  collectionMembers: (index: number) => FakeTitle[];
 }
 
 type Json = { status: number; body: unknown };
@@ -1074,6 +1075,42 @@ export function createPagesMock(deps: Deps) {
       }
     }
     if (sub === "sources" && method === "GET") return ok(sourcesFor(key));
+    if (sub === "template" && method === "GET") {
+      // The page's default rows: Continue Watching pinned first, the rest Auto.
+      const everyone = { mode: "everyone" as const };
+      const tpl: RowPage = {
+        key,
+        mode: "personalized",
+        length: {},
+        picks: false,
+        revision: 0,
+        rows: [
+          {
+            id: "rtplcont1",
+            source: { kind: "continue", params: {} },
+            scope: {},
+            look: {},
+            placement: { mode: "pinned", position: 1, audience: everyone },
+          },
+          {
+            id: "rtpltrnd1",
+            source: { kind: "trending", params: { window: "day" } },
+            name: "Trending Now",
+            scope: {},
+            look: {},
+            placement: { mode: "auto", audience: everyone },
+          },
+          {
+            id: "rtplgems1",
+            source: { kind: "hidden-gems", params: {} },
+            scope: {},
+            look: {},
+            placement: { mode: "auto", audience: everyone },
+          },
+        ],
+      };
+      return ok(tpl);
+    }
     if (sub === "preview" && method === "POST") {
       const b = (body ?? {}) as { page?: RowPage };
       if (b.page) {
@@ -1085,6 +1122,7 @@ export function createPagesMock(deps: Deps) {
     if (sub === "rows" && seg[3] === "preview" && method === "POST") {
       const b = body as {
         row: PageRow;
+        collectionPage?: boolean;
         viewer?: number;
         device?: string;
         at?: string;
@@ -1109,7 +1147,80 @@ export function createPagesMock(deps: Deps) {
         count: b.count,
       });
       const rows = p.rows?.filter((r) => !r.ghost) ?? [];
-      return ok({ rows, total: rows.reduce((n, r) => n + (r.items?.length ?? 0), 0) });
+      const collection = rows[0]?.items?.[0];
+      const layout = b.collectionPage && b.row.collectionPage;
+      let collectionPage;
+      if (collection && layout) {
+        const members = deps.collectionMembers(Number(collection.key) - 5_000_000_000_000_001);
+        const now = b.at ? new Date(b.at) : new Date();
+        collectionPage = {
+          name: collection.title,
+          rows: layout.rows.map(({ id, name, source }) => {
+            const {
+              media = "all",
+              date = "release",
+              days = "30",
+              rating = "7",
+              genre = "",
+            } = source.params ?? {};
+            const cutoff = new Date(now);
+            cutoff.setDate(cutoff.getDate() - Number(days));
+            const dateOf = (title: FakeTitle) =>
+              date === "added" ? title.addedAt : title.released;
+            let titles = members.filter(
+              (title) =>
+                (media === "all" || title.type === media) &&
+                (b.viewer !== KID ||
+                  title.contentRating === "G" ||
+                  title.contentRating === "PG" ||
+                  title.contentRating === "TV-Y7" ||
+                  title.contentRating === "TV-PG"),
+            );
+            let title = "Popular";
+            switch (source.kind) {
+              case "collection-recent":
+                title = "Recent";
+                titles = titles
+                  .filter((item) => {
+                    const date = new Date(dateOf(item));
+                    return date >= cutoff && date <= now;
+                  })
+                  .sort((a, b) => dateOf(b).localeCompare(dateOf(a)));
+                break;
+              case "collection-rated":
+                title = "Top rated";
+                titles = titles
+                  .filter((item) => (item.rating ?? 0) >= Number(rating))
+                  .sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
+                break;
+              case "collection-genre":
+                title = "Genre";
+                titles = titles.filter((item) =>
+                  item.genres?.some((g) => g.toLowerCase() === genre.toLowerCase()),
+                );
+                titles.sort((a, b) => b.popularity - a.popularity);
+                break;
+              default:
+                titles.sort((a, b) => b.popularity - a.popularity);
+            }
+            return {
+              hubId: id,
+              rowId: id,
+              title: name || title,
+              kind: source.kind,
+              look: {},
+              present: {},
+              personal: false,
+              items: titles.slice(0, 20).map(deps.card),
+            };
+          }),
+        };
+      }
+      return ok({
+        rows,
+        total: rows.reduce((n, r) => n + (r.items?.length ?? 0), 0),
+        collectionPage,
+      });
     }
     if (sub === "impact" && method === "POST") {
       const page = (body as { page?: RowPage }).page;

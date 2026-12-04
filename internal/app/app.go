@@ -24,7 +24,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/diagnostics"
+	"github.com/braedonsaunders/ether/internal/disc/bdj"
 	"github.com/braedonsaunders/ether/internal/discovery"
 	"github.com/braedonsaunders/ether/internal/episodeorder"
 	"github.com/braedonsaunders/ether/internal/events"
@@ -54,6 +56,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/notinterested"
 	"github.com/braedonsaunders/ether/internal/onair"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/overlays"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/playback"
@@ -65,6 +68,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/prerolls"
 	"github.com/braedonsaunders/ether/internal/ratings"
 	"github.com/braedonsaunders/ether/internal/recommend"
+	"github.com/braedonsaunders/ether/internal/releasehealth"
 	"github.com/braedonsaunders/ether/internal/remote"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/safefetch"
@@ -140,6 +144,8 @@ type Options struct {
 	CatalogNow func() time.Time
 	// fixtureNow supplies a shared clock to time-sensitive fixture services.
 	fixtureNow func() time.Time
+	// fixtureStartupSubtitleWait overrides the broker's foreground wait in tests.
+	fixtureStartupSubtitleWait time.Duration
 	// FlowActions optionally injects a Flows action registry; nil creates an
 	// empty registry ready for dynamic built-in and plugin action registration.
 	FlowActions flows.ActionRegistry
@@ -163,9 +169,11 @@ type Options struct {
 
 // App is a running Ether server.
 type App struct {
-	adminRoutes      frontend.RouteSource
+	proxyAuth        *admin.ProxyAuth
+	adminRoutes      *admin.Handler
 	deployment       *deploymentRuntime
 	brokerPlayback   core.Playback
+	bdjRuntime       *bdj.BundleManager
 	brokerTranscoder core.Transcoder
 	perf             *perfObserver // per-request database cost, budgets and trace
 	availability     *availability.Service
@@ -177,12 +185,15 @@ type App struct {
 	built          chan struct{}
 	opts           Options
 	log            *slog.Logger
+	baseLog        *slog.Logger
 	logs           *admin.LogBuffer
 	playLogs       *stats.SessionLogSink
 	support        *diagnostics.Recorder
 	cfg            *config.Store
 	proxyMu        sync.Mutex
 	pluginLiveTVMu sync.Mutex
+	arrMu          sync.Mutex
+	catalogueWake  chan struct{}
 	prowlarrMu     sync.Mutex
 	apiKeysMu      sync.Mutex
 	apiKeys        *identity.APIKeys
@@ -224,12 +235,15 @@ type App struct {
 	draining atomic.Bool
 
 	tmdb              *tmdb.Client
+	tvmaze            tvmazeVerification
 	libraries         *libraries.Service
 	manualFileBrowser manualFileBrowser
 	libProfiles       *libraryProfiles
 	catalog           *catalog.Catalog
 	catalogJobs       context.Context
 	metadataSources   *core.MetadataSources
+
+	catalogStatusSnapshot atomic.Pointer[catalog.Stats]
 	// titleRefresh serves app "Refresh metadata" requests (title_refresh.go).
 	titleRefresh     *titleRefresher
 	titleRefreshOnce sync.Once
@@ -267,6 +281,7 @@ type App struct {
 	media               *debrid.Engine  // core.Engine + core.HealthChecker over engine
 	sources             *debrid.Indexer // core.Indexer over indexers
 	resolver            *resolver.Service
+	releaseHealth       *releasehealth.Service
 	guides              *resolver.TrashGuides
 	dictionarry         *resolver.Dictionarry
 	qualitySync         *resolver.QualitySyncer
@@ -314,6 +329,8 @@ type App struct {
 	safety            *safety.Service
 	updates           *updateState
 	frontends         *frontendRuntime
+	clientsDirOnce    sync.Once
+	clientsDir        config.ClientsDirInfo
 	velaOnce          sync.Once
 	velaDist          *veladist.Manager
 	velaSkinsOnce     sync.Once
@@ -339,6 +356,8 @@ type App struct {
 	// start; boundNow is set when this start bound the front door.
 	restored *backup.Report
 	boundNow bool
+	// dumpImported is set when this start imported a restored dump.
+	dumpImported bool
 	// readPending reads the restore record (backup.ReadPending when nil).
 	readPending func(dataDir string) (*backup.Pending, error)
 	// integrity is the database's last integrity check (SQLite).
@@ -358,6 +377,7 @@ type App struct {
 	screenPublish      *screens.PublishStore
 	agentRT            *agentRuntime
 	eventBus           *events.Bus
+	plexWebhooks       *plextv.WebhookDelivery
 	eventRegistry      *events.Registry
 	systemEvents       *systemEventHooks
 	flowsRT            *flowsRuntime
@@ -374,6 +394,14 @@ func (a *App) fixtureClock() func() time.Time {
 		return a.opts.fixtureNow
 	}
 	return parityClock()
+}
+
+// newLogStack builds the app logger: base's sink, the in-memory buffer and the
+// per-play sink, all behind one redaction layer.
+func newLogStack(base *slog.Logger, logs *admin.LogBuffer, playLogs *stats.SessionLogSink) *slog.Logger {
+	return slog.New(logredact.Around(base.Handler(), func(sink slog.Handler) slog.Handler {
+		return playLogs.Wrap(admin.TeeHandler(sink, logs))
+	}))
 }
 
 // New builds every component. Nothing listens until Run.
@@ -393,8 +421,18 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		base = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: a.opts.LogLevel}))
 	}
 	// The in-memory buffer behind Logs and the per-play session sink get the same scrubbing as the file.
-	a.log = slog.New(logredact.Handler(a.playLogs.Wrap(admin.TeeHandler(base.Handler(), a.logs))))
+	// Unwrap any outer redaction handler on base so we scrub once before teeing.
+	a.log = newLogStack(base, a.logs, a.playLogs)
+	a.baseLog = base
 	slog.SetDefault(a.log)
+	// The log buffer always enables Debug, so the default logger can't tell
+	// the store whether anyone wants debug output; the configured sink can.
+	debuggate.Set(func(ctx context.Context) bool { return base.Handler().Enabled(ctx, slog.LevelDebug) })
+	if opts.front != nil {
+		a.proxyAuth = opts.front.proxyAuth
+	} else {
+		a.proxyAuth = admin.LoadProxyAuth(a.log)
+	}
 	// Serve holds the data directory's lock across starts, so a retried
 	// start never lets another instance in; an App run on its own takes it.
 	if opts.lock == nil {
@@ -416,6 +454,9 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 			}
 		}
 	}()
+	if err := config.ValidateOperatorPolicy(); err != nil {
+		return nil, startFail(startup.FailConfig, err)
+	}
 	if err := a.confirmUpdateStartup(); err != nil {
 		return nil, err
 	}
@@ -446,9 +487,26 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if snapshotErr != nil {
 		a.log.Warn("pre-upgrade companion files incomplete; database snapshot alone may not restore settings and credentials", "err", snapshotErr)
 	}
-	if a.cfg, err = config.Open(opts.DataDir); err != nil {
+	openConfig := config.Open
+	if a.restoreApplied() {
+		openConfig = config.OpenAfterRestore
+	}
+	if a.cfg, err = openConfig(opts.DataDir); err != nil {
 		return nil, startFail(startup.FailConfig, fmt.Errorf("config: %w", err))
 	}
+	if declarations := a.cfg.DeclaredSources(); len(declarations.Usenet.Providers)+len(declarations.Debrid.Providers)+len(declarations.Indexers) > 0 {
+		if problems := admin.ValidateConfigSections(declarations, []string{"usenet", "debrid", "indexers"}); len(problems) > 0 {
+			p := problems[0]
+			return nil, startFail(startup.FailConfig, fmt.Errorf("%s: %s %s", config.SourcesFileEnv, p.Field, p.Message))
+		}
+		for i, p := range declarations.Debrid.Providers {
+			if !a.cfg.OperatorPolicy().AllowsDebridKind(p.Kind) {
+				err := &config.DebridKindPolicyError{Index: i, Kind: p.Kind}
+				return nil, startFail(startup.FailConfig, fmt.Errorf("%s: %w", config.SourcesFileEnv, err))
+			}
+		}
+	}
+	config.SetDebridKindAllowedFunc(a.cfg.OperatorPolicy().AllowsDebridKind)
 	// Subscribe independently of playback/source wiring: specialist roles also
 	// serve the console. Keep a startup --log-level override until an edit.
 	if a.opts.LogLevel != nil {
@@ -467,19 +525,10 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if warning := config.DataDirWarning(opts.DataDir); warning != "" {
 		a.log.Warn(warning)
 	}
-	// ETHER_PORT sets the HTTP port before the UI is reachable, e.g. to run
-	// next to a Plex Media Server already using 32400 with host networking.
-	// It is saved, so plex.tv, LAN discovery and port mapping all agree.
-	port, err := envPort()
-	if err != nil {
-		return nil, startFail(startup.FailConfig, err)
-	}
-	if port != 0 && a.cfg.Get().Server.Port != port {
-		if err := a.cfg.Update(func(c *config.Config) error { c.Server.Port = port; return nil }); err != nil {
-			return nil, startFail(startup.FailConfig, fmt.Errorf("ETHER_PORT: %w", err))
-		}
-		a.log.Info("server port set from ETHER_PORT", "port", port)
-	}
+	warnInvalidEnvTrustedProxies(a.log)
+	warnInvalidEnvMetadataEndpoints(a.log)
+	a.logClientsDirStatus()
+	warnInvalidEnvAIDefault(a.log)
 	if err := a.keepListeningPort(); err != nil {
 		return nil, startFail(startup.FailConfig, err)
 	}
@@ -582,9 +631,13 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		a.Close()
 		return nil, err
 	}
+	if err := a.revokeRestoredOwnerAPI(ctx); err != nil {
+		a.Close()
+		return nil, err
+	}
 	// Libraries (v0.3.8 §1): seed Movies/TV Shows and move the retired
 	// config library names onto libraries 1/2 exactly once.
-	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log, CompileCataloguePolicy: func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log.With("component", "libraries"), CompileCataloguePolicy: func(specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 		if a.catalog == nil {
 			return nil, fmt.Errorf("catalogue unavailable")
 		}
@@ -635,6 +688,9 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	}
 	phase("database setup and credential blobs")
 	a.tracker.Set(startup.PhaseStartingServices)
+	for _, problem := range append(admin.ValidateConfig(cfg), validatePlaybackConfig(cfg)...) {
+		a.log.Warn("saved configuration needs attention", "field", problem.Field, "reason", problem.Message)
+	}
 	if a.deployment != nil && !cfg.Server.NodeRoles.FullServer() {
 		if cfg.Server.NodeRoles.Has(config.RoleServer) {
 			if err := a.buildServerRole(ctx, cfg); err != nil {
@@ -723,6 +779,7 @@ func (a *App) build(ctx context.Context, cfg config.Config) error {
 	}
 	cfg = a.cfg.Get()
 	cfg.Cache = cfg.EffectiveCache()
+	a.applyOutbound(cfg)
 	// Identity precedes model construction: background builders receive a fully
 	// initialized auth service. Scorer consumers are built inside the model's
 	// dependency phase before its workers start.
@@ -745,16 +802,21 @@ func (a *App) build(ctx context.Context, cfg config.Config) error {
 
 // applyConfig pushes an edited config into the running components.
 func (a *App) applyConfig(c config.Config) {
+	c = admin.RuntimeSourceConfig(c)
 	c.Cache = c.EffectiveCache()
 	a.applyOutbound(c)
 	a.tmdb.UpdateConfig(c.Catalog)
 	a.llm.UpdateConfig(c.LLM)
 	a.fetcher.UpdateConfig(c.Usenet)
 	a.sites.ApplyConfig(c)
-	a.indexers.ApplyConfig(a.withAddonIndexers(c))
+	// Plugin sources join the search manager and the resolver in the one
+	// search order, so fan-out and ranking ties follow the same priorities.
+	sources := a.withAddonIndexers(c)
+	a.indexers.ApplyConfig(sources)
 	a.engine.UpdateRepair(c.Usenet.Repair)
+	a.engine.UpdateParallelism(c.Usenet.StreamParallelism())
 	a.debrid.UpdateConfig(c.Debrid)
-	a.resolver.UpdateConfig(c)
+	a.resolver.UpdateConfig(sources)
 	a.catalog.UpdateConfig(c.Catalog)
 	a.configureCache(c.Cache)
 	c.Cache = a.runningCacheConfig()
@@ -834,7 +896,7 @@ func (a *App) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	a.bindRestart(ctx, cancel)
-	servePprof(ctx, a.log)
+	servePprof(ctx, a.log.With("component", "pprof"))
 	cfg := a.cfg.Get()
 
 	// Leave the cluster last, after background work has stopped.
@@ -845,6 +907,7 @@ func (a *App) Run(ctx context.Context) error {
 		}
 		return err
 	}
+	a.claimFromEnvironment(ctx)
 	stopPrivate, err := a.startPrivate(ctx)
 	if err != nil {
 		return err
@@ -864,6 +927,10 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	endHold()
 	a.log.Info("startup phase", "phase", "stored credentials", "duration", time.Since(runStart))
+	if err := a.catalog.PrepareSearch(ctx); err != nil {
+		return fmt.Errorf("prepare search: %w", err)
+	}
+	a.log.Info("startup phase", "phase", "search snapshots", "duration", time.Since(runStart))
 	runStart = time.Now()
 	var background backgroundGroup
 	defer background.Wait()
@@ -875,7 +942,7 @@ func (a *App) Run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		front = newFrontDoor(a.tracker, a.log)
+		front = newFrontDoorWithProxyAuth(a.tracker, a.log.With("component", "frontdoor"), a.proxyAuth)
 		front.serve(ln)
 		defer front.close()
 	}
@@ -925,8 +992,10 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.warmPlaybackPolicy(ctx) })
 	background.start(func() { a.catalog.FinishStartup(ctx) })
 	background.start(func() { a.playback.FinishStartup(ctx) })
+	background.start(func() { a.importLegacyMediaFiles(ctx) })
 
 	background.start(func() { a.runNodeControl(ctx) })
+	background.start(func() { a.refreshHomeNetworks(ctx) })
 	background.start(func() { a.ensureVelaInstalled(ctx) })
 	background.start(func() { a.watchConsoleSessions(ctx) })
 	if a.uploadBudget != nil {
@@ -938,9 +1007,6 @@ func (a *App) Run(ctx context.Context) error {
 	// scrobbles, and its import queue is claimed per row.
 	// Tracked like every other background loop, so Run returns (and the
 	// caller closes the database) only after they have stopped.
-	// Every node serves search: build its title index now, in the
-	// background, so the first search does not fall back to SQL.
-	a.catalog.WarmSearch(ctx)
 	// Every node that serves search keeps its own long-tail index.
 	background.start(func() { a.catalog.RunTail(ctx) })
 	if parityRunCatalogueWorkers() {
@@ -968,7 +1034,9 @@ func (a *App) Run(ctx context.Context) error {
 	})
 	background.start(func() { a.load.Run(ctx) })
 	background.start(func() { a.cache.Run(ctx) })
-	background.start(func() { a.cachefill.Run(ctx) })
+	if a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
+		background.start(func() { a.cachefill.Run(ctx) })
+	}
 	background.start(func() { a.cluster.RunAsLeader(ctx, "continuation search prefetch", a.runContinuationSearchPrefetch) })
 
 	background.start(func() { a.housekeeping(ctx) })
@@ -983,6 +1051,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.cluster.RunAsLeader(ctx, "favorite episode alerts", a.runFavoriteEpisodeAlerts) })
 	background.start(func() { a.cluster.RunAsLeader(ctx, "viewer push delivery", a.runViewerPush) })
 	background.start(func() { a.cluster.RunAsLeader(ctx, "quality profile sync", a.runQualitySync) })
+	background.start(func() { a.cluster.RunAsLeader(ctx, "preferred pin upkeep", a.runPinUpkeep) })
 	if a.clustered() {
 		background.start(func() { a.sampleHealth(ctx) })
 	}
@@ -998,7 +1067,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.discoveryFeatures.Run(ctx) })
 	background.start(func() {
 		a.cluster.RunAsLeader(ctx, "scheduled backups", func(ctx context.Context) {
-			alerts := &backupAlerts{log: a.log}
+			alerts := &backupAlerts{log: a.log.With("component", "backup")}
 			if a.notifications != nil {
 				alerts.notify = func(err error) error { return a.notifications.BackupFailed(ctx, err) }
 			}
@@ -1008,6 +1077,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.runUpdates(ctx) })
 	background.start(func() { a.runClusterSync(ctx) })
 	background.start(func() { a.runBudgets(ctx) })
+	background.start(func() { a.cluster.RunAsLeader(ctx, "Library catalogue sync", a.runCatalogueSync) })
 	background.start(func() { a.cluster.RunAsLeader(ctx, "prowlarr indexer sync", a.runProwlarrSync) })
 	background.start(func() { a.runEgress(ctx) })
 	background.start(func() { a.runSystemEvents(ctx) })

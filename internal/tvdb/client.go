@@ -1,4 +1,4 @@
-// Package tvdb implements the fixed-destination TheTVDB v4 API.
+// Package tvdb implements the TheTVDB v4 API.
 package tvdb
 
 import (
@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/httpclient"
@@ -20,7 +21,18 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const endpoint = "https://api4.thetvdb.com/v4"
+// DefaultBaseURL is the default TheTVDB v4 API base URL.
+const DefaultBaseURL = "https://api4.thetvdb.com/v4"
+
+// BaseURLEnv overrides the TheTVDB v4 API base URL for this process.
+const BaseURLEnv = config.TVDBBaseURLEnv
+
+// EffectiveBaseURL returns the validated ETHER_TVDB_BASE_URL override, or
+// DefaultBaseURL when unset or invalid.
+func EffectiveBaseURL() string {
+	return config.EffectiveMetadataBaseURL(BaseURLEnv, DefaultBaseURL)
+}
+
 const maxResponse = 8 << 20
 
 // Provider bodies and transport errors can contain credentials and are never
@@ -34,6 +46,7 @@ var (
 )
 
 type transport struct {
+	baseURL  string
 	http     *http.Client
 	inFlight chan struct{}
 	dispatch chan struct{}
@@ -76,7 +89,11 @@ func (t *transport) pace(ctx context.Context) error {
 }
 
 func (t *transport) request(ctx context.Context, method, path, token string, body []byte, out any) error {
-	req, err := http.NewRequestWithContext(ctx, method, endpoint+path, bytes.NewReader(body))
+	base := strings.TrimRight(t.baseURL, "/")
+	if base == "" {
+		base = EffectiveBaseURL()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, bytes.NewReader(body))
 	if err != nil {
 		return ErrUnavailable
 	}
@@ -159,12 +176,14 @@ func Test(ctx context.Context, key string) error {
 
 type bearer struct {
 	key, token string
+	operator   bool
 	expires    time.Time
 }
 
 // Client implements the TheTVDB metadata source. Construction performs no I/O.
 type Client struct {
 	settings  func() (key, language string)
+	resolve   func() (key string, operator bool)
 	cacheDir  string
 	transport *transport
 
@@ -183,34 +202,50 @@ func NewSource(cacheDir string, settings func() (key, language string)) *Client 
 	return &Client{settings: settings, cacheDir: cacheDir, transport: upstream, snapshots: make(map[string]changeSnapshot)}
 }
 
-func (c *Client) key() string {
-	key, _ := c.settings()
-	return strings.TrimSpace(key)
+// NewConfigSource resolves key provenance with the key on every request.
+func NewConfigSource(cacheDir string, settings func() (savedKey, language string)) *Client {
+	c := NewSource(cacheDir, settings)
+	c.resolve = func() (string, bool) {
+		saved, _ := settings()
+		return ResolveCredential(saved)
+	}
+	return c
 }
 
-func (c *Client) token(ctx context.Context, key string) (bearer, error) {
+func (c *Client) credential() (string, bool) {
+	if c.resolve != nil {
+		return c.resolve()
+	}
+	key, _ := c.settings()
+	return strings.TrimSpace(key), false
+}
+
+func (c *Client) token(ctx context.Context, key string, operator bool) (bearer, error) {
 	read := func() (bearer, bool) {
 		c.authMu.Lock()
 		defer c.authMu.Unlock()
-		return c.auth, c.auth.key == key && time.Now().Before(c.auth.expires)
+		return c.auth, c.auth.key == key && c.auth.operator == operator && time.Now().Before(c.auth.expires)
 	}
 	if token, ok := read(); ok {
 		return token, nil
 	}
-	result, err := waitFlight(ctx, &c.login, key, func() (any, error) {
+	flightKey := "owner:" + key
+	if operator {
+		flightKey = "operator:" + key
+	}
+	result, err := waitFlight(ctx, &c.login, flightKey, func() (any, error) {
 		if token, ok := read(); ok {
 			return token, nil
 		}
-		token, err := c.transport.login(ctx, key)
+		tok, err := c.transport.login(ctx, key)
 		if err != nil {
-			return nil, err
+			return bearer{}, err
 		}
-		// v4 tokens are valid for one month. Use a shorter fixed lifetime.
-		auth := bearer{key: key, token: token, expires: time.Now().Add(28 * 24 * time.Hour)}
+		token := bearer{key: key, token: tok, operator: operator, expires: time.Now().Add(20 * 24 * time.Hour)}
 		c.authMu.Lock()
-		c.auth = auth
+		c.auth = token
 		c.authMu.Unlock()
-		return auth, nil
+		return token, nil
 	})
 	if err != nil {
 		return bearer{}, err
@@ -231,8 +266,11 @@ type response struct {
 
 func (c *Client) fetchResponse(ctx context.Context, path string) (response, error) {
 	var res response
-	key := c.key()
-	auth, err := c.token(ctx, key)
+	key, operator := c.credential()
+	if operator {
+		ctx = egress.WithOperatorCredential(ctx)
+	}
+	auth, err := c.token(ctx, key, operator)
 	if err != nil {
 		return res, err
 	}
@@ -243,7 +281,7 @@ func (c *Client) fetchResponse(ctx context.Context, path string) (response, erro
 			c.auth = bearer{}
 		}
 		c.authMu.Unlock()
-		if auth, err = c.token(ctx, key); err == nil {
+		if auth, err = c.token(ctx, key, operator); err == nil {
 			res = response{}
 			err = c.transport.request(ctx, http.MethodGet, path, auth.token, nil, &res)
 		}

@@ -12,10 +12,12 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
 	virtualGuideRefreshEvery = 30 * time.Second
+	virtualGuideRefreshLimit = time.Minute
 	virtualGuideIdleWindow   = 15 * time.Minute
 	virtualGuideColdWait     = 5 * time.Second
 )
@@ -42,7 +44,7 @@ type virtualGuideFlight struct {
 
 type virtualGuideCache struct {
 	mu             sync.RWMutex
-	buildMu        sync.Mutex
+	build          snapshotLoadGate
 	epoch          int64
 	revision       uint64
 	lastDemand     time.Time
@@ -53,8 +55,23 @@ type virtualGuideCache struct {
 	prepOnce       sync.Once
 	prepSem        chan struct{}
 	wake           chan struct{}
+	refreshPending atomic.Bool
 	builds         atomic.Int64 // snapshot builds, for idle-cost checks
 }
+
+// snapshotLoadGate serializes builds without making a canceled snapshot read
+// wait for the current builder to finish.
+type snapshotLoadGate struct {
+	once sync.Once
+	gate *semaphore.Weighted
+}
+
+func (g *snapshotLoadGate) acquire(ctx context.Context) error {
+	g.once.Do(func() { g.gate = semaphore.NewWeighted(1) })
+	return g.gate.Acquire(ctx, 1)
+}
+
+func (g *snapshotLoadGate) release() { g.gate.Release(1) }
 
 func (s *Service) acquirePrepSlot(ctx context.Context) (func(), error) {
 	s.virtualGuide.prepOnce.Do(func() {
@@ -175,6 +192,9 @@ func (s *Service) virtualGuideLoop() {
 	}
 	defer timer.Stop()
 	for {
+		if s.virtualGuide.refreshPending.Swap(false) {
+			s.invalidateGuide()
+		}
 		now := s.o.Now()
 		if !s.virtualGuideActive(now) {
 			s.evictIdleVirtualGuide(now)
@@ -185,13 +205,9 @@ func (s *Service) virtualGuideLoop() {
 				continue
 			}
 		}
-		if err := s.refreshVirtualGuide(s.serviceContext()); err != nil && s.serviceContext().Err() == nil {
-			s.o.Logger.Debug("virtual guide snapshot refresh failed", "error", err)
-		}
+		s.runGuideRefresh(s.serviceContext(), "guide", s.refreshVirtualGuide)
 		if s.timelineGuideActive(s.o.Now()) {
-			if err := s.refreshTimelineGuide(s.serviceContext()); err != nil && s.serviceContext().Err() == nil {
-				s.o.Logger.Debug("timeline snapshot refresh failed", "error", err)
-			}
+			s.runGuideRefresh(s.serviceContext(), "timeline", s.refreshTimelineGuide)
 		}
 		timer.Reset(virtualGuideRefreshEvery)
 		select {
@@ -209,7 +225,24 @@ func (s *Service) virtualGuideLoop() {
 	}
 }
 
-func (s *Service) publishVirtualGuideEntry(id string, epoch int64, entry *virtualGuideSnapshot) {
+func (s *Service) runGuideRefresh(parent context.Context, snapshot string, refresh func(context.Context) error) {
+	ctx, cancel := context.WithTimeout(parent, virtualGuideRefreshLimit)
+	defer cancel()
+	context.AfterFunc(ctx, func() {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			s.o.Logger.Warn("Live TV snapshot refresh timed out", "snapshot", snapshot, "limit", virtualGuideRefreshLimit)
+		}
+	})
+	if err := refresh(ctx); err != nil && ctx.Err() == nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			s.o.Logger.Warn("Live TV snapshot refresh timed out", "snapshot", snapshot, "error", err)
+		} else {
+			s.o.Logger.Debug("Live TV snapshot refresh failed", "snapshot", snapshot, "error", err)
+		}
+	}
+}
+
+func (s *Service) publishVirtualGuideEntry(ctx context.Context, id string, epoch int64, entry *virtualGuideSnapshot) {
 	published := *entry
 	published.epoch = epoch
 	s.virtualGuide.mu.Lock()
@@ -221,18 +254,19 @@ func (s *Service) publishVirtualGuideEntry(id string, epoch int64, entry *virtua
 	}
 	s.virtualGuide.entries[id] = &published
 	s.virtualGuide.mu.Unlock()
-	if err := s.indexVirtualSearchSnapshot(s.serviceContext(), id, &published); err != nil {
+	if err := s.indexVirtualSearchSnapshot(ctx, id, &published); err != nil && ctx.Err() == nil {
 		s.o.Logger.Warn("virtual guide search index failed", "channel", id, "error", err)
 	}
 }
 
 func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now time.Time, compiled *guideCompileCache, users []core.User) *virtualGuideFlight {
+	lifetime := s.serviceContext()
 	s.virtualGuide.mu.Lock()
 	if f := s.virtualGuide.inflight[c.ID]; f != nil {
 		s.virtualGuide.mu.Unlock()
 		return f
 	}
-	if !s.Enabled() || s.serviceContext() == nil || s.serviceContext().Err() != nil {
+	if lifetime == nil || lifetime.Err() != nil || !s.hasChannels.Load() {
 		s.virtualGuide.mu.Unlock()
 		f := &virtualGuideFlight{done: make(chan struct{}), err: context.Canceled}
 		close(f.done)
@@ -254,13 +288,18 @@ func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now 
 			close(f.done)
 			s.virtualGuide.mu.Unlock()
 		}()
-		f.err = s.warmSingleVirtualChannel(s.serviceContext(), c, epoch, revision, now, compiled, users)
+		ctx, cancel := context.WithTimeout(lifetime, virtualGuideRefreshLimit)
+		defer cancel()
+		f.err = s.warmSingleVirtualChannel(ctx, c, epoch, revision, now, compiled, users)
 	}()
 	return f
 }
 
 func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch int64, revision uint64, now time.Time, compiled *guideCompileCache, preloadedUsers []core.User) error {
 	s.ensureChannelReels(ctx, c)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.Personal == nil {
 		if compiled == nil {
 			compiled = &guideCompileCache{}
@@ -274,7 +313,7 @@ func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch
 				updated := *prior
 				updated.channel = c
 				updated.playbackChannel = refreshSnapshotMetadata(prior.playbackChannel, c)
-				s.publishVirtualGuideEntry(c.ID, epoch, &updated)
+				s.publishVirtualGuideEntry(ctx, c.ID, epoch, &updated)
 				if shareableGuide(c) {
 					compiled.remember(recipe, &updated)
 				}
@@ -307,7 +346,10 @@ func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch
 				}
 			}
 		}
-		s.publishVirtualGuideEntry(c.ID, epoch, &virtualGuideSnapshot{channel: c, revision: revision, built: now})
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.publishVirtualGuideEntry(ctx, c.ID, epoch, &virtualGuideSnapshot{channel: c, revision: revision, built: now})
 		return nil
 	}
 
@@ -323,7 +365,7 @@ func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch
 			updated := *prior
 			updated.channel = c
 			updated.playbackChannel = refreshSnapshotMetadata(prior.playbackChannel, c)
-			s.publishVirtualGuideEntry(c.ID, epoch, &updated)
+			s.publishVirtualGuideEntry(ctx, c.ID, epoch, &updated)
 			if shareableGuide(c) {
 				compiled.remember(recipe, &updated)
 			}
@@ -334,13 +376,15 @@ func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch
 	if err != nil {
 		return err
 	}
-	s.publishVirtualGuideEntry(c.ID, epoch, entry)
+	s.publishVirtualGuideEntry(ctx, c.ID, epoch, entry)
 	return nil
 }
 
 func (s *Service) refreshVirtualGuide(ctx context.Context) error {
-	s.virtualGuide.buildMu.Lock()
-	defer s.virtualGuide.buildMu.Unlock()
+	if err := s.virtualGuide.build.acquire(ctx); err != nil {
+		return err
+	}
+	defer s.virtualGuide.build.release()
 	started := time.Now()
 	var epoch int64
 	if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&epoch); err != nil {
@@ -686,17 +730,28 @@ func (s *Service) refreshVirtualGuideIfWarm(ctx context.Context) error {
 	return s.refreshVirtualGuide(ctx)
 }
 
-// RefreshGuide is the owner-save hook for look and schedule changes. Viewer
-// reads never call this method. When Live TV is cold and idle, bumping the
-// revision invalidates any stale state without materializing snapshots.
-func (s *Service) RefreshGuide(ctx context.Context) error {
-	if !s.Enabled() {
-		return nil
-	}
+// RequestGuideRefresh queues snapshot invalidation on the demand-driven
+// guide worker. Config saves can use it without waiting for catalogue I/O or
+// an in-progress guide build. A cold, idle guide stays cold.
+func (s *Service) RequestGuideRefresh() {
+	s.virtualGuide.refreshPending.Store(true)
+	s.wakeVirtualGuide()
+}
+
+func (s *Service) invalidateGuide() (warm bool) {
 	s.virtualGuide.mu.Lock()
+	defer s.virtualGuide.mu.Unlock()
 	s.virtualGuide.revision++
-	warm := len(s.virtualGuide.entries) > 0
-	s.virtualGuide.mu.Unlock()
+	return len(s.virtualGuide.entries) > 0
+}
+
+// RefreshGuide invalidates snapshots and waits for a warm or actively
+// demanded guide to rebuild. Viewer reads never call this method.
+func (s *Service) RefreshGuide(ctx context.Context) error {
+	if !s.enabled(ctx) {
+		return ctx.Err()
+	}
+	warm := s.invalidateGuide()
 	if !warm && (s.serviceContext() == nil || !s.virtualGuideActive(s.o.Now())) {
 		return nil
 	}
@@ -842,6 +897,7 @@ func refreshSnapshotMetadata(playback, current Channel) Channel {
 	playback.Number = current.Number
 	playback.Logo = current.Logo
 	playback.LogoMatched = current.LogoMatched
+	playback.CustomLogo = current.CustomLogo
 	playback.Favorite = current.Favorite
 	playback.Enabled = current.Enabled
 	playback.Private = current.Private
@@ -897,6 +953,9 @@ func (s *Service) buildVirtualSnapshot(ctx context.Context, c Channel, now time.
 			for i := range ps {
 				p := ps[i]
 				if p.Item.Key != 0 && !loaded[p.Item.Key] && s.o.Catalog != nil {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
 					title, err := s.o.Catalog.Get(ctx, p.Item.Key)
 					if err == nil && title != nil {
 						copy := *title

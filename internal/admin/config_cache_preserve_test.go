@@ -69,7 +69,7 @@ func TestConcurrentConfigSectionsPreserveBothEdits(t *testing.T) {
 	var first sync.Once
 	h := admin.NewHandler(admin.Deps{
 		Config: s, IsOwnerToken: storedOwner(s),
-		ValidateExtra: func(c config.Config) []admin.FieldError {
+		ValidateExtra: func(c config.Config, _ []string) []admin.FieldError {
 			if c.Server.FriendlyName == "Den" {
 				first.Do(func() {
 					close(validatingServer)

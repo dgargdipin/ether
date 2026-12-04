@@ -44,7 +44,10 @@ func requestRedirectPrefix(r *http.Request, originFn originResolver) string {
 	return clientnet.JoinPrefix(fwdPrefix, mountPrefix)
 }
 
-func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.HandlerFunc, clientIP func(*http.Request) (netip.Addr, bool), originFn originResolver, surfaceFn surfaceResolver, webClient *webclient.Installer) error {
+func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.HandlerFunc, clientIP func(*http.Request) (netip.Addr, bool), originFn originResolver, surfaceFn surfaceResolver, webClient *webclient.Installer, playbackLAN func(netip.Addr) bool) error {
+	if playbackLAN == nil {
+		playbackLAN = clientnet.LAN
+	}
 	if picker == nil {
 		picker = func(w http.ResponseWriter, _ *http.Request) { jsonReply(w, []any{}) }
 	}
@@ -97,7 +100,7 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 		}},
 		{"GET", "/Users/Public", picker},
 		{"GET", "/System/Endpoint", func(w http.ResponseWriter, r *http.Request) {
-			jsonReply(w, endpointInfo(r, clientIP))
+			jsonReply(w, endpointInfo(r, clientIP, playbackLAN))
 		}},
 		{"GET", "/System/Ping", func(w http.ResponseWriter, _ *http.Request) {
 			jsonReply(w, getInfo().ProductName)
@@ -131,10 +134,8 @@ func publicRoutes(r *route.Router, getInfo func() PublicInfo, picker http.Handle
 // endpointInfo reports where the caller sits relative to the server. Emby for
 // tvOS and other native clients call it before signing in and treat a 404 as
 // an unreachable server. IsLocal is a loopback peer and IsInNetwork follows
-// the shared clientnet.LAN classification (loopback, RFC1918/ULA, link-local,
-// CGNAT, and this host's own interface subnets). The peer comes from the
-// host's trusted-proxy resolution, so forwarding headers cannot claim the LAN.
-func endpointInfo(r *http.Request, clientIP func(*http.Request) (netip.Addr, bool)) map[string]bool {
+// playback locality. The peer comes from the host's trusted-proxy resolution.
+func endpointInfo(r *http.Request, clientIP func(*http.Request) (netip.Addr, bool), playbackLAN func(netip.Addr) bool) map[string]bool {
 	var ip netip.Addr
 	ok := false
 	if clientIP != nil {
@@ -144,7 +145,7 @@ func endpointInfo(r *http.Request, clientIP func(*http.Request) (netip.Addr, boo
 	}
 	ip = ip.Unmap()
 	local := ok && ip.IsLoopback()
-	network := ok && clientnet.LAN(ip)
+	network := ok && playbackLAN(ip)
 	return map[string]bool{"IsLocal": local, "IsInNetwork": network}
 }
 

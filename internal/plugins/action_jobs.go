@@ -26,6 +26,8 @@ const (
 	ResolverJobConcurrency = 4
 	actionJobMinDelay      = 100 * time.Millisecond
 	jobErrorBodyLimit      = 300
+	jobHistoryLimit        = 16
+	jobLabelLimit          = 1024
 )
 
 // ActionJobStatus is a bounded, in-memory snapshot. Checkpoints belong in plugin
@@ -126,27 +128,7 @@ func (m *Manager) BeginHostJob(pluginID, dedupKey, routePath, label, kind string
 	key := pluginID + "|host|" + dedupKey
 	m.jobsMu.Lock()
 	defer m.jobsMu.Unlock()
-	count := 0
-	oldestKey := ""
-	var oldest time.Time
-	m.jobs.Range(func(k, v any) bool {
-		ks := k.(string)
-		if !strings.HasPrefix(ks, pluginID+"|") {
-			return true
-		}
-		s := v.(*actionJob).snapshot()
-		if s.Code == frontendPreparationWaitCode {
-			return true
-		}
-		count++
-		if s.State != "running" && (oldestKey == "" || s.Started.Before(oldest)) {
-			oldestKey, oldest = ks, s.Started
-		}
-		return true
-	})
-	if _, exists := m.jobs.Load(key); !exists && count >= 16 && oldestKey != "" {
-		m.jobs.Delete(oldestKey)
-	}
+	m.pruneJobHistory(pluginID, key, routePath)
 	started := time.Now().UTC()
 	if m.now != nil {
 		started = m.now()
@@ -166,6 +148,60 @@ func (m *Manager) BeginHostJob(pluginID, dedupKey, routePath, label, kind string
 	}
 	m.jobs.Store(key, j)
 	return &HostJobHandle{m: m, pluginID: pluginID, job: j}
+}
+
+// pruneJobHistory makes room for a new snapshot under jobsMu. Prefer evicting
+// a finished run whose route has another finished run or is about to run again.
+func (m *Manager) pruneJobHistory(pluginID, key, path string) {
+	if _, exists := m.jobs.Load(key); exists {
+		return
+	}
+	type candidate struct {
+		key     string
+		started time.Time
+	}
+	older := func(a, b candidate) bool {
+		return b.key == "" || a.started.Before(b.started) || (a.started.Equal(b.started) && a.key < b.key)
+	}
+	latest := make(map[string]candidate)
+	count := 0
+	var oldest, repeated candidate
+	prefix := pluginID + "|"
+	m.jobs.Range(func(k, v any) bool {
+		ks := k.(string)
+		if !strings.HasPrefix(ks, prefix) {
+			return true
+		}
+		s := v.(*actionJob).snapshot()
+		if s.Code == frontendPreparationWaitCode {
+			return true
+		}
+		count++
+		if s.State == "running" {
+			return true
+		}
+		current := candidate{key: ks, started: s.Started}
+		if older(current, oldest) {
+			oldest = current
+		}
+		if s.Path != path {
+			previous, ok := latest[s.Path]
+			if !ok || older(previous, current) {
+				latest[s.Path] = current
+				current = previous
+			}
+		}
+		if current.key != "" && older(current, repeated) {
+			repeated = current
+		}
+		return true
+	})
+	if repeated.key != "" {
+		oldest = repeated
+	}
+	if count >= jobHistoryLimit && oldest.key != "" {
+		m.jobs.Delete(oldest.key)
+	}
 }
 
 const frontendPreparationWaitCode = "frontend_preparation_wait"
@@ -324,9 +360,7 @@ func (m *Manager) StartExpandJobPriority(pluginID, routePath, dedupKey string, i
 	}
 	resolverPrefix := pluginID + "|resolver|"
 	hostPrefix := pluginID + "|host|"
-	activeAction, count := 0, 0
-	oldestKey := ""
-	var oldest time.Time
+	activeAction := 0
 	m.jobs.Range(func(k, v any) bool {
 		ks := k.(string)
 		if !strings.HasPrefix(ks, pluginID+"|") {
@@ -336,13 +370,10 @@ func (m *Manager) StartExpandJobPriority(pluginID, routePath, dedupKey string, i
 		if s.Code == frontendPreparationWaitCode {
 			return true
 		}
-		count++
 		if s.State == "running" {
 			if !strings.HasPrefix(ks, resolverPrefix) && !strings.HasPrefix(ks, hostPrefix) {
 				activeAction++
 			}
-		} else if oldestKey == "" || s.Started.Before(oldest) {
-			oldestKey, oldest = ks, s.Started
 		}
 		return true
 	})
@@ -353,9 +384,7 @@ func (m *Manager) StartExpandJobPriority(pluginID, routePath, dedupKey string, i
 	if activeAction >= limit {
 		return false, &core.JobsBusyError{Message: "Two background jobs are already running; wait for one to finish."}
 	}
-	if _, exists := m.jobs.Load(key); !exists && count >= 16 && oldestKey != "" {
-		m.jobs.Delete(oldestKey)
-	}
+	m.pruneJobHistory(pluginID, key, routePath)
 	started := time.Now().UTC()
 	if m.now != nil {
 		started = m.now()
@@ -422,7 +451,8 @@ func (m *Manager) startActionJob(pluginID string, body json.RawMessage) error {
 
 func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessage, suffix string) (*actionJob, error) {
 	var out struct {
-		Job string `json:"job"`
+		Job   string          `json:"job"`
+		Label json.RawMessage `json:"label"`
 	}
 	if json.Unmarshal(body, &out) != nil || out.Job == "" {
 		return nil, nil
@@ -433,6 +463,12 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 	}
 	if len(path) > 256 || strings.Contains(path, "..") || strings.ContainsAny(path, "?#\\") {
 		return nil, nil
+	}
+	var label string
+	_ = json.Unmarshal(out.Label, &label)
+	label = strings.TrimSpace(label)
+	if len(label) > jobLabelLimit {
+		label = ""
 	}
 	key := pluginID + "|" + path
 	if suffix != "" {
@@ -446,9 +482,7 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 	isResolver := suffix != ""
 	resolverPrefix := pluginID + "|resolver|"
 	hostPrefix := pluginID + "|host|"
-	activeAction, activeResolver, count := 0, 0, 0
-	oldestKey := ""
-	var oldest time.Time
+	activeAction, activeResolver := 0, 0
 	m.jobs.Range(func(k, v any) bool {
 		ks := k.(string)
 		if !strings.HasPrefix(ks, pluginID+"|") {
@@ -458,15 +492,12 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 		if s.Code == frontendPreparationWaitCode {
 			return true
 		}
-		count++
 		if s.State == "running" {
 			if strings.HasPrefix(ks, resolverPrefix) {
 				activeResolver++
 			} else if !strings.HasPrefix(ks, hostPrefix) {
 				activeAction++
 			}
-		} else if oldestKey == "" || s.Started.Before(oldest) {
-			oldestKey, oldest = ks, s.Started
 		}
 		return true
 	})
@@ -476,9 +507,7 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 	if isResolver && activeResolver >= ResolverJobConcurrency {
 		msg := "Four playback preparation jobs are already running; wait for one to finish."
 		refusedKey := pluginID + "|resolver:refused|" + path
-		if _, exists := m.jobs.Load(refusedKey); !exists && count >= 16 && oldestKey != "" {
-			m.jobs.Delete(oldestKey)
-		}
+		m.pruneJobHistory(pluginID, refusedKey, path)
 		done := make(chan struct{})
 		close(done)
 		started := time.Now().UTC()
@@ -490,6 +519,7 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 			done:   done,
 			status: ActionJobStatus{
 				Path:         path,
+				Label:        label,
 				State:        "error",
 				Error:        msg,
 				Started:      started,
@@ -500,11 +530,9 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 		m.log.Warn("plugins: resolver job refused", "plugin", pluginID, "job", path, "err", msg)
 		return nil, &core.JobsBusyError{Message: msg}
 	}
-	if _, exists := m.jobs.Load(key); !exists && count >= 16 && oldestKey != "" {
-		m.jobs.Delete(oldestKey)
-	}
+	m.pruneJobHistory(pluginID, key, path)
 	ctx, cancel := context.WithTimeout(context.Background(), m.runtimeCeilings(pluginID).deadline)
-	j := &actionJob{cancel: cancel, done: make(chan struct{}), status: ActionJobStatus{Path: path, State: "running", Started: time.Now().UTC(), TotalLimitMS: m.runtimeCeilings(pluginID).deadline.Milliseconds(), AttemptLimit: ActionJobAttempts}}
+	j := &actionJob{cancel: cancel, done: make(chan struct{}), status: ActionJobStatus{Path: path, Label: label, State: "running", Started: time.Now().UTC(), TotalLimitMS: m.runtimeCeilings(pluginID).deadline.Milliseconds(), AttemptLimit: ActionJobAttempts}}
 	m.jobs.Store(key, j)
 	go func() {
 		runtime.LockOSThread() // Do not unlock: this lowered-priority thread is discarded on return.
@@ -751,11 +779,19 @@ func (m *Manager) handleActionJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jobs := []ActionJobStatus{}
+	resolveLabel := sync.OnceValue(func() func(string) (string, bool) {
+		return m.ResolveTextFunc(r.Context(), id, r.URL.Query().Get("locale"))
+	})
 	m.jobs.Range(func(k, v any) bool {
 		if strings.HasPrefix(k.(string), id+"|") {
 			s := v.(*actionJob).snapshot()
 			if s.Code == frontendPreparationWaitCode {
 				s.Label = frontend.PluginPreparationLabel(r.Header.Get("Accept-Language"))
+			} else {
+				if strings.HasPrefix(s.Label, "$t:") {
+					s.Label = ResolveTextValue(s.Label, s.Path, resolveLabel())
+				}
+				s.Label = truncate(m.store.redactKnown(r.Context(), id, s.Label), jobLabelLimit)
 			}
 			s.Progress = m.store.redactKnown(r.Context(), id, s.Progress)
 			s.Outcome = m.store.redactKnown(r.Context(), id, s.Outcome)

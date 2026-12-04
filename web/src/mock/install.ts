@@ -1,3 +1,4 @@
+import { installStaleConfig } from "./config-warnings";
 import { routeApiImagesThroughFetch } from "../lib/api";
 import { fetchUpload, setUploadTransport } from "../pages/playback/prerolls-api";
 import { setMockAgentEnabled, setMockAgentPace } from "./extend/agent";
@@ -18,10 +19,27 @@ export function installMockBackend(): void {
   setMockAgentPace(Number(params.get("agentPace") ?? 70));
   const fake = createFakeServer({
     latencyMs: 120,
+    bootstrap: params.has("ownerSignIn")
+      ? {
+          authenticated: false,
+          authRequired: true,
+          ownerResetAvailable: params.get("ownerSignIn") === "reset",
+        }
+      : undefined,
     manualTitles: params.has("manualTitles"),
     collectionBulkDemo: params.get("collections") === "bulk",
     fastUsenetSpeed: params.get("usenetSpeed") === "fast",
     whatsNew: params.has("whatsNew"),
+    updateState:
+      params.get("update") === "none"
+        ? "none"
+        : params.get("update") === "downloading"
+          ? "downloading"
+          : params.get("update") === "waiting-for-idle"
+            ? "waiting-for-idle"
+            : params.get("update") === "updating" || params.get("update") === "applying"
+              ? "applying"
+              : "available",
     // `?vela` previews an owner-installed Vela client.
     velaInstalled: params.has("vela"),
     velaDistribution:
@@ -35,6 +53,7 @@ export function installMockBackend(): void {
     householdAudio: true,
     liveProviderDemo: params.get("sessions") === "live",
     remoteBudgetDemo: params.get("sessions") !== "single",
+    pausedSessionDemo: params.get("sessions") === "paused",
     cluster,
     startup: params.get("startup") ?? undefined,
     viewers: Number(params.get("viewers") ?? 0),
@@ -44,7 +63,98 @@ export function installMockBackend(): void {
     restore: params.get("restore") ?? undefined,
     prerolls: params.has("prerolls"),
     portConflict: params.get("portConflict") || (params.has("portConflict") ? true : undefined),
+    // `?publicUrl=https://…` previews the ETHER_PUBLIC_URL lock.
+    envPublicUrl: params.get("publicUrl") ?? undefined,
+    clientsDir:
+      params.get("clientsDir") === "ro"
+        ? "ro"
+        : params.get("clientsDir") === "ro-missing"
+          ? "ro-missing"
+          : undefined,
+    envMetadataEndpoints: params.has("metadataEndpoints")
+      ? {
+          tmdb: {
+            variable: "ETHER_TMDB_BASE_URL",
+            url: "http://metadata-proxy.internal/tmdb/3",
+          },
+          tvdb: {
+            variable: "ETHER_TVDB_BASE_URL",
+            url: "http://metadata-proxy.internal/tvdb/v4",
+          },
+          mdblist: {
+            variable: "ETHER_MDBLIST_BASE_URL",
+            url: "http://metadata-proxy.internal/mdblist",
+          },
+          cinemeta: {
+            variable: "ETHER_CINEMETA_URL",
+            url: "http://metadata-proxy.internal/cinemeta",
+          },
+        }
+      : undefined,
+    ...(params.has("hostedHealth")
+      ? {
+          hostedHealth: true,
+          hwaccel: {
+            os: "linux",
+            hwaccel: { name: "none" },
+            ffmpeg: "8.0.1",
+            filtersProbed: false,
+            noticeInformational: true,
+            notice:
+              "Video encoding is disabled by operator policy. Hardware acceleration probing was skipped.",
+          },
+        }
+      : {}),
+    envBuiltInAI: params.get("ai") === "builtin",
   });
+  // `?outbound=plextv|locked` previews the selective Plex account route.
+  if (
+    params.get("outbound") === "plextv" ||
+    params.get("outbound") === "locked" ||
+    params.get("outbound") === "rules"
+  ) {
+    fake.state.config.outbound = {
+      enabled: true,
+      preset: "custom",
+      url: "http://warp:40000",
+      username: "",
+      password: "",
+      indexers: false,
+      stremio: false,
+      liveTV: false,
+      debrid: false,
+      usenet: false,
+      metadata: false,
+      extras: false,
+      plextv: true,
+      bypass: [],
+    };
+    if (params.get("outbound") === "rules") {
+      fake.state.config.outbound.rules = [
+        { host: "plex.tv", proxy: "http://operator:%00@warp:8888" },
+        { host: "addon.example", proxy: "http://broker:8888" },
+      ];
+      fake.state.boot.locked = ["outbound.rules.plex.tv"];
+      fake.state.boot.environmentLocks = { "outbound.rules.plex.tv": "ETHER_OUTBOUND_PROXY_RULES" };
+    }
+    if (params.get("outbound") === "locked") {
+      fake.state.boot.locked = [
+        "outbound.enabled",
+        "outbound.preset",
+        "outbound.url",
+        "outbound.username",
+        "outbound.password",
+        "outbound.indexers",
+        "outbound.stremio",
+        "outbound.liveTV",
+        "outbound.debrid",
+        "outbound.usenet",
+        "outbound.metadata",
+        "outbound.extras",
+        "outbound.plextv",
+      ];
+    }
+  }
   // Configured through the API, but the owner has not closed setup yet.
   if (params.get("setup") === "resume") {
     fake.state.config.setupComplete = false;
@@ -204,6 +314,7 @@ export function installMockBackend(): void {
       });
     };
   }
+  if (params.has("staleConfig")) installStaleConfig(fake);
   // `?health=problems|warn|setup` previews the health pill's other verdicts.
   const healthPreview = params.get("health");
   if (healthPreview) {

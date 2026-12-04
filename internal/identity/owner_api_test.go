@@ -16,7 +16,7 @@ import (
 func TestIssueOwnerAPIStoresNamedScopedGrant(t *testing.T) {
 	ctx := context.Background()
 	db, g, now := ownerAPIFixture(t)
-	token, rec, err := g.IssueOwnerAPI(ctx, 1, "plugin dev", ScopeFull)
+	token, rec, err := g.IssueOwnerAPI(ctx, 1, "plugin dev", ScopeFull, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func TestIssueOwnerAPIStoresNamedScopedGrant(t *testing.T) {
 	if strings.Contains(deviceID, hash) || strings.Contains(deviceID, token[len(core.GrantCredentialPrefix):]) {
 		t.Fatalf("device id %q is derived from the credential", deviceID)
 	}
-	_, other, err := g.IssueOwnerAPI(ctx, 1, "plugin dev", ScopeFull)
+	_, other, err := g.IssueOwnerAPI(ctx, 1, "plugin dev", ScopeFull, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,19 +67,19 @@ func TestIssueOwnerAPIRequiresOneExplicitScope(t *testing.T) {
 	ctx := context.Background()
 	db, g, _ := ownerAPIFixture(t)
 	for _, scope := range []string{"", " ", "admin", "Read", " read", "full ", "read full", "read read"} {
-		if _, _, err := g.IssueOwnerAPI(ctx, 1, "script", scope); err == nil {
+		if _, _, err := g.IssueOwnerAPI(ctx, 1, "script", scope, time.Time{}); err == nil {
 			t.Fatalf("scope %q was accepted", scope)
 		}
 	}
 	for _, name := range []string{"", "   ", strings.Repeat("n", ownerAPINameMax+1), "line\nbreak"} {
-		if _, _, err := g.IssueOwnerAPI(ctx, 1, name, ScopeRead); err == nil {
+		if _, _, err := g.IssueOwnerAPI(ctx, 1, name, ScopeRead, time.Time{}); err == nil {
 			t.Fatalf("name %q was accepted", name)
 		}
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO auth_users(id,plex_id,is_owner,active,created_at,updated_at) VALUES(2,200,0,1,0,0)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := g.IssueOwnerAPI(ctx, 2, "script", ScopeRead); !errors.Is(err, core.ErrUnauthorized) {
+	if _, _, err := g.IssueOwnerAPI(ctx, 2, "script", ScopeRead, time.Time{}); !errors.Is(err, core.ErrUnauthorized) {
 		t.Fatalf("non-owner issue: %v", err)
 	}
 	// The surface is minted only by IssueOwnerAPI: no other issuer may
@@ -120,7 +120,7 @@ func TestResolveOwnerAPIRefusesMalformedOrDemoted(t *testing.T) {
 			t.Fatalf("scope %q resolved through ResolveScoped: %v", scope, err)
 		}
 	}
-	token, _, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead)
+	token, _, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestResolveOwnerAPIRefusesMalformedOrDemoted(t *testing.T) {
 func TestOwnerAPIHasNoIdleExpiry(t *testing.T) {
 	ctx := context.Background()
 	db, g, now := ownerAPIFixture(t)
-	token, rec, err := g.IssueOwnerAPI(ctx, 1, "monthly report", ScopeRead)
+	token, rec, err := g.IssueOwnerAPI(ctx, 1, "monthly report", ScopeRead, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,11 +176,11 @@ func TestOwnerAPIHasNoIdleExpiry(t *testing.T) {
 func TestOwnerAPIRevokeLeavesSiblingsAndConsole(t *testing.T) {
 	ctx := context.Background()
 	_, g, _ := ownerAPIFixture(t)
-	first, firstRec, err := g.IssueOwnerAPI(ctx, 1, "deploy", ScopeFull)
+	first, firstRec, err := g.IssueOwnerAPI(ctx, 1, "deploy", ScopeFull, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, secondRec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead)
+	second, secondRec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +236,7 @@ func TestListOwnerAPIMetadataAndPendingTouch(t *testing.T) {
 	ctx := context.Background()
 	db, g, now := ownerAPIFixture(t)
 	created := now.UnixMilli()
-	token, rec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead)
+	token, rec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func TestListOwnerAPIMetadataAndPendingTouch(t *testing.T) {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
-	if !slices.Equal(keys, []string{"createdAt", "id", "lastUsed", "name", "scope"}) {
+	if !slices.Equal(keys, []string{"createdAt", "expiresAt", "id", "lastUsed", "name", "scope"}) {
 		t.Fatalf("listed fields %v", keys)
 	}
 	if strings.Contains(string(raw), token[len(core.GrantCredentialPrefix):]) {
@@ -301,7 +301,7 @@ func TestOwnerAPIAcrossNodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, rec, err := nodeA.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead)
+	token, rec, err := nodeA.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}

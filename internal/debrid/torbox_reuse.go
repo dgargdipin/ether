@@ -31,14 +31,9 @@ func (p *torBox) rememberKnown(hash, id string) {
 	p.known[hash] = id
 }
 
-// findFresh is only the recovery path for a documented DUPLICATE_ITEM.
+// findDuplicate is the recovery path for a documented DUPLICATE_ITEM.
 // Matching by hash preserves episode/series identity and avoids duplicate
 // account entries without an unconditional account-wide request on Play.
-func (p *torBox) findFresh(ctx context.Context, hash string) (string, error) {
-	id, _, err := p.findDuplicate(ctx, hash)
-	return id, err
-}
-
 func (p *torBox) findDuplicate(ctx context.Context, hash string) (string, int, error) {
 	// D: a positive fresh/in-flight background snapshot already identifies
 	// this duplicate. A miss still needs the provider's fresh recovery read.

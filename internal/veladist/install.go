@@ -36,25 +36,36 @@ type inventory struct {
 	BasePath      string `json:"basePath"`
 	Files         []File `json:"files"`
 }
+
+// ErrManagedByEnvironment is returned when Vela is provided in a read-only
+// clients directory (for example via ETHER_CLIENTS_DIR) and cannot be checked,
+// installed, updated, or rolled back by Ether.
+var ErrManagedByEnvironment = errors.New("Vela is provided by the environment and cannot be changed here")
+
 type Status struct {
-	InstalledVersion  string `json:"installedVersion"`
-	AvailableVersion  string `json:"availableVersion"`
-	Installed         bool   `json:"installed"`
-	RollbackAvailable bool   `json:"rollbackAvailable"`
-	Busy              bool   `json:"busy"`
-	Phase             string `json:"phase"`
-	Downloaded        int64  `json:"downloaded"`
-	Total             int64  `json:"total"`
-	Error             string `json:"error,omitempty"`
+	InstalledVersion     string `json:"installedVersion"`
+	AvailableVersion     string `json:"availableVersion"`
+	Installed            bool   `json:"installed"`
+	RollbackAvailable    bool   `json:"rollbackAvailable"`
+	ManagedByEnvironment bool   `json:"managedByEnvironment,omitempty"`
+	EnvironmentVariable  string `json:"environmentVariable,omitempty"`
+	Busy                 bool   `json:"busy"`
+	Phase                string `json:"phase"`
+	Downloaded           int64  `json:"downloaded"`
+	Total                int64  `json:"total"`
+	Error                string `json:"error,omitempty"`
 }
 type Manager struct {
-	mu         sync.Mutex
-	dir, ether string
-	channel    func() string
-	keys       []ed25519.PublicKey
-	client     *http.Client
-	state      Status
-	release    *Release
+	mu           sync.Mutex
+	dir, ether   string
+	managedByEnv string
+	channel      func() string
+	keys         []ed25519.PublicKey
+	client       *http.Client
+	state        Status
+	release      *Release
+	notes        map[string]Notes
+	notesURL     func(string) string
 }
 
 func New(dir, ether string, channel func() string) *Manager {
@@ -83,6 +94,22 @@ func (m *Manager) installedVersion() string {
 	_ = json.Unmarshal(b, &r)
 	return r.Version
 }
+
+// SetManagedByEnvironment marks the Vela directory as read-only and supplied
+// by the named environment variable. Check, Install, and Rollback are refused
+// server-side without network or disk writes.
+func (m *Manager) SetManagedByEnvironment(variable string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.managedByEnv = strings.TrimSpace(variable)
+}
+
+func (m *Manager) isManagedByEnvironment() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.managedByEnv != ""
+}
+
 func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -90,7 +117,14 @@ func (m *Manager) Status() Status {
 	s.InstalledVersion = m.installedVersion()
 	st, e := os.Stat(filepath.Join(m.live(), "index.html"))
 	s.Installed = e == nil && st.Mode().IsRegular()
-	s.RollbackAvailable = len(m.rollbacks()) > 0
+	if m.managedByEnv != "" {
+		s.ManagedByEnvironment = true
+		s.EnvironmentVariable = m.managedByEnv
+		s.RollbackAvailable = false
+		s.AvailableVersion = ""
+	} else {
+		s.RollbackAvailable = len(m.rollbacks()) > 0
+	}
 	return s
 }
 func (m *Manager) begin(phase string) error {
@@ -133,6 +167,9 @@ func (m *Manager) source() (string, bool) {
 	return u, strings.HasPrefix(u, "file://")
 }
 func (m *Manager) Check(ctx context.Context) (err error) {
+	if m.isManagedByEnvironment() {
+		return ErrManagedByEnvironment
+	}
 	if err = m.begin("checking"); err != nil {
 		return
 	}
@@ -175,6 +212,9 @@ func (m *Manager) Check(ctx context.Context) (err error) {
 func compare(a, b string) (int, error) { return updater.CompareVersions(a, b) }
 
 func (m *Manager) Install(ctx context.Context) (err error) {
+	if m.isManagedByEnvironment() {
+		return ErrManagedByEnvironment
+	}
 	if err = m.begin("downloading"); err != nil {
 		return
 	}
@@ -519,6 +559,9 @@ func (m *Manager) swap(stage string) error {
 	return nil
 }
 func (m *Manager) Rollback(ctx context.Context) (err error) {
+	if m.isManagedByEnvironment() {
+		return ErrManagedByEnvironment
+	}
 	if err = m.begin("rollback"); err != nil {
 		return
 	}

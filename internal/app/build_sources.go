@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"time"
@@ -17,6 +18,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
+	"github.com/braedonsaunders/ether/internal/releasehealth"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/scenenumbering"
 	"github.com/braedonsaunders/ether/internal/segcache"
@@ -28,14 +31,17 @@ import (
 )
 
 func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
+	cfg = admin.RuntimeSourceConfig(cfg)
 	log := a.log
 	dataDir := a.opts.DataDir
 	var err error
 	// Usenet, cache, stream engine. The dialer reads the live proxy policy.
 	a.applyOutbound(cfg)
-	a.fetcher = usenet.New(cfg.Usenet.Providers, usenet.Options{Logger: log.With("component", "usenet"), MinIdle: cfg.Usenet.MinIdle, Balanced: cfg.Usenet.Balanced(), DialContext: egress.Dial, OnStateChange: a.publishDashboard, Events: a.eventBus})
+	a.fetcher = usenet.New(cfg.Usenet.Providers, usenet.Options{Logger: log.With("component", "usenet"), MinIdle: cfg.Usenet.MinIdle, Balanced: cfg.Usenet.Balanced(), PrefetchFraction: cfg.Usenet.PrefetchFraction(), TraceProtocol: os.Getenv("ETHER_USENET_TRACE") == "1", DialContext: egress.Dial, OnStateChange: a.publishDashboard, Events: a.eventBus})
 	a.closers = append(a.closers, func() { a.fetcher.Close() })
-	if cfg.Cache.Storage == "shared" {
+	if !a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
+		a.cache = segcache.OpenPassThrough(cfg.Cache.Dir, log)
+	} else if cfg.Cache.Storage == "shared" {
 		if cfg.SharedCache == nil {
 			return errors.New("configure the shared cache policy in Server → Cache before starting a NAS-backed node")
 		}
@@ -56,7 +62,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	a.cache.SetDiskUsage(diskUsage)
 	a.cache.SetEventBus(a.eventBus)
 	a.configureCache(cfg.Cache)
-	if err := a.openMediaFiles(ctx, diskUsage); err != nil {
+	if err := a.openMediaFiles(diskUsage); err != nil {
 		return fmt.Errorf("media files: %w", err)
 	}
 	a.engine = stream.New(a.fetcher, a.cache, a.vaultStreamOptions(cfg), log.With("component", "stream"))
@@ -110,7 +116,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		animeCacheDir = filepath.Join(dataDir, "cache", "animemap")
 	}
 	animeMap := animemap.New(animemap.Options{CacheDir: animeCacheDir, Logger: log.With("component", "animemap")})
-	specials := stremio.NewSpecialMapper(egress.Client(egress.CapStremio, 3*time.Second), "https://v3-cinemeta.strem.io")
+	specials := stremio.NewSpecialMapper(egress.Client(egress.CapStremio, 3*time.Second), stremio.EffectiveCinemetaURL())
 	a.addons = stremio.NewServiceWithOptions(stremio.Options{
 		Anime:          animeMap,
 		Specials:       specials,
@@ -122,7 +128,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			return a.cfg.Get().ClientIdentity
 		},
 	})
-	a.indexers = newznab.NewManager(a.db, a.addonIndexers(context.Background(), cfg.Indexers), newznab.Options{
+	a.indexers = newznab.NewManager(a.db, a.addonIndexers(context.Background(), cfg), newznab.Options{
 		PluginReferences: a.cfg,
 		Logger:           log.With("component", "newznab"),
 		Events:           a.eventBus,
@@ -213,7 +219,11 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	}
 	sceneNumbers := scenenumbering.New(scenenumbering.Options{})
 	a.libProfiles = newLibraryProfiles(a)
-	a.resolver = resolver.New(indexer, health, a.db, cfg, resolver.Options{Vault: a.vault, Events: a.eventBus, Verifier: a.vaultVerifier(), EpisodeNumbering: func(ctx context.Context, req core.SearchRequest, cachedOnly bool) (core.ReleaseNumbering, error) {
+	a.releaseHealth = releasehealth.New(a.cfg.UsenetReleaseHealth, egress.Client(egress.CapIndexers, 5*time.Second), a.eventBus)
+	a.closers = append(a.closers, a.releaseHealth.Close)
+	a.sources.SetUsenetDescriptorCheck(a.releaseHealth.CheckBlocklist)
+	a.cfg.Subscribe(func(c config.Config) { a.releaseHealth.UpdateSubscriptions(c.Usenet.ReleaseHealth) })
+	a.resolver = resolver.New(indexer, health, a.db, cfg, resolver.Options{ReleaseHealth: a.releaseHealth, Vault: a.vault, Events: a.eventBus, Verifier: a.vaultVerifier(), EpisodeNumbering: func(ctx context.Context, req core.SearchRequest, cachedOnly bool) (core.ReleaseNumbering, error) {
 		if a.episodeorder == nil {
 			return core.ReleaseNumbering{}, nil
 		}
@@ -243,7 +253,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	a.resolver.SetSourceSignals(a.debrid)
 	a.closers = append(a.closers, func() { a.resolver.Close() })
 
-	a.load = sysload.New(sysload.Options{Logger: log.With("component", "sysload")})
+	a.load = sysload.New(sysload.Options{Logger: log.With("component", "sysload"), DisableGPU: cfg.Transcode.VideoEncodeBlocked()})
 
 	return nil
 }

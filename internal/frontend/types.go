@@ -86,6 +86,20 @@ type HomeSituation = core.HomeSituation
 // Playback session and decision values stay owned by core. Adapters
 // observe and render them through these aliases.
 type PlaySession = core.PlaySession
+
+// PlaybackSourceRevision identifies the active source file for reuse of
+// derived media after the host admits another play.
+func PlaybackSourceRevision(s *PlaySession) string {
+	if s != nil {
+		if source, ok := s.Source.(interface{ SourceRevision() string }); ok {
+			return source.SourceRevision()
+		}
+	}
+	return core.SourceRevision(s)
+}
+
+// PlaybackTimeline applies a viewer's timeline report to its playback sessions.
+type PlaybackTimeline = core.PlaybackTimeline
 type DecisionKind = core.DecisionKind
 type DecisionCandidate = core.DecisionCandidate
 type DecisionTrace = core.DecisionTrace

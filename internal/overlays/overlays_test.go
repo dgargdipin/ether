@@ -23,6 +23,35 @@ type fakeImages struct {
 	paths []string
 }
 
+func TestArtworkPageKeepsSettingsAndPinnedVariant(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	s := New(db, Options{})
+	key := core.MovieKey(1)
+	if err := s.SaveSettings(ctx, Settings{Enabled: true, Quality: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveArtwork(ctx, key, Artwork{PinnedPoster: "/pinned.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.WithArtworkPage(ctx, []core.RatingKey{key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := s.Settings(page)
+	if err != nil || !settings.Enabled || !settings.Quality {
+		t.Fatalf("page settings = %+v, %v", settings, err)
+	}
+	art, err := s.Artwork(page, key)
+	if err != nil || art.PinnedPoster != "/pinned.jpg" {
+		t.Fatalf("page artwork = %+v, %v", art, err)
+	}
+}
+
 func (f *fakeImages) Get(_ context.Context, path string, _ int) ([]byte, string, error) {
 	f.paths = append(f.paths, path)
 	return f.data, "image/jpeg", nil

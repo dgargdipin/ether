@@ -22,3 +22,7 @@ func localEditionVariants(dir string, t *core.Title) ([]core.ReleaseVariant, err
 func localEditionVariantsMany(dir string, titles []core.Title) (map[core.RatingKey][]core.ReleaseVariant, error) {
 	return scorecardEditionVariants(dir, titles)
 }
+
+// Scorecard builds supply variants through scorecardVariants, never the
+// lab media manifest.
+func labMediaVariants(string, *core.Title) ([]core.ReleaseVariant, bool) { return nil, false }

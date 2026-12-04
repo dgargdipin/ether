@@ -669,6 +669,85 @@ func TestCloseIsIdempotent(t *testing.T) {
 	}
 }
 
+// preferenceResolver adds the owner's preference and strict pin to fakeResolver.
+type preferenceResolver struct {
+	*fakeResolver
+	preferred, pinned string
+	eligible          bool
+	mu                sync.Mutex
+	asked             []core.ResolveRequest
+}
+
+func (r *preferenceResolver) PreferredRelease(req core.ResolveRequest) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.asked = append(r.asked, req)
+	return r.preferred, r.eligible
+}
+func (r *preferenceResolver) PinnedReleaseID(core.ResolveRequest) string { return r.pinned }
+
+// Resume warming fetches the remembered release only when the next Auto play
+// would use it under the owner's preference.
+func TestWarmResumeFollowsOwnerPreference(t *testing.T) {
+	movie := core.MovieKey(42)
+	slot1080 := core.VersionSelectorPrefix + "eyJrIjoidGllciIsImgiOjEwODB9"
+	for _, tc := range []struct {
+		name, preferred, pinned, selector string
+		eligible                          bool
+		fetches                           int
+		// skip marks the rows that warmed before the preference was read;
+		// only they check how the preference was looked up.
+		skip bool
+	}{
+		{name: "eligible preference is remembered", preferred: "m", eligible: true, fetches: 1},
+		{name: "eligible preference elsewhere", preferred: "other", eligible: true, skip: true},
+		{name: "ineligible preference is remembered", preferred: "m", skip: true},
+		{name: "ineligible preference elsewhere", preferred: "other", fetches: 1},
+		{name: "no preference", fetches: 1},
+		{name: "strict pin unchanged", pinned: "other", fetches: 1},
+		{name: "explicit slot ignores preference", preferred: "other", eligible: true, selector: slot1080, fetches: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, Options{WarmBehind: 1 << 20}, func(f *fixture) {
+				f.hints.points[[2]int64{user.ID, int64(movie)}] = &playback.ResumePoint{
+					Release: core.Release{ID: "m"}, NZB: []byte("nzb-m"), Size: 1000 << 20, Duration: 100 * time.Minute, VersionSelector: tc.selector,
+				}
+			})
+			res := &preferenceResolver{fakeResolver: f.resolver, preferred: tc.preferred, pinned: tc.pinned, eligible: tc.eligible}
+			p, err := New(Deps{Catalog: f.catalog, Resolver: res, Engine: f.engine, Hints: f.hints, State: f.state, Auth: f.auth}, config.Defaults(t.TempDir()).Cache, Options{WarmBehind: 1 << 20})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { p.Close() })
+			if err := p.warmResume(context.Background(), user.ID, movie, 50*time.Minute, 100*time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			calls := f.engine.got()
+			if len(calls) != tc.fetches || (tc.fetches == 1 && calls[0].NZB != "nzb-m") {
+				t.Fatalf("warm calls = %+v, want %d of the remembered release", calls, tc.fetches)
+			}
+			if n := f.resolver.count(); n != 0 {
+				t.Fatalf("resume warming resolved %d times", n)
+			}
+			res.mu.Lock()
+			asked := append([]core.ResolveRequest(nil), res.asked...)
+			res.mu.Unlock()
+			if tc.selector != "" && len(asked) != 0 {
+				t.Fatalf("explicit slot asked the preference %d times", len(asked))
+			}
+			if !tc.skip {
+				return
+			}
+			if len(asked) != 1 {
+				t.Fatalf("preference asked %d times", len(asked))
+			}
+			if q := asked[0]; q.Prefer != "" || q.User == nil || q.User.ID != user.ID || q.Client.ClientID != f.hints.caps.ClientID || q.Title == nil || q.Title.Key != movie {
+				t.Fatalf("preference request = %+v", q)
+			}
+		})
+	}
+}
+
 func TestLandingCycleResolvesAutoLinksOnce(t *testing.T) {
 	owner := &core.User{ID: user.ID, Username: "owner", IsOwner: true}
 	movie := core.MovieKey(9001)

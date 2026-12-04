@@ -29,7 +29,7 @@ const Mask = "[redacted]"
 var sensitive = map[string]bool{
 	"token": true, "xplextoken": true, "plextoken": true, "accesstoken": true, "refreshtoken": true,
 	"authtoken": true, "idtoken": true, "sessiontoken": true, "xetheradmintoken": true, "etheradmintoken": true,
-	"xetherrecoverytoken": true, "recoverytoken": true,
+	"xetherrecoverytoken": true, "recoverytoken": true, "recoverycode": true,
 	"xetherstreamtoken": true, "streamtoken": true, "xetherreadtoken": true, "readtoken": true,
 	"plugintoken": true, "sharetoken": true, "downloadtoken": true,
 	"credential": true, "xetherplugincredential": true, "xetherbackuppassword": true, "xetherpick": true, "xembytoken": true, "xembyauthorization": true, "xmediabrowsertoken": true, "xroomtoken": true, "jointoken": true, "roomaccesstoken": true, "opentoken": true, "ticket": true, "code": true, "devicecode": true, "pincode": true, "codeverifier": true, "invite": true, "secrets": true, "tag": true, "imagetags": true, "backdropimagetags": true,
@@ -37,6 +37,7 @@ var sensitive = map[string]bool{
 	"secret": true, "clientsecret": true, "apikey": true, "xapikey": true, "apitoken": true,
 	"authorization": true, "proxyauthorization": true, "cookie": true, "setcookie": true,
 	"rsskey": true,
+	"setup":  true,
 	"jwt":    true, "sig": true, "signature": true,
 }
 
@@ -235,8 +236,46 @@ func masked(v string) bool {
 // Handler returns a slog.Handler that scrubs every record before next sees
 // it: the message, attribute values (inside groups too) and attributes
 // added with WithAttrs. Attributes whose key names a credential lose their
-// value entirely.
-func Handler(next slog.Handler) slog.Handler { return &handler{next: next} }
+// value entirely. If next is already a logredact handler, it is returned
+// unchanged.
+func Handler(next slog.Handler) slog.Handler {
+	if h, ok := next.(*handler); ok {
+		return h
+	}
+	return &handler{next: next}
+}
+
+// Unwrap returns the underlying handler if h was wrapped by Handler, or h
+// unchanged otherwise. A handler inside a credential-named group keeps its
+// redaction layer: stripping it would drop the group's masking state, so
+// Unwrap returns it as is.
+func Unwrap(h slog.Handler) slog.Handler {
+	for {
+		u, ok := h.(*handler)
+		if !ok || u.secretGroup {
+			return h
+		}
+		h = u.next
+	}
+}
+
+// Around builds a fan-out over h's sink and puts one redaction layer in front
+// of it. fanout receives h with its redaction layers removed and returns the
+// handler that tees to every sink. If h (or a layer under it) sits inside a
+// credential-named group, the new layer carries that state, so the group's
+// masking applies before records reach any sink, not only h's own.
+func Around(h slog.Handler, fanout func(slog.Handler) slog.Handler) slog.Handler {
+	secret := false
+	for {
+		u, ok := h.(*handler)
+		if !ok {
+			break
+		}
+		secret = secret || u.secretGroup
+		h = u.next
+	}
+	return &handler{next: fanout(h), secretGroup: secret}
+}
 
 type handler struct {
 	next        slog.Handler

@@ -73,7 +73,8 @@
               "matcher",
               "live_events",
               "screens",
-              "debrid_cache_hints"
+              "debrid_cache_hints",
+              "debrid_cache_hints_search"
             ]
           },
           "type": "array",
@@ -680,7 +681,23 @@
                       },
                       "sorts": {
                         "items": {
-                          "type": "string"
+                          "anyOf": [
+                            {
+                              "enum": [
+                                "title",
+                                "added",
+                                "released",
+                                "year",
+                                "rating",
+                                "index",
+                                "lastViewed"
+                              ]
+                            },
+                            {
+                              "pattern": "^field:[a-z][a-zA-Z0-9_]{0,39}$",
+                              "type": "string"
+                            }
+                          ]
                         },
                         "type": "array"
                       }
@@ -718,6 +735,9 @@
                         },
                         "label": {
                           "type": "string"
+                        },
+                        "rules": {
+                          "type": "boolean"
                         },
                         "type": {
                           "enum": [
@@ -1423,14 +1443,22 @@
                               "type": "array"
                             },
                             "sort": {
-                              "enum": [
-                                "title",
-                                "added",
-                                "released",
-                                "year",
-                                "rating",
-                                "index",
-                                "lastViewed"
+                              "anyOf": [
+                                {
+                                  "enum": [
+                                    "title",
+                                    "added",
+                                    "released",
+                                    "year",
+                                    "rating",
+                                    "index",
+                                    "lastViewed"
+                                  ]
+                                },
+                                {
+                                  "pattern": "^field:[a-z][a-zA-Z0-9_]{0,39}$",
+                                  "type": "string"
+                                }
                               ]
                             }
                           },
@@ -1938,6 +1966,10 @@
                     "direct"
                   ]
                 },
+                "fileCoverage": {
+                  "type": "boolean",
+                  "description": "Opt a hosted stream_source with folders read permission in to POST /ether/source/file-coverage. Ether sends {root, paths} with up to 32 slash-relative paths, including directories. Return {covered} with the exact requested paths already matched by the plugin. Ether keeps entries visible if the callback fails."
+                },
                 "limits": true,
                 "search": {
                   "additionalProperties": false,
@@ -1969,6 +2001,10 @@
                     "categories"
                   ],
                   "type": "object"
+                },
+                "season": {
+                  "type": "boolean",
+                  "description": "Set when the plugin can answer a whole season in one lookup: asked for the stream route of a season's first episode with the season hint and no episode hint, it returns every release of that season, single episodes and packs. The console's Pin a release for every episode then asks it once per season and fills every episode row from that answer instead of asking per episode. Play still asks per episode. Leave it unset when a season lookup returns only packs."
                 }
               },
               "required": [

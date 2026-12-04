@@ -21,6 +21,7 @@ import { SkipButtons } from "./SkipButtons";
 import { HouseholdAudio } from "./HouseholdAudio";
 import { Prerolls } from "./Prerolls";
 import { SubtitleTiming } from "./SubtitleTiming";
+import { DiscMenus } from "./DiscMenus";
 
 /** Where subtitle providers are set up: their group of cards in Integrations. */
 const SUBTITLE_PROVIDERS_HREF = settingHref("/services/overview", "subtitle-providers");
@@ -37,6 +38,22 @@ const TABS = localized(
     ] as const,
 );
 
+const SUBTITLE_TRANSLATION = localized(() => [
+  {
+    title: t("Subtitle translation"),
+    fields: [
+      {
+        key: "translateMissing",
+        label: t("Translate missing subtitles with AI"),
+        kind: "bool" as const,
+        help: t(
+          "When playback starts and the usual lookup finds no subtitle in the viewer’s preferred language, translate an existing text track in the background.",
+        ),
+      },
+    ],
+  },
+]);
+
 function TrailerStatus({ draft }: { draft: Record<string, unknown> }) {
   if (!draft.enabled || String(draft.resolverCommand ?? "").trim()) return null;
   return (
@@ -52,6 +69,7 @@ const VIDEO_TRANSCODING_OFF_DISABLED = new Set([
   "hwAccel",
   "vaapiDevice",
   "maxTranscodes",
+  "pauseReleaseMinutes",
   "rtxVideo",
 ]);
 
@@ -69,23 +87,37 @@ export default function Playback() {
   // both, so an unsaved change survives a look at the tool.
   const subtitlesPart = tab === "subtitles" && section === "timing" ? "timing" : "settings";
   const { locale } = useLocale();
-  const { dashboard } = useApp();
-  const hw = useHardwareStatus(tab === "transcoding");
+  const { boot, dashboard } = useApp();
+  const externalCommands = boot.capabilities?.["external-commands"] !== false;
+  const videoEncode = boot.capabilities?.["video-encode"] !== false;
+  const liveTV = boot.capabilities?.livetv !== false;
+  const hw = useHardwareStatus(tab === "transcoding" && videoEncode);
   const hwData = hw.data ?? (dashboard?.sections?.hwaccel as Hardware | undefined) ?? null;
   const showVaapi = canUseVaapi(hwData);
   const showRtx = canUseRtxVideo(hwData);
   const transcodeGroups = useMemo(
     () =>
-      S.TRANSCODE.filter((g) => g.id !== "enhance" || showRtx).map((g) =>
-        g.id === "convert" && !showVaapi
-          ? { ...g, more: g.more?.filter((f) => f.key !== "vaapiDevice") }
-          : g,
-      ),
-    [locale, showRtx, showVaapi],
+      S.TRANSCODE.filter((g) => g.id !== "enhance" || (videoEncode && showRtx)).map((g) => {
+        if (g.id !== "convert") return g;
+        if (!videoEncode) {
+          return {
+            ...g,
+            description: undefined,
+            fields: g.fields
+              .filter((field) => !VIDEO_TRANSCODING_OFF_DISABLED.has(field.key))
+              .map((field) => ({ ...field, help: undefined })),
+            more: g.more?.filter((field) => !VIDEO_TRANSCODING_OFF_DISABLED.has(field.key)),
+          };
+        }
+        return showVaapi
+          ? g
+          : { ...g, more: g.more?.filter((field) => field.key !== "vaapiDevice") };
+      }),
+    [locale, showRtx, showVaapi, videoEncode],
   );
   return (
     <DomainPage title={t("Playback")} base="/playback" tabs={TABS} active={tab}>
-      {tab === "transcoding" ? <HardwareStatus state={hw} /> : null}
+      {tab === "transcoding" && videoEncode ? <HardwareStatus state={hw} /> : null}
       <ConfigSection
         hidden={tab !== "transcoding"}
         configKey="server"
@@ -105,11 +137,26 @@ export default function Playback() {
       />
       <ConfigSection
         hidden={tab !== "transcoding"}
-        configKey="liveTV"
-        endpoint="livetv"
-        groups={S.LIVE_LATENCY}
-        label={t("Live TV")}
+        configKey="resolver"
+        groups={S.DEVICE_PLAYBACK}
+        label={t("Automatic playback")}
+        fieldDisabled={() => !videoEncode}
       />
+      {liveTV && (
+        <ConfigSection
+          hidden={tab !== "transcoding"}
+          configKey="liveTV"
+          endpoint="livetv"
+          groups={S.LIVE_LATENCY}
+          label={t("Live TV")}
+        />
+      )}
+      {tab === "transcoding" ? (
+        <DiscMenus
+          policyLocked={boot.capabilities?.["disc-menus"] === false}
+          javaAllowed={boot.capabilities?.["disc-menus.java"] !== false}
+        />
+      ) : null}
       {tab === "devices" ? <DeviceCapabilities /> : null}
       {tab === "prerolls" ? (
         <SectionHeading
@@ -124,7 +171,7 @@ export default function Playback() {
         configKey="extras"
         groups={S.EXTRAS}
         label={t("Trailers")}
-        before={(draft) => <TrailerStatus draft={draft} />}
+        before={(draft) => externalCommands && <TrailerStatus draft={draft} />}
       />
       {tab === "prerolls" ? <Prerolls /> : null}
       <SkipButtons hidden={tab !== "extras"} />
@@ -165,6 +212,26 @@ export default function Playback() {
           )}
         </p>
       ) : null}
+      <ConfigSection
+        hidden={tab !== "subtitles" || subtitlesPart !== "settings"}
+        configKey="subtitles"
+        groups={SUBTITLE_TRANSLATION}
+        label={t("Subtitle translation")}
+        afterGroup={() => (
+          <p className="max-w-3xl text-sm text-fg-muted">
+            {tx("Uses your {model}. Paid hosted services may charge for subtitle translation.", {
+              model: (
+                <Link
+                  to="/services/llm#language-model"
+                  className="font-medium text-primary underline"
+                >
+                  {t("language model in Integrations")}
+                </Link>
+              ),
+            })}
+          </p>
+        )}
+      />
       {tab === "subtitles" && subtitlesPart === "timing" ? <SubtitleTiming /> : null}
     </DomainPage>
   );

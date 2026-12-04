@@ -134,6 +134,10 @@ func (c *Catalog) fillLoop(ctx context.Context) {
 			}
 			continue
 		}
+		if !c.demanded(tv) {
+			c.fill.set(tv, nil) // the last library for this type is gone
+			continue
+		}
 		if _, err := c.fillByID(ctx, tv, chunk); err != nil && ctx.Err() == nil {
 			c.log.Warn("catalog: fill titles from the TMDB export", "tv", tv, "err", err)
 			// Put the chunk back and wait: TMDB is down or the disk is full.
@@ -163,7 +167,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // overlap. A 404 is remembered and skipped for the life of the process.
 // It returns how many titles it stored.
 func (c *Catalog) fillByID(ctx context.Context, tv bool, ids []uint64) (int, error) {
-	if len(ids) == 0 || !c.TMDBConfigured() {
+	if len(ids) == 0 || !c.TMDBConfigured() || !c.demanded(tv) {
 		return 0, nil
 	}
 	ctx, cancel := context.WithCancel(ctx)

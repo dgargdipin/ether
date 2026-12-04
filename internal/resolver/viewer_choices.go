@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -120,18 +121,7 @@ func ProfileFromRelease(rel core.Release, probed *core.MediaInfo) core.VersionPr
 			if tier := core.ResolutionTier(v.Width, v.Height); tier > 0 {
 				p.Height = tier
 			}
-			switch {
-			case v.DolbyVision || v.DolbyVisionProfile > 0 || (v.ProbedDolbyVisionProfile != nil && *v.ProbedDolbyVisionProfile > 0):
-				p.DynamicRange = "dv"
-			case v.HDR10Plus != nil && *v.HDR10Plus:
-				p.DynamicRange = "hdr10+"
-			case v.ColorTransfer == "smpte2084":
-				p.DynamicRange = "hdr10"
-			case v.ColorTransfer == "arib-std-b67":
-				p.DynamicRange = "hlg"
-			default:
-				p.DynamicRange = "sdr"
-			}
+			p.DynamicRange = releasepolicy.VideoDynamicRange(v)
 		}
 	}
 	if p.Height == 0 && info.Height > 0 {
@@ -377,11 +367,8 @@ func (s *Service) ViewerChoiceSummary(_ context.Context, viewer *core.Viewer, ti
 	if vc, ok := s.ViewerChoiceFor(viewer.ID, title.Key); ok && vc.Scope == "title" && vc.Release.ID != "" {
 		active := !s.isBadRelease(vc.Release) && !s.recentlyFailedRelease(vc.Release) && !s.rejectedFor(title.Key, vc.Release)
 		label := VersionProfileLabel(vc.Profile)
-		if label == "" {
-			label = qualityPhrase(vc.Release.Info)
-		}
-		if label == "" {
-			label = strings.TrimSpace(vc.Release.Name)
+		if label == "" || releaseparse.DiscSourceLabel(vc.Release, "") != "" {
+			label = releaseparse.VersionQualityLabel(vc.Release)
 		}
 		return &core.ViewerChoiceSummary{
 			Scope:     "title",

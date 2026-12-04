@@ -11,6 +11,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -84,7 +86,9 @@ func (c *Client) noteAPILimit(ctx context.Context, body []byte) {
 		return
 	}
 	if _, err := c.db.ExecContext(context.WithoutCancel(ctx), `INSERT INTO newznab_api_limits(indexer_id,api_max,grab_max,endpoint) VALUES(?,?,?,?) ON CONFLICT(indexer_id) DO UPDATE SET api_max=excluded.api_max,grab_max=excluded.grab_max,endpoint=excluded.endpoint`, c.indexerID(), api, grab, ep); err != nil {
-		c.log.Debug("could not remember indexer API limit", "indexer", c.Name(), "err", err)
+		if debuggate.Enabled(context.Background(), c.log) {
+			c.log.Debug("could not remember indexer API limit", "outcome", logredact.ErrorKind(err))
+		}
 	}
 }
 

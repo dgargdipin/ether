@@ -49,6 +49,10 @@ const (
 // DVR keeps /media/subscriptions.
 var downloadSubscribeFeature = model.Feature{Flavor: "download", Type: "subscribe"}
 
+func (s *Server) downloadsAllowedByOperator() bool {
+	return s.cfg().OperatorPolicy().Allows(frontend.OperatorDownloads)
+}
+
 // downloadsEnabled reports whether the server can serve downloads at
 // all: owner setting on, remuxer and playback wired.
 func (s *Server) downloadsEnabled() bool {
@@ -68,6 +72,9 @@ func (s *Server) downloadsAllowed(u *frontend.User) bool {
 func (s *Server) DownloadsAllowed(u *frontend.User) bool { return s.downloadsAllowed(u) }
 
 func (s *Server) requireDownloads(w http.ResponseWriter, r *http.Request) bool {
+	if !s.cfg().OperatorPolicy().AdmitHTTP(w, frontend.OperatorDownloads) {
+		return false
+	}
 	if !s.downloadsEnabled() {
 		writeHTTPError(w, http.StatusNotFound)
 		return false

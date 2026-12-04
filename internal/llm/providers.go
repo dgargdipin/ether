@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/egress"
 )
 
 // anthropicVersion is the Messages API version header.
@@ -107,6 +108,9 @@ type Model struct {
 // speech and image models.
 func (c *Client) Models(ctx context.Context) ([]Model, error) {
 	cfg := c.config()
+	if cfg.BuiltIn {
+		ctx = egress.WithOperatorCredential(ctx)
+	}
 	p, base := cfg.Endpoint()
 	if base == "" {
 		return nil, fmt.Errorf("an endpoint URL is required")

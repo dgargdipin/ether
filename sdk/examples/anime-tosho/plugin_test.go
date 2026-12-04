@@ -480,7 +480,7 @@ func TestPackAndEtherStreamIntegration(t *testing.T) {
 	}
 
 	// Verify Ether expands the source plugin into an IndexerKindAddon indexer automatically.
-	expanded := adapters.ExpandAddonIndexers(context.Background(), mgr, nil)
+	expanded := adapters.ExpandAddonIndexers(context.Background(), mgr, nil, nil)
 	if len(expanded) != 1 || expanded[0].Kind != config.IndexerKindAddon || expanded[0].Plugin != rec.ID {
 		t.Fatalf("expected 1 expanded addon indexer for %s, got %+v", rec.ID, expanded)
 	}
@@ -642,7 +642,7 @@ func TestLiveAnimeTosho(t *testing.T) {
 		time.Sleep(400 * time.Millisecond)
 	}
 
-	expanded := adapters.ExpandAddonIndexers(ctx, mgr, nil)
+	expanded := adapters.ExpandAddonIndexers(ctx, mgr, nil, nil)
 	ss := adapters.NewStreamSources(nil)
 	ss.Bind(mgr, nil)
 	backend, err := ss.Backend(expanded[0])

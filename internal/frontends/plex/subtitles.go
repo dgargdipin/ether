@@ -599,7 +599,13 @@ func (s *Server) handleSubtitlePick(w http.ResponseWriter, r *http.Request) {
 		defer finishPick()
 		// Retain the viewer/client identity used by subtitle correction to
 		// find this playback session, while surviving the PUT disconnect.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		ctx := context.WithoutCancel(ctx)
+		var cancel context.CancelFunc
+		if jobs, ok := searcher.(frontend.BackgroundSubtitlePick); ok && jobs.BackgroundSubtitlePick(providerID) {
+			ctx, cancel = context.WithCancel(ctx)
+		} else {
+			ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
+		}
 		stop := context.AfterFunc(s.ctx, cancel)
 		defer stop()
 		defer cancel()

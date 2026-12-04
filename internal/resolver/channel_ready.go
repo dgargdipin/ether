@@ -76,7 +76,7 @@ func (s *Service) ResolveReadyChannel(ctx context.Context, req core.ResolveReque
 	if !ok {
 		return nil, core.ErrNotAvailable
 	}
-	payload, err := s.indexer.FetchNZB(core.WithoutOnDemandStreams(ctx), r)
+	payload, err := s.FetchPlaybackNZB(core.WithoutOnDemandStreams(ctx), r, s.indexer.FetchNZB)
 	if err != nil {
 		return nil, err
 	}

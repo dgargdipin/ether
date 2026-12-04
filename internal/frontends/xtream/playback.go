@@ -12,8 +12,7 @@ import (
 
 func (i *instance) active(r *http.Request, l login) int {
 	if status, ok := i.host.LazyStreams.(frontend.AppConnectionStatus); ok {
-		n, err := status.AppConnections(r.Context(), l.credential)
-		if err == nil {
+		if n, err := status.AppConnections(r.Context(), l.credential); err == nil {
 			return n
 		}
 	}
@@ -45,8 +44,7 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 		http.NotFound(w, r)
 		return
 	}
-	// Give each peer/item its own broker ownership while repeated ranges/HLS
-	// requests for that item reuse it. A login-wide ID would stop multi-view.
+	// One broker device per peer and item permits multi-view and reuses ranges.
 	kind, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	sum := sha256.Sum256([]byte(l.device.ID + "/" + ip.String() + "/" + kind + "/" + id))
 	l.device.ID += "-" + hex.EncodeToString(sum[:12])
@@ -55,6 +53,10 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 	if err != nil {
 		http.Error(w, "Unavailable", 503)
 		return
+	}
+	if kind == "live" && ext == "ts" {
+		// Keep HEVC eligible for video copy on continuous MPEG-TS.
+		profile.Client.HLSContainers = []string{"mpegts"}
 	}
 	req := frontend.PlanRequest{Viewer: l.viewer, Device: l.device, Protocol: "xtream", Caps: profile.Client, Intent: frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true, DirectStream: true, Protocol: frontend.ProtocolHTTP}}}
 	if kind == "live" {

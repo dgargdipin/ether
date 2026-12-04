@@ -227,6 +227,21 @@ func checkClusterCRCs(t *testing.T, joined []byte, label string) {
 // GOPs delivered: no overlap, nothing backwards, no gap but the leading
 // pictures a decoder must drop at a splice or a seek.
 func TestIntegrationMatroskaOpenGOPCopyTimeline(t *testing.T) {
+	// same-release reads only the original (keyint) and the swap point;
+	// seek reads only the original. A case repeating an earlier case's
+	// inputs skips that cell.
+	type cell struct {
+		keyint int
+		swapAt time.Duration
+	}
+	ran := map[string]map[cell]string{"same-release": {}, "seek": {}}
+	once := func(t *testing.T, name string, c cell, tc string) {
+		t.Helper()
+		if first, ok := ran[name][c]; ok {
+			t.Skipf("same inputs as %s/%s", first, name)
+		}
+		ran[name][c] = tc
+	}
 	for _, tc := range []struct {
 		name   string
 		keyint int // original keyframe interval, frames at 24 fps
@@ -248,8 +263,9 @@ func TestIntegrationMatroskaOpenGOPCopyTimeline(t *testing.T) {
 			// The unindexed plan of a feature-length title, which the copy
 			// sample cannot cover whole: long GOPs leave empty Clusters.
 			e := newRealEnv(t, WithoutHWDetection(), withCopySample(64))
-			e.gen(t, "remux.mkv", 24, openGOPx265(tc.keyint, "ctu=64")...)
-			e.gen(t, "web.mkv", 24, tc.other...)
+			// Small pictures: the x265 encodes dominated this test.
+			e.genAt(t, "320x180", "remux.mkv", 24, openGOPx265(tc.keyint, "ctu=64")...)
+			e.genAt(t, "320x180", "web.mkv", 24, tc.other...)
 			gop := float64(tc.keyint) / 24
 			if lead, _ := e.keyframe(t, "remux.mkv", gop); lead <= 0 {
 				t.Fatal("original has closed GOPs; the fixture needs leading pictures")
@@ -342,6 +358,7 @@ func TestIntegrationMatroskaOpenGOPCopyTimeline(t *testing.T) {
 			})
 
 			t.Run("same-release", func(t *testing.T) {
+				once(t, "same-release", cell{tc.keyint, tc.swapAt}, tc.name)
 				// A failover to the same release (or any restart of its
 				// copy) continues one stream: the leading pictures of the
 				// restart's keyframe decode against the GOP before it.
@@ -355,6 +372,7 @@ func TestIntegrationMatroskaOpenGOPCopyTimeline(t *testing.T) {
 			})
 
 			t.Run("seek", func(t *testing.T) {
+				once(t, "seek", cell{keyint: tc.keyint}, tc.name)
 				s, header := start("open-gop-seek-" + tc.name)
 				seg0 := fetch(t, s, 0)
 				e.checkOpenGOPSegment(t, header, seg0, s, 0, true, "start")

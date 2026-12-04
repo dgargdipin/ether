@@ -1214,7 +1214,7 @@ func TestSiloOriginalAudioDecodeHDRDetailsAndSeekReanchor(t *testing.T) {
 		t.Fatal(err)
 	}
 	installID := inst.(*instance).installationID()
-	startBody := `{"protocol_version":3,"file_id":"101","profile_id":"7","installation_id":"` + installID + `","playback_attempt_id":"attempt-1","quality_preference":"auto","client_features":["playback_plan_v3","seek_reanchor_v1"],"client_capabilities":{"codecs_video":["h264","hevc"],"codecs_audio":["aac","eac3"],"containers":["mp4"],"hdr":false,"hdr_details":{"hdr10":true,"dolby_vision_profiles":[5,8]},"audio_passthrough":{"passthrough_codecs":["dtshd"]}},"client_playback_context":{"deliveries":{"original_http":{"enabled":true,"supported_on_device":true,"containers":["mkv"],"video_codecs":["av1"],"audio_decode_codecs":["truehd","mlp","dts"],"audio_passthrough_codecs":[]},"hls":{"enabled":true,"supported_on_device":true}}}}`
+	startBody := `{"protocol_version":3,"file_id":"101","profile_id":"7","installation_id":"` + installID + `","playback_attempt_id":"attempt-1","quality_preference":"auto","bandwidth_estimate_kbps":10000,"client_features":["playback_plan_v3","seek_reanchor_v1"],"client_capabilities":{"codecs_video":["h264","hevc"],"codecs_audio":["aac","eac3"],"containers":["mp4"],"hdr":false,"hdr_details":{"hdr10":true,"dolby_vision_profiles":[5,8]},"audio_passthrough":{"passthrough_codecs":["dtshd"]}},"client_playback_context":{"deliveries":{"original_http":{"enabled":true,"supported_on_device":true,"containers":["mkv"],"video_codecs":["av1"],"audio_decode_codecs":["truehd","mlp","dts"],"audio_passthrough_codecs":[]},"hls":{"enabled":true,"supported_on_device":true}}}}`
 	req := httptest.NewRequest("POST", "/api/v2/playback/start", strings.NewReader(startBody))
 	req.Header.Set("Authorization", "Bearer account-secret")
 	req.Header.Set("X-Silo-Device-Id", "tv")
@@ -1231,6 +1231,10 @@ func TestSiloOriginalAudioDecodeHDRDetailsAndSeekReanchor(t *testing.T) {
 	if !gotDevice.HDR10 || !gotDevice.DolbyVision || !slices.Equal(gotDevice.DVProfiles, []int{5, 8}) || !slices.Contains(gotDevice.Containers, "mkv") || !slices.Contains(gotDevice.VideoCodecs, "av1") {
 		t.Fatalf("unexpected device caps: %+v", gotDevice)
 	}
+	if gotDevice.MaxBitrateKbps != 8000 {
+		t.Fatalf("Auto bandwidth budget: %d", gotDevice.MaxBitrateKbps)
+	}
+
 	var started struct {
 		Features []string `json:"server_features"`
 	}

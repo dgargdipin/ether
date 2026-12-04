@@ -22,7 +22,11 @@ func TestHealthcheckSubcommand(t *testing.T) {
 	setMode := func(m string) { modeMu.Lock(); modeValue = m; modeMu.Unlock() }
 	getMode := func() string { modeMu.Lock(); defer modeMu.Unlock(); return modeValue }
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/ether/api/health" {
+		expectedPath := "/ether/api/health"
+		if getMode() == "proxy" {
+			expectedPath = "/ether/api/bootstrap"
+		}
+		if r.URL.Path != expectedPath {
 			http.NotFound(w, r)
 			return
 		}
@@ -30,7 +34,7 @@ func TestHealthcheckSubcommand(t *testing.T) {
 			t.Errorf("unexpected auth header on health probe: %v", r.Header)
 		}
 		switch getMode() {
-		case "ok":
+		case "ok", "proxy":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true,"version":"test","authRequired":true}`))
 		case "starting":
@@ -67,6 +71,14 @@ func TestHealthcheckSubcommand(t *testing.T) {
 	if stdout.Len() != 0 || stderr.Len() != 0 {
 		t.Fatalf("expected silent success, got stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
+
+	t.Run("proxy authentication", func(t *testing.T) {
+		t.Setenv("ETHER_PROXY_AUTH_HEADER", "X-Console-Key")
+		setMode("proxy")
+		if code := runHealthcheck(nil, config.DefaultDataDir(), &stdout, &stderr); code != 0 {
+			t.Fatalf("proxy health check exit = %d, stderr=%q", code, stderr.String())
+		}
+	})
 
 	// Starting / 503: exit 1.
 	setMode("starting")

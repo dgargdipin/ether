@@ -71,7 +71,7 @@ func (a *fakeAddon) links() []string {
 func (a *fakeAddon) release(id, group string) core.Release {
 	return withParsed(core.Release{ID: id, GUID: "http:addon:" + id, Indexer: "Add-on", Name: "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-" + group,
 		Size: 8000 << 20, PubDate: time.Now().Add(-30 * 24 * time.Hour), Protocol: core.ProtocolHTTP,
-		StreamURL: a.srv.URL + "/play/" + id, StreamOrigin: a.srv.URL, StreamOnDemand: true})
+		ContentID: "distinct-content-" + id, StreamURL: a.srv.URL + "/play/" + id, StreamOrigin: a.srv.URL, StreamOnDemand: true})
 }
 
 // streamingFake answers like the indexer manager: results arrive through

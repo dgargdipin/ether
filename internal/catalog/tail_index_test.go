@@ -227,7 +227,7 @@ func TestTailNamesWalk(t *testing.T) {
 	dir := t.TempDir()
 	c := universeCatalog(t, u, config.Catalog{}, true)
 	c.tail.dir = dir
-	if err := c.namesWalk(ctx, dir); err != nil {
+	if err := c.namesWalk(ctx, dir, TMDBDemand{Movies: true, Shows: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.buildTail(ctx); err != nil {

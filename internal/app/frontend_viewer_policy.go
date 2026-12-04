@@ -82,11 +82,11 @@ func (s surfaceViewerPolicy) OfflineDownloadReceipt(ctx context.Context, u *core
 	return s.app.safety.OfflineDownloadReceipt(ctx, u, receipt)
 }
 
-func (s surfaceViewerPolicy) AdmitOfflineDownload(ctx context.Context, u *core.User, key core.RatingKey, receipt string, binding core.OfflineDownloadBinding, bytes int64) (core.DownloadLimitDecision, error) {
+func (s surfaceViewerPolicy) AdmitOfflineDownload(ctx context.Context, u *core.User, key core.RatingKey, receipt string, binding core.OfflineDownloadBinding, expectedETag string, bytes int64) (core.DownloadLimitDecision, error) {
 	if s.app == nil || s.app.safety == nil {
 		return core.DownloadLimitDecision{}, core.ErrNotAvailable
 	}
-	return s.app.safety.AdmitOfflineDownload(ctx, u, key, receipt, binding, bytes)
+	return s.app.safety.AdmitOfflineDownload(ctx, u, key, receipt, binding, expectedETag, bytes)
 }
 
 func (s surfaceViewerPolicy) RemainingDailyDownloads(ctx context.Context, u *core.User) (int, int, bool) {

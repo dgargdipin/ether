@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
@@ -251,6 +252,7 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 	}
 	stored := s.selections.get(pr.User.ID, int64(t.Key))
 	out := make([]model.Media, 0, len(vs))
+	usedLabels := make(map[string]bool, len(vs))
 	for i, v := range vs {
 		// The played version carries the session's probe; before playback
 		// Auto carries the completed detail warm-up probe when available,
@@ -268,7 +270,7 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 		variant.Info = variantInfoForClient(variant.Info, caps)
 		m := buildMediaVariant(t, variant, stamp, s.variantMediaID(t, variant, ids))
 		m.Part[0].Key = s.playIDs.partKey(ik, m.ID, m.Part[0].Key, now)
-		if s.previewAvailable(pr, t.Key, v.Release.ID) {
+		if s.previewAvailable(pr, t.Key, v.Release.ID) || s.canAdvertisePreview(ctx, pr, variant.Info, nil) {
 			m.Part[0].Indexes = "sd"
 		}
 		// Every version carries a stream list, as on PMS; versions not yet
@@ -295,11 +297,12 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 		}
 		// Auto's title is the release-name estimate. When the file that
 		// actually played or warmed is a different resolution or codec,
-		// keep the parsed release metadata (source, group) and replace only
+		// keep the parsed source metadata and replace only
 		// what the probe proves wrong.
 		if v.Auto && (played || warmAuto) && probeDisagrees(v.Info, probed) {
 			m.Extra = []model.Attr{model.A("title", probedAutoTitle(v.Release, v.Info, probed))}
 		}
+		reserveMediaTitle(&m, usedLabels)
 		out = append(out, m)
 	}
 	// A recorded PMS movie has one Media and does not set Media@selected
@@ -382,6 +385,7 @@ func buildMediaVariant(t *frontend.Title, v frontend.ReleaseVariant, stamp, id i
 // applyEditionTitle sets the item's editionTitle (PMS's edition label for
 // movies) when the default version is a distinct cut.
 func applyEditionTitle(m *model.Metadata, edition string) {
+	edition = quality.VersionEditionLabel(edition)
 	if edition == "" {
 		return
 	}
@@ -447,7 +451,7 @@ func alignPlayedAutoVariant(vs []frontend.ReleaseVariant, playedRelease string) 
 		}
 		lbl := v.Label
 		if v.Release.Name != "" || v.Release.Info.Height > 0 || v.Release.Info.Source != "" {
-			lbl = plexAutoLabel(v.Release.Info)
+			lbl = "Auto · " + quality.VersionLabel(v.Release, 0)
 		} else if lbl != "" && !strings.HasPrefix(lbl, "Auto") {
 			lbl = "Auto · " + lbl
 		}
@@ -556,7 +560,7 @@ func primaryAudioCodec(info frontend.MediaInfo) string {
 	return fallback
 }
 
-// probedReleaseInfo keeps the release-name metadata (source, group, audio
+// probedReleaseInfo keeps the release-name metadata (source, audio
 // details that still match) and replaces only what the probe proves wrong.
 func probedReleaseInfo(rel frontend.Release, claimed, probed frontend.MediaInfo) frontend.ReleaseInfo {
 	info := rel.Info
@@ -583,97 +587,29 @@ func probedReleaseInfo(rel frontend.Release, claimed, probed frontend.MediaInfo)
 }
 
 func probedAutoTitle(rel frontend.Release, claimed, probed frontend.MediaInfo) string {
-	return plexAutoLabel(probedReleaseInfo(rel, claimed, probed))
+	return probedVariantTitle(true, rel, claimed, probed)
 }
 
-// probedVariantTitle formats a descriptive title for a probed version slot:
-// Auto uses plexAutoLabel ("Auto · 1080p WEB-DL · DD+ 5.1 · FLUX"), while
-// explicit versions include size ("4K Dolby Vision WEB-DL · DD+ 5.1 · 8.5 GB · FLUX").
 func probedVariantTitle(auto bool, rel frontend.Release, claimed, probed frontend.MediaInfo) string {
+	rel.Info = probedReleaseInfo(rel, claimed, probed)
 	if auto {
-		return probedAutoTitle(rel, claimed, probed)
-	}
-	info := probedReleaseInfo(rel, claimed, probed)
-	parts := []string{plexQualityPhrase(info)}
-	if a := plexAudioPhrase(info); a != "" {
-		parts = append(parts, a)
+		return "Auto · " + quality.VersionLabel(rel, 0)
 	}
 	size := probed.Size
 	if size <= 0 {
 		size = rel.Size
 	}
-	if size > 0 {
-		parts = append(parts, plexSizePhrase(size))
-	}
-	if g := strings.TrimSpace(info.Group); g != "" {
-		parts = append(parts, g)
-	}
-	return strings.Join(parts, " · ")
+	return quality.VersionLabel(rel, size)
 }
 
-func plexSizePhrase(size int64) string {
-	const gb = 1 << 30
-	if size >= gb {
-		return strconv.FormatFloat(float64(size)/gb, 'f', 1, 64) + " GB"
+func reserveMediaTitle(media *model.Media, used map[string]bool) {
+	for n := range media.Extra {
+		attr := &media.Extra[n]
+		if label, ok := attr.Value.(string); attr.Name == "title" && ok {
+			attr.Value = quality.DistinctVersionLabel(label, used)
+			return
+		}
 	}
-	return strconv.FormatInt((size+(1<<20)/2)>>20, 10) + " MB"
-}
-
-func plexAutoLabel(info frontend.ReleaseInfo) string {
-	parts := []string{"Auto", plexQualityPhrase(info)}
-	if a := plexAudioPhrase(info); a != "" {
-		parts = append(parts, a)
-	}
-	if g := strings.TrimSpace(info.Group); g != "" {
-		parts = append(parts, g)
-	}
-	return strings.Join(parts, " · ")
-}
-
-func plexQualityPhrase(info frontend.ReleaseInfo) string {
-	res := "SD"
-	switch {
-	case info.Height >= 1800:
-		res = "4K"
-	case info.Height >= 1000:
-		res = "1080p"
-	case info.Height >= 700:
-		res = "720p"
-	case info.Height > 0:
-		res = strconv.Itoa(info.Height) + "p"
-	}
-	parts := []string{res}
-	switch {
-	case info.DolbyVision:
-		parts = append(parts, "Dolby Vision")
-	case info.HDR10:
-		parts = append(parts, "HDR10")
-	}
-	if source := frontend.SourceLabel(info.Source); source != "" {
-		parts = append(parts, source)
-	}
-	return strings.Join(parts, " ")
-}
-
-func plexAudioPhrase(info frontend.ReleaseInfo) string {
-	codec := map[string]string{
-		"aac": "AAC", "ac3": "DD", "eac3": "DD+", "truehd": "TrueHD",
-		"dts": "DTS", "dtshd": "DTS-HD", "flac": "FLAC", "opus": "Opus", "mp3": "MP3",
-	}[info.AudioCodec]
-	if codec == "" {
-		codec = strings.ToUpper(info.AudioCodec)
-	}
-	parts := []string{}
-	if codec != "" {
-		parts = append(parts, codec)
-	}
-	if info.Atmos {
-		parts = append(parts, "Atmos")
-	}
-	if info.Channels != "" {
-		parts = append(parts, info.Channels)
-	}
-	return strings.Join(parts, " ")
 }
 
 // preparePlayback prepares a play session, honouring a "Play Version"
@@ -696,7 +632,10 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 			if len(plan) > 0 {
 				configured = true
 				pr.configuredSlots = true
-				s.playIDs.issueConfiguredSlots(s.playIdentityFor(pr, p.key), plan, s.now())
+				ik := s.playIdentityFor(pr, p.key)
+				if _, issued := s.playIDs.releases(ik, s.now()); !issued || p.key.IsPluginKey() {
+					s.playIDs.issueConfiguredSlots(ik, plan, s.now())
+				}
 			}
 		}
 	}
@@ -728,10 +667,36 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 	}
 	p.mediaID = mediaID
 	// A restart after a track change keeps the release being watched.
-	releaseID, exact := s.restartRelease(s.playIdentityFor(pr, p.key), p.variantRelease)
-	ps, err := s.prepareForRelease(p.sourceDecisionContext(ctx), pr.User, p.key, p.sourceSelectionCaps(), releaseID, exact)
+	ps, err := s.prepareIssuedVersion(p.sourceDecisionContext(ctx), pr, p.key, p.sourceSelectionCaps(), p.variantRelease, p.audioStream)
 	if err != nil {
 		s.endVersionFlow(ctx, s.playIdentityFor(pr, p.key))
+	}
+	return ps, err
+}
+
+// prepareIssuedVersion binds both decision and direct Part reads to the
+// offer behind the device's slot. If a track restart cannot reopen its
+// previous release, let the logical slot find another eligible source.
+func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string, audio *frontend.StreamInfo) (*frontend.PlaySession, error) {
+	ik := s.playIdentityFor(pr, key)
+	releaseID, exact := s.restartRelease(ik, selector)
+	if frontend.IsExplicitVersionSlotSelector(selector) {
+		now := s.now()
+		for _, v := range s.playIDs.pinned(ik, s.trackRestarts.pending(ik, now), now).variants {
+			if versionIdentity(v) == selector {
+				language := ""
+				if audio != nil {
+					language = audio.Language
+				}
+				ctx = frontend.WithVersionVariantOffer(ctx, selector, v, language)
+				break
+			}
+		}
+	}
+	ps, err := s.prepareForRelease(ctx, pr.User, key, caps, releaseID, exact)
+	if exact && frontend.IsExplicitVersionSlotSelector(selector) && ctx.Err() == nil &&
+		(errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, frontend.ErrSourceChanged) || errors.Is(err, frontend.ErrNotFound)) {
+		return s.prepareForRelease(ctx, pr.User, key, caps, selector, false)
 	}
 	return ps, err
 }

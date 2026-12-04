@@ -9,6 +9,11 @@ import (
 )
 
 // searchLanguage uses the shared aliases and the complete ISO registry in x/text.
+// SupportedLanguage resolves a preference against the subtitle language registry.
+func SupportedLanguage(raw string) string {
+	return searchLanguage(raw)
+}
+
 func searchLanguage(raw string) string {
 	raw = langtag.CanonicalBCP47(raw)
 	if raw == "" {

@@ -241,3 +241,37 @@ func TestReopenRestoredConfigDoesNotReleaseClaim(t *testing.T) {
 		t.Fatal("reopened config changed claim or identity")
 	}
 }
+
+func TestClaimWithCodePersistsEnvironmentOrigin(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(func(c *config.Config) error {
+		c.Server.MachineIdentifier = testMachineID
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f := newFakePlexTV(t, store.Get().Server.MachineIdentifier)
+	f.addUser("user-token", owner())
+	f.claims["claim-test"] = 42
+	r := newReclaimRegistrar(t, f, store)
+
+	ctx := context.Background()
+	if err := r.ClaimWithCode(ctx, "claim-test", true); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := config.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := reopened.Get().Plex
+	if !p.Claimed || !p.ClaimedFromEnvironment || p.OwnerPlexID != 42 || p.Token != "server-token-42" {
+		t.Fatal("first claim did not persist the owner and source")
+	}
+	if err := r.ClaimWithCode(ctx, "claim-test", true); err == nil {
+		t.Fatal("claim accepted for an already claimed server")
+	}
+}

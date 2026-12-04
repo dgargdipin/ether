@@ -16,7 +16,6 @@ export interface StudioTemplate {
   defaultName: string;
   defaultRoute: string;
   defaultPage?: string;
-  supportsStremio?: boolean;
   supportsSlot?: boolean;
   files: Record<string, string>;
 }
@@ -27,7 +26,6 @@ export interface StudioProject {
   name: string;
   pluginId: string;
   slot?: string;
-  stremioUrl?: string;
   files: Record<string, string>;
   shadow: boolean;
   settings?: Record<string, unknown>;

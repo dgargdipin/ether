@@ -111,6 +111,52 @@ func TestDecodeRefreshesStaleSubjectDerivedName(t *testing.T) {
 		t.Fatalf("re-encoded XML name = %q, want %q", reparsed.Files[0].Name, "Some Show Episode Title 4k.mp4")
 	}
 }
+func TestDecodeRepairsNamesFromSubjectsWithLoneClosingQuote(t *testing.T) {
+	const fullName = "Opening Scene [Extended Cut].mp4"
+	const staleName = "Cut].mp4"
+	const learnedName = "learned.mp4"
+	raw := []byte(`<nzb><file subject="` + fullName + `&quot; - yEnc (1/2)" poster="A"><segments><segment bytes="512" number="1">aa@a</segment></segments></file></nzb>`)
+	for _, name := range []string{staleName, learnedName} {
+		t.Run(name, func(t *testing.T) {
+			doc, err := nzb.Parse(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := doc.Files[0]
+			file.Name, file.SubjectName = name, staleName
+			file.Info, file.Obfuscated = nzb.Classify(name), false
+			encoded, err := Encode(&Record{Key: "k", Kind: KindUsenet, NZB: doc})
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoded, err := Decode(encoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantName := name
+			if name == staleName {
+				wantName = fullName
+			}
+			got := decoded.NZB.Files[0]
+			if got.Name != wantName || got.SubjectName != fullName || got.StableName() != fullName ||
+				got.Info != nzb.Classify(wantName) || got.Obfuscated {
+				t.Fatalf("decoded file = %+v, want name %q and subject name %q", got, wantName, fullName)
+			}
+			xmlOut, ok := decoded.NZB.Subset(func(*nzb.File) bool { return true })
+			if !ok {
+				t.Fatal("Subset failed")
+			}
+			reparsed, err := nzb.Parse(xmlOut)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := reparsed.Files[0]; got.Name != wantName || got.StableName() != fullName {
+				t.Fatalf("reparsed file = %+v, want name %q and stable name %q", got, wantName, fullName)
+			}
+		})
+	}
+}
+
 func FuzzDecode(f *testing.F) {
 	d, _ := nzb.Parse([]byte(fixture))
 	b, e := Encode(&Record{Kind: KindUsenet, NZB: d})

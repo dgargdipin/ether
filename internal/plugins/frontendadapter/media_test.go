@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/kindstream"
 )
 
 func TestMediaHandlerSurfacesArchiveUnstreamablePlainly(t *testing.T) {
@@ -406,7 +408,7 @@ func TestMediaHandlerIsolatesActiveDocuments(t *testing.T) {
 			rec := httptest.NewRecorder()
 			(&MediaHandler{}).serve(rec, httptest.NewRequest(http.MethodGet, "/", nil), &frontend.KindMedia{
 				ReaderAt: bytes.NewReader(body), Size: size, MIME: mimeType,
-			})
+			}, "plug:kind:active")
 			headers := rec.Result().Header
 			if headers.Get("Content-Type") != "application/octet-stream" ||
 				headers.Get("Content-Disposition") != "attachment" ||
@@ -415,5 +417,103 @@ func TestMediaHandlerIsolatesActiveDocuments(t *testing.T) {
 				t.Fatalf("media %q (size %d) returned %v", mimeType, size, headers)
 			}
 		}
+	}
+}
+
+func TestMediaHandlerRangeReplicas(t *testing.T) {
+	payload := make([]byte, 768<<10)
+	for i := range payload {
+		payload[i] = byte(i ^ (i >> 13))
+	}
+	modified := time.Unix(1_700_000_000, 0)
+	for _, tc := range []struct {
+		name        string
+		connections int
+		probeETag   string
+		replicaETag string
+		replicaSize int
+		wantError   string
+	}{
+		{"default connections", 0, `"v1"`, `"v1"`, len(payload), ""},
+		{"matching strong ETag", 6, `"v1"`, `"v1"`, len(payload), ""},
+		{"different ETag", 6, `"v1"`, `"v2"`, len(payload), "range validator changed"},
+		{"different total", 6, `"v1"`, `"v1"`, len(payload) - 1, "incorrect range interval, size, or encoding"},
+		{"matching Last-Modified", 6, "", "", len(payload), "range response URL could not be validated"},
+		{"malformed ETag", 6, `"v1", "v2"`, `"v1", "v2"`, len(payload), "range response URL could not be validated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var replicaReads atomic.Int32
+			serve := func(etag string, size int) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("ETag", etag)
+					// Exercise Ether's validation even if a replica ignores If-Range.
+					r.Header.Del("If-Range")
+					http.ServeContent(w, r, "media.bin", modified, bytes.NewReader(payload[:size]))
+				}
+			}
+			replica := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				replicaReads.Add(1)
+				serve(tc.replicaETag, tc.replicaSize)(w, r)
+			}))
+			defer replica.Close()
+			probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") != "bytes=0-511" {
+					http.Redirect(w, r, replica.URL+"/media.bin", http.StatusFound)
+					return
+				}
+				serve(tc.probeETag, len(payload))(w, r)
+			}))
+			defer probe.Close()
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				target := replica.URL
+				if r.Header.Get("Range") == "bytes=0-511" {
+					target = probe.URL
+				}
+				http.Redirect(w, r, target+"/media.bin", http.StatusFound)
+			}))
+			defer origin.Close()
+
+			var logs bytes.Buffer
+			handler := NewMediaHandler(MediaDeps{
+				Tickets: NewTicketIssuer(),
+				Log:     slog.New(slog.NewTextHandler(&logs, nil)),
+				Viewer: func(_ context.Context, id int64) (*core.Viewer, error) {
+					return viewerWithLibraries(id, "Reader", core.LibraryMovies), nil
+				},
+				Open: func(ctx context.Context, _ *core.Viewer, _ string, _ []string) (*frontend.KindMedia, error) {
+					src, err := kindstream.Open(ctx, core.PlayableSource{
+						Pattern: "range", URL: origin.URL, Connections: tc.connections, MIME: "application/octet-stream",
+					}, kindstream.Deps{HTTP: origin.Client()})
+					if err != nil {
+						return nil, err
+					}
+					return &frontend.KindMedia{ReaderAt: src, Closer: src, Size: src.Size(), Name: src.Name(), MIME: src.MIME()}, nil
+				},
+			})
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("Range", "bytes=1024-525311")
+			rec := httptest.NewRecorder()
+			handler.ServeGrant(rec, req, StreamGrant{ViewerID: 7, ItemID: "plug:kind:range", Adapter: "feed"})
+
+			if rec.Code != http.StatusPartialContent {
+				t.Fatalf("status = %d, want 206", rec.Code)
+			}
+			if tc.wantError != "" {
+				if rec.Body.Len() != 0 || !strings.Contains(logs.String(), tc.wantError) ||
+					!strings.Contains(logs.String(), "offset=1024") {
+					t.Fatalf("body length = %d, log = %q", rec.Body.Len(), logs.String())
+				}
+				return
+			}
+			if logs.Len() != 0 {
+				t.Fatalf("unexpected log: %s", logs.String())
+			}
+			if !bytes.Equal(rec.Body.Bytes(), payload[1024:525312]) {
+				t.Fatalf("body length = %d, want 524288 matching bytes", rec.Body.Len())
+			}
+			if tc.connections > 1 && replicaReads.Load() < 6 {
+				t.Fatalf("replica reads = %d, expected parallel range reads", replicaReads.Load())
+			}
+		})
 	}
 }

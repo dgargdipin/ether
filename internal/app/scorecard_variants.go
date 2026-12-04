@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 func scorecardVariants(ctx context.Context, a *App, _ *core.Viewer, t *core.Title, _ core.ClientCaps) ([]core.ReleaseVariant, error) {
@@ -27,7 +28,9 @@ func scorecardVariants(ctx context.Context, a *App, _ *core.Viewer, t *core.Titl
 		if entry.Media == nil {
 			return nil, fmt.Errorf("scorecard media metadata not prepared")
 		}
-		out = append(out, core.ReleaseVariant{ID: rel.ID, Label: rel.Name, Release: rel, Info: *entry.Media})
+		variant := core.ReleaseVariant{ID: rel.ID, Release: rel, Info: *entry.Media}
+		variant.Label = releaseparse.VersionLabelFromMedia(variant.Release, variant.Info)
+		out = append(out, variant)
 	}
 	return out, nil
 }

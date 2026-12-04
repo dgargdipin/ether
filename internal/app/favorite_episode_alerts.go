@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/favorites"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/notify"
 )
 
@@ -56,6 +57,14 @@ func (a *App) runFavoriteEpisodeAlerts(ctx context.Context) {
 		Preferences: &notify.ViewerAlerts{DB: a.db, Active: a.users.ActiveUser},
 		Episodes:    a.favoriteEpisodeCandidates,
 		OnDetected:  a.onFavoriteEpisodeAired,
+		OnViewerAlert: func(ctx context.Context, viewerID int64, item core.RatingKey) {
+			if a.sessionEvents != nil {
+				event := frontend.Event{Type: frontend.EventEpisodeAlert, ViewerID: viewerID, Item: item}
+				if err := a.sessionEvents.Publish(ctx, event); err != nil {
+					a.log.Warn("publish viewer episode alert", "err", err)
+				}
+			}
+		},
 	}
 	ticker := time.NewTicker(15 * time.Minute)
 	defer ticker.Stop()
@@ -102,4 +111,36 @@ func (a *App) runViewerPush(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// frontendEpisodeAlerts rechecks the active viewer, inherited catalog policy
+// and favorite at read time. Detection and playback need not occur together.
+func (a *App) frontendEpisodeAlerts(ctx context.Context, viewer *core.Viewer, item core.RatingKey) ([]frontend.EpisodeAlert, error) {
+	if viewer == nil {
+		return nil, core.ErrUnauthorized
+	}
+	active, err := a.users.ActiveUser(ctx, viewer.ID)
+	if err != nil || active == nil {
+		return nil, core.ErrUnauthorized
+	}
+	prefs := notify.ViewerAlerts{DB: a.db}
+	rows, err := prefs.RecentEpisodes(ctx, active.ID, item)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]frontend.EpisodeAlert, 0, len(rows))
+	for _, row := range rows {
+		episode, err := a.themeTitle(core.WithLiveApp(ctx, "silo"), active, row.Episode)
+		if err != nil || episode == nil || episode.Type != core.TypeEpisode || episode.ShowKey == 0 {
+			continue
+		}
+		following, err := a.favorites.Has(ctx, active, favorites.Subject{Kind: favorites.KindTitle, ID: episode.ShowKey.String()})
+		if err != nil {
+			return nil, err
+		}
+		if following {
+			result = append(result, frontend.EpisodeAlert{Episode: *episode, CreatedAt: row.CreatedAt})
+		}
+	}
+	return result, nil
 }

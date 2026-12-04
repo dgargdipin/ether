@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -37,6 +38,10 @@ func (a *App) flowActionDeps() actions.Deps {
 	if a.notifications != nil {
 		notifier = a.notifications
 	}
+	log := a.log
+	if log == nil {
+		log = slog.Default()
+	}
 	return actions.Deps{
 		Notify:       notifier,
 		Playback:     appFlowPlayback{app: a},
@@ -47,7 +52,7 @@ func (a *App) flowActionDeps() actions.Deps {
 		Digests:      appFlowDigests{app: a},
 		Sources:      appFlowSources{app: a},
 		Releases:     appFlowReleases{app: a},
-		Log:          a.log,
+		Log:          log.With("component", "flow-actions"),
 	}
 }
 

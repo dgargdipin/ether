@@ -47,7 +47,9 @@ export function SettingFocus() {
     const timer = window.setInterval(() => {
       tries++;
       const root = document.querySelector("main") ?? document.body;
-      const anchor = key ? byData<HTMLElement>(root, "[data-setting]", "setting", key) : null;
+      const anchor = key
+        ? byData<HTMLElement>(document.body, "[data-setting]", "setting", key)
+        : null;
       const row = anchor?.closest<HTMLElement>(".px-5") ?? anchor;
       if (row) {
         window.clearInterval(timer);

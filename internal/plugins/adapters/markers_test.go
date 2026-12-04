@@ -66,9 +66,17 @@ func TestMarkerPluginBackgroundAndLifecycle(t *testing.T) {
 type stubMarkerCatalog struct {
 	core.Catalog
 	titles map[core.RatingKey]*core.Title
+	hidden core.RatingKey
 }
 
-func (c stubMarkerCatalog) Get(_ context.Context, k core.RatingKey) (*core.Title, error) {
+func (c stubMarkerCatalog) Get(ctx context.Context, k core.RatingKey) (*core.Title, error) {
+	if k == c.hidden {
+		return nil, core.ErrNotFound
+	}
+	return c.StoredTitle(ctx, k)
+}
+
+func (c stubMarkerCatalog) StoredTitle(_ context.Context, k core.RatingKey) (*core.Title, error) {
 	if t, ok := c.titles[k]; ok {
 		return t, nil
 	}
@@ -99,7 +107,9 @@ func TestMarkerBridgeLogsSilentPathsOnce(t *testing.T) {
 	noIMDBKey := core.MovieKey(501)
 	emptyKey := core.MovieKey(502)
 	errKey := core.MovieKey(503)
-	cat := stubMarkerCatalog{titles: map[core.RatingKey]*core.Title{
+	hiddenKey := core.MovieKey(505)
+	cat := stubMarkerCatalog{hidden: hiddenKey, titles: map[core.RatingKey]*core.Title{
+		hiddenKey: {Key: hiddenKey, Type: core.TypeMovie, Title: "Hidden Movie"},
 		noIMDBKey: {Key: noIMDBKey, Type: core.TypeMovie, Title: "No IMDb Film"},
 		emptyKey:  {Key: emptyKey, Type: core.TypeMovie, Title: "Empty SkipDB", IDs: core.IDs{IMDB: "tt1111111"}},
 		errKey:    {Key: errKey, Type: core.TypeMovie, Title: "Error SkipDB", IDs: core.IDs{IMDB: "tt2222222"}},
@@ -129,5 +139,24 @@ func TestMarkerBridgeLogsSilentPathsOnce(t *testing.T) {
 		if n := strings.Count(logs, want); n != 1 {
 			t.Fatalf("expected %q once, got %d in logs:\n%s", want, n, logs)
 		}
+	}
+
+	// A title that no longer exists leaves the refresh queue.
+	goneKey := core.MovieKey(504)
+	<-bridge.Schedule(goneKey, 10*time.Minute)
+	<-bridge.Schedule(hiddenKey, 10*time.Minute)
+	targets, err := svc.RefreshTargets(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundHidden := false
+	for _, target := range targets {
+		if target.Key == goneKey {
+			t.Fatalf("missing title %v still queued: %+v", goneKey, targets)
+		}
+		foundHidden = foundHidden || target.Key == hiddenKey
+	}
+	if len(targets) != 4 || !foundHidden {
+		t.Fatalf("targets = %+v, want the four existing titles including the hidden title", targets)
 	}
 }

@@ -54,13 +54,43 @@ func (s *Service) IncludesFranchises(typ core.MediaType) bool {
 // VisitOwned evaluates non-franchise collections in display order, stopping
 // when visit has enough visible results for the requested page.
 func (s *Service) VisitOwned(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, visit func([]core.Collection) (bool, error)) (bool, error) {
+	return s.visitOwned(ctx, user, typ, query, batchSize, after, false, visit)
+}
+
+// VisitPublishedCollections shares collection index order with ordinary
+// browse and uses indexed card reads for each bounded batch of public specs.
+func (s *Service) VisitPublishedCollections(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, visit func([]core.Collection) (bool, error)) (bool, error) {
+	return s.visitOwned(ctx, user, typ, query, batchSize, after, true, visit)
+}
+
+func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, publishedOnly bool, visit func([]core.Collection) (bool, error)) (bool, error) {
 	batchSize = max(1, batchSize)
 	batchRows := make([]*specRow, 0, batchSize)
 	flush := func() (bool, error) {
 		if len(batchRows) == 0 {
 			return false, nil
 		}
-		cols, err := s.collectionHeaders(ctx, batchRows, user, typ)
+		var cols []core.Collection
+		var err error
+		if publishedOnly {
+			keys := make([]core.RatingKey, 0, len(batchRows))
+			for _, row := range batchRows {
+				key := row.key()
+				if row.spec.MediaType == MediaMixed {
+					key = core.SectionCollectionKey(key, typ)
+				}
+				keys = append(keys, key)
+			}
+			cards, e := s.CollectionReadHeaders(ctx, user, keys, true)
+			err = e
+			for _, key := range keys {
+				if col := cards[key]; col != nil && col.Type == typ {
+					cols = append(cols, *col)
+				}
+			}
+		} else {
+			cols, err = s.collectionHeaders(ctx, batchRows, user, typ)
+		}
 		batchRows = batchRows[:0]
 		if err != nil {
 			return false, err
@@ -73,7 +103,7 @@ func (s *Service) VisitOwned(ctx context.Context, user *core.User, typ core.Medi
 		}
 		return visit(nonempty)
 	}
-	stop, err := s.visitOwnedSpecs(ctx, user, typ, query, batchSize, after, func(row *specRow) (bool, error) {
+	stop, err := s.visitCollectionSpecs(ctx, user, typ, query, batchSize, after, publishedOnly, func(row *specRow) (bool, error) {
 		batchRows = append(batchRows, row)
 		if len(batchRows) == batchSize {
 			return flush()
@@ -86,8 +116,10 @@ func (s *Service) VisitOwned(ctx context.Context, user *core.User, typ core.Medi
 	if stop, err := flush(); stop || err != nil {
 		return false, err
 	}
-	if stop, err := visit(s.listEphemeral(user, typ)); stop || err != nil {
-		return false, err
+	if !publishedOnly {
+		if stop, err := visit(s.listEphemeral(user, typ)); stop || err != nil {
+			return false, err
+		}
 	}
 	return s.IncludesFranchises(typ), nil
 }

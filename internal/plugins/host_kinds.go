@@ -85,7 +85,7 @@ type KindBackends struct {
 
 	// PeekUsenetCheck returns a cached shared Usenet verdict by keyless NZB URL
 	// before admitting a background check against the plugin's daily allowance.
-	PeekUsenetCheck func(q core.SourceQuery) (core.SourceCandidate, bool)
+	PeekUsenetCheck func(pluginID string, q core.SourceQuery) (core.SourceCandidate, bool)
 	// AdmitBackgroundUsenetCheck reserves one background usenet_check candidate
 	// check against the plugin's daily allowance in availability_budget.
 	AdmitBackgroundUsenetCheck func(ctx context.Context, pluginID string) (outCtx context.Context, refund func(), resetAt time.Time, err error)
@@ -596,6 +596,13 @@ func (h *host) KindBrowse(ctx context.Context, kindKey string, q core.KindBrowse
 			Message: "parentId must be a valid external id",
 		}}}
 	}
+	if key, _, fieldSort := ParseKindFieldSort(q.Sort); fieldSort {
+		if _, ok := decl.IndexedSortField(key); !ok {
+			return core.KindPage{}, &ValidationError{Fields: []FieldError{{
+				Field: "sort", Message: "must name a field sort declared in browse.sorts",
+			}}}
+		}
+	}
 	switch q.Total {
 	case "", "cheap", "none", "exact":
 	default:
@@ -957,7 +964,7 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 			// Reuse a live verdict from the shared cache before spending the
 			// plugin's daily background allowance.
 			if q.Kind == "usenet_check" && backends.PeekUsenetCheck != nil {
-				if cand, ok := backends.PeekUsenetCheck(q); ok {
+				if cand, ok := backends.PeekUsenetCheck(h.plugin, q); ok {
 					return core.SourceResolveResult{Candidates: []core.SourceCandidate{pluginSourceCandidate(cand)}}, nil
 				}
 			}
@@ -968,6 +975,17 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 			callCtx, refundCheck, resetAt, admitErr = backends.AdmitBackgroundUsenetCheck(ctx, h.plugin)
 			if admitErr != nil {
 				if errors.Is(admitErr, core.ErrBudgetExhausted) {
+					if q.Kind == "usenet_check" && q.Probe && backends.PeekUsenetCheck != nil {
+						q.Probe = false
+						if cand, ok := backends.PeekUsenetCheck(h.plugin, q); ok && cand.UsenetCheck != nil {
+							verdict := *cand.UsenetCheck
+							if verdict.Available {
+								verdict.ProbeError = "budget_exhausted"
+							}
+							cand.UsenetCheck = &verdict
+							return core.SourceResolveResult{Candidates: []core.SourceCandidate{pluginSourceCandidate(cand)}}, nil
+						}
+					}
 					return core.SourceResolveResult{}, h.m.rateLimitError(
 						"background usenet_check daily allowance exhausted",
 						resetAt,

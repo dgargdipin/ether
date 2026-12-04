@@ -30,6 +30,25 @@ import {
   FIELD_BY_NAME,
 } from "./rules";
 
+it("ignores a stale plex.direct certificate when the public URL supplies TLS", () => {
+  const diagnostics = { cert: { present: true, reissueRequired: true }, certError: "old error" };
+  expect(plexDirectHealth({ ...diagnostics, plexDirectCertNotNeeded: true })).toMatchObject({
+    level: "ok",
+    summary: "Not needed",
+    details: [],
+  });
+  expect(plexDirectHealth(diagnostics).level).toBe("warn");
+});
+
+it("keeps actual playback errors actionable alongside an informational policy notice", () => {
+  const status = { notice: "Video encoding disabled", noticeInformational: true };
+  expect(transcodeHealth(status)?.level).toBe("off");
+  expect(transcodeHealth({ ...status, playbackError: "Graph failed" })).toMatchObject({
+    level: "warn",
+    summary: "Graph failed",
+  });
+});
+
 describe("rules", () => {
   it("creates field-appropriate defaults", () => {
     expect(newRule("genre")).toEqual({ field: "genre", op: "in", value: [] });

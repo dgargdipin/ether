@@ -35,13 +35,85 @@ describe("Settings", () => {
       ),
     );
     expect(screen.getByLabelText("Proxy address")).toHaveValue("http://gluetun:8888");
+    fireEvent.click(
+      screen.getByRole("button", { name: "More options: How Ether reaches the internet" }),
+    );
+    fireEvent.click(screen.getByLabelText("Plex account services (plex.tv)"));
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
     expect(await screen.findByText("Split tunnel working", {}, WAIT)).toBeVisible();
+    expect(screen.getByText("Plex account services will use 198.51.100.20")).toBeVisible();
     expect(calls(fake, "POST", "/outbound/check")[0]?.body).toMatchObject({
       enabled: true,
       url: "http://gluetun:8888",
+      plextv: true,
     });
   });
+  it("keeps environment-owned outbound fields read-only", async () => {
+    renderApp("/server", {}, (fake) => {
+      fake.state.boot.locked = [
+        "outbound.enabled",
+        "outbound.url",
+        "outbound.username",
+        "outbound.password",
+        "outbound.debrid",
+        "outbound.plextv",
+      ];
+      fake.state.config.outbound = {
+        ...fake.state.config.outbound!,
+        enabled: true,
+        url: "http://warp:40000",
+        debrid: false,
+        plextv: true,
+      };
+    });
+
+    expect(await screen.findByLabelText("Send sources through a proxy", {}, WAIT)).toBeDisabled();
+    expect(screen.getByText("Fixed by operator policy")).toBeVisible();
+    expect(screen.getByLabelText("Proxy address")).toBeDisabled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "More options: How Ether reaches the internet" }),
+    );
+    expect(screen.getByLabelText("Username")).toBeDisabled();
+    expect(screen.getByLabelText("Password")).toBeDisabled();
+    expect(screen.getByLabelText("Debrid services and streams")).toBeDisabled();
+    expect(screen.getByLabelText("Plex account services (plex.tv)")).toBeDisabled();
+    expect(screen.getByLabelText("Names that stay on this network")).toBeEnabled();
+  });
+  it("validates proxy rules and keeps environment rules masked and read-only", async () => {
+    const { fake } = renderApp("/server", {}, (f) => {
+      f.state.config.outbound = {
+        enabled: false,
+        url: "",
+        indexers: true,
+        stremio: true,
+        liveTV: true,
+        debrid: true,
+        usenet: true,
+        metadata: false,
+        rules: [{ host: "plex.tv", proxy: "http://operator:%00@warp:8888" }],
+      };
+      f.state.boot.locked = ["outbound.rules.plex.tv"];
+      f.state.boot.environmentLocks = { "outbound.rules.plex.tv": "ETHER_OUTBOUND_PROXY_RULES" };
+    });
+    expect(await screen.findByText("Set by the environment", {}, WAIT)).toBeVisible();
+    expect(screen.getByText("http://operator:••••@warp:8888")).toBeVisible();
+    expect(screen.queryByText(/%00/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Add rule" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }));
+    expect(
+      await screen.findByText("Enter a hostname or a domain starting with a dot."),
+    ).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Host"), {
+      target: { value: "https://addon.example:5678/path?query=value" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }));
+    expect(await screen.findByText("addon.example")).toBeVisible();
+    expect(fake.state.config.outbound?.rules).toContainEqual({
+      host: "addon.example",
+      proxy: "direct",
+    });
+  });
+
   it("removes How apps connect from General and saves dedicated app ports on the app page", async () => {
     const general = renderApp("/server", {}, (f) => {
       f.state.config.frontends = {
@@ -627,7 +699,8 @@ describe("Settings", () => {
 
   it("keeps personal touches on Recommendations › Tuning for everyone, not for one viewer", async () => {
     renderApp("/recommendations");
-    fireEvent.click(await screen.findByRole("button", { name: /Page settings/ }, WAIT));
+    fireEvent.click(await screen.findByRole("button", { name: "Page" }, WAIT));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Mode and tuning" }));
     fireEvent.click(await screen.findByRole("tab", { name: "Tuning" }, WAIT));
     expect(
       await screen.findByLabelText("Match and finish time on details", {}, WAIT),
@@ -665,6 +738,20 @@ describe("Settings", () => {
     expect(calls(fake, "PUT", "/config/server")[0]!.body).toMatchObject({
       trustedProxyCIDRs: ["npm"],
     });
+  });
+
+  it("saves and reloads Home networks from Away from home", async () => {
+    const { fake } = renderApp("/apps/overview");
+    const input = await screen.findByLabelText("Home networks", {}, WAIT);
+    fireEvent.change(input, { target: { value: "203.0.113.8, home.example.com" } });
+    expect(calls(fake, "PUT", "/config/server")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+    await waitFor(() => {
+      expect(calls(fake, "PUT", "/config/server")[0]?.body).toMatchObject({
+        homeNetworks: ["203.0.113.8", "home.example.com"],
+      });
+      expect(fake.state.config.server.homeNetworks).toEqual(["203.0.113.8", "home.example.com"]);
+    }, WAIT);
   });
 
   it("rejects non-URL junk in Custom server URLs with a translated message while accepting Tailscale CGNAT URLs", async () => {
@@ -772,25 +859,13 @@ describe("Settings", () => {
     });
   });
 
-  it("sets how many Home rows Jellyfin shows; the rows themselves come from Recommendations", async () => {
-    const { fake } = renderApp("/apps/jellyfin", {}, (f) => {
-      f.state.config.frontends = { jellyfin: { enabled: true } };
+  it.each(["jellyfin", "emby"])("leaves %s Home row settings to Recommendations", async (app) => {
+    renderApp(`/apps/${app}`, {}, (f) => {
+      f.state.config.frontends = { [app]: { enabled: true } };
     });
+    await screen.findByRole("button", { name: "More options: Find this server" }, WAIT);
     expect(screen.queryByRole("switch", { name: "Personalized rows" })).toBeNull();
-    fireEvent.change(await screen.findByRole("spinbutton", { name: "Home rows shown" }, WAIT), {
-      target: { value: "2" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
-    await waitFor(
-      () => expect(calls(fake, "PUT", "/frontends/jellyfin/settings")).toHaveLength(1),
-      WAIT,
-    );
-    const body = calls(fake, "PUT", "/frontends/jellyfin/settings")[0]!.body as Record<
-      string,
-      unknown
-    >;
-    expect(body).toMatchObject({ homeRowCount: 2 });
-    expect(body).not.toHaveProperty("homeRows");
+    expect(screen.queryByRole("spinbutton", { name: "Home rows shown" })).toBeNull();
   });
 
   it("does not keep the old Connectivity URL", async () => {

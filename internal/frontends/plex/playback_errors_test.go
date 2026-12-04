@@ -184,6 +184,22 @@ func TestPlaybackMessageNamesTheCause(t *testing.T) {
 	}
 }
 
+type detailedPluginRejection struct{ reason core.PlaybackRejectionReason }
+
+func (e *detailedPluginRejection) Error() string { return core.ErrKindCandidatesRejected.Error() }
+func (e *detailedPluginRejection) Unwrap() error { return core.ErrKindCandidatesRejected }
+func (e *detailedPluginRejection) PlaybackProblemReason() core.PlaybackRejectionReason {
+	return e.reason
+}
+
+func TestPlaybackMessageIncludesSafePluginRejectionDetail(t *testing.T) {
+	err := &detailedPluginRejection{reason: core.PlaybackRejectionSceneDateMismatch}
+	want := "No release matched this title: No indexed release matched this scene's date."
+	if got := playbackMessage(err); got != want {
+		t.Fatalf("playbackMessage(plugin rejection) = %q, want %q", got, want)
+	}
+}
+
 func TestDecisionExplainsMissingSources(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()

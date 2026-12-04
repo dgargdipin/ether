@@ -19,16 +19,19 @@ import (
 // always hydrated with the values the result was fetched with, and
 // FetchNZB authenticates exactly as it would with a fresh result.
 //
-// Rows are stored as {"format":2,"releases":[...]}. Releases before this
+// Rows are stored as {"format":3,"releases":[...]}. Releases before this
 // format read a row as a bare array; they treat the object as a cache miss
 // instead of fetching a tokenized link. Legacy array rows are rejected and purged at startup.
+// Format 3 adds privateHashes, the private copies the search saw (core.PrivateHashes);
+// a format 2 row may have dropped one, so it is a miss.
 
-const cacheFormat = 2
+const cacheFormat = 3
 
 type cachedResults struct {
-	Identity string         `json:"identity,omitempty"`
-	Format   int            `json:"format"`
-	Releases []core.Release `json:"releases"`
+	Identity      string         `json:"identity,omitempty"`
+	Format        int            `json:"format"`
+	Releases      []core.Release `json:"releases"`
+	PrivateHashes []string       `json:"privateHashes,omitempty"`
 }
 
 // minAddonSecret is the shortest addon path segment treated as a secret:
@@ -168,7 +171,7 @@ func mapHeaders(r *core.Release, fn func(string) (string, bool)) bool {
 
 // encodeCached is the stored form of results; ok is false when they
 // cannot be stored without a secret.
-func (c *Client) encodeCached(results []core.Release) (string, bool) {
+func (c *Client) encodeCached(results []core.Release, private []string) (string, bool) {
 	results = c.bindReleases(results)
 	secrets := c.cacheSecrets()
 	out := make([]core.Release, len(results))
@@ -185,7 +188,7 @@ func (c *Client) encodeCached(results []core.Release) (string, bool) {
 		}
 		out[i] = r
 	}
-	raw, err := json.Marshal(cachedResults{Format: cacheFormat, Releases: out, Identity: searchIdentity(c.Config())})
+	raw, err := json.Marshal(cachedResults{Format: cacheFormat, Releases: out, Identity: searchIdentity(c.Config()), PrivateHashes: private})
 	if err != nil {
 		return "", false
 	}
@@ -194,24 +197,30 @@ func (c *Client) encodeCached(results []core.Release) (string, bool) {
 
 // decodeCached verifies the client/configuration binding of a stored row.
 func (c *Client) decodeCached(raw string) ([]core.Release, bool) {
+	rels, _, ok := c.decodeCachedPrivate(raw)
+	return rels, ok
+}
+
+// decodeCachedPrivate is decodeCached with the row's private hashes.
+func (c *Client) decodeCachedPrivate(raw string) ([]core.Release, []string, bool) {
 	var doc cachedResults
 	if json.Unmarshal([]byte(raw), &doc) != nil || doc.Format != cacheFormat || doc.Identity != searchIdentity(c.Config()) {
-		return nil, false
+		return nil, nil, false
 	}
 	secrets := c.cacheSecrets()
 	for i := range doc.Releases {
 		if id := doc.Releases[i].IndexerID; id != "" && id != c.indexerID() {
-			return nil, false
+			return nil, nil, false
 		}
 		for _, p := range releaseLinks(&doc.Releases[i]) {
 			v, ok := hydrateLink(*p, secrets)
 			if !ok {
-				return nil, false
+				return nil, nil, false
 			}
 			*p = v
 		}
 		if !mapHeaders(&doc.Releases[i], func(v string) (string, bool) { return hydrateLink(v, secrets) }) {
-			return nil, false
+			return nil, nil, false
 		}
 	}
 	// An older row may lack the binding, but only this exact client-owned,
@@ -221,7 +230,7 @@ func (c *Client) decodeCached(raw string) ([]core.Release, bool) {
 			doc.Releases[i].ID = releaseID(c.indexerID(), doc.Releases[i].GUID, doc.Releases[i].NZBURL+doc.Releases[i].Name)
 		}
 	}
-	return c.bindReleases(doc.Releases), true
+	return c.bindReleases(doc.Releases), doc.PrivateHashes, true
 }
 
 // PurgeLegacyCache deletes search-cache rows written before cached links

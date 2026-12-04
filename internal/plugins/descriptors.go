@@ -418,6 +418,9 @@ func PermissionSheet(man Manifest) (lines []string, needsViewers, needsFolders b
 	if man.HasCapability(CapDebridCacheHints) {
 		lines = append(lines, "Gets the torrents you are about to play and says which are cached")
 	}
+	if man.HasCapability(CapDebridCacheHintsSearch) {
+		lines = append(lines, "Gets the torrents your searches find and says which are cached")
+	}
 	if len(lines) == 0 {
 		lines = []string{"Needs no access to your server or the network"}
 	}
@@ -572,11 +575,14 @@ func (m *Manager) permissionDiff(cur, next Manifest) []string {
 	if !cur.HasCapability(CapDebridCacheHints) && next.HasCapability(CapDebridCacheHints) {
 		added = append(added, "Gets the torrents you are about to play and says which are cached")
 	}
+	if !cur.HasCapability(CapDebridCacheHintsSearch) && next.HasCapability(CapDebridCacheHintsSearch) {
+		added = append(added, "Gets the torrents your searches find and says which are cached")
+	}
 	// Cover every remaining capability so a silent update or catalogue entry
 	// mismatch cannot add new capabilities without owner approval.
 	handledCaps := map[Capability]bool{
 		CapEvents: true, CapFlowActions: true, CapPosterBadges: true,
-		CapLiveEvents: true, CapScreens: true, CapDebridCacheHints: true,
+		CapLiveEvents: true, CapScreens: true, CapDebridCacheHints: true, CapDebridCacheHintsSearch: true,
 	}
 	for _, cap := range next.EffectiveEther().Capabilities {
 		if handledCaps[cap] || cur.HasCapability(cap) {

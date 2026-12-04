@@ -1,9 +1,15 @@
+import collectionSourceDescriptors from "./extend/descriptors/collections.json";
 import type { TraktProgress, TraktStatus } from "../pages/viewers/sections/ViewerTrakt";
 import {
   recommendationPerformance,
   recommendationPerformanceDetail,
 } from "./recommendation-performance";
-import type { EpisodeOrder, EpisodeOrderDetails, MetadataSource } from "../lib/metadataSources";
+import type {
+  EpisodeOrder,
+  EpisodeOrderDetails,
+  MetadataEndpoints,
+  MetadataSource,
+} from "../lib/metadataSources";
 import { interpretDemo } from "./catalogInterpret";
 import { indexerUsage, infrastructure, saveCost, sourceHistory } from "./source-stats";
 import type { SeasonInput, EpisodeInput } from "../pages/libraries/browser/ManualEpisodes";
@@ -58,6 +64,8 @@ import type {
   EtherUser,
   JoinTokenInfo,
   LogEntry,
+  IndexerOrder,
+  PluginIndexerRow,
 } from "../lib/types";
 import {
   COLLECTIONS,
@@ -147,6 +155,8 @@ export interface FakeOptions {
   collectionBulkDemo?: boolean;
   /** Preview the one-time release notes drawer after an update. */
   whatsNew?: boolean;
+  /** Preview an update status in the header and Maintenance › Updates. */
+  updateState?: "available" | "none" | "downloading" | "applying" | "waiting-for-idle";
   /** Artificial latency for realism in the browser; 0 in tests. */
   latencyMs?: number;
   fastUsenetSpeed?: boolean;
@@ -166,8 +176,13 @@ export interface FakeOptions {
   restore?: string;
   /** Household audio and subtitle choices, for the Playback screen in the browser mock. */
   householdAudio?: boolean;
+  /** Preview the optional Blu-ray Java runtime row. */
+  bdjState?: "off" | "downloading" | "installed" | "failed" | "host" | "unavailable";
+  /** Preview the global disc-menu switch. */
+  discMenus?: "on" | "off" | "locked";
   /** Include a remote stream capped by the shared upload budget (browser mock preview). */
   remoteBudgetDemo?: boolean;
+  pausedSessionDemo?: boolean;
   liveProviderDemo?: boolean;
   /** Seed pre-rolls, their recent plays and a video still converting. */
   prerolls?: boolean;
@@ -175,6 +190,17 @@ export interface FakeOptions {
   portConflict?: boolean | string;
   /** A reverse proxy forwarding visitor addresses without being trusted. */
   untrustedProxy?: boolean;
+  /** Simulates ETHER_TRUSTED_PROXIES with these entries. */
+  envTrustedProxies?: string[];
+  /** Simulates ETHER_PUBLIC_URL with this URL (or an invalid value when "invalid"). */
+  envPublicUrl?: string;
+  envMetadataKeys?: ("tmdb" | "tvdb")[];
+  envMetadataEndpoints?: MetadataEndpoints;
+  /** Simulates a read-only ETHER_CLIENTS_DIR ("ro" = pre-seeded, "ro-missing" = missing clients). */
+  clientsDir?: "ro" | "ro-missing";
+  /** Simulates ETHER_AI_BASE_URL + ETHER_AI_MODEL applied once on an untouched instance. */
+  envBuiltInAI?: boolean;
+  hostedHealth?: boolean;
 }
 
 function json(body: unknown, status = 200): Response {
@@ -191,7 +217,7 @@ function err(status: number, code: string, message: string): Response {
 const DEFAULT_USER_AGENT =
   "Ether/dev (+https://github.com/braedonsaunders/ether/blob/main/docs/indexer-operators.md)";
 
-function defaultConfig(): EtherConfig {
+function defaultConfig(remoteBudgetDemo = false): EtherConfig {
   return {
     liveTV: { latencyProfile: "auto" },
     posters: {
@@ -387,6 +413,7 @@ function defaultConfig(): EtherConfig {
       maxCandidates: 3,
       sameQualityAlternatives: 1,
       offerHigherVersions: false,
+      preferDirectVersions: "prefer",
       blockedGroups: null,
       blockedTerms: null,
     },
@@ -474,9 +501,10 @@ function defaultConfig(): EtherConfig {
       vaapiDevice: "",
       tempDir: "/tmp/ether-transcode",
       maxTranscodes: 2,
+      pauseReleaseMinutes: 15,
       throttleSeconds: 0,
       remoteMaxBitrateKbps: 8000,
-      remoteUploadBudgetKbps: 0,
+      remoteUploadBudgetKbps: remoteBudgetDemo ? 40_000 : 0,
       rtxVideo: {
         mode: "off",
         executablePath: "",
@@ -488,6 +516,7 @@ function defaultConfig(): EtherConfig {
     },
     trakt: { enabled: false, clientId: "", clientSecret: "" },
     plexServers: { enabled: true },
+    subtitles: { translateMissing: false },
     openSubtitles: {
       enabled: false,
       apiKey: "",
@@ -679,16 +708,62 @@ function durationMs(w: string): number {
 }
 
 export function createFakeServer(opts: FakeOptions = {}) {
+  const discMenusScenario =
+    opts.discMenus ??
+    (new URL(window.location.href).searchParams.get("discMenus") as
+      "on" | "off" | "locked" | null) ??
+    "on";
+  let discMenusEnabled = discMenusScenario === "on";
+  let bdjOverride: Record<string, unknown> | null = null;
+  let bdjFilesInstalled = opts.bdjState === "installed";
+  const readOnlyClients = opts.clientsDir === "ro" || opts.clientsDir === "ro-missing";
+  const preseededClients = opts.clientsDir === "ro";
   const velaStatus = {
-    installed: opts.velaInstalled === true,
-    installedVersion: opts.velaInstalled ? "0.1.41" : "",
-    availableVersion: "0.1.42",
-    rollbackAvailable: opts.velaDistribution === "rollback",
-    busy: opts.velaDistribution === "installing",
-    phase: opts.velaDistribution === "installing" ? "downloading" : "",
-    downloaded: opts.velaDistribution === "installing" ? 82_000_000 : 0,
-    total: opts.velaDistribution === "installing" ? 193_700_293 : 0,
+    installed: readOnlyClients ? preseededClients : opts.velaInstalled === true,
+    installedVersion: readOnlyClients
+      ? preseededClients
+        ? "0.1.42"
+        : ""
+      : opts.velaInstalled
+        ? "0.1.41"
+        : "",
+    availableVersion: readOnlyClients ? "" : "0.1.42",
+    rollbackAvailable: readOnlyClients ? false : opts.velaDistribution === "rollback",
+    ...(readOnlyClients
+      ? { managedByEnvironment: true, environmentVariable: "ETHER_CLIENTS_DIR" }
+      : {}),
+    busy: readOnlyClients ? false : opts.velaDistribution === "installing",
+    phase: readOnlyClients ? "" : opts.velaDistribution === "installing" ? "downloading" : "",
+    downloaded: readOnlyClients ? 0 : opts.velaDistribution === "installing" ? 82_000_000 : 0,
+    total: readOnlyClients ? 0 : opts.velaDistribution === "installing" ? 193_700_293 : 0,
   };
+  function clientsStatus() {
+    const velaEnabled = state.config.frontends?.vela?.enabled !== false;
+    const jellyfinEnabled = state.config.frontends?.jellyfin?.enabled !== false;
+    const velaReady = velaStatus.installed;
+    const jfReady = readOnlyClients ? preseededClients : true;
+    return {
+      fromEnvironment: readOnlyClients,
+      readOnly: readOnlyClients,
+      ...(readOnlyClients ? { variable: "ETHER_CLIENTS_DIR" } : {}),
+      vela: {
+        enabled: velaEnabled,
+        ready: velaReady,
+        missing: readOnlyClients && velaEnabled && !velaReady,
+        ...(velaReady && velaStatus.installedVersion
+          ? { version: velaStatus.installedVersion }
+          : {}),
+        expected: "vela/index.html",
+      },
+      jellyfinWeb: {
+        enabled: jellyfinEnabled,
+        ready: jfReady,
+        missing: readOnlyClients && jellyfinEnabled && !jfReady,
+        ...(jfReady ? { version: "10.10.7" } : {}),
+        expected: "jellyfin-web/10.10.7",
+      },
+    };
+  }
   const velaSkins = createVelaSkinsMock((removedId) => {
     const velaSettings = state.config.frontends?.vela?.settings as
       Record<string, unknown> | undefined;
@@ -702,13 +777,18 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const bundledTMDB =
     metadataMode !== "none" && metadataMode !== "tvdb" && !previewParams.has("catalogKey");
   function metadataSources(): MetadataSource[] {
-    const tmdbKeySource = state.config.catalog.tmdbKey
-      ? "owner"
-      : bundledTMDB
-        ? "built-in"
-        : "none";
+    const envTMDB = opts.envMetadataKeys?.includes("tmdb");
+    const envTVDB = opts.envMetadataKeys?.includes("tvdb");
+    const tmdbKeySource = envTMDB
+      ? "environment"
+      : state.config.catalog.tmdbKey
+        ? "owner"
+        : bundledTMDB
+          ? "built-in"
+          : "none";
     const tmdbEnabled = !state.config.catalog.tmdbDisabled;
-    const tvdbConfigured = Boolean(state.config.catalog.tvdbKey);
+    const tvdbDefault = previewParams.get("tvdbDefault") === "1";
+    const tvdbConfigured = Boolean(envTVDB || state.config.catalog.tvdbKey || tvdbDefault);
     return [
       {
         id: "tmdb",
@@ -724,7 +804,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
         name: "TheTVDB",
         configured: tvdbConfigured,
         enabled: tvdbConfigured,
-        keySource: tvdbConfigured ? "owner" : "none",
+        hasDefault: tvdbDefault,
+        keySource: envTVDB
+          ? "environment"
+          : state.config.catalog.tvdbKey
+            ? "owner"
+            : tvdbDefault
+              ? "built-in"
+              : "none",
         movies: true,
         shows: true,
       },
@@ -913,7 +1000,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
     watchlistChanges.get(`${viewerId}:${key}`) ?? Number(key.slice(-2)) % 4 === 0;
   const releaseConsole = createReleaseConsoleMock(catalog);
   const trash = createTrashMock();
-  const maintenance = createMaintenance();
+  const maintenance = createMaintenance(opts.hostedHealth);
   const experience = createExperienceMock();
   const sites = createSitesMock();
   const cacheMock = createCacheMock(opts.cacheRestart, (key) => byKey.get(String(key))?.title);
@@ -921,7 +1008,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const onAir = createOnAirMock(liveTV, opts.onAirLayout);
   const calendar = createCalendarMock();
   const flowsMock = createFlowsMock({
-    llmEnabled: () => Boolean(state.config.llm.enabled && state.config.llm.model),
+    llmEnabled: () =>
+      Boolean(state.config.llm.enabled && (state.config.llm.model || state.config.llm.builtIn)),
     channels: maintenance.channels,
   });
   const qualityMock = createQualityMock();
@@ -930,6 +1018,29 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const mdblistAccounts = new Map<number, { connected: boolean; lastSync?: string }>();
   const traktAccounts = new Map<number, Omit<TraktStatus, "configured">>();
   const extendMock = createExtendMock();
+  /** The one indexer search order (internal/app/indexer_order.go). */
+  const indexerOrder = (): IndexerOrder => {
+    const placed = new Map((state.config.pluginIndexers ?? []).map((p) => [p.plugin, p.priority]));
+    const plugins: PluginIndexerRow[] = extendMock.sourcePlugins().map((p) => ({
+      id: `plugin:${p.id}`,
+      plugin: p.id,
+      name: p.name,
+      enabled: p.enabled && p.streamsOn,
+      pluginEnabled: p.enabled,
+      placed: placed.has(p.id),
+      priority: placed.get(p.id) ?? 1 << 20,
+      class: p.source?.class,
+      abilities: p.source?.abilities,
+      limits: p.source?.limits,
+      rolesOff: p.rolesOff,
+      version: p.version,
+    }));
+    const rows = [
+      ...(state.config.indexers ?? []).map((ix) => ({ id: ix.id, priority: ix.priority })),
+      ...plugins.map((p) => ({ id: p.id, priority: p.priority })),
+    ].sort((a, b) => a.priority - b.priority);
+    return { order: rows.map((r) => r.id), plugins };
+  };
   const velaBranding = createVelaBrandingMock();
   const prerolls = createPrerollsMock({
     seed: opts.prerolls,
@@ -948,7 +1059,22 @@ export function createFakeServer(opts: FakeOptions = {}) {
       ...opts.bootstrap,
     } as Bootstrap,
     config: {
-      ...defaultConfig(),
+      ...defaultConfig(opts.remoteBudgetDemo),
+      ...(opts.envBuiltInAI
+        ? {
+            llm: {
+              enabled: true,
+              builtIn: true,
+              provider: "",
+              baseUrl: "",
+              apiKey: "",
+              model: "",
+              speechBaseUrl: "",
+              speechApiKey: "",
+              speechModel: "",
+            },
+          }
+        : {}),
       ...(opts.capabilityOverrides
         ? {
             clients: {
@@ -1535,6 +1661,70 @@ export function createFakeServer(opts: FakeOptions = {}) {
     return {
       enabled: providers.some((p) => p.enabled && p.apiKey),
       cachedOnly: debrid?.cachedOnly ?? true,
+      kinds: [
+        {
+          kind: "realdebrid",
+          defaultBaseUrl: "https://api.real-debrid.com",
+          label: "Real-Debrid",
+          tokenUrl: "https://real-debrid.com/apitoken",
+          blurb: "Stream torrents Real-Debrid already has.",
+          capabilities: { bulkCacheCheck: false, torrentList: true },
+          allowed: true,
+        },
+        {
+          kind: "torbox",
+          defaultBaseUrl: "https://api.torbox.app",
+          label: "TorBox",
+          tokenUrl: "https://torbox.app/settings",
+          blurb: "Stream torrents TorBox already has.",
+          capabilities: { bulkCacheCheck: true, torrentList: true },
+          allowed: true,
+        },
+        {
+          kind: "alldebrid",
+          defaultBaseUrl: "https://api.alldebrid.com",
+          label: "AllDebrid",
+          tokenUrl: "https://alldebrid.com/apikeys",
+          blurb: "Stream torrents AllDebrid already has.",
+          capabilities: { bulkCacheCheck: false, torrentList: true },
+          allowed: true,
+        },
+        {
+          kind: "premiumize",
+          defaultBaseUrl: "https://www.premiumize.me",
+          label: "Premiumize",
+          tokenUrl: "https://www.premiumize.me/account",
+          blurb: "Stream torrents Premiumize already has.",
+          capabilities: { bulkCacheCheck: true, torrentList: false },
+          allowed: true,
+        },
+        {
+          kind: "debridlink",
+          defaultBaseUrl: "https://debrid-link.com",
+          label: "Debrid-Link",
+          tokenUrl: "https://debrid-link.com/webapp/apikey",
+          blurb: "Stream torrents Debrid-Link already has.",
+          capabilities: { bulkCacheCheck: false, torrentList: true },
+          allowed: true,
+        },
+        {
+          kind: "offcloud",
+          defaultBaseUrl: "https://offcloud.com",
+          label: "Offcloud",
+          tokenUrl: "https://offcloud.com/#/account",
+          blurb: "Stream torrents Offcloud already has.",
+          capabilities: { bulkCacheCheck: true, torrentList: true },
+          allowed: true,
+        },
+        {
+          kind: "debridge",
+          label: "Debridge",
+          blurb: "Stream torrents Debridge already has.",
+          capabilities: { bulkCacheCheck: true, torrentList: false, cacheVerdicts: true },
+          needsBaseUrl: true,
+          allowed: true,
+        },
+      ],
       engine: {
         openFiles: 1,
         blockBytes: 524288,
@@ -1632,11 +1822,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
     const remoteTitle = catalog[1] ?? session;
     const overrideKbps = Math.max(0, Number(state.config.transcode.remoteUploadBudgetKbps) || 0);
     const measuredKbps = 42_000;
-    const effectiveKbps = overrideKbps > 0 ? overrideKbps : measuredKbps;
+    const effectiveKbps = overrideKbps;
     const usableKbps = Math.round(effectiveKbps * 0.85);
     const uploadBudget = {
-      enabled: true,
-      source: overrideKbps > 0 ? "override" : "measured",
+      enabled: overrideKbps > 0,
+      source: overrideKbps > 0 ? "override" : "learning",
       overrideKbps,
       measuredKbps,
       measuredSamples: 18,
@@ -1644,7 +1834,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
       usableKbps,
       etherRemoteKbps: 16_000,
       etherRemoteStreams: 2,
-      budgetCappedStreams: 1,
+      budgetCappedStreams: Number(Boolean(overrideKbps && opts.remoteBudgetDemo)),
       otherPmsKbps: 6_500,
       otherPmsStreams: 1,
       totalUsedKbps: 22_500,
@@ -1675,12 +1865,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
       },
       ip: "198.51.100.24",
       Decision: "transcode",
-      decisionReason: "Shared upload budget (8.0 Mbps cap)",
+      decisionReason: overrideKbps ? "upload budget 8.0 Mbps (configured)" : "",
       decisionVideoCopy: false,
       decisionAudioCopy: false,
       bitrateKbps: 8000,
       bitrateCapKbps: 8000,
-      bitrateCapSource: "upload_budget",
+      bitrateCapSource: overrideKbps ? "upload_budget" : undefined,
       sourceVideo: "HEVC 2160p HDR10",
       outputVideo: "H.264 1080p SDR",
       sourceAudio: "TrueHD 7.1",
@@ -1712,6 +1902,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
       names: [
         "cache",
         "catalog",
+        "clients",
         "database",
         "debrid",
         "hwaccel",
@@ -1719,11 +1910,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
         "providers",
         "remote",
         "sessions",
+        "updates",
         "upload-budget",
       ],
       setupComplete: state.config.setupComplete,
       version: state.boot.version,
       sections: {
+        clients: clientsStatus(),
+        updates: updateStatus(),
         "upload-budget": uploadBudget,
         cache: { used: 87 * 1024 ** 3, budget: state.config.cache.budgetBytes },
         database: state.clustered
@@ -1822,10 +2016,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
           listed: true,
           presence: { connected: true },
           upnp: { active: true },
+          plexDirectCertNotNeeded: opts.hostedHealth,
           cert: {
             present: true,
             verified: true,
             subject: "*.abc.plex.direct",
+            reissueRequired: opts.hostedHealth,
             notBefore: new Date(Date.now() - 30 * 86400000).toISOString(),
             notAfter: new Date(Date.now() + 80 * 86400000).toISOString(),
           },
@@ -1882,8 +2078,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
                   remote: false,
                 },
                 ip: "192.168.1.42",
-                Decision: "directplay",
-                decisionVideoCopy: true,
+                Decision: opts.pausedSessionDemo ? "transcode" : "directplay",
+                decisionVideoCopy: !opts.pausedSessionDemo,
+                ...(opts.pausedSessionDemo
+                  ? { liveness: "paused", encoder: { phase: "released" } }
+                  : {}),
                 decisionAudioCopy: true,
                 bitrateKbps: 6540,
                 sourceVideo: "H.264 1080p SDR",
@@ -1935,28 +2134,39 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const availableVersion = "0.9.1";
   const notesUrl = "https://github.com/braedonsaunders/ether/releases";
   let lastUpdateCheck = Date.now() - 3600_000;
-  let updateRequested = false;
-  let updateForced = false;
+  let updateRequested = opts.updateState === "applying" || opts.updateState === "waiting-for-idle";
+  let updateForced = opts.updateState === "applying";
   function updateStatus() {
-    return {
-      enabled: true,
-      current: state.boot.version,
-      available: {
-        version: availableVersion,
-        kind: "binary",
-        notes: availableNotes,
-        notesUrl,
-        staged: true,
-      },
-      capability: "self-apply",
-      state: updateForced
+    const mode = opts.updateState ?? "available";
+    const hasUpdate = mode !== "none";
+    const updatePhase = !hasUpdate
+      ? "idle"
+      : updateForced
         ? "applying"
         : updateRequested
           ? "waiting-for-idle"
-          : "waiting-for-window",
+          : mode === "downloading"
+            ? "downloading"
+            : "waiting-for-window";
+    return {
+      enabled: true,
+      current: state.boot.version,
+      ...(hasUpdate
+        ? {
+            available: {
+              version: availableVersion,
+              kind: "binary",
+              notes: availableNotes,
+              notesUrl,
+              staged: mode !== "downloading",
+            },
+          }
+        : {}),
+      capability: "self-apply",
+      state: updatePhase,
       autoUpdate: state.config.updates.autoUpdate,
-      requested: updateRequested,
-      force: updateForced,
+      requested: hasUpdate && updateRequested,
+      force: hasUpdate && updateForced,
       lastCheck: new Date(lastUpdateCheck).toISOString(),
       nextCheck: new Date(lastUpdateCheck + 6 * 3600_000).toISOString(),
       window: {
@@ -2292,6 +2502,41 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const booksIcon = `data:image/svg+xml,${encodeURIComponent(
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#6d28d9"/><path d="M14 17h9a9 9 0 0 1 9 9v23a9 9 0 0 0-9-9h-9zm36 0h-9a9 9 0 0 0-9 9v23a9 9 0 0 1 9-9h9z" fill="none" stroke="#f5f3ff" stroke-width="3.5" stroke-linejoin="round"/></svg>',
   )}`;
+  const mockArr = [
+    {
+      id: "demo-radarr",
+      kind: "radarr",
+      name: "Home server",
+      url: "http://radarr.example:7878",
+      apiKey: "••••",
+    },
+    {
+      id: "demo-sonarr",
+      kind: "sonarr",
+      name: "Home server",
+      url: "http://sonarr.example:8989",
+      apiKey: "••••",
+    },
+  ];
+  const mockListSources = collectionSourceDescriptors
+    .filter((descriptor) => descriptor.id !== "catalog" && descriptor.id !== "friendsWatchlist")
+    .map((descriptor) => ({
+      id: descriptor.id,
+      name: descriptor.label.source,
+      owner: "",
+      group: "list",
+      pluginId: undefined,
+      descriptor,
+      mediaTypes:
+        descriptor.id === "tmdbNetwork"
+          ? ["show"]
+          : ["tmdbCollection", "letterboxdList", "stevenlu"].includes(descriptor.id)
+            ? ["movie"]
+            : ["movie", "show"],
+      enabled: true,
+      health: "unknown",
+      libraries: [],
+    }));
   const mockLibs: Record<string, unknown>[] = [
     {
       id: 1,
@@ -2548,6 +2793,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
         }),
     viewers: () => VIEWERS.map((v) => ({ id: v.id, title: v.title })),
     collections: () => state.collections,
+    collectionMembers: (index) => {
+      const collection = state.collections[index];
+      if (!collection) return [];
+      const members = new Set(evaluate(collection).items.map((item) => item.key));
+      return catalog.filter((item) => members.has(item.key));
+    },
   });
   const libraryTabs = createLibraryTabsMock({
     catalog,
@@ -2867,9 +3118,69 @@ export function createFakeServer(opts: FakeOptions = {}) {
           })),
       });
     }
+    if (seg[0] === "arr-integrations") {
+      const id = seg[1];
+      const stored = mockArr.find((row) => row.id === id);
+      if (method === "GET") return json(mockArr);
+      if (method === "DELETE" && stored) {
+        mockArr.splice(mockArr.indexOf(stored), 1);
+        return new Response(null, { status: 204 });
+      }
+      const kind = b.kind === "sonarr" ? "sonarr" : "radarr";
+      const brand = kind === "sonarr" ? "Sonarr" : "Radarr";
+      if (id === "test") {
+        if (b.apiKey === "bad-key")
+          return err(502, "library", `${brand} didn't accept that API key`);
+        if (String(b.url).includes("unreachable"))
+          return err(502, "library", `Couldn't reach ${brand} at that address`);
+        return json({ count: kind === "sonarr" ? 187 : 1204 });
+      }
+      if (method === "POST" || stored) {
+        const row = {
+          id: stored?.id ?? globalThis.crypto.randomUUID(),
+          kind,
+          name: String(b.name),
+          url: String(b.url),
+          apiKey: "••••",
+        };
+        if (stored) Object.assign(stored, row);
+        else mockArr.push(row);
+        return json(row);
+      }
+      return err(404, "not_found", "Connection not found");
+    }
+    if (seg[1] === "catalogue-sources" && seg[3] === "sync" && seg[2]?.startsWith("arr:"))
+      return json({ running: true }, 202);
     if (seg[1] === "catalogue-sources")
       return json({
         sources: [
+          ...[
+            ...new Set(mockLibs.flatMap((lib) => (lib.sources as string[] | undefined) ?? [])),
+          ].flatMap((id) => {
+            if (!id.startsWith("list:")) return [];
+            const [, mediaType] = id.split(":", 2);
+            const parameters: Source = JSON.parse(id.slice(id.indexOf(":", 5) + 1));
+            const entry = mockListSources.find((source) => source.id === parameters.kind);
+            return entry
+              ? [{ ...entry, id, mediaTypes: [mediaType ?? "movie"], parameters, health: "ok" }]
+              : [];
+          }),
+          ...mockArr.map((row) => {
+            const show = row.kind === "sonarr";
+            const owner = show ? "Sonarr" : "Radarr";
+            return {
+              id: `arr:${row.id}`,
+              integrationId: row.id,
+              name: `${owner} — ${row.name}`,
+              owner,
+              group: "arr",
+              mediaTypes: [show ? "show" : "movie"],
+              health: "ok",
+              itemCount: show ? 187 : 1204,
+              pluginId: undefined,
+              libraries: [],
+            };
+          }),
           {
             id: "tmdb-movies",
             name: "TMDB Movies",
@@ -2899,6 +3210,31 @@ export function createFakeServer(opts: FakeOptions = {}) {
             health: "unknown",
             libraries: [],
           },
+          {
+            id: "manual",
+            name: "Manual titles",
+            owner: "Built in",
+            group: "builtin",
+            mediaTypes: ["movie"],
+            health: "ok",
+            enabled: true,
+            libraries: [],
+          },
+          ...(url.searchParams.get("picker") === "true"
+            ? [
+                {
+                  id: "collection",
+                  group: "collection",
+                  name: "From a collection",
+                  owner: "",
+                  mediaTypes: [],
+                  enabled: true,
+                  health: "ok",
+                  libraries: [],
+                },
+                ...mockListSources,
+              ]
+            : []),
           {
             id: "plugin:demo:book",
             name: "Books",
@@ -2993,6 +3329,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
                 (enabled === false && url.searchParams.get("includeDisabled") === "true")
               );
             }
+            if (url.searchParams.get("picker") === "true") return true;
             if (source.id === "tvdb")
               return metadataSources().some((entry) => entry.id === "tvdb" && entry.configured);
             if (source.id.startsWith("tmdb-"))
@@ -3001,7 +3338,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
           })
           .map((source) => ({
             ...source,
-            enabled: source.pluginId ? extendMock.pluginEnabled(source.pluginId) === true : true,
+            enabled: source.pluginId
+              ? extendMock.pluginEnabled(source.pluginId) === true
+              : source.id === "tvdb"
+                ? metadataSources().some((entry) => entry.id === "tvdb" && entry.configured)
+                : true,
             libraries: mockLibs
               .filter(
                 (lib) =>
@@ -3095,8 +3436,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
         return json(hydrateLib(lib));
       }
       if (method === "DELETE") {
-        if (lib.source === "builtin" || lib.source === "plugin")
-          return err(409, "conflict", "Cannot delete");
+        if (lib.source === "plugin") return err(409, "conflict", "Cannot delete");
         mockLibs.splice(mockLibs.indexOf(lib), 1);
         return new Response(null, { status: 204 });
       }
@@ -3163,7 +3503,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
         ),
       );
     }
-    if (seg[2] === "sync") return json({ upserted: 1, deleted: 0, skipped: 0 });
+    if (seg[2] === "sync") {
+      if ((lib.sources as string[] | undefined)?.some((id) => id.startsWith("arr:")))
+        return json({ running: true }, 202);
+      return json({ upserted: 1, deleted: 0, skipped: 0 });
+    }
     if (seg[2] === "cache") {
       if (seg[3])
         return json({ libraryId: lib.id, used: 0, blobs: 0, maxBytes: 2147483648, ttlSeconds: 0 });
@@ -3315,6 +3659,17 @@ export function createFakeServer(opts: FakeOptions = {}) {
       });
     }
     if (p === "/vela/status" && method === "GET") return json(velaStatus);
+    if (
+      readOnlyClients &&
+      method === "POST" &&
+      (p === "/vela/check" || p === "/vela/install" || p === "/vela/rollback")
+    ) {
+      return err(
+        403,
+        "managed_by_environment",
+        "Vela is provided by the read-only ETHER_CLIENTS_DIR directory.",
+      );
+    }
     if (p === "/vela/check" && method === "POST") return json(velaStatus);
     if (p === "/vela/install" && method === "POST") {
       velaStatus.busy = true;
@@ -3335,6 +3690,34 @@ export function createFakeServer(opts: FakeOptions = {}) {
       velaStatus.installedVersion = "0.1.41";
       velaStatus.availableVersion = "0.1.42";
       return json(velaStatus);
+    }
+    if (p === "/vela/notes" && method === "POST") {
+      const version = (body as { version?: string } | null)?.version?.trim().replace(/^v/, "");
+      if (
+        !version ||
+        (version !== velaStatus.installedVersion && version !== velaStatus.availableVersion)
+      )
+        return err(404, "release_not_found", "Release notes not found for this version.");
+      const available = version === velaStatus.availableVersion;
+      return json({
+        version,
+        markdown: [
+          `## What's new in Vela ${version}`,
+          "",
+          "### Playback",
+          "",
+          available
+            ? "- Faster startup when resuming a partially watched episode."
+            : "- Resume from where you left off in Continue Watching.",
+          "",
+          "### Interface",
+          "",
+          "- Library rows keep their place after a refresh.",
+          "- Search now matches titles with accents.",
+        ].join("\n"),
+        notesUrl: `https://github.com/braedonsaunders/vela/releases/tag/v${version}`,
+        published: available ? "2026-11-01T12:00:00Z" : "2026-10-25T12:00:00Z",
+      });
     }
     const vs = velaSkins.handle(method, p, body);
     if (vs) return json(vs.body, vs.status);
@@ -3402,7 +3785,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
     }
 
     const route = `${method} /${seg.join("/")}`;
-    if ((seg[0] === "libraries" && seg[1] !== "preview") || seg[0] === "plugins-setup") {
+    if (
+      (seg[0] === "libraries" && seg[1] !== "preview") ||
+      seg[0] === "plugins-setup" ||
+      seg[0] === "arr-integrations"
+    ) {
       return mockLibraries(method, seg, url, body);
     }
     if (seg[0] === "cluster" && seg[1] === "nodes" && seg[3] === "role-preflight") {
@@ -3595,6 +3982,13 @@ export function createFakeServer(opts: FakeOptions = {}) {
         return json([
           { direction: "in", ref: "9001", title: "Home Video", reason: "no_match", seenAt: 0 },
         ]);
+      if (seg[1] && seg[2] === "shared-uplink" && method === "PUT") {
+        const srv = servers.find((x) => (x as { id?: number }).id === Number(seg[1])) as
+          { sharesUplink?: boolean } | undefined;
+        if (!srv) return json({ error: "not_found" }, 404);
+        srv.sharesUplink = Boolean((body as { sharesUplink?: boolean }).sharesUplink);
+        return json(srv);
+      }
       if (seg[1] && seg[2] === "step-aside" && method === "PUT") {
         const next = Boolean((body as { stepAside?: boolean }).stepAside);
         const srv = servers.find((x) => (x as { id?: number }).id === Number(seg[1])) as
@@ -4053,10 +4447,6 @@ export function createFakeServer(opts: FakeOptions = {}) {
       signInHelp: true,
       sections: [
         {
-          key: "home",
-          fields: [{ key: "homeRowCount", kind: "number", min: 0, max: 12 }],
-        },
-        {
           key: "find",
           fields: [
             { key: "serverName", kind: "serverName" },
@@ -4167,8 +4557,10 @@ export function createFakeServer(opts: FakeOptions = {}) {
             status: {
               webPlayerReady:
                 descriptor.id === "vela"
-                  ? opts.velaInstalled === true
-                  : descriptor.id === "jellyfin",
+                  ? velaStatus.installed
+                  : descriptor.id === "jellyfin"
+                    ? clientsStatus().jellyfinWeb.ready
+                    : false,
               addresses: enabled && port ? [`127.0.0.1:${port}`] : [],
               connectUrls: enabled ? mockConnectUrls(descriptor.id, port) : [],
               ...(observed.length ? { observedAddresses: observed } : {}),
@@ -4217,7 +4609,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
         const observed = mockObservedAddresses(id ?? "", enabled);
         const published = mockPublishedAddresses(id ?? "");
         return json({
-          webPlayerReady: id === "vela" ? opts.velaInstalled === true : id === "jellyfin",
+          webPlayerReady:
+            id === "vela"
+              ? velaStatus.installed
+              : id === "jellyfin"
+                ? clientsStatus().jellyfinWeb.ready
+                : false,
           addresses: enabled && port ? [`127.0.0.1:${port}`] : [],
           connectUrls: enabled ? mockConnectUrls(id ?? "", port) : [],
           ...(observed.length ? { observedAddresses: observed } : {}),
@@ -4478,6 +4875,13 @@ export function createFakeServer(opts: FakeOptions = {}) {
           players.find((player) => player.id === "jellyfin")!;
         return json({ available: true, players, url: target.url });
       }
+      case "POST /auth/owner-reset/request":
+        return json({ ok: true });
+      case "POST /auth/owner-reset/verify":
+        return json({ token: "mock-owner-reset", username: "owner" });
+      case "POST /auth/owner-reset/complete":
+        state.boot.authenticated = true;
+        return json({ token: "mock-owner-session" });
       case "GET /bootstrap":
       case "GET /health":
         return json(state.boot);
@@ -4494,7 +4898,25 @@ export function createFakeServer(opts: FakeOptions = {}) {
                 },
               ]
             : [];
-        return json({ proxies });
+        return json({
+          proxies,
+          ...(opts.envPublicUrl
+            ? {
+                publicUrl:
+                  opts.envPublicUrl === "invalid"
+                    ? { variable: "ETHER_PUBLIC_URL", invalid: true }
+                    : { variable: "ETHER_PUBLIC_URL", url: opts.envPublicUrl },
+              }
+            : {}),
+          ...(opts.envTrustedProxies
+            ? {
+                environment: {
+                  variable: "ETHER_TRUSTED_PROXIES",
+                  entries: opts.envTrustedProxies,
+                },
+              }
+            : {}),
+        });
       }
       case "GET /server/console-listener": {
         const mainPort = state.config.server.port ?? 32400;
@@ -4512,6 +4934,47 @@ export function createFakeServer(opts: FakeOptions = {}) {
         return json(dashboard());
       case "GET /indexer-usage":
         return json(indexerUsage());
+      case "GET /indexer-order":
+        return json(indexerOrder());
+      case "PUT /indexer-order": {
+        const order = (body as { order?: unknown })?.order;
+        if (!Array.isArray(order) || order.some((id) => typeof id !== "string")) {
+          return json(
+            { error: { code: "bad_json", message: "Send the order as {order: [ids]}." } },
+            400,
+          );
+        }
+        const owner = new Set((state.config.indexers ?? []).map((ix) => ix.id));
+        const sources = new Set(extendMock.sourcePlugins().map((p) => `plugin:${p.id}`));
+        if (
+          new Set(order).size !== order.length ||
+          order.some((id) => !owner.has(id) && !sources.has(id))
+        ) {
+          return json(
+            {
+              error: {
+                code: "invalid_order",
+                message:
+                  "The list names an indexer that is no longer installed. Reload and try again.",
+              },
+            },
+            400,
+          );
+        }
+        const pos = new Map(order.map((id, i) => [id, i] as const));
+        const rest = (state.config.indexers ?? [])
+          .filter((ix) => !pos.has(ix.id))
+          .sort((a, b) => a.priority - b.priority);
+        state.config.indexers = (state.config.indexers ?? []).map((ix) => ({
+          ...ix,
+          priority: pos.get(ix.id) ?? order.length + rest.indexOf(ix),
+        }));
+        state.config.pluginIndexers = order
+          .map((id, i) => ({ id, i }))
+          .filter(({ id }) => id.startsWith("plugin:") && !owner.has(id))
+          .map(({ id, i }) => ({ plugin: id.slice("plugin:".length), priority: i }));
+        return json(indexerOrder());
+      }
       case "GET /stats/sources":
         return json(sourceHistory(Math.min(90, Math.max(1, Number(q.get("days")) || 30))));
       case "GET /stats/infrastructure":
@@ -4528,7 +4991,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
         }
         return json({ config: state.config });
       case "GET /metadata/sources":
-        return json({ sources: metadataSources() });
+        return json({
+          sources: metadataSources(),
+          ...(opts.envMetadataEndpoints && Object.keys(opts.envMetadataEndpoints).length > 0
+            ? { endpoints: opts.envMetadataEndpoints }
+            : {}),
+        });
+      case "GET /setup/presets/torrentio":
+        return json({ name: "Torrentio", url: "https://torrentio.strem.fun/manifest.json" });
       case "GET /setup/status": {
         const steps = setupSteps();
         return json({
@@ -4572,6 +5042,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
           requiredComplete: true,
           steps: [],
         });
+      case "GET /plex/status":
+        return json({
+          webhooks: state.config.plex.disableWebhooks
+            ? "disabled"
+            : state.config.plex.claimed
+              ? "ready"
+              : "unclaimed",
+        });
       case "POST /plex/pin":
         return json({ id: "pin1", code: "WXYZ", authUrl: "https://app.plex.tv/auth#?code=WXYZ" });
       case "POST /plex/claim":
@@ -4607,8 +5085,114 @@ export function createFakeServer(opts: FakeOptions = {}) {
       }
       case "GET /system/load":
         return json(mockSystemLoad(Date.now()));
+      case "GET /outbound/connection": {
+        const outbound = state.config.outbound;
+        const host = q.get("host") ?? "";
+        const route = q.get("route") ?? "";
+        const rule =
+          outbound?.rules?.find((r) => r.host === host) ??
+          outbound?.rules
+            ?.filter(
+              (r) => r.host.startsWith(".") && (host === r.host.slice(1) || host.endsWith(r.host)),
+            )
+            .sort((a, b) => b.host.length - a.host.length)[0];
+        const cap = ["plugins", "remotePlugin", "remoteStremio"].includes(route)
+          ? "stremio"
+          : route;
+        const selected =
+          rule?.proxy ??
+          (outbound?.enabled && outbound[cap as keyof typeof outbound] ? outbound.url : "");
+        return json({
+          proxy: selected === "direct" ? "" : selected.replace(/(:\/\/)[^/]*@/, "$1"),
+          rule: rule?.host ?? "",
+          locked: state.boot.environmentLocks?.[`outbound.rules.${rule?.host ?? host}`] ?? "",
+          unavailable: false,
+        });
+      }
+      case "PUT /outbound/rules": {
+        const edit = body as import("../lib/types").ProxyRuleEdit;
+        const outbound = (state.config.outbound ??= {
+          enabled: false,
+          url: "",
+          indexers: true,
+          stremio: true,
+          liveTV: true,
+          debrid: true,
+          usenet: true,
+          metadata: false,
+        });
+        const current = outbound.rules ?? [];
+        const host = edit.host.trim().toLowerCase().replace(/\.$/, "");
+        const valid = (field: string, message: string) =>
+          json(
+            {
+              error: {
+                code: "validation",
+                message: "configuration is invalid",
+                fields: [{ field, message }],
+              },
+            },
+            400,
+          );
+        if (
+          !/^\.?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/.test(
+            host,
+          ) &&
+          !(/^[0-9a-f:]+$/.test(host) && host.includes(":"))
+        ) {
+          return valid("host", "enter a hostname or a domain starting with a dot");
+        }
+        for (const pattern of [host, edit.previousHost]) {
+          const path = `outbound.rules.${pattern}`;
+          if (state.boot.locked?.includes(path)) return valid(path, "set by environment");
+        }
+        if (!edit.remove && edit.previousHost !== host && current.some((r) => r.host === host)) {
+          return valid("host", "a rule already exists for this host");
+        }
+        const proxy =
+          (edit.fromRule
+            ? current.find((r) => r.host === edit.fromRule)?.proxy
+            : edit.fromRoute
+              ? outbound.url
+              : edit.proxy
+          )?.trim() ?? "";
+        if (!edit.remove && proxy !== "direct") {
+          try {
+            const url = new URL(proxy);
+            if (
+              !["http:", "https:", "socks5:"].includes(url.protocol) ||
+              !/^.*:\d+\/?$/.test(proxy) ||
+              !url.hostname ||
+              (url.pathname && url.pathname !== "/") ||
+              url.search ||
+              url.hash
+            )
+              throw new Error();
+          } catch {
+            return valid(
+              "proxy",
+              "enter direct or an http://, https://, or socks5:// proxy with a host and port",
+            );
+          }
+        }
+        outbound.rules = current.filter(
+          (rule) => rule.host !== host && rule.host !== edit.previousHost,
+        );
+        if (!edit.remove)
+          outbound.rules.push({ host, proxy: proxy.replace(/(:\/\/[^/@:]*:)[^/@]*@/, "$1%00@") });
+        return json({ config: state.config });
+      }
       case "POST /outbound/check": {
-        const posted = body as { enabled?: boolean; url?: string };
+        const posted = body as {
+          enabled?: boolean;
+          url?: string;
+          indexers?: boolean;
+          stremio?: boolean;
+          liveTV?: boolean;
+          debrid?: boolean;
+          usenet?: boolean;
+          plextv?: boolean;
+        };
         if (posted?.enabled && posted.url === "http://down") {
           return json({
             sourceError: "proxy did not answer",
@@ -4618,8 +5202,16 @@ export function createFakeServer(opts: FakeOptions = {}) {
           });
         }
         if (posted?.enabled) {
+          const sourcesRouted = [
+            posted.indexers,
+            posted.stremio,
+            posted.liveTV,
+            posted.debrid,
+            posted.usenet,
+          ].some((v) => v !== false);
           return json({
-            sourceIp: "198.51.100.20",
+            sourceIp: sourcesRouted ? "198.51.100.20" : "203.0.113.7",
+            ...(posted.plextv ? { plexTvIp: "198.51.100.20" } : {}),
             publishedIp: "203.0.113.7",
             remoteAccess: true,
             proxyEnabled: true,
@@ -5512,6 +6104,118 @@ export function createFakeServer(opts: FakeOptions = {}) {
           ],
         });
       }
+      case "GET /playback/disc-menus":
+        return json(
+          discMenusScenario === "locked"
+            ? { enabled: false, locked: true, lockReason: "operator-policy" }
+            : { enabled: discMenusEnabled, locked: false },
+        );
+      case "POST /playback/disc-menus":
+        if (discMenusScenario === "locked") return json({ error: "disabled" }, 403);
+        discMenusEnabled = (body as { enabled?: boolean } | null)?.enabled === true;
+        return json({ enabled: discMenusEnabled, locked: false });
+      case "GET /playback/disc-menus/java": {
+        if (bdjOverride) return json(bdjOverride);
+        const scenario =
+          opts.bdjState ?? new URL(window.location.href).searchParams.get("bdj") ?? "off";
+        const base = { platform: "darwin-arm64", downloadSize: 43_143_168 };
+        if (scenario === "downloading")
+          return json({
+            ...base,
+            state: "downloading",
+            enabled: true,
+            locked: false,
+            downloaded: 18_481_152,
+          });
+        if (scenario === "installed") {
+          bdjFilesInstalled = true;
+          return json({
+            ...base,
+            state: "installed",
+            enabled: true,
+            locked: false,
+            version: "1.3.4-ether.1",
+            size: 65_011_712,
+            canRemove: true,
+          });
+        }
+        if (scenario === "failed")
+          return json({
+            ...base,
+            state: "failed",
+            enabled: true,
+            locked: false,
+            error: "The download did not match its SHA-256 checksum.",
+          });
+        if (scenario === "host")
+          return json({
+            ...base,
+            state: "installed",
+            enabled: true,
+            locked: true,
+            lockReason: "host",
+            size: 65_011_712,
+          });
+        if (scenario === "unavailable")
+          return json({
+            ...base,
+            state: "unavailable",
+            enabled: false,
+            locked: true,
+            lockReason: "platform",
+          });
+        return json({ ...base, state: "off", enabled: false, locked: false });
+      }
+      case "POST /playback/disc-menus/java": {
+        const enabled = (body as { enabled?: boolean } | null)?.enabled === true;
+        bdjOverride = enabled
+          ? {
+              state: "downloading",
+              enabled: true,
+              locked: false,
+              platform: "darwin-arm64",
+              downloaded: 0,
+              downloadSize: 43_143_168,
+            }
+          : bdjFilesInstalled
+            ? {
+                state: "installed",
+                enabled: false,
+                locked: false,
+                platform: "darwin-arm64",
+                version: "1.3.4-ether.1",
+                size: 65_011_712,
+                canRemove: true,
+              }
+            : {
+                state: "off",
+                enabled: false,
+                locked: false,
+                platform: "darwin-arm64",
+                downloadSize: 43_143_168,
+              };
+        return json(bdjOverride);
+      }
+      case "POST /playback/disc-menus/java/retry":
+        bdjOverride = {
+          state: "downloading",
+          enabled: true,
+          locked: false,
+          platform: "darwin-arm64",
+          downloaded: 0,
+          downloadSize: 43_143_168,
+        };
+        return json(bdjOverride);
+      case "DELETE /playback/disc-menus/java":
+        bdjFilesInstalled = false;
+        bdjOverride = {
+          state: "off",
+          enabled: false,
+          locked: false,
+          platform: "darwin-arm64",
+          downloadSize: 43_143_168,
+        };
+        return json(bdjOverride);
       case "GET /playback/prowlarr":
         return json({ config: {}, status: "" });
       case "POST /playback/prowlarr/tags":
@@ -6183,7 +6887,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
         });
       }
       case "GET /catalog/interpret":
-        return json({ enabled: Boolean(state.config.llm.enabled && state.config.llm.model) });
+        return json({
+          enabled: Boolean(
+            state.config.llm.enabled && (state.config.llm.model || state.config.llm.builtIn),
+          ),
+        });
       case "POST /catalog/interpret":
         return state.config.llm.enabled
           ? json({ chips: interpretDemo((body as { text: string }).text || "") })
@@ -7267,6 +7975,13 @@ export function createFakeServer(opts: FakeOptions = {}) {
       return json({
         section: key,
         value: (state.config as unknown as Record<string, unknown>)[key],
+        ...(key === "usenet" && opts.hostedHealth
+          ? {
+              environment: {
+                operatorReleaseHealthDefaults: { lookup: true, report: true, playEvents: false },
+              },
+            }
+          : {}),
         ...(key === "clientIdentity" ? { defaultUserAgent: DEFAULT_USER_AGENT } : {}),
       });
     }
@@ -7299,6 +8014,15 @@ export function createFakeServer(opts: FakeOptions = {}) {
       ) {
         value = { ...(value as Record<string, unknown>), token: "" };
       }
+      if (key === "usenet") {
+        const releaseHealth = (body as EtherConfig["usenet"] | null)?.releaseHealth;
+        if (releaseHealth) {
+          (value as EtherConfig["usenet"]).releaseHealth = {
+            ...state.config.usenet.releaseHealth,
+            ...releaseHealth,
+          };
+        }
+      }
       if (key === "catalog" && value && typeof value === "object") {
         const catalog = value as Record<string, unknown>;
         const before = (prev ?? {}) as Record<string, unknown>;
@@ -7310,6 +8034,18 @@ export function createFakeServer(opts: FakeOptions = {}) {
         }
         for (const field of ["tmdbKey", "tvdbKey"]) {
           if (catalog[field] && (body as Record<string, unknown>)?.[field]) catalog[field] = "••••";
+        }
+      }
+      if (key === "llm" && value && typeof value === "object" && !Array.isArray(value)) {
+        const llm = value as Record<string, unknown>;
+        const wasBuiltIn = Boolean((prev as { builtIn?: boolean } | undefined)?.builtIn);
+        const hasOwnerChat = [llm.provider, llm.baseUrl, llm.apiKey, llm.model].some(
+          (v) => typeof v === "string" && v.trim() !== "",
+        );
+        if (wasBuiltIn && llm.enabled === true && !hasOwnerChat) {
+          llm.builtIn = true;
+        } else {
+          delete llm.builtIn;
         }
       }
       if (key === "quality" && value && typeof value === "object" && !Array.isArray(value)) {

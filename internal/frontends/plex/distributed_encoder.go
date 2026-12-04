@@ -49,6 +49,15 @@ func (s *Server) startPlexHLS(ctx context.Context, viewer *frontend.User, playID
 	if s.transcoder() == nil {
 		return nil, frontend.ErrNotAvailable
 	}
+	// A standalone host has no segmented broker to attach the source
+	// revision. Bind it to the exact admitted source URL, which changes
+	// with the playback generation, before enabling opening reuse.
+	if playback := s.playback(); playback != nil && !req.LiveInput && req.ReleaseID != "" {
+		if ps, ok := playback.Session(playID); ok && ps != nil && ps.SourceReleaseID() == req.ReleaseID &&
+			req.InputURL != "" && playback.InputURL(playID) == req.InputURL {
+			req.ReplaySource = frontend.PlaybackSourceRevision(ps)
+		}
+	}
 	req.WaitForEncoder = true
 	if viewer != nil {
 		req.EncoderViewer = viewer.Username

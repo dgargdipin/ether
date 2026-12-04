@@ -1,3 +1,4 @@
+import { configuredUploadBudgetLabel } from "./UploadBudget";
 import { Badge, Switch } from "@braedonsaunders/appkit-ui";
 import {
   AlertCircle,
@@ -38,11 +39,13 @@ import { qualityFallback } from "../../lib/quality-fallback";
 import { useTitle } from "../../lib/titles";
 import { trackLanguageName } from "../viewers/shared";
 import { ToneValue } from "./ExperienceDrawer";
+import { networkReasonLabel } from "./types";
 import {
   DASH,
   decisionLabel as historyDecisionLabel,
   failedReason,
   formatSeconds,
+  formatViewingTime,
   reasonPhrase,
   startTone,
 } from "./experience-format";
@@ -424,7 +427,7 @@ export function PlayDrawer({
     .join(" · ");
   const remote = live ? live.remote : Boolean(p?.remote);
   const ip = live?.ip || p?.ip || "";
-  const networkReason = live?.networkReason || p?.networkReason || "";
+  const networkReason = networkReasonLabel(live?.networkReason || p?.networkReason);
   const origin = live?.origin || p?.origin || "";
   const release = live?.release || p?.release || "";
   const fallback = live?.qualityFallback || p?.qualityFallback;
@@ -614,9 +617,7 @@ export function PlayDrawer({
                 }
                 detail={
                   live.bitrateCapSource === "upload_budget" && live.bitrateCapKbps
-                    ? t("Shared upload budget ({rate} cap)", {
-                        rate: formatBitrate(live.bitrateCapKbps * 1000),
-                      })
+                    ? configuredUploadBudgetLabel(live.bitrateCapKbps)
                     : sourceKbps
                       ? t("Source {rate} Mbps", { rate: fixed(sourceKbps / 1000, 1) })
                       : undefined
@@ -630,11 +631,7 @@ export function PlayDrawer({
               <Kpi
                 label={t("Transferred")}
                 value={bytes ? formatBytes(bytes) : DASH}
-                detail={
-                  p?.watchedMs
-                    ? t("{minutes} min", { minutes: fixed(p.watchedMs / 60000, 0) })
-                    : undefined
-                }
+                detail={p?.watchedMs ? formatViewingTime(p.watchedMs) : undefined}
               />
               <Kpi
                 label={t("Start time")}
@@ -651,7 +648,7 @@ export function PlayDrawer({
             <div className="grid grid-cols-2 gap-3">
               <Kpi
                 label={t("Watched")}
-                value={t("{minutes} min", { minutes: fixed(p.watchedMs / 60000, 0) })}
+                value={formatViewingTime(p.watchedMs)}
                 detail={
                   !isLivePlay && p.durationMs
                     ? t("{percent} of {length}", {
@@ -743,7 +740,7 @@ export function PlayDrawer({
               </Detail>
               {live?.bitrateCapSource === "upload_budget" && live.bitrateCapKbps ? (
                 <Detail label={t("Bitrate cap")}>
-                  <span>{t("Shared upload budget")}</span>
+                  <span>{configuredUploadBudgetLabel(live.bitrateCapKbps)}</span>
                   <span className="block text-xs text-fg-muted">
                     {t("Capped to {rate} to share remote upload capacity", {
                       rate: formatBitrate(live.bitrateCapKbps * 1000),

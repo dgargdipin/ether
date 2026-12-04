@@ -874,7 +874,7 @@ func (s *Service) collectionWithArt(ctx context.Context, row *specRow, t core.Me
 		keys = sectionKeys(keys, t)
 	}
 	c := core.Collection{PreviewOnFocus: row.spec.PreviewOnFocus, RankedTop10: row.spec.RankedTop10, Key: row.key(), Title: row.spec.Name, Summary: row.spec.Description, Kind: "smart",
-		OwnerUserID: row.owner, ChildCount: len(keys), Upcoming: row.spec.ReleaseMode == "upcoming" || row.spec.ReleaseMode == "mixed"}
+		Folder: row.spec.Folder, OwnerUserID: row.owner, CreatedAt: row.createdAt, ChildCount: len(keys), Upcoming: row.spec.ReleaseMode == "upcoming" || row.spec.ReleaseMode == "mixed"}
 	if c.RankedTop10 {
 		c.ChildCount = min(c.ChildCount, 10)
 	}

@@ -268,3 +268,68 @@ func TestReadAheadConnectionsRespectsTiersBackfillAndShares(t *testing.T) {
 		t.Fatalf("with live viewer on secondary, ReadAheadConnections() = %d, want 18", got)
 	}
 }
+
+func TestPrefetchConnectionsRespectsTiersBackfillAndShares(t *testing.T) {
+	s := startShareServer(t)
+	p0a := s.Provider("p0a", 30)
+	p0a.Priority = 0
+	p0b := s.Provider("p0b", 10)
+	p0b.Priority = 0
+	p1 := s.Provider("p1", 80)
+	p1.Priority = 1
+	block := s.Provider("block", 50)
+	block.Priority = 2
+	block.Backfill = true
+
+	f := newFetcher(t, []config.UsenetProvider{p0a, p0b, p1, block}, Options{MinIdle: -1})
+	// Only Tier 0 contributes: floor(30*0.25) + floor(10*0.25).
+	if got := f.PrefetchConnections(); got != 9 {
+		t.Fatalf("idle PrefetchConnections() = %d, want 9", got)
+	}
+	p0aPool := f.pools[0]
+	p0bPool := f.pools[1]
+	if !p0aPool.sem.TryAcquire(core.PriorityLive) {
+		t.Fatal("acquire live slot on p0a")
+	}
+	if !p0bPool.sem.TryAcquire(core.PriorityReadahead) {
+		t.Fatal("acquire readahead slot on p0b")
+	}
+	if got := f.PrefetchConnections(); got != 9 {
+		t.Fatalf("playback-active PrefetchConnections() = %d, want 9", got)
+	}
+	p0aPool.sem.Release(core.PriorityLive)
+	p0bPool.sem.Release(core.PriorityReadahead)
+	if got := f.PrefetchConnections(); got != 9 {
+		t.Fatalf("post-release idle PrefetchConnections() = %d, want 9", got)
+	}
+
+	// Cluster share halves configured limits: floor(15*0.25) + floor(5*0.25).
+	f.SetConnectionShare(func(configured int) int { return configured / 2 })
+	if got := f.PrefetchConnections(); got != 4 {
+		t.Fatalf("shared idle PrefetchConnections() = %d, want 4", got)
+	}
+	if !p0aPool.sem.TryAcquire(core.PriorityLive) || !p0bPool.sem.TryAcquire(core.PriorityLive) {
+		t.Fatal("acquire live slots after share")
+	}
+	if got := f.PrefetchConnections(); got != 4 {
+		t.Fatalf("shared playback-active PrefetchConnections() = %d, want 4", got)
+	}
+	p0aPool.sem.Release(core.PriorityLive)
+	p0bPool.sem.Release(core.PriorityLive)
+}
+
+func TestIdlePoolEnforcesConfiguredPrefetchShare(t *testing.T) {
+	s := startShareServer(t)
+	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 8)}, Options{MinIdle: -1, PrefetchFraction: 0.25})
+	sem := f.pools[0].sem
+	for range 2 {
+		if !sem.TryAcquire(core.PriorityPrefetch) {
+			t.Fatal("configured prefetch slot unavailable")
+		}
+		defer sem.Release(core.PriorityPrefetch)
+	}
+	if sem.TryAcquire(core.PriorityPrefetch) {
+		sem.Release(core.PriorityPrefetch)
+		t.Fatal("idle pool granted a third prefetch slot over its 25% cap")
+	}
+}

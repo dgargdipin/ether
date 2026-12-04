@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 // ScorecardFile describes a verified file inside the read-only lab mount.
@@ -212,7 +213,7 @@ func scorecardEditionVariants(dir string, titles []core.Title) (map[core.RatingK
 		if item.file.Media != nil {
 			media = *item.file.Media
 		}
-		out[item.title.Key] = append(out[item.title.Key], core.ReleaseVariant{ID: id, Label: name, Release: rel, Info: media})
+		out[item.title.Key] = append(out[item.title.Key], core.ReleaseVariant{ID: id, Label: releaseparse.VersionLabel(rel, size), Release: rel, Info: media})
 	}
 	return out, nil
 }

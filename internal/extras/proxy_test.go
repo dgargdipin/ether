@@ -180,7 +180,7 @@ func TestExtrasOutboundProxy(t *testing.T) {
 	if err != nil || p2 == nil {
 		t.Fatalf("extrasProxyFor audio: proxy=%v err=%v", p2, err)
 	}
-	muxArgs, err := muxInputArgs([]string{"https://cdn.example/v.mp4", "https://cdn.example/a.m4a"}, nil, []*url.URL{p1, p2})
+	muxArgs, err := muxInputArgs([]string{"https://cdn.example/v.mp4", "https://cdn.example/a.m4a"}, nil, []*url.URL{p1, p2}, "")
 	if err != nil {
 		t.Fatalf("muxInputArgs: %v", err)
 	}
@@ -195,6 +195,11 @@ func TestExtrasOutboundProxy(t *testing.T) {
 	}
 	if proxyFlagCount != 2 {
 		t.Fatalf("expected -http_proxy before both -i inputs, got %d in %v", proxyFlagCount, muxArgs)
+	}
+
+	liveArgs, err := muxInputArgs([]string{"http://127.0.0.1/video", "http://127.0.0.1/audio"}, nil, nil, "mov,matroska,webm")
+	if err != nil || strings.Count(strings.Join(liveArgs, " "), "-format_whitelist mov,matroska,webm -i ") != 2 {
+		t.Fatalf("live input demuxers not scoped to each input: %v %v", liveArgs, err)
 	}
 
 	// Custom resolverArgs should not have --proxy injected on argv, and env still carries proxy.

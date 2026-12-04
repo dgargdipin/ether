@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -43,6 +44,19 @@ type manifest struct {
 	Scenario  string                  `json:"scenario"`
 	Providers []config.UsenetProvider `json:"providers"`
 	Segments  []segment               `json:"segments"`
+	// Streams lists every posted file, each with its own NZB, when the
+	// fixture was served with -files > 1. Streams[0] repeats File/NZB above.
+	Streams []streamFile `json:"streams,omitempty"`
+}
+
+// streamFile is one independently posted fixture file. Each has its own NZB
+// (and so its own release digest), so concurrent streams never share decoded
+// segments in the engine's hot buffer.
+type streamFile struct {
+	File   string `json:"file"`
+	NZB    string `json:"nzb"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
 }
 
 type result struct {
@@ -62,6 +76,7 @@ type result struct {
 	HotMiB           int64                  `json:"hotMiB,omitempty"`
 	ReadAheadMiB     int64                  `json:"readAheadMiB,omitempty"`
 	ReadAheadWorkers int                    `json:"readAheadWorkers,omitempty"`
+	Streams          *streamsReport         `json:"streams,omitempty"`
 }
 
 func main() {
@@ -98,11 +113,22 @@ func serve(ctx context.Context, args []string, out, errout io.Writer) error {
 	scenario := fs.String("scenario", "clean", "clean|delay|truncate|stall|backfill")
 	delay := fs.Duration("delay", 20*time.Millisecond, "serial server response delay (not propagation RTT)")
 	stall := fs.Duration("stall", 6*time.Second, "first-attempt mid-body stall")
+	files := fs.Int("files", 1, "independent files to post, each with its own NZB, for download -streams (1..64)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *dir == "" || *size < 1 || *size > 1024 || *part < 1 || *part > 32768 || *conns < 1 {
 		return errors.New("invalid fixture directory/size/segment/connections")
+	}
+	if *files < 1 || *files > 64 {
+		return errors.New("invalid -files (1..64)")
+	}
+	const maxTotalFixtureMiB = 2048
+	if *size**files > maxTotalFixtureMiB {
+		return fmt.Errorf("total fixture size %d MiB exceeds %d MiB limit (-size-mib %d * -files %d)", *size**files, maxTotalFixtureMiB, *size, *files)
+	}
+	if *files > 1 && *scenario != "clean" && *scenario != "delay" {
+		return errors.New("-files > 1 supports only the clean and delay scenarios")
 	}
 	switch *scenario {
 	case "clean", "delay", "truncate", "stall", "backfill":
@@ -186,6 +212,23 @@ func serve(ctx context.Context, args []string, out, errout io.Writer) error {
 	if err = os.WriteFile(m.NZB, post.NZB, 0644); err != nil {
 		return err
 	}
+	if *files > 1 {
+		m.Streams = append(m.Streams, streamFile{File: m.File, NZB: m.NZB, Size: m.Size, SHA256: m.SHA256})
+		for i := 1; i < *files; i++ {
+			extra := fixtureDataSeed(*size<<20, uint64(i))
+			extraSum := sha256.Sum256(extra)
+			name := fmt.Sprintf("fixture-%02d.mkv", i)
+			extraPost, postErr := primary.Post(map[string][]byte{name: extra}, *part<<10, nntptest.PostOptions{})
+			if postErr != nil {
+				return postErr
+			}
+			nzbPath := filepath.Join(abs, fmt.Sprintf("fixture-%02d.nzb", i))
+			if err = os.WriteFile(nzbPath, extraPost.NZB, 0644); err != nil {
+				return err
+			}
+			m.Streams = append(m.Streams, streamFile{File: name, NZB: nzbPath, Size: int64(len(extra)), SHA256: hex.EncodeToString(extraSum[:])})
+		}
+	}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
@@ -207,9 +250,13 @@ func serve(ctx context.Context, args []string, out, errout io.Writer) error {
 
 // SplitMix64 provides reproducible, incompressible-looking bytes; it is a test
 // pattern, not cryptography. Little-endian encoding fixes the fixture on all CPUs.
-func fixtureData(n int) []byte {
+func fixtureData(n int) []byte { return fixtureDataSeed(n, 0) }
+
+// fixtureDataSeed is fixtureData with a distinct stream per seed; seed 0 is
+// the original single-file fixture.
+func fixtureDataSeed(n int, seed uint64) []byte {
 	data := make([]byte, n)
-	x := uint64(0x45544845524e4e54)
+	x := uint64(0x45544845524e4e54) + seed*0x632be59bd9b4e019
 	for i := 0; i < len(data); i += 8 {
 		x += 0x9e3779b97f4a7c15
 		z := x
@@ -236,8 +283,19 @@ func download(ctx context.Context, args []string, out, errout io.Writer) error {
 	readAheadMiB := fs.Int64("read-ahead-mib", 64, "engine maximum read-ahead in MiB (production default 64)")
 	readAheadWorkers := fs.Int("read-ahead-workers", 8, "engine read-ahead workers (production default 8)")
 	timeout := fs.Duration("timeout", 2*time.Minute, "whole download deadline")
+	streams := fs.Int("streams", 0, "concurrent engine readers sharing one engine and fetcher (0 = off; needs a fixture served with -files >= N)")
+	streamMbit := fs.Float64("stream-mbit", 80, "per-stream playback pace in Mbit/s for -streams (0 = read as fast as possible)")
+	streamBuffer := fs.Duration("stream-buffer", 4*time.Second, "player buffer for -streams: how far a paced reader may run ahead of its playhead")
+	playbackReadAhead := fs.Duration("playback-read-ahead", 5*time.Minute, "engine playback read-ahead window backed by a temporary disk segment cache (0 = off)")
+	readKiB := fs.Int("read-kib", 4096, "ReadAt size in KiB (1..65536)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *streams < 0 || *streams > 64 || math.IsNaN(*streamMbit) || math.IsInf(*streamMbit, 0) || *streamMbit < 0 || *streamBuffer < 0 || *playbackReadAhead < 0 || *readKiB < 1 || *readKiB > 65536 {
+		return errors.New("invalid streams/stream-mbit/stream-buffer/playback-read-ahead/read-kib")
+	}
+	if *streams > 0 && *output == "" {
+		*output = os.DevNull
 	}
 	if *input == "" || *output == "" || *workers < 1 || *workers > 256 || *connections < 1 || *connections > 128 || *depth < 1 || *depth > 16 || *hotMiB < 1 || *hotMiB > 4096 || *readAheadMiB < 1 || *readAheadMiB > 4096 || *readAheadWorkers < 1 || *readAheadWorkers > 256 {
 		return errors.New("invalid manifest/output/workers/connections/depth")
@@ -260,6 +318,32 @@ func download(ctx context.Context, args []string, out, errout io.Writer) error {
 	logger := slog.New(slog.NewTextHandler(errout, &slog.HandlerOptions{Level: slog.LevelError}))
 	fetcher := usenet.New(m.Providers, usenet.Options{Logger: logger, MinIdle: -1, KeepAlive: -1, BodyPipelineDepth: *depth})
 	defer fetcher.Close()
+	if *streams > 0 {
+		cfg := streamsConfig{
+			Streams: *streams, PaceBytesPerSecond: *streamMbit * 1e6 / 8, Buffer: *streamBuffer, ReadSize: *readKiB << 10,
+			Options: stream.Options{ReadParallel: *workers, ReadAheadParallel: *readAheadWorkers, HotBufferBytes: *hotMiB << 20, ReadAheadMax: *readAheadMiB << 20, PlaybackReadAhead: *playbackReadAhead, ReadTimeout: *timeout},
+		}
+		ctx, cancel := context.WithTimeout(ctx, *timeout)
+		defer cancel()
+		rep, runErr := runStreams(ctx, m, fetcher, logger, cfg)
+		if runErr != nil {
+			return runErr
+		}
+		report := result{Mode: "streams", Depth: *depth, Connections: *connections, Workers: *workers, Size: rep.Bytes, HotMiB: *hotMiB, ReadAheadMiB: *readAheadMiB, ReadAheadWorkers: *readAheadWorkers, Streams: rep}
+		report.FullSeconds = rep.WallSeconds
+		report.FirstPartSeconds = rep.MaxTTFBSeconds
+		report.MiBPerSecond = float64(rep.Bytes) / (1 << 20) / rep.WallSeconds
+		report.Verified = rep.Verified
+		report.Providers = fetcher.Stats()
+		report.Engine = rep.engine
+		if err = json.NewEncoder(out).Encode(report); err != nil {
+			return err
+		}
+		if !rep.Verified {
+			return errors.New("one or more streams failed or did not verify")
+		}
+		return nil
+	}
 	file, err := os.OpenFile(*output, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0600)
 	if err != nil {
 		return err
@@ -392,6 +476,11 @@ func download(ctx context.Context, args []string, out, errout io.Writer) error {
 }
 
 func validateManifest(m manifest) error {
+	for _, f := range m.Streams {
+		if digest, err := hex.DecodeString(f.SHA256); err != nil || len(digest) != 32 || f.NZB == "" || f.Size <= 0 {
+			return errors.New("invalid fixture stream entry")
+		}
+	}
 	if m.Version != 1 || m.Size <= 0 || m.Size > 1<<30 || len(m.Providers) == 0 || len(m.Segments) == 0 {
 		return errors.New("invalid fixture manifest")
 	}

@@ -45,6 +45,12 @@ type HLSLadderSession interface {
 	ServeRungSegment(w http.ResponseWriter, r *http.Request, rung string, n int)
 }
 
+// HLSSDRFallbackSession exposes the SDR rung an HDR master lists last, so an
+// AVPlayer on an SDR output can select it. ok is false for SDR sessions.
+type HLSSDRFallbackSession interface {
+	SDRFallbackRung() (HLSRung, bool)
+}
+
 // AdaptiveHLSSession exposes the renditions that may share a player-driven master.
 // A nil slice means adaptive delivery was not requested.
 type AdaptiveHLSSession interface {

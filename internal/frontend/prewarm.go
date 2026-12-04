@@ -45,6 +45,11 @@ type PlayMetadataProber interface {
 	ProbePlayMetadata(context.Context, *User, RatingKey, ClientCaps) error
 }
 
+// WithQueuePlayProbe marks a probe bounded by a shared queue-item deadline.
+func WithQueuePlayProbe(ctx context.Context) context.Context {
+	return core.WithQueuePlayProbe(ctx)
+}
+
 // VersionHeaderProber runs bounded header probes on unprobed free-source
 // offered versions (cached debrid / vaulted Usenet) ahead of play.
 type VersionHeaderProber interface {

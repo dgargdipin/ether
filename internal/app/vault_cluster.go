@@ -71,7 +71,7 @@ func (a *App) clusterVault(ctx context.Context, local vault.Store, shared bool) 
 		})
 		a.deployment.vaultHandler = mux
 	}
-	wrapped, closeCluster := vault.WithCluster(ctx, r, node, peer, a.log)
+	wrapped, closeCluster := vault.WithCluster(ctx, r, node, peer, a.log.With("component", "vault-cluster"))
 	a.closers = append(a.closers, closeCluster)
 	return wrapped
 }

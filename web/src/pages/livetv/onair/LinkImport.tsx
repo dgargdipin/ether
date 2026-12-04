@@ -1,3 +1,4 @@
+import { useAppOptional } from "../../../app-context";
 import { useEffect, useState } from "react";
 import { Button, Textarea } from "@braedonsaunders/appkit-ui";
 import { Download, Link } from "lucide-react";
@@ -18,6 +19,7 @@ export function LinkImport({
   ensureReel?: () => Promise<string>;
   onImported: () => void | Promise<void>;
 }) {
+  const externalCommands = useAppOptional()?.boot.capabilities?.["external-commands"] !== false;
   const [open, setOpen] = useState(false);
   const [links, setLinks] = useState("");
   const [kind, setKind] = useState<"video" | "audio" | "image">("video");
@@ -31,7 +33,7 @@ export function LinkImport({
   const busy = busyMode !== null;
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !externalCommands) return;
     let active = true;
     void onair
       .downloaderStatus()
@@ -42,7 +44,7 @@ export function LinkImport({
     return () => {
       active = false;
     };
-  }, [open]);
+  }, [open, externalCommands]);
 
   const close = () => {
     if (busy) return;

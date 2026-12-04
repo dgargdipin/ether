@@ -1032,3 +1032,42 @@ func TestSourcesBackgroundCheckPermissionAndDiff(t *testing.T) {
 		t.Fatalf("diff(search->acquire+check) = %v, want 2 lines", diff)
 	}
 }
+
+func TestManifestIndexedFieldSorts(t *testing.T) {
+	for _, tc := range []struct {
+		name, fieldType string
+		indexed         bool
+		sorts           []string
+		valid           bool
+	}{
+		{"int", "int", true, []string{"released", "field:performerCount"}, true},
+		{"float", "float", true, []string{"field:performerCount"}, true},
+		{"date", "date", true, []string{"field:performerCount"}, true},
+		{"duration", "duration", true, []string{"field:performerCount"}, true},
+		{"unindexed", "int", false, []string{"field:performerCount"}, false},
+		{"unknown", "int", true, []string{"field:performers"}, false},
+		{"case", "int", true, []string{"field:performercount"}, false},
+		{"suffix", "int", true, []string{"field:performerCount:desc"}, false},
+		{"duplicate", "int", true, []string{"field:performerCount", "field:performerCount"}, false},
+		{"string", "string", true, []string{"field:performerCount"}, false},
+		{"bool", "bool", true, []string{"field:performerCount"}, false},
+		{"enum", "enum", true, []string{"field:genre"}, false},
+		{"strings", "strings", true, []string{"field:performerCount"}, false},
+		{"people", "people", true, []string{"field:performerCount"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := contentManifest()
+			decl := &m.Ether.Contributes.MediaKinds[0]
+			field := KindField{Key: "performerCount", Type: tc.fieldType, Indexed: tc.indexed, Label: "Performers"}
+			if field.Type == "enum" {
+				field.Enum = []string{"one"}
+			}
+			decl.Fields = append(decl.Fields, field)
+			decl.Browse.Sorts = tc.sorts
+			err := m.Validate()
+			if tc.valid && err != nil || !tc.valid && (err == nil || !strings.Contains(err.Error(), "browse.sorts")) {
+				t.Fatalf("Validate() = %v, want valid=%v", err, tc.valid)
+			}
+		})
+	}
+}

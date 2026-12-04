@@ -183,28 +183,6 @@ func promoteWebHDRFromProfile(c *frontend.ClientCaps, product string, ev profile
 	}
 }
 
-// limitationDeniesHDR reports profile-extra limits that mean this client
-// cannot take HEVC HDR10 (8-bit cap or explicit PQ rejection).
-func limitationDeniesHDR(a map[string]string) bool {
-	sn := normalizeCodec(a["scopeName"])
-	if sn != "hevc" && sn != "av1" && sn != "*" && sn != "" {
-		return false
-	}
-	name, typ := a["name"], a["type"]
-	val := limitationValue(a)
-	switch a["scope"] {
-	case "videoCodec":
-		if name == "video.bitDepth" && typ == "upperBound" {
-			n, err := strconv.Atoi(val)
-			return err == nil && n < 10
-		}
-		if name == "video.colorTrc" && typ == "notMatch" {
-			return strings.Contains(val, "smpte2084")
-		}
-	}
-	return false
-}
-
 // limitationScopesHDRCodec and the helpers below read profile-extra limits
 // that affirmatively claim 10-bit and/or PQ (HDR10) support, the signals PMS
 // Firefox sent when it Direct Streamed an HDR10 HEVC remux.
@@ -703,6 +681,43 @@ func streamingAudioTarget(extra, protocol string) []string {
 		codecs = addUnique(codecs, splitList(a["audioCodec"])...)
 	}
 	return codecs
+}
+
+// applyDASHAACChannelLimit preserves the stereo AAC output contract of the
+// captured Plex Web and Samsung DASH profiles when they leave channels
+// unspecified. Their codec lists alone do not advertise multichannel AAC.
+func applyDASHAACChannelLimit(pr *Request, c *frontend.ClientCaps) {
+	channels := 0
+	for _, d := range ParseProfileExtra(pr.ProfileExtra) {
+		a := d.Args
+		if d.Verb != "add-limitation" || a["scope"] != "videoAudioCodec" ||
+			!strings.EqualFold(a["type"], "upperBound") || a["name"] != "audio.channels" {
+			continue
+		}
+		if protocol := a["protocol"]; protocol != "" && protocol != "*" && !strings.EqualFold(protocol, frontend.ProtocolDASH) {
+			continue
+		}
+		if context := a["context"]; context != "" && context != "all" && context != "streaming" {
+			continue
+		}
+		if name := a["scopeName"]; name != "" && name != "*" && !slices.Contains(splitList(name), "aac") {
+			continue
+		}
+		if n, err := strconv.Atoi(limitationValue(a)); err == nil && n > 0 && n <= 32 &&
+			(channels == 0 || n < channels || strings.EqualFold(a["replace"], "true")) {
+			channels = n
+		}
+	}
+	if channels > 0 {
+		c.TranscodeAACMaxChannels = channels
+		return
+	}
+	if !browserClient(pr) && !strings.EqualFold(strings.TrimSpace(pr.Product), "Plex for Samsung") {
+		return
+	}
+	// A general decoder channel ceiling (for example, Web's six-channel
+	// product profile) is separate from its negotiated AAC output layout.
+	c.TranscodeAACMaxChannels = 2
 }
 
 // subtitleProfileTargetFormat returns the HTTP subtitle transcode format

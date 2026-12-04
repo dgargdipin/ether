@@ -1,3 +1,4 @@
+import { useAppOptional } from "../../app-context";
 import { SearchSetting } from "./SearchSetting";
 import { SubtabNav } from "../../components/layout";
 import { parseDuration, formatDuration, type DurationUnit } from "./duration";
@@ -30,7 +31,7 @@ import { LANGUAGE_TAGS } from "../libraries/browser/CatalogPickers";
 
 type Obj = Record<string, unknown>;
 
-export type FieldDef =
+export type FieldDef = { environmentLock?: string } & (
   | { key: string; label: string; help?: ReactNode; kind: "group"; fields: FieldDef[] }
   | {
       key: string;
@@ -110,7 +111,8 @@ export type FieldDef =
       placeholder?: string;
       wide?: boolean;
     }
-  | { key: string; label: string; help?: ReactNode; kind: "title" };
+  | { key: string; label: string; help?: ReactNode; kind: "title" }
+);
 
 export interface FieldGroup {
   /** Stable identity for code that picks groups; titles are translated copy. */
@@ -366,6 +368,10 @@ const UNIT_BYTES = { GiB: 1024 ** 3, MiB: 1024 ** 2 } as const;
  * Renders one field as an AppKit SettingsRow. `errors` is keyed by the
  * field's dotted path; the row carries `data-setting` so ⌘K can jump to it.
  */
+export function environmentLockNote(variable: string) {
+  return t("Set by the {variable} environment variable.", { variable });
+}
+
 export function SchemaField(props: {
   def: FieldDef;
   value: unknown;
@@ -377,10 +383,40 @@ export function SchemaField(props: {
   searchOptions?: SearchOptions;
   disabled?: boolean;
 }) {
-  if (props.def.kind === "hidden") return null;
+  const boot = useAppOptional()?.boot;
+  const variable = props.def.environmentLock ?? boot?.environmentLocks?.[props.path];
+  const locked = boot?.locked?.includes(props.path);
+  const external =
+    props.path === "extras.resolverCommand" ||
+    props.path === "extras.resolverArgs" ||
+    props.path === "transcode.ffmpegPath" ||
+    props.path === "transcode.ffprobePath" ||
+    props.path === "transcode.rtxVideo.executablePath";
+  if (
+    props.def.kind === "hidden" ||
+    (external && boot?.capabilities?.["external-commands"] === false)
+  )
+    return null;
   return (
     <SettingAnchor id={props.def.key}>
-      <SchemaFieldBody {...props} />
+      {variable ? (
+        <fieldset disabled aria-label={environmentLockNote(variable)}>
+          <SchemaFieldBody
+            {...props}
+            def={props.def.kind === "secret" ? { ...props.def, kind: "readonly" } : props.def}
+            disabled
+            onChange={() => {}}
+          />
+          <p className="px-4 pb-2 text-xs text-fg-muted">{environmentLockNote(variable)}</p>
+        </fieldset>
+      ) : locked ? (
+        <fieldset disabled aria-label={t("Fixed by operator policy")}>
+          <SchemaFieldBody {...props} disabled onChange={() => {}} />
+          <p className="px-4 pb-2 text-xs text-fg-muted">{t("Fixed by operator policy")}</p>
+        </fieldset>
+      ) : (
+        <SchemaFieldBody {...props} />
+      )}
     </SettingAnchor>
   );
 }

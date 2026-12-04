@@ -307,6 +307,7 @@ func TestSizeAndDiskTrim(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		im.writeDisk(fmt.Sprintf("k%d", i), bytes.Repeat([]byte{byte(i)}, 300))
 	}
+	im.waitBackground() // trimming is asynchronous
 	if used := dirSize(dir); used > 1000 {
 		t.Fatalf("disk cache not trimmed: %d bytes", used)
 	}

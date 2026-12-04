@@ -1,0 +1,61 @@
+package config
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+func TestArrIntegrationProvisioning(t *testing.T) {
+	dir := t.TempDir()
+	sources := filepath.Join(dir, "sources.json")
+	if err := os.WriteFile(sources, []byte(`{"arrIntegrations":[{"id":"file","kind":"sonarr","name":"File shows","url":"http://sonarr:8989/","apiKeyFile":"sonarr.key"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sonarr.key"), []byte("sonarr-key\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(SourcesFileEnv, sources)
+	t.Setenv(ArrIntegrationsEnv, `[{"id":"env","kind":"radarr","name":"Env movies","url":"http://radarr:7878","apiKey":"env-key"}]`)
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := s.Read()
+	if len(cfg.ArrIntegrations) != 2 || !slices.Equal(cfg.SourceFileLocks().ArrIntegrations, []string{"file", "env"}) ||
+		cfg.ArrIntegrations[0].URL != "http://sonarr:8989" || cfg.ArrIntegrations[0].APIKey != "sonarr-key" {
+		t.Fatal("file and environment connections were not normalized and locked")
+	}
+	if err := s.Update(func(c *Config) error {
+		c.ArrIntegrations[0].APIKey = "changed"
+		return nil
+	}); err == nil {
+		t.Fatal("file connection was editable")
+	}
+	if err := s.Update(func(c *Config) error {
+		c.ArrIntegrations = append(c.ArrIntegrations, ArrIntegration{
+			ID: "local", Kind: "radarr", Name: "Local", URL: "http://radarr-4k:7878", APIKey: "local-key",
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("sonarr-key")) || bytes.Contains(raw, []byte("env-key")) ||
+		bytes.Contains(raw, []byte("local-key")) || !ContainsSealed(raw) {
+		t.Fatal("connection credentials were not omitted or sealed")
+	}
+	if cfg, err := Read(dir); err != nil || len(cfg.ArrIntegrations) != 3 ||
+		cfg.ArrIntegrations[0].APIKey != "local-key" {
+		t.Fatalf("reopen connections: %v", err)
+	}
+	t.Setenv(ArrIntegrationsEnv, `[{"id":"invalid","kind":"radarr","name":"Movies","url":"file:///media","apiKey":"key"}]`)
+	if _, err := Open(dir); err == nil {
+		t.Fatal("invalid environment connection was accepted")
+	}
+}

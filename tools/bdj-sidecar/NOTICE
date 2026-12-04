@@ -1,0 +1,19 @@
+Ether BD-J sidecar
+
+libbluray 1.3.4, including bundled libudfread and the two BD-J J2SE JARs,
+is from VideoLAN and its contributors under LGPL-2.1-or-later.
+See licenses/libbluray-LGPL-2.1.txt and source/ for the original archive
+and the Ether modifications. The native host links libbluray dynamically.
+The JARs incorporate ASM from OW2, with its BSD license in licenses/.
+Apache Ant is a build tool and is not shipped.
+
+The linked Java runtime is OpenJDK 17, distributed under GPLv2 with the
+Classpath Exception. Module-specific legal files are in jre/legal/.
+See licenses/OpenJDK-release for the specific vendor and build revision.
+A binary distributor must supply the corresponding OpenJDK sources
+for that exact build and fulfill its vendor's redistribution notices.
+
+FreeType 2.14.2 is statically linked into libbluray under the FreeType
+License. See licenses/FreeType-FTL.txt and source/freetype-2.14.2.tar.xz.
+DejaVu 2.37 fonts are distributed under the Bitstream Vera and DejaVu terms
+included in licenses/DejaVu-LICENSE.txt.

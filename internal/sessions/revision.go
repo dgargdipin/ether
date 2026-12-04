@@ -1,12 +1,10 @@
 package sessions
 
-import "github.com/braedonsaunders/ether/internal/core"
+import (
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
+)
 
 func sourceRevision(s *core.PlaySession) string {
-	if s != nil && s.Source != nil {
-		if remote, ok := s.Source.(interface{ SourceRevision() string }); ok {
-			return remote.SourceRevision()
-		}
-	}
-	return core.SourceRevision(s)
+	return frontend.PlaybackSourceRevision(s)
 }

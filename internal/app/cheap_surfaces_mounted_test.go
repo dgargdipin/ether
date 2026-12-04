@@ -168,7 +168,8 @@ func testCheapSurfacesMounted(t *testing.T, dir string, configure func(*config.C
 	}
 	request("PUT", "/webdav/file", "", tokens["webdav"], nil, 405)
 	playlist := request("GET", m3u+"/playlist.m3u", "", "", nil, 200)
-	if !strings.Contains(string(playlist), "/sessions/lineup/") || strings.Contains(string(playlist), tokens["m3u"]) {
+	header, channels, _ := strings.Cut(string(playlist), "\n")
+	if !strings.Contains(header, m3u+"/guide.xml") || !strings.Contains(channels, "/sessions/lineup/") || strings.Contains(channels, tokens["m3u"]) {
 		t.Fatalf("unsafe playlist: %s", playlist)
 	}
 	guide := request("GET", m3u+"/guide.xml", "", "", nil, 200)

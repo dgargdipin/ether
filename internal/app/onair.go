@@ -24,7 +24,7 @@ import (
 )
 
 func (a *App) buildOnAir() error {
-	o := onair.Options{Enabled: func() bool { return a.livetv != nil && a.livetv.Enabled() }, Showcase: parityShowcase(), Changed: func(ctx context.Context) error {
+	o := onair.Options{OperatorPolicy: a.cfg.OperatorPolicy(), Enabled: func() bool { return a.livetv != nil && a.livetv.Enabled() }, Showcase: parityShowcase(), Changed: func(ctx context.Context) error {
 		if a.livetv != nil {
 			return a.livetv.RefreshGuide(ctx)
 		}
@@ -74,9 +74,10 @@ func (a *App) buildOnAir() error {
 		o.WorkingSize = func() (int, int) { return 1280, 720 }
 	}
 	o.Downloader = extras.NewDownloader(extras.DownloaderOptions{
-		ToolsDir: filepath.Join(a.opts.DataDir, "tools"),
-		Config:   func() config.Extras { return a.cfg.Read().Extras },
-		FFmpeg:   o.FFmpeg,
+		OperatorPolicy: a.cfg.OperatorPolicy(),
+		ToolsDir:       filepath.Join(a.opts.DataDir, "tools"),
+		Config:         func() config.Extras { return a.cfg.Read().Extras },
+		FFmpeg:         o.FFmpeg,
 	})
 	o.AssetDir = filepath.Join(a.opts.DataDir, backup.OnAirAssetDir)
 	if a.cluster != nil {
@@ -224,11 +225,6 @@ func (a *App) onairBindings(ctx context.Context, channel, viewer string, at time
 }
 
 var _ core.ChannelGraphics = (*onair.Service)(nil)
-
-func (a *App) onairArtwork(ctx context.Context, ref string) ([]byte, error) {
-	b, _, err := a.onairArtworkBytes(ctx, ref)
-	return b, err
-}
 
 // onairArtworkBytes loads an On Air artwork reference: a TMDB image path, a
 // console proxy URL wrapping one, or a title's poster/backdrop by key, which

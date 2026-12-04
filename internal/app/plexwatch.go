@@ -202,7 +202,10 @@ func (g lazyPlexGUID) ExactKey(ctx context.Context, guid string) (core.RatingKey
 
 // plexServersAdmin narrows *plexwatch.Servers to admin.PlexServers so internal/admin
 // cannot type-assert to token-bearing methods (LinkedServers, ForEachServerCredential).
-type plexServersAdmin struct{ svc *plexwatch.Servers }
+type plexServersAdmin struct {
+	svc *plexwatch.Servers
+	app *App
+}
 
 func (p plexServersAdmin) List(ctx context.Context) ([]plexwatch.PMSServer, error) {
 	return p.svc.List(ctx)
@@ -214,16 +217,25 @@ func (p plexServersAdmin) Add(ctx context.Context, name, baseURL, token string) 
 	return p.svc.Add(ctx, name, baseURL, token)
 }
 func (p plexServersAdmin) Update(ctx context.Context, id int64, name, baseURL, token string) (plexwatch.PMSServer, error) {
-	return p.svc.Update(ctx, id, name, baseURL, token)
+	srv, err := p.svc.Update(ctx, id, name, baseURL, token)
+	p.app.invalidateUploadLinks()
+	return srv, err
 }
 func (p plexServersAdmin) SetStepAside(ctx context.Context, id int64, stepAside bool) (plexwatch.PMSServer, error) {
 	return p.svc.SetStepAside(ctx, id, stepAside)
+}
+func (p plexServersAdmin) SetSharesUplink(ctx context.Context, id int64, shared bool) (plexwatch.PMSServer, error) {
+	srv, err := p.svc.SetSharesUplink(ctx, id, shared)
+	p.app.invalidateUploadLinks()
+	return srv, err
 }
 func (p plexServersAdmin) ExplainStepAside(ctx context.Context, key core.RatingKey) (plexwatch.StepAsideExplanation, error) {
 	return p.svc.ExplainStepAside(ctx, key)
 }
 func (p plexServersAdmin) Remove(ctx context.Context, id int64) error {
-	return p.svc.Remove(ctx, id)
+	err := p.svc.Remove(ctx, id)
+	p.app.invalidateUploadLinks()
+	return err
 }
 func (p plexServersAdmin) Accounts(ctx context.Context, id int64) ([]plexwatch.PMSAccount, error) {
 	return p.svc.Accounts(ctx, id)
@@ -251,5 +263,5 @@ func (a *App) plexServersAPI() admin.PlexServers {
 	if a.plexServers == nil {
 		return nil
 	}
-	return plexServersAdmin{a.plexServers}
+	return plexServersAdmin{svc: a.plexServers, app: a}
 }

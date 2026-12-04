@@ -16,7 +16,7 @@ const (
 	steadyMinRemainingProbe = 2500 * time.Millisecond
 )
 
-// raceSteadyInputs gives each input a useful probe window rather than dividing
+// raceSteadyInputsSeed gives each input a useful probe window rather than dividing
 // the deadline by the channel's input count. Only three probes can be alive.
 // Capped accounts are deliberately serial here; reservation and login leasing
 // remain the authority for capacity already held by other channels/nodes.
@@ -26,10 +26,6 @@ const (
 // while an input that answered the probe gets its own startup window scaled
 // from the probe's measured latency. Provider tune-gap waits happen before a
 // candidate's probe timer starts so provider pacing never eats startup time.
-func (s *Service) raceSteadyInputs(ctx context.Context, c Channel, candidates []StreamSource) (*steadyAdmission, []TuneInputFailure, bool, bool, error) {
-	return s.raceSteadyInputsSeed(ctx, c, candidates, nil, nil)
-}
-
 func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidates []StreamSource, direct *directStreamState, manifest *cachedManifest) (*steadyAdmission, []TuneInputFailure, bool, bool, error) {
 	type result struct {
 		src         StreamSource
@@ -225,7 +221,7 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 		}
 		last = r.err
 		failures = append(failures, inputFailure(r.src.ID, r.err))
-		if !errors.Is(r.err, ErrProviderBusy) && !errors.Is(r.err, ErrProviderPaced) && life.Err() == nil {
+		if !errors.Is(r.err, ErrProviderBusy) && !errors.Is(r.err, ErrProviderPaced) && !errors.Is(r.err, ErrProviderAccountInactive) && life.Err() == nil {
 			s.recordSourceHealth(c.ID, r.src, r.err, false)
 		}
 	}

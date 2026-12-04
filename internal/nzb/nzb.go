@@ -112,6 +112,24 @@ func (f *File) OriginalName() string {
 	return NameFromSubject(f.Subject)
 }
 
+// RepairClosingQuoteName refreshes persisted names derived by the old parser
+// from a subject with a lone closing quote. A separately learned name is kept.
+func (f *File) RepairClosingQuoteName() {
+	if f.SubjectName == "" || strings.Count(f.Subject, `"`) != 1 {
+		return
+	}
+	name := NameFromSubject(f.Subject)
+	if name == f.SubjectName || f.SubjectName != nameFromSubject(f.Subject, false) {
+		return
+	}
+	if f.Name == f.SubjectName {
+		f.Name = name
+		f.Info = Classify(name)
+		f.Obfuscated = IsObfuscated(name)
+	}
+	f.SubjectName = name
+}
+
 // StableName returns a stable selection/listing name for f that does not flip
 // between a readable subject-derived name and a probed PAR2/yEnc name:
 // non-obfuscated files keep their original subject-derived name, while

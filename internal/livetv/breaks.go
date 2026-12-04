@@ -274,13 +274,28 @@ func (s *Service) publishBreaks(key core.RatingKey, points []markers.BreakPoint,
 		if e != nil || string(b) == raw {
 			continue
 		}
-		result, e := s.o.DB.ExecContext(s.serviceContext(), `UPDATE livetv_channels SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, string(b), listed.ID, raw)
-		if e == nil {
-			if n, _ := result.RowsAffected(); n > 0 {
-				_ = s.refreshVirtualGuideIfWarm(s.serviceContext())
-				s.invalidate(listed.ID, "")
-				s.bumpLineup()
-			}
+		ctx := s.serviceContext()
+		tx, e := s.o.DB.BeginTx(ctx, nil)
+		if e != nil {
+			continue
+		}
+		if e := s.lockChannelWriter(ctx, tx); e != nil {
+			_ = tx.Rollback()
+			continue
+		}
+		result, e := tx.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, string(b), listed.ID, raw)
+		if e != nil {
+			_ = tx.Rollback()
+			continue
+		}
+		n, _ := result.RowsAffected()
+		if e := tx.Commit(); e != nil {
+			continue
+		}
+		if n > 0 {
+			_ = s.refreshVirtualGuideIfWarm(ctx)
+			s.invalidate(listed.ID, "")
+			s.bumpLineup()
 		}
 	}
 }

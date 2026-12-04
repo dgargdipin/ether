@@ -8,6 +8,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 )
 
 // Listed versions: Jellyfin lists every version of a title in a list row's
@@ -80,6 +81,7 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 		return nil
 	}
 	out := make([]any, 0, len(versions)-1)
+	usedLabels := map[string]bool{versions[0].Label: true}
 	for _, v := range versions {
 		if v.Auto || v.ID == "" {
 			continue
@@ -89,7 +91,7 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 			continue
 		}
 		source := i.mediaSourceDTO(handle, v.Info)
-		source["Name"] = v.Label
+		source["Name"] = quality.DistinctVersionLabel(v.Label, usedLabels)
 		i.mediaSourceDialect(source)
 		i.jellyfinMediaSourceDTO(source, v.Info, false)
 		jellyfinMediaSourceShape(source, title.Title)

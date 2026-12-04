@@ -118,7 +118,7 @@ func TestRecoveryCodeSignIn(t *testing.T) {
 	dataDir, _, _ := ownedDataDir(t)
 	rc := testRecovery(dataDir)
 	h := rc.handler()
-	rc.prepare()
+	rc.prepare(context.Background())
 	raw, err := os.ReadFile(filepath.Join(dataDir, recoveryCodeFile))
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +353,7 @@ func TestRecoveryFollowsTheRetryLoop(t *testing.T) {
 	dataDir, bundle, _ := ownedDataDir(t)
 	rc := testRecovery(dataDir)
 	h := rc.handler()
-	rc.prepare()
+	rc.prepare(context.Background())
 	var done struct{ Token string }
 	jsonBody(t, signIn(t, h, "code", `{"code":"`+rc.code+`"}`, nil), &done)
 
@@ -398,7 +398,7 @@ func TestRecoveryRefusesARestoreOverAnUnfinishedOne(t *testing.T) {
 	}
 	rc := testRecovery(dataDir)
 	h := rc.handler()
-	rc.prepare()
+	rc.prepare(context.Background())
 	var done struct{ Token string }
 	jsonBody(t, signIn(t, h, "code", `{"code":"`+rc.code+`"}`, nil), &done)
 	w := recoveryCall(h, "POST", "restore/snapshot/"+bundle, done.Token, nil)
@@ -424,7 +424,7 @@ func TestRecoveryUndoesTheLastRestore(t *testing.T) {
 	}
 	rc := testRecovery(dataDir)
 	h := rc.handler()
-	rc.prepare()
+	rc.prepare(context.Background())
 	var done struct{ Token string }
 	jsonBody(t, signIn(t, h, "code", `{"code":"`+rc.code+`"}`, nil), &done)
 	if w := recoveryCall(h, "GET", "backups", done.Token, nil); !strings.Contains(w.Body.String(), `"undo"`) {
@@ -687,7 +687,7 @@ func TestRecoveryGlobalLimits(t *testing.T) {
 	dataDir, _, _ := ownedDataDir(t)
 	rc := testRecovery(dataDir)
 	h := rc.handler()
-	rc.prepare()
+	rc.prepare(context.Background())
 	// A few hosts guessing passwords under unique usernames reach the limit
 	// on everyone: password sign-ins stop.
 	for i := range limitFailures {
@@ -737,7 +737,7 @@ func TestRecoveryRound3Items(t *testing.T) {
 	if rc.holding() {
 		t.Fatal("an unauthenticated request held the retry")
 	}
-	rc.prepare()
+	rc.prepare(context.Background())
 	var done struct{ Token string }
 	jsonBody(t, signIn(t, h, "code", `{"code":"`+rc.code+`"}`, nil), &done)
 	if !rc.holding() {

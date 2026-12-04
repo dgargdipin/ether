@@ -100,6 +100,20 @@ type PlayMetadataProber interface {
 	ProbePlayMetadata(context.Context, *User, RatingKey, ClientCaps) error
 }
 
+type queuePlayProbeKey struct{}
+
+// WithQueuePlayProbe marks a play probe whose caller supplies the shared
+// deadline for a queue item's resolve and probe.
+func WithQueuePlayProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, queuePlayProbeKey{}, true)
+}
+
+// QueuePlayProbe reports whether ctx carries the shared queue deadline.
+func QueuePlayProbe(ctx context.Context) bool {
+	v, _ := ctx.Value(queuePlayProbeKey{}).(bool)
+	return v
+}
+
 // VersionHeaderProber runs bounded header probes on unprobed offered versions
 // that can be opened without indexer searches or NZB grabs (already-cached
 // debrid torrents, direct HTTP streams, or vaulted Usenet NZBs) so play-time

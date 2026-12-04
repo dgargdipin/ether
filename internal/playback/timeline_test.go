@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
@@ -229,5 +230,57 @@ func TestLivePlayTimelineLifecycleAndBackgroundSuppression(t *testing.T) {
 		if !seen[want] {
 			t.Fatalf("missing timeline kind %q in %+v", want, timeline)
 		}
+	}
+}
+
+func TestAdmissionRefusalBeforeTeardown(t *testing.T) {
+	var entries []TimelineEvent
+	h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute)}, []string{"A"}, func(h *harness, o *Options) {
+		h.cfg.Server.MaxStreams = 1
+	})
+	h.m.deps.Timeline = func(ev TimelineEvent) { entries = append(entries, ev) }
+	ps := h.prepare(owner, movieKey, "first")
+	var failed, denied Event
+	unsubscribe := h.m.Subscribe(func(ev Event) {
+		switch ev.Kind {
+		case "error":
+			failed = ev
+		case "refusal":
+			denied = ev
+		}
+	})
+	defer unsubscribe()
+	if _, err := h.m.Prepare(t.Context(), friend, movie2, defaultCaps("second")); !errors.Is(err, core.ErrStreamLimit) {
+		t.Fatalf("stream admission error: %v", err)
+	}
+	if denied.Session == nil || denied.Session.Key != movie2 || denied.Session.Experience.AttemptMS == nil || !strings.Contains(denied.Error, "limit of 1 streams") {
+		t.Fatalf("stream refusal: %+v", denied)
+	}
+	h.m.NoteAdmissionRefusal(ps.ID, "all 2 video conversion slots in use")
+	if failed.Session == nil || failed.Session.ID != ps.ID || failed.Session.Experience.StartFailure != "all 2 video conversion slots in use" {
+		t.Fatalf("encoder refusal: %+v", failed)
+	}
+	h.m.Stop(ps.ID)
+	if len(entries) < 2 || entries[len(entries)-2].Message != "Refused: all 2 video conversion slots in use" || entries[len(entries)-1].Message != "Session closed after failed start" {
+		t.Fatalf("wrong refusal/stop timeline: %+v", entries)
+	}
+}
+
+func TestRateLimitFailoverReasonAppearsInTimeline(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute), mkv("B", 100_000, time.Minute)}, []string{"A", "B"})
+	var reason string
+	h.m.deps.Timeline = func(ev TimelineEvent) {
+		if strings.HasPrefix(ev.Message, "Failing over from ") {
+			reason = ev.Detail
+		}
+	}
+	ps := h.prepare(owner, movieKey, "tv")
+	h.tr.addHLS(ps.ID)
+	g := h.m.lookup(ps.ID).current()
+	g.noteReadFailure(core.ErrSourceUnavailable)
+	g.noteReadFailure(fmt.Errorf("media HTTP 429; retry in 5m: %w", debrid.ErrRateLimited))
+	replaced, err := h.m.Failover(t.Context(), ps.ID, 0)
+	if err != nil || replaced.Resolution.Release.ID != "B" || !strings.Contains(reason, "upstream rate limit: media HTTP 429; retry in 5m") {
+		t.Fatalf("failover reason=%q, error=%v", reason, err)
 	}
 }

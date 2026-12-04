@@ -24,12 +24,15 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 	}
 	if a.availability != nil {
 		d.CurrentAvailable = a.availability.FilterDiscoveryCurrent
+		if protocol == "vela" {
+			d.HomeRowsRevision = a.availability.HomeRowsRevision
+		}
 	}
 	if a.episodeorder != nil {
 		d.CachedVirtualSeason = a.episodeorder.CachedVirtualSeason
 	}
 	if a.livetv != nil {
-		d.Live = liveForApp{svc: a.livetv, app: string(protocol)}
+		d.Live = liveForApp{svc: a.livetv, app: string(protocol), offered: func() bool { return a.cfg.Read().LiveTV.AppsOffered() }}
 	}
 	return experience.NewRuntimeRowViews(d)
 }
@@ -42,14 +45,21 @@ func rowViewCollectionMembers(ctx context.Context, source rowViewCollectionSourc
 
 // liveForApp applies the owner's per-app channel visibility to Home rows.
 type liveForApp struct {
-	svc *livetv.Service
-	app string
+	svc     *livetv.Service
+	app     string
+	offered func() bool
 }
 
 func (l liveForApp) AllowedChannels(ctx context.Context, u *core.User) ([]livetv.Channel, error) {
+	if l.offered != nil && !l.offered() {
+		return nil, nil
+	}
 	return l.svc.AllowedChannels(core.WithLiveApp(ctx, l.app), u)
 }
 
 func (l liveForApp) OnNowForIDs(ctx context.Context, u *core.User, now, until time.Time, ids []string) ([]livetv.Channel, []livetv.Programme, error) {
+	if l.offered != nil && !l.offered() {
+		return nil, nil, nil
+	}
 	return l.svc.OnNowForIDs(core.WithLiveApp(ctx, l.app), u, now, until, ids)
 }

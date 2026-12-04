@@ -2,10 +2,56 @@ package store
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 )
+
+func TestOpenRefreshesLargeTableStatisticsInPlace(t *testing.T) {
+	dir := t.TempDir()
+	ctx := t.Context()
+	db, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.ExecContext(ctx, `CREATE TABLE startup_stats (id INTEGER PRIMARY KEY, bucket INTEGER);
+		CREATE INDEX startup_stats_idx ON startup_stats(bucket);
+		WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
+		INSERT INTO startup_stats SELECT i, i%4 FROM n`, analyzeCopyRows+1)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var progress [][2]int
+	ctx = WithWorkProgress(ctx, func(name string, done, total int) {
+		if name == "optimizing" && total > 0 {
+			progress = append(progress, [2]int{done, total})
+		}
+	})
+	ctx, queries := WithQueryStats(ctx)
+	db, err = Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if !slices.ContainsFunc(queries.Statements(), func(s StatementStat) bool {
+		return s.SQL == `ANALYZE "startup_stats_idx"`
+	}) {
+		t.Fatal("startup did not analyze the large index on the main connection")
+	}
+	var stat string
+	if err := db.QueryRowContext(ctx, `SELECT stat FROM sqlite_stat1 WHERE idx='startup_stats_idx'`).Scan(&stat); err != nil {
+		t.Fatal(err)
+	}
+	if want := strconv.FormatInt(analyzeCopyRows+1, 10) + " "; !strings.HasPrefix(stat, want) {
+		t.Fatalf("statistics = %q, want full row count %q", stat, want)
+	}
+	if !slices.Equal(progress, [][2]int{{0, 1}, {1, 1}}) {
+		t.Fatalf("startup statistics progress = %v", progress)
+	}
+}
 
 // ANALYZE reloads statistics only on its own connection. A pooled
 // connection that read the schema before must plan with the new

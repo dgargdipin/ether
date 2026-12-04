@@ -29,7 +29,7 @@ func TestSearchPreparationIgnoresBatchesAfterClose(t *testing.T) {
 	s := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
 	t.Cleanup(func() { s.Close() })
 	req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps(), Prefer: core.KindAutoVersionID}
-	prep := newSearchPreparation(t.Context(), s, req, searchRequestFor(req.Title), core.QualityProfile{}, false)
+	prep := newSearchPreparation(t.Context(), s, req, searchRequestFor(req.Title), core.QualityProfile{}, "", false)
 	prep.close()
 	prep.arrived([]core.Release{rel("late", "The.Signal.1999.1080p.BluRay.x264-GROUP", 6000)})
 	if len(prep.all) != 0 {
@@ -60,6 +60,42 @@ func TestCachedLeaderCanStartForegroundValidationSooner(t *testing.T) {
 			t.Fatal("explicit Auto shortened discovery")
 		}
 	})
+}
+
+func TestOptimisticPlayUsesArrivedSourcesWithoutWaitingForTheFleet(t *testing.T) {
+	cfg := testCfg()
+	cfg.Resolver.OptimisticStart = true
+	s := New(nil, nil, nil, cfg, Options{})
+	t.Cleanup(func() { _ = s.Close() })
+	title := matrixTitle()
+	prep := newSearchPreparation(t.Context(), s, core.ResolveRequest{Title: title}, searchRequestFor(title), core.QualityProfile{}, "", false)
+	t.Cleanup(prep.close)
+	source := rel("fast", "The.Signal.1999.1080p.BluRay.x264-GROUP", 6000)
+	prep.arrived([]core.Release{source})
+	prep.first = time.Now().Add(-playStartDeadline)
+	if ready := prep.readyResults(); len(ready) != 0 || len(prep.byID) != 0 {
+		t.Fatalf("optimistic discovery started speculative validation: %v", ready)
+	}
+	if arrived := prep.overdueResults(t.Context()); len(arrived) != 1 || arrived[0].ID != "fast" {
+		t.Fatalf("foreground admission did not get the arrived release: %v", arrived)
+	}
+}
+
+func TestEarlyPlayWaitsForRequestedRelease(t *testing.T) {
+	s := New(nil, nil, nil, testCfg(), Options{})
+	t.Cleanup(func() { _ = s.Close() })
+	title := matrixTitle()
+	prep := newSearchPreparation(t.Context(), s, core.ResolveRequest{Title: title, Prefer: "picked"}, searchRequestFor(title), core.QualityProfile{}, "", false)
+	t.Cleanup(prep.close)
+	prep.arrived([]core.Release{rel("other", "The.Signal.1999.1080p.BluRay.x264-ONE", 6000)})
+	prep.first = time.Now().Add(-playStartDeadline)
+	if got := prep.overdueResults(t.Context()); len(got) != 0 {
+		t.Fatalf("discovery stopped before the requested release arrived: %v", got)
+	}
+	prep.arrived([]core.Release{rel("picked", "The.Signal.1999.1080p.BluRay.x264-TWO", 6000)})
+	if got := prep.overdueResults(t.Context()); len(got) != 2 {
+		t.Fatalf("discovery kept waiting after the requested release arrived: %v", got)
+	}
 }
 
 func (p *slowTailIndexer) SearchWith(ctx context.Context, _ core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
@@ -285,6 +321,8 @@ func TestDeliveryEstimateDoesNotOverridePreferredReleaseWithoutStall(t *testing.
 	}
 
 	cfg := testCfg()
+	caps := webCaps()
+	caps.AudioCodecs = append(caps.AudioCodecs, "eac3")
 	cfg.Resolver.SearchCacheTTL = 0
 	for i := range cfg.Quality.Profiles {
 		if cfg.Quality.Profiles[i].Name == "1080p" {
@@ -303,7 +341,7 @@ func TestDeliveryEstimateDoesNotOverridePreferredReleaseWithoutStall(t *testing.
 		s.ObserveSourceDelivery(preferred, 637_500)
 		now = now.Add(3 * time.Second)
 	}
-	res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: title, Client: webCaps()})
+	res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: title, Client: caps})
 	if err != nil {
 		t.Fatalf("resolve without stall: %v", err)
 	}
@@ -332,7 +370,7 @@ func TestDeliveryEstimateDoesNotOverridePreferredReleaseWithoutStall(t *testing.
 		sTie.ObserveSourceDelivery(preferred, 637_500)
 		now = now.Add(3 * time.Second)
 	}
-	tieRes, err := sTie.Resolve(t.Context(), core.ResolveRequest{Title: title, Client: webCaps()})
+	tieRes, err := sTie.Resolve(t.Context(), core.ResolveRequest{Title: title, Client: caps})
 	if err != nil || tieRes.Release.ID != "equal-light" {
 		t.Fatalf("soft delivery tie-break among equal candidates: got %v (err=%v), want equal-light", tieRes, err)
 	}
@@ -343,7 +381,7 @@ func TestDeliveryEstimateDoesNotOverridePreferredReleaseWithoutStall(t *testing.
 	sStall := New(&fakeIndexer{releases: []core.Release{preferred, light}}, fakeHealth{}, nil, cfg, Options{Now: func() time.Time { return now }})
 	defer sStall.Close()
 	sStall.ObserveSourceStall(preferred, 625_000)
-	vela := webCaps()
+	vela := caps
 	vela.Protocol, vela.ClientID, vela.ClientIP = "vela", "device", "192.0.2.1"
 	stallRes, err := sStall.Resolve(t.Context(), core.ResolveRequest{Title: title, Client: vela})
 	if err != nil {
@@ -373,9 +411,10 @@ func TestDeliveryEstimateDoesNotOverridePreferredReleaseWithoutStall(t *testing.
 		t.Fatal("preferred candidate missing from trace")
 	}
 
-	// One bad last-mile report has no authority. Three corroborating reports
-	// adapt Auto on that device, despite an outlier, and expire without traffic.
+	// tvOS can report 1.2 Mbps of cache fill on a much faster link.
+	// Auto needs both repeated samples and a stall on the same device.
 	now = now.Add(3 * time.Minute)
+	vela.Platform, vela.MaxHeight = "tvOS", 1080
 	req := core.ResolveRequest{Title: title, Client: vela, User: &core.User{ID: 1}}
 	resolve := func(wantID string, wantReason core.AutoSelectionReason) {
 		t.Helper()
@@ -384,17 +423,37 @@ func TestDeliveryEstimateDoesNotOverridePreferredReleaseWithoutStall(t *testing.
 			t.Fatalf("Auto = %v (%v), want %s with reason %q", got, err, wantID, wantReason)
 		}
 	}
-	sStall.ObserveClientThroughput(req.User.ID, vela, 100_000)
-	resolve("preferred", "")
 	for range 3 {
+		sStall.ObserveClientThroughput(req.User.ID, vela, 1_200_000)
 		now = now.Add(clientSampleInterval)
-		sStall.ObserveClientThroughput(req.User.ID, vela, 7_000_000)
+	}
+	resolve("preferred", "")
+	sStall.ObserveClientStall(req.User.ID, vela)
+	if got := sStall.ClientDeliveryBudgetKbps(req.User.ID, vela); got != 3500 {
+		t.Fatalf("1080p device budget = %d kbps, want 3500", got)
 	}
 	resolve("light", core.AutoConnectionEstimate)
+	req.Client.MaxHeight = 2160
+	if got := sStall.ClientDeliveryBudgetKbps(req.User.ID, req.Client); got != 8000 {
+		t.Fatalf("4K device budget = %d kbps, want 8000", got)
+	}
+	resolve("preferred", "")
+	req.Client = vela
+	req.Client.ClientID = "another-device"
+	for range 3 {
+		sStall.ObserveClientThroughput(req.User.ID, req.Client, 1_200_000)
+		now = now.Add(clientSampleInterval)
+	}
+	resolve("preferred", "")
+	req.Client = vela
 	req.Client.Protocol = "plex"
 	resolve("preferred", "")
-	req.Client.Protocol = "vela"
+	req.Client = vela
 	now = now.Add(clientSampleLifetime)
+	for range 3 {
+		sStall.ObserveClientThroughput(req.User.ID, vela, 1_200_000)
+		now = now.Add(clientSampleInterval)
+	}
 	resolve("preferred", "")
 }
 
@@ -601,5 +660,33 @@ func TestHealthyTitleCostsOneGrab(t *testing.T) {
 				t.Fatalf("check taking %s resolved in %s", tc.cost, elapsed)
 			}
 		})
+	}
+}
+
+type accountThroughputIndexer struct {
+	fakeIndexer
+	rate float64
+}
+
+func (i *accountThroughputIndexer) RecentSourceThroughput(core.Release) float64 {
+	return i.rate
+}
+
+func TestDebridAccountEstimateIsSoftAndPreservesStallEvidence(t *testing.T) {
+	idx := &accountThroughputIndexer{rate: 875_000} // 7 Mbps
+	s := New(idx, nil, nil, testCfg(), Options{})
+	defer s.Close()
+	r := core.Release{ID: "preferred", Protocol: core.ProtocolTorrent, Size: 2_250_000_000}
+	title := &core.Title{Runtime: 1000 * time.Second} // 18 Mbps
+	bw, soft, reason := s.deliveryFitReason(r, core.ClientCaps{}, title)
+	if bw != 0 || soft != -1 || reason != "" {
+		t.Fatalf("account estimate: bandwidth=%d delivery=%d reason=%q", bw, soft, reason)
+	}
+
+	idx.rate = 27_500_000 // 220 Mbps on the account, but this release stalled
+	s.ObserveSourceStall(r, 875_000)
+	bw, soft, reason = s.deliveryFitReason(r, core.ClientCaps{}, title)
+	if bw != -1 || soft != -1 || !strings.Contains(reason, "recent reads from this source") {
+		t.Fatalf("stall evidence: bandwidth=%d delivery=%d reason=%q", bw, soft, reason)
 	}
 }

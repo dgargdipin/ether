@@ -25,6 +25,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/backup"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/startup"
 )
@@ -214,26 +215,26 @@ func (rc *recovery) wait(ctx context.Context, d time.Duration) bool {
 }
 
 // prepare makes sure a recovery code exists while a start is failing.
-func (rc *recovery) prepare() {
+func (rc *recovery) prepare(ctx context.Context) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	if rc.code == "" {
-		rc.newCodeLocked()
+		rc.newCodeLocked(ctx)
 	}
 }
 
 // clear forgets the code once the server is ready.
 func (rc *recovery) clear() {
 	rc.mu.Lock()
+	defer rc.mu.Unlock()
 	rc.code = ""
-	rc.mu.Unlock()
 	_ = os.Remove(filepath.Join(rc.dataDir, recoveryCodeFile))
 }
 
 // codeAlphabet avoids look-alike characters (0/O, 1/I/L).
 const codeAlphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
 
-func (rc *recovery) newCodeLocked() {
+func generateRecoveryCode() string {
 	b := make([]byte, 12)
 	_, _ = rand.Read(b)
 	var sb strings.Builder
@@ -243,14 +244,38 @@ func (rc *recovery) newCodeLocked() {
 		}
 		sb.WriteByte(codeAlphabet[int(c)%len(codeAlphabet)])
 	}
-	rc.code = sb.String()
-	path := filepath.Join(rc.dataDir, recoveryCodeFile)
-	body := "Ether recovery code (valid once, while Ether cannot start):\n" + rc.code + "\n"
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(body), 0o600); err == nil {
-		_ = os.Rename(tmp, path)
+	return sb.String()
+}
+
+func writeRecoveryCode(dataDir, description, code string) error {
+	f, err := os.CreateTemp(dataDir, ".recovery-code-*")
+	if err != nil {
+		return err
 	}
-	rc.log.Warn("To restore a backup from the startup page, enter this one-time recovery code", "recovery_code", rc.code, "file", path)
+	defer os.Remove(f.Name())
+	_, err = f.WriteString(description + "\n" + code + "\n")
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), filepath.Join(dataDir, recoveryCodeFile))
+}
+
+func (rc *recovery) newCodeLocked(ctx context.Context) {
+	rc.code = generateRecoveryCode()
+	_ = writeRecoveryCode(rc.dataDir, "Ether recovery code (valid once, while Ether cannot start):", rc.code)
+	path := filepath.Join(rc.dataDir, recoveryCodeFile)
+	logRecoveryCode(ctx, rc.log, "To restore a backup from the startup page, enter this one-time recovery code", rc.code, path)
+}
+
+// Use the host sink directly so recovery still works at an errors-only log
+// level. The caller supplies the host logger, outside the console log buffer.
+func logRecoveryCode(ctx context.Context, log *slog.Logger, message, code, path string) {
+	record := slog.NewRecord(time.Now(), slog.LevelWarn, message, 0)
+	record.Add("recovery_code", code, "file", path)
+	_ = logredact.Unwrap(log.Handler()).Handle(ctx, record)
 }
 
 // ---- Access -------------------------------------------------------------------
@@ -303,7 +328,10 @@ func (rc *recovery) open(r *http.Request, f nodeFacts) bool {
 	if _, ok := readOwnerMirror(rc.dataDir); ok {
 		return false
 	}
-	return admin.SetupOpen(false, r, identity.ProxyPrefixes(f.Server.TrustedProxyCIDRs)...)
+	if rc.front.proxyAuth != nil {
+		return admin.ProxyAuthenticated(r)
+	}
+	return admin.SetupOpen(false, r, identity.ProxyPrefixes(f.Server.EffectiveTrustedProxyCIDRs())...)
 }
 
 // authed admits a valid recovery token, or an open setup.
@@ -433,7 +461,7 @@ func (rc *recovery) clientKey(r *http.Request, f nodeFacts) string {
 		return "unknown"
 	}
 	addr = addr.Unmap()
-	if trusted := identity.ProxyPrefixes(f.Server.TrustedProxyCIDRs); len(trusted) > 0 {
+	if trusted := identity.ProxyPrefixes(f.Server.EffectiveTrustedProxyCIDRs()); len(trusted) > 0 {
 		for _, p := range trusted {
 			if p.Contains(addr) {
 				if ip, _ := identity.ClientNet(r, trusted...); ip.IsValid() {
@@ -548,6 +576,10 @@ func normalizeCode(s string) string {
 	}, strings.TrimSpace(s))
 }
 
+func matchesRecoveryCode(want, entered string) bool {
+	return want != "" && subtle.ConstantTimeCompare([]byte(normalizeCode(want)), []byte(normalizeCode(entered))) == 1
+}
+
 func (rc *recovery) codeSignIn(w http.ResponseWriter, r *http.Request) {
 	f := rc.facts()
 	if proxied(r) {
@@ -566,11 +598,10 @@ func (rc *recovery) codeSignIn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rc.mu.Lock()
-	want := normalizeCode(rc.code)
-	ok := want != "" && subtle.ConstantTimeCompare([]byte(want), []byte(normalizeCode(body.Code))) == 1
+	ok := !rc.ready && matchesRecoveryCode(rc.code, body.Code)
 	if ok {
 		// One use: the next owner who needs it reads the new one.
-		rc.newCodeLocked()
+		rc.newCodeLocked(r.Context())
 	}
 	rc.mu.Unlock()
 	if !ok {

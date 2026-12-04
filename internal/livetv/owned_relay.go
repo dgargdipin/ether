@@ -124,13 +124,6 @@ type relayProducer struct {
 // bind points the producer at the published session after a staged tune.
 func (p *relayProducer) bind(ss *session) { p.sess.Store(ss) }
 
-// current is the relay session producing now (tests and diagnostics).
-func (p *relayProducer) current() core.HLSSession {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.hls
-}
-
 // relayTargetFloor is the cut itself: an Apple player reloads a changed
 // live playlist only once per target duration, so a target longer than the
 // segments delivers each one late. Copy cuts at the first source keyframe
@@ -156,6 +149,8 @@ func (s *Service) startOwnedRelay(ctx context.Context, ss *session, info core.Me
 // playlist while gathering enough startup depth (at least two segments and
 // ~2x target) so a player does not stall on a single short opening segment.
 const relayStartWait = 6 * time.Second
+
+const browserOpeningSegments = 3
 
 func (s *Service) newRelayProducer(ss *session, info core.MediaInfo, caps core.ClientCaps, dec core.Decision, cut time.Duration) *relayProducer {
 	c := ss.info.Channel
@@ -190,7 +185,12 @@ func (s *Service) newRelayProducer(ss *session, info core.MediaInfo, caps core.C
 	// input's backlog has three in hand within moments, so its first
 	// playlist waits for them, even when one long copy GOP already covers
 	// the startup media. A real-time producer keeps the bounds above.
-	tl.startAheadSegs = 3
+	tl.startAheadSegs = browserOpeningSegments
+	if keyframeRelayOpening(info) {
+		tl.startMinMedia, tl.startMedia = 0, 0
+		tl.startSegs, tl.startAheadSegs = 1, 0
+		tl.startBurstSegments = browserOpeningSegments
+	}
 	p := &relayProducer{s: s, tl: tl, log: log, caps: caps, info: info, dec: dec, cut: cut}
 	p.bind(ss)
 	// The timeline reads only these flags under its lock; input health is
@@ -199,9 +199,18 @@ func (s *Service) newRelayProducer(ss *session, info core.MediaInfo, caps core.C
 	tl.stalled = func() bool { return p.starving.Load() || p.inputStalled.Load() }
 	p.ingest = newHLSIngest(tl, nil, log, 0, 2)
 	p.ingest.live = true
+	p.ingest.ownTarget = keyframeRelayOpening(info)
 	p.ingest.accept = p.accept
 	p.ingest.split = p.split
 	return p
+}
+
+func keyframeRelayOpening(info core.MediaInfo) bool {
+	return info.Container == "mpegts" && info.Video() != nil
+}
+
+func browserRelayStartup(caps core.ClientCaps) bool {
+	return caps.NativeBrowserLiveHLS || strings.EqualFold(caps.Product, "Plex Web")
 }
 
 // runRelay starts publishing; the lease's release stops the producer.
@@ -278,6 +287,7 @@ func (p *relayProducer) launch(ctx context.Context, info core.MediaInfo, dec cor
 	hls, cancel, err := p.s.startOwnedHLS(ctx, ss, core.HLSRequest{
 		SessionID: id, InputURL: input, LiveInput: true, LiveFromBacklog: backlog,
 		LiveEndOnEOF: hlsInput, Info: info, Decision: dec, SegmentDuration: cut, MultiviewGroup: ss.caps.MultiviewGroup,
+		LiveKeyframeOpening: id == "livetv-"+ss.info.ID && keyframeRelayOpening(info),
 	})
 	return id, hls, cancel, err
 }
@@ -464,6 +474,15 @@ func (p *relayProducer) accept(seg *ownedSegment) bool {
 	}
 	if copyMode && seg.ext == "ts" && !p.damaged.Load() && damageCheckable(seg.format) && p.s != nil {
 		if damaged, detail := p.s.segmentDamaged(seg.data); damaged {
+			// A connection can join mid-GOP, ahead of the parameter sets.
+			// Give subsequent opening cuts a chance before escalating.
+			if p.ingest != nil && p.ingest.ownTarget && !opened && dropped < maxOpeningSkewDrops {
+				p.mu.Lock()
+				p.droppedSkewed++
+				p.mu.Unlock()
+				p.log.Warn("owned relay skipped a damaged opening segment", "detail", detail)
+				return false
+			}
 			// Copy hands damaged pictures straight to the player, which drops
 			// them (seconds of frozen picture). Keep this one off the
 			// playlist; the producer switches to a re-encode that conceals.

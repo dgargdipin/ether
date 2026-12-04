@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/resolver"
 )
 
 func TestReserveWarmsNinetySecondsWithoutDelayingPlay(t *testing.T) {
@@ -385,10 +386,21 @@ func (r *reportingSource) SourceDelivery() core.SourceDelivery {
 
 // Healthy network delivery reported through SourceDeliveryReporter (including
 // background read-ahead and disk play-ahead) must prevent false speed failover
-// when foreground demand reads briefly look slow (#385).
+// when foreground demand reads and the tvOS cache fill look slow.
 func TestSourceDeliveryReporterPreventsFalseSpeedFailover(t *testing.T) {
 	h := newHarness(t, []*fakeRelease{mkv("A", 80_000_000, 100*time.Second), mkv("B", 10_000_000, 100*time.Second)}, []string{"A", "B"}, func(h *harness, o *Options) { o.SpeedCheckInterval = time.Hour })
-	ps := h.prepare(owner, movieKey, "net-delivery")
+	estimator := resolver.New(nil, nil, nil, h.cfg, resolver.Options{Now: h.clock.Now})
+	defer estimator.Close()
+	h.m.deps.Resolver = struct {
+		*fakeResolver
+		core.ClientDeliveryEstimator
+	}{h.resolver, estimator}
+	caps := defaultCaps("net-delivery")
+	caps.Protocol, caps.Platform, caps.ClientIP = "vela", "tvOS", "192.0.2.1"
+	ps, err := h.m.Prepare(t.Context(), owner, movieKey, caps)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s := h.m.lookup(ps.ID)
 	g := s.current()
 	// The background index fill reads g.src; swap the source only after it
@@ -404,13 +416,16 @@ func TestSourceDeliveryReporterPreventsFalseSpeedFailover(t *testing.T) {
 	h.m.deps.HLSLookup = func(string) (core.HLSSession, bool) { return f, true }
 
 	s.recordDelivery(rep.SourceDelivery(), h.clock.Now())
+	h.m.ObserveClientThroughput(ps.ID, 1_200_000)
 	h.clock.Advance(14 * time.Second)
+	h.m.ObserveClientThroughput(ps.ID, 1_200_000)
 	rep.bytes.Store(18_000_000)
 	rep.fetches.Store(28)
 	s.recordDelivery(rep.SourceDelivery(), h.clock.Now())
 	feedFetches(s, 6, 64<<10, 300*time.Millisecond, h.clock.Now())
 
 	h.clock.Advance(8 * time.Second) // t=22s: 14s..22s span inside 20s window
+	h.m.ObserveClientThroughput(ps.ID, 1_200_000)
 	rep.bytes.Store(30_000_000)
 	rep.fetches.Store(45)
 	feedFetches(s, 6, 64<<10, 300*time.Millisecond, h.clock.Now())
@@ -420,6 +435,16 @@ func TestSourceDeliveryReporterPreventsFalseSpeedFailover(t *testing.T) {
 	}
 	if g.backgroundFailover.Load() {
 		t.Fatal("down-failover started despite healthy SourceDelivery throughput")
+	}
+	if got := h.m.clientDeliveryBudget(s); got != 0 {
+		t.Fatalf("cache fill imposed a %d kbps cap without a client stall", got)
+	}
+	h.m.PlaybackProgress(owner.ID, caps.ClientID, movieKey, 10*time.Second, "playing")
+	h.m.PlaybackProgress(owner.ID, caps.ClientID, movieKey, 10*time.Second, "buffering")
+	h.clock.Advance(stallMinimum)
+	h.m.PlaybackProgress(owner.ID, caps.ClientID, movieKey, 10*time.Second, "buffering")
+	if got := h.m.clientDeliveryBudget(s); got != 3500 {
+		t.Fatalf("budget after a mid-play stall = %d kbps, want 3500", got)
 	}
 	h.m.Close()
 	select {

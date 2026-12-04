@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
@@ -370,20 +371,31 @@ func TestKindResolverPendingReturnsErrPreparingNotNoSource(t *testing.T) {
 type pendingSearchIndexer struct {
 	pending  atomic.Bool
 	timedOut atomic.Bool
+	found    atomic.Bool
 }
 
 func (p *pendingSearchIndexer) Name() string { return "pending-indexer" }
+func (p *pendingSearchIndexer) EnabledIndexerStatuses(status string) []core.IndexerSearchStatus {
+	return []core.IndexerSearchStatus{{IndexerID: "slow", Indexer: "Slow", ConfiguredName: "Test indexer", Status: status}}
+}
+func (p *pendingSearchIndexer) EnabledIndexers() []core.IndexerSearchStatus {
+	return p.EnabledIndexerStatuses(core.IndexerStatusAnswered)
+}
 func (p *pendingSearchIndexer) Search(_ context.Context, _ core.SearchRequest) ([]core.Release, error) {
 	return nil, nil
 }
 func (p *pendingSearchIndexer) FetchNZB(_ context.Context, _ core.Release) ([]byte, error) {
 	return nil, core.ErrNotAvailable
 }
-func (p *pendingSearchIndexer) SearchWithOptions(_ context.Context, _ core.SearchRequest, _ core.IndexerSearchOptions) (core.IndexerSearchResult, error) {
+func (p *pendingSearchIndexer) SearchWithOptions(ctx context.Context, req core.SearchRequest, _ core.IndexerSearchOptions) (core.IndexerSearchResult, error) {
+	core.NoteSearchQuery(ctx, core.SearchQuery{Indexer: "Test indexer", Mode: "search", Query: req.Title})
 	if p.pending.Load() {
 		return core.IndexerSearchResult{
-			Indexers: []core.IndexerSearchStatus{{IndexerID: "slow", Indexer: "Slow", Status: core.IndexerStatusPending}},
-			Pending:  []core.IndexerRef{{IndexerID: "slow", Indexer: "Slow"}},
+			Indexers: []core.IndexerSearchStatus{
+				{IndexerID: "fast", Indexer: "Fast", Status: core.IndexerStatusAnswered},
+				{IndexerID: "slow", Indexer: "Slow", ConfiguredName: "Test indexer", Status: core.IndexerStatusPending},
+			},
+			Pending: []core.IndexerRef{{IndexerID: "slow", Indexer: "Slow"}},
 		}, nil
 	}
 	if p.timedOut.Load() {
@@ -391,6 +403,16 @@ func (p *pendingSearchIndexer) SearchWithOptions(_ context.Context, _ core.Searc
 			{IndexerID: "fast", Status: core.IndexerStatusAnswered},
 			{IndexerID: "slow", ConfiguredName: "Test indexer", Status: core.IndexerStatusTimedOut},
 		}}, nil
+	}
+	if p.found.Load() {
+		return core.IndexerSearchResult{
+			Releases: []core.Release{{
+				ID: "rejected-candidate", Name: "Rejected.Video.2026.1080p.WEB-DL",
+				Protocol: core.ProtocolTorrent, InfoHash: strings.Repeat("a", 40),
+				Indexer: "Slow", IndexerID: "slow",
+			}},
+			Indexers: []core.IndexerSearchStatus{{IndexerID: "slow", Indexer: "Slow", Status: core.IndexerStatusAnswered, Results: 1}},
+		}, nil
 	}
 	return core.IndexerSearchResult{
 		Indexers: []core.IndexerSearchStatus{{IndexerID: "slow", Indexer: "Slow", Status: core.IndexerStatusAnswered}},
@@ -412,7 +434,11 @@ func TestKindResolverDeadlinePendingAndSpeculativeNotNegativeCached(t *testing.T
 
 	idx := &pendingSearchIndexer{}
 	idx.pending.Store(true)
-	history := resolver.New(idx, nil, nil, config.Defaults(""), resolver.Options{})
+	var traceSecond atomic.Int64
+	traceSecond.Store(time.Now().Unix())
+	history := resolver.New(idx, nil, nil, config.Defaults(""), resolver.Options{
+		Now: func() time.Time { return time.Unix(traceSecond.Load(), 0) },
+	})
 	defer history.Close()
 	kr := adapters.NewKindResolver(adapters.KindResolverDeps{
 		Manager:   h.mgr,
@@ -429,6 +455,7 @@ func TestKindResolverDeadlinePendingAndSpeculativeNotNegativeCached(t *testing.T
 	var (
 		mode        atomic.Int32 // 0 = DeadlineExceeded, 1 = indexer_search pending + empty, 2 = empty, 3 = ready
 		resolveHits atomic.Int32
+		releaseSlow = make(chan struct{})
 	)
 	const pluginID = "community.example.preparing"
 	h.rt.callContext = func(callCtx context.Context, req plugins.Request) (plugins.Response, error) {
@@ -450,6 +477,32 @@ func TestKindResolverDeadlinePendingAndSpeculativeNotNegativeCached(t *testing.T
 				return plugins.Response{Status: 200, Body: json.RawMessage(`{"sources":[]}`)}, nil
 			case 2:
 				return plugins.Response{Status: 200, Body: json.RawMessage(`{"sources":[]}`)}, nil
+			case 4:
+				if _, err := kr.ResolveSourcesWithResult(callCtx, pluginID, core.SourceQuery{
+					Kind: "indexer_search", Query: "Slow Scene",
+				}); err != nil {
+					return plugins.Response{}, err
+				}
+				<-releaseSlow
+				return plugins.Response{
+					Status: 200,
+					Body:   json.RawMessage(`{"sources":[{"id":"video-slow","pattern":"range","mime":"video/mp4","size":13,"url":"https://media.example/concert.mp4"}]}`),
+				}, nil
+			case 5:
+				if _, err := kr.ResolveSourcesWithResult(callCtx, pluginID, core.SourceQuery{
+					Kind: "indexer_search", Query: "Rejected Video",
+				}); err != nil {
+					return plugins.Response{}, err
+				}
+				body, err := json.Marshal(map[string]any{
+					"sources": []any{},
+					"reason": "No indexed release matched this scene's date (2026-11-28). Checked 27 candidates at Test indexer: " +
+						"https://user:password@example.invalid/path?token=secret UnlistedIndexer bareCredential123 " + strings.Repeat("x", 600),
+				})
+				if err != nil {
+					return plugins.Response{}, err
+				}
+				return plugins.Response{Status: 200, Body: body}, nil
 			default:
 				return plugins.Response{
 					Status: 200,
@@ -490,6 +543,8 @@ func TestKindResolverDeadlinePendingAndSpeculativeNotNegativeCached(t *testing.T
 		{ID: "pending-1", Level: "track", ParentID: "alb-1", Index: 2, Title: "Pending Search Concert", Playable: true},
 		{ID: "empty-1", Level: "track", ParentID: "alb-1", Index: 4, Title: "Unavailable Concert", Playable: true},
 		{ID: "video-1", Level: "video", ParentID: "alb-1", Index: 5, Title: "Unavailable Video", Playable: true},
+		{ID: "slow-video-1", Level: "video", ParentID: "alb-1", Index: 6, Title: "Slow Video", Playable: true},
+		{ID: "reject-video-1", Level: "video", ParentID: "alb-1", Index: 7, Title: "Rejected Video", Playable: true},
 		{ID: "spec-1", Level: "track", ParentID: "alb-1", Index: 3, Title: "Speculative Miss Concert", Playable: true},
 	}); err != nil {
 		t.Fatalf("KindUpsert: %v", err)
@@ -516,13 +571,33 @@ func TestKindResolverDeadlinePendingAndSpeculativeNotNegativeCached(t *testing.T
 	// pending background indexers must return ErrPreparing (not ErrNotAvailable)
 	// and must NOT save a 60s negative cache row.
 	mode.Store(1)
-	_, err = kr.OpenKind(ctx, viewer, pendingItem.Key, nil)
+	deviceCtx := core.WithSearchClient(ctx, "music-device")
+	// Record the search and the decision at the same instant, as on clocks
+	// with coarse resolution. Both belong in the device's support capture.
+	from := time.Unix(traceSecond.Add(1), 0)
+	_, err = kr.OpenKind(deviceCtx, viewer, pendingItem.Key, nil)
 	if !errors.Is(err, core.ErrPreparing) || errors.Is(err, core.ErrNotAvailable) {
 		t.Fatalf("pending-indexer OpenKind err = %v, want core.ErrPreparing (not ErrNotAvailable)", err)
 	}
 	if _, ok, rerr := h.items.GetPartResolution(ctx, pendingItem.Ref, nil); ok || rerr != nil {
 		t.Fatalf("pending-indexer saved negative resolution: ok=%v err=%v", ok, rerr)
 	}
+	until := from
+	traces, err := history.SupportTraces(ctx, from, until, viewer.ID, "music-device")
+	if err != nil || len(traces) != 2 {
+		t.Fatalf("expected a search and a decision for the playing device: %+v, %v", traces, err)
+	}
+	queryTrace, decisionTrace := traces[0].Trace, traces[1].Trace
+	if queryTrace.TitleKey != pendingItem.Key || queryTrace.UserID != viewer.ID ||
+		len(queryTrace.Queries) != 1 || queryTrace.Queries[0].Indexer != "Test indexer" ||
+		decisionTrace.UserID != viewer.ID || decisionTrace.ClientID != "music-device" {
+		t.Fatalf("wrong plugin search or decision trace: %+v", traces)
+	}
+	other, err := history.SupportTraces(ctx, from, until, viewer.ID, "other-device")
+	if err != nil || len(other) != 0 {
+		t.Fatalf("plugin search leaked into another device's capture: %+v, %v", other, err)
+	}
+
 	// A terminal timeout alongside an answered indexer is still incomplete.
 	idx.pending.Store(false)
 	idx.timedOut.Store(true)
@@ -555,13 +630,16 @@ func TestKindResolverDeadlinePendingAndSpeculativeNotNegativeCached(t *testing.T
 		t.Fatalf("successful play missing its winner trace: %+v, %v", entry, err)
 	}
 
-	// 3. A speculative detail warm (KindVersions with SpeculativeIndexerWork)
-	// returning 0 sources must NOT persist a 60s negative cache row that blocks
-	// a subsequent explicit Play.
+	// 3. A cache-only detail read must not call a source-searching plugin on a
+	// cold item. The plugin could store an album-wide miss in its own KV.
 	mode.Store(2)
 	specCtx := core.WithIndexerPurpose(ctx, core.IndexerPurposeDetail)
+	beforeDetail := resolveHits.Load()
 	if _, err := kr.KindVersions(specCtx, viewer, specItem.Key, nil, true); err != nil {
 		t.Fatalf("speculative KindVersions: %v", err)
+	}
+	if got := resolveHits.Load() - beforeDetail; got != 0 {
+		t.Fatalf("cold cache-only detail made %d resolver calls, want 0", got)
 	}
 	if _, ok, rerr := h.items.GetPartResolution(ctx, specItem.Ref, nil); ok || rerr != nil {
 		t.Fatalf("speculative detail miss persisted negative cache: ok=%v err=%v", ok, rerr)
@@ -573,6 +651,13 @@ func TestKindResolverDeadlinePendingAndSpeculativeNotNegativeCached(t *testing.T
 		t.Fatalf("explicit Play after speculative miss: %v", err)
 	}
 	_ = media2.Closer.Close()
+	versions, err := kr.KindVersions(specCtx, viewer, specItem.Key, nil, true)
+	if err != nil || len(versions) != 2 {
+		t.Fatalf("warm cache-only detail returned %d versions, err = %v", len(versions), err)
+	}
+	if got := resolveHits.Load() - beforeDetail; got != 1 {
+		t.Fatalf("detail, Play, then detail made %d resolver calls, want 1", got)
+	}
 
 	// 4. A terminal empty track reply is unavailable for this open. The
 	// next explicit play can immediately resolve a source.
@@ -591,6 +676,47 @@ func TestKindResolverDeadlinePendingAndSpeculativeNotNegativeCached(t *testing.T
 		t.Fatalf("explicit Play after terminal track miss: %v", err)
 	}
 	_ = media3.Closer.Close()
+
+	// A foreground wait ending while an indexer search and its retained
+	// resolve are still running is retryable preparation. It is not a hard
+	// timeout, and its client-facing diagnostic must not name one pending
+	// indexer when the mixed search has already received other answers.
+	idx.pending.Store(true)
+	mode.Store(4)
+	slowVideo, _, _ := h.items.GetByExternal(ctx, pluginID, "recordings", "slow-video-1")
+	waitKR := adapters.NewKindResolver(adapters.KindResolverDeps{
+		Manager: h.mgr, Libraries: h.libs, Items: h.items, Blobs: h.blobs, Catalog: h.catalog,
+		Indexer: idx, Resolver: history, HTTP: httpClient, PreparingWait: 250 * time.Millisecond,
+	})
+	defer waitKR.Close()
+	_, err = waitKR.OpenKind(playCtx, viewer, slowVideo.Key, nil)
+	close(releaseSlow)
+	if !errors.Is(err, core.ErrPreparing) || errors.Is(err, core.ErrPrepareSlow) {
+		t.Fatalf("retained mixed search error = %v, want ordinary preparing retry", err)
+	}
+	rows, _, err = history.History(ctx, resolver.HistoryFilter{TitleKey: slowVideo.Key})
+	if err != nil || len(rows) == 0 || strings.Contains(rows[0].Error, "Test indexer") {
+		t.Fatalf("retained mixed search blamed a pending indexer: %+v, %v", rows, err)
+	}
+	media4, err := waitKR.OpenKind(playCtx, viewer, slowVideo.Key, nil)
+	if err != nil {
+		t.Fatalf("retry did not consume retained resolve: %v", err)
+	}
+	_ = media4.Closer.Close()
+
+	// Recognized plugin rejections show server-authored text. The
+	// arbitrary diagnostic, including unrecognized names and bare tokens, stays private.
+	idx.pending.Store(false)
+	idx.found.Store(true)
+	mode.Store(5)
+	rejectedVideo, _, _ := h.items.GetByExternal(ctx, pluginID, "recordings", "reject-video-1")
+	_, err = kr.OpenKind(playCtx, viewer, rejectedVideo.Key, nil)
+	if !errors.Is(err, core.ErrKindCandidatesRejected) {
+		t.Fatalf("plugin rejection error = %v", err)
+	}
+	if detail := frontend.PlaybackProblemDetail(err); detail != "No indexed release matched this scene's date." {
+		t.Fatalf("unsafe or missing plugin rejection detail: %q", detail)
+	}
 
 	// A playback version lookup surfaces the first miss. Another explicit
 	// play can retry, and a second empty answer starts the negative cache.

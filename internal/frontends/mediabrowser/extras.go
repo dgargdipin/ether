@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -216,7 +217,7 @@ func (i *instance) authorizedItem(w http.ResponseWriter, r *http.Request) (front
 	return detail, true
 }
 
-func (i *instance) extraPlayback(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey, playback bool) bool {
+func (i *instance) extraPlayback(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey, credential string, playback bool) bool {
 	if key.IsPreroll() && i.host.Prerolls != nil {
 		i.prerollPlayback(w, r, key)
 		return true
@@ -241,14 +242,15 @@ func (i *instance) extraPlayback(w http.ResponseWriter, r *http.Request, viewer 
 	}
 	source := sources[0].(map[string]any)
 	if playback {
-		container, rawURL, _, err := i.host.ExtraStreams.Open(r.Context(), key)
-		if err != nil || !publicExtraURL(rawURL) {
-			http.Error(w, "Playback unavailable", http.StatusServiceUnavailable)
-			return true
+		sourceID := i.extraGrants.issue(key, credential, device(r))
+		path := staticSourcePath(r, key, sourceID, false)
+		source["Id"] = sourceID
+		source["Path"] = path
+		source["DirectStreamUrl"] = path
+		if i.protocol == "emby" {
+			source["AddApiKeyToDirectStreamUrl"] = false
 		}
-		if container != "" {
-			source["Container"] = container
-		}
+		source["Protocol"] = "Http"
 	}
 	jsonReply(w, map[string]any{"MediaSources": []any{source}, "PlaySessionId": ""})
 	return true
@@ -273,6 +275,16 @@ func (i *instance) serveExtra(w http.ResponseWriter, r *http.Request, viewer *fr
 		return
 	}
 
+	if streams, ok := i.host.ExtraStreams.(frontend.ProgressiveExtraStreams); ok {
+		err := rangefile.ServeExtra(w, r, streams, key, "extra:"+key.String()+":")
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, frontend.ErrNotAvailable) {
+			http.Error(w, "Playback unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
 	if cached, ok := i.host.ExtraStreams.(frontend.CachedExtraStreams); ok {
 		file, mime, err := cached.OpenCachedExtra(r.Context(), key)
 		if err == nil {
@@ -388,7 +400,14 @@ func (i *instance) away(r *http.Request) bool {
 	if !ok {
 		return true
 	}
-	return !clientnet.LAN(ip)
+	return !i.playbackLAN(ip)
+}
+
+func (i *instance) playbackLAN(ip netip.Addr) bool {
+	if i.host.HostConfig == nil {
+		return clientnet.LAN(ip)
+	}
+	return clientnet.PlaybackLAN(ip, i.host.HostConfig().Server.HomeNetworks)
 }
 
 // prerollPlayback answers PlaybackInfo for a pre-roll: a direct-play MP4.

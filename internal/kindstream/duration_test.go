@@ -23,8 +23,7 @@ import (
 // video track so transcode.ProbeHeader reads exact duration and dimensions
 // without external test fixtures.
 func buildSyntheticMKV(durationSec float64, width, height uint64) []byte {
-	var encID func(uint32) []byte
-	encID = func(id uint32) []byte {
+	encID := func(id uint32) []byte {
 		var out []byte
 		switch {
 		case id <= 0xff:

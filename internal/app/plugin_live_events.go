@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/httpjson"
 	"github.com/braedonsaunders/ether/internal/liveevents"
 	"github.com/braedonsaunders/ether/internal/plugins"
@@ -75,26 +76,32 @@ type pluginLiveEventsOverview struct {
 // The plugin drawer reads the hub snapshot with GET and subscribes to feed
 // polling for the lifetime of a POST stream.
 func (a *App) wrapPluginLiveEventsHandler(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-		if len(parts) == 2 && parts[1] == "live-events" && parts[0] != "" {
-			a.handlePluginLiveEvents(w, r, parts[0])
-			return
-		}
-		if len(parts) == 2 && parts[0] == "screens" && parts[1] == "overlay-order" {
-			a.handleOverlayOrder(w, r)
-			return
-		}
-		if len(parts) == 2 && parts[1] == "screen-publish" && parts[0] != "" {
-			a.handleScreenPublish(w, r, parts[0])
-			return
-		}
-		if len(parts) == 4 && parts[0] == "studio" && parts[1] == "projects" && parts[3] == "screen-preview" && parts[2] != "" {
-			a.handleScreenPreview(w, r, parts[2])
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+	s := route.NewSwitch(route.TrimmedSegments, next)
+	for _, method := range []string{http.MethodGet, http.MethodPost, "*"} {
+		s.HandleWhen(method, "/{id}/live-events", route.NonEmpty("id"), http.HandlerFunc(a.servePluginLiveEvents))
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPut, "*"} {
+		s.HandleFunc(method, "/screens/overlay-order", a.handleOverlayOrder)
+	}
+	for _, method := range []string{http.MethodPut, "*"} {
+		s.HandleWhen(method, "/{id}/screen-publish", route.NonEmpty("id"), http.HandlerFunc(a.serveScreenPublish))
+	}
+	for _, method := range []string{http.MethodPost, "*"} {
+		s.HandleWhen(method, "/studio/projects/{id}/screen-preview", route.NonEmpty("id"), http.HandlerFunc(a.serveScreenPreview))
+	}
+	return s
+}
+
+func (a *App) servePluginLiveEvents(w http.ResponseWriter, r *http.Request) {
+	a.handlePluginLiveEvents(w, r, r.PathValue("id"))
+}
+
+func (a *App) serveScreenPublish(w http.ResponseWriter, r *http.Request) {
+	a.handleScreenPublish(w, r, r.PathValue("id"))
+}
+
+func (a *App) serveScreenPreview(w http.ResponseWriter, r *http.Request) {
+	a.handleScreenPreview(w, r, r.PathValue("id"))
 }
 
 func (a *App) handlePluginLiveEvents(w http.ResponseWriter, r *http.Request, pluginID string) {

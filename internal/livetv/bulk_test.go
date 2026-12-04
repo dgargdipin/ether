@@ -218,6 +218,111 @@ func TestChannelBatchRefreshInterleavingPostgres(t *testing.T) {
 	}
 }
 
+// Pause a real refresh after its override snapshot but before it writes any
+// channel row. An uncoordinated single-channel save (PUT /channels/:id) must
+// not bypass the channel writer lock, interleave with the import, or deadlock (40P01).
+func TestChannelSaveRefreshInterleavingPostgres(t *testing.T) {
+	if os.Getenv(store.TestPostgresEnv) == "" {
+		t.Skip("requires isolated PostgreSQL")
+	}
+	s := testService(t, Options{})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	src := Source{ID: "panel-save", Name: "Panel", Playlist: "#EXTM3U\n#EXTINF:-1 tvg-id=\"news\" tvg-chno=\"10\" group-title=\"Provider\",News\nhttps://provider.invalid/news.ts\n"}
+	if _, err := s.ImportSource(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	cs, _ := s.Channels(ctx)
+	target := cs[0]
+	src.Playlist = strings.Replace(src.Playlist, "tvg-chno=\"10\" group-title=\"Provider\",News\n", "tvg-chno=\"99\" group-title=\"Provider\",News HD\n", 1)
+	_, err := s.o.DB.ExecContext(ctx, `CREATE FUNCTION save_pause_refresh() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(987654322); RETURN NULL; END $$;
+ CREATE TRIGGER save_pause_refresh BEFORE INSERT OR UPDATE OR DELETE ON livetv_channels FOR EACH STATEMENT EXECUTE FUNCTION save_pause_refresh();`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := s.o.DB.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	if _, err := blocker.ExecContext(ctx, "SELECT pg_advisory_lock(987654322)"); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	unlock := func() {
+		once.Do(func() { blocker.ExecContext(context.Background(), "SELECT pg_advisory_unlock(987654322)") })
+	}
+	importDone := make(chan error, 1)
+	saveDone := make(chan error, 1)
+	importRead, saveRead, saveStarted := false, false, false
+	defer func() {
+		unlock()
+		if !importRead {
+			<-importDone
+		}
+		if saveStarted && !saveRead {
+			<-saveDone
+		}
+	}()
+	go func() { _, err := s.ImportSource(ctx, src); importDone <- err }()
+	for {
+		var paused bool
+		if err := s.o.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objid=987654322 AND NOT granted)").Scan(&paused); err != nil {
+			t.Fatal(err)
+		}
+		if paused {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	target.Favorite = true
+	target.Group = "Owner custom group"
+	saveStarted = true
+	go func() {
+		_, err := s.SaveChannel(ctx, target)
+		saveDone <- err
+	}()
+	writerLockID := store.LockHash("livetv-channel-writer")
+	for {
+		select {
+		case err := <-saveDone:
+			saveRead = true
+			t.Fatalf("SaveChannel bypassed refresh lock while import transaction held the writer: %v", err)
+		default:
+		}
+		var writerWaiting bool
+		q := `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = $1 AND NOT granted)`
+		if err := s.o.DB.QueryRowContext(ctx, q, writerLockID).Scan(&writerWaiting); err != nil {
+			t.Fatal(err)
+		}
+		if writerWaiting {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	unlock()
+	if err := <-importDone; err != nil {
+		importRead = true
+		t.Fatalf("import failed: %v", err)
+	}
+	importRead = true
+	if err := <-saveDone; err != nil {
+		saveRead = true
+		t.Fatalf("SaveChannel failed: %v", err)
+	}
+	saveRead = true
+	final, err := s.Channel(ctx, target.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !final.Favorite || final.Group != "Owner custom group" {
+		t.Fatalf("owner overrides lost: favorite=%v group=%q", final.Favorite, final.Group)
+	}
+	if final.Number != "99" || final.ProviderNumber != "99" {
+		t.Fatalf("refreshed channel number lost: number=%q providerNumber=%q", final.Number, final.ProviderNumber)
+	}
+}
+
 func TestChannelBatchMultiSourceLockOrderPostgres(t *testing.T) {
 	if os.Getenv(store.TestPostgresEnv) == "" {
 		t.Skip("requires isolated PostgreSQL")

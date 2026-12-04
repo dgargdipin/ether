@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/releasehealth"
 	"github.com/braedonsaunders/ether/internal/stream"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -20,6 +22,11 @@ const vaultStreamPrefix = "vault-record:"
 
 func (a *App) vaultStreamOptions(cfg config.Config) stream.Options {
 	o := stream.OptionsFromConfig(cfg)
+	cacheDir := filepath.Join(a.opts.DataDir, "cache")
+	if a.cache != nil {
+		cacheDir = a.cache.Directory()
+	}
+	o.DiscLayoutCacheDir = filepath.Join(cacheDir, "disc-menus")
 	o.WantLayout = func(id string) bool { return strings.HasPrefix(id, vaultStreamPrefix) }
 	o.OnLayout = func(id string, l vault.Layout) {
 		if k, ok := strings.CutPrefix(id, vaultStreamPrefix); ok && a.vault != nil {
@@ -40,10 +47,42 @@ func (a *App) vaultStreamOptions(cfg config.Config) stream.Options {
 	return o
 }
 
-func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (core.MediaSource, error) {
-	backend := playbackEngine(a)
-	fallback := func() (core.MediaSource, error) { return backend.Open(ctx, res.Release.ID, res.NZB) }
+func (a *App) checkReleaseResolution(ctx context.Context, res *core.Resolution) error {
 	r := res.Release
+	if a.releaseHealth == nil || (r.Protocol != "" && r.Protocol != core.ProtocolUsenet) || debrid.IsPayload(res.NZB) {
+		return nil
+	}
+	if releasehealth.PlaybackContext(ctx) {
+		ctx = releasehealth.WithLookupBudget(ctx)
+		if err := a.releaseHealth.CheckSearch(ctx, r); err != nil {
+			return err
+		}
+		return a.releaseHealth.CheckNZB(ctx, r, res.NZB)
+	}
+	return a.releaseHealth.CheckBlocklist(r, res.NZB)
+}
+
+func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (src core.MediaSource, resultErr error) {
+	r := res.Release
+	observationData := res.NZB
+	if a.releaseHealth != nil && (r.Protocol == core.ProtocolUsenet || r.Protocol == "") && !debrid.IsPayload(res.NZB) {
+		if a.releaseHealth.Observing() &&
+			releasehealth.PlaybackContext(ctx) {
+			var evidence *core.ReleaseEvidence
+			ctx, evidence = core.WithReleaseEvidence(ctx)
+			defer func() {
+				a.releaseHealth.Observe(ctx, r, nil, observationData, evidence, resultErr, src != nil, true, !res.HealthVerified || resultErr != nil)
+			}()
+		}
+	}
+	backend := playbackEngine(a)
+	fallback := func() (core.MediaSource, error) {
+		src, err := backend.Open(ctx, res.Release.ID, res.NZB)
+		if err != nil {
+			return src, err
+		}
+		return stream.ExpandDiscSource(ctx, src)
+	}
 	if debrid.IsPayload(res.NZB) || a.vault == nil || a.engine == nil || backend != a.media || r.Protocol != core.ProtocolUsenet {
 		return fallback()
 	}
@@ -75,6 +114,14 @@ func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (co
 	if rec == nil || rec.NZB == nil {
 		return fallback()
 	}
+	if len(res.NZB) == 0 {
+		observationData = rec.XML
+		if a.releaseHealth != nil {
+			if err := a.releaseHealth.CheckBlocklist(r, rec.XML); err != nil {
+				return nil, err
+			}
+		}
+	}
 	copyRec := *rec
 	doc := *rec.NZB
 	if t := r.Target; t != nil {
@@ -105,7 +152,7 @@ func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (co
 	} else if !bytes.Equal(res.NZB, rec.XML) {
 		target = res.NZB
 	}
-	src, err := a.engine.OpenRecordAlias(ctx, r.ID, vaultStreamPrefix+string(key), &copyRec, target)
+	src, err = a.engine.OpenRecordAlias(ctx, r.ID, vaultStreamPrefix+string(key), &copyRec, target)
 	if errors.Is(err, stream.ErrInvalidNZB) && len(target) > 0 {
 		return fallback()
 	}

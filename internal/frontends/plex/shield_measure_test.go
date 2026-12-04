@@ -216,10 +216,3 @@ func TestShieldDisabledDetailDoesNoSourceIO(t *testing.T) {
 		}
 	}
 }
-
-type shieldSlowVariants struct{ core.VariantResolver }
-
-func (v *shieldSlowVariants) Variants(ctx context.Context, r core.ResolveRequest, n int) ([]core.ReleaseVariant, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
-}

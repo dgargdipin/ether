@@ -66,9 +66,19 @@ func (r Response) PendingFallback() func() error {
 	return r.pendingFallback
 }
 
+// CallSingleSlice makes one guest call without polling or launching a pending job.
+func (m *Manager) CallSingleSlice(ctx context.Context, pluginID string, req Request) (Response, error) {
+	return m.callOnce(ctx, pluginID, req)
+}
+
+func isPendingResolverRoute(path string) bool {
+	return strings.HasPrefix(path, "/ether/v1/kinds/") && !strings.HasSuffix(path, "/live/resolve") &&
+		(strings.HasSuffix(path, "/resolve") || strings.HasSuffix(path, "/match"))
+}
+
 // Call applies the total pending budget to kind resolvers and matchers.
 func (m *Manager) Call(ctx context.Context, pluginID string, req Request) (Response, error) {
-	if !strings.HasPrefix(req.Path, "/ether/v1/kinds/") || strings.HasSuffix(req.Path, "/live/resolve") || (!strings.HasSuffix(req.Path, "/resolve") && !strings.HasSuffix(req.Path, "/match")) {
+	if !isPendingResolverRoute(req.Path) {
 		return m.callOnce(ctx, pluginID, req)
 	}
 	parent := ctx

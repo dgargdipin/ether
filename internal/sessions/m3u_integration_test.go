@@ -84,7 +84,8 @@ func TestM3UChannelUsesScopedBrokerAndRevalidates(t *testing.T) {
 		return w
 	}
 	playlist := call(http.MethodGet, "/m3u/grant/playlist.m3u")
-	if playlist.Code != http.StatusOK || strings.Contains(playlist.Body.String(), "/grant/") || live.tunes.Load() != 0 {
+	header, channels, _ := strings.Cut(playlist.Body.String(), "\n")
+	if playlist.Code != http.StatusOK || !strings.Contains(header, `url-tvg="http://ether.local/m3u/grant/guide.xml"`) || strings.Contains(channels, "/grant/") || live.tunes.Load() != 0 {
 		t.Fatalf("playlist %d %q tunes=%d", playlist.Code, playlist.Body.String(), live.tunes.Load())
 	}
 	var mediaURLs []string

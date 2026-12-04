@@ -35,7 +35,7 @@ func run() error {
 	flag.StringVar(&cfg.Input, "input", "", "local fixture media file (required)")
 	flag.StringVar(&cfg.FFmpeg, "ffmpeg", "", "ffmpeg path (default: Manager discovery)")
 	flag.StringVar(&cfg.FFprobe, "ffprobe", "", "ffprobe path (default: Manager discovery)")
-	flag.StringVar(&cfg.HWAccel, "hwaccel", "none", "none|auto|videotoolbox|nvenc|qsv|vaapi")
+	flag.StringVar(&cfg.HWAccel, "hwaccel", "none", "none|auto|videotoolbox|nvenc|qsv|vaapi|amf")
 	flag.StringVar(&cfg.Mode, "mode", "transcode", "transcode|remux (remux is the stream-copy control)")
 	flag.StringVar(&cfg.Codec, "codec", "h264", "target video codec for -mode transcode: h264|hevc")
 	flag.IntVar(&cfg.MaxHeight, "max-height", 0, "max output height; 0 = source height")

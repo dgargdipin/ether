@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/archive/archivetest"
@@ -149,6 +150,9 @@ func TestISOMultiDiscMainFeature(t *testing.T) {
 			}
 			if got := readAll(t, src, 64<<10); !bytes.Equal(got, want) {
 				t.Fatal("discs were not joined in order")
+			}
+			if got := src.(interface{ AuthoredDuration() time.Duration }).AuthoredDuration(); got != 20*time.Second {
+				t.Fatalf("joined Blu-ray authored duration = %v, want 20s", got)
 			}
 		})
 	}

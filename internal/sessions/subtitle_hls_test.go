@@ -76,6 +76,81 @@ func TestHLSTextTracks(t *testing.T) {
 	}
 }
 
+// Anime releases carry only ASS text tracks. Jellyfin delivers them to a
+// WebVTT-by-HLS client as WebVTT; bitmap tracks still are not text.
+func TestHLSTextTracksIncludeASS(t *testing.T) {
+	info := core.MediaInfo{Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc"},
+		{Index: 2, Type: "audio", Codec: "opus"},
+		{Index: 4, Type: "subtitle", Codec: "ass", Language: "eng", Title: "English [MTBB]"},
+		{Index: 11, Type: "subtitle", Codec: "pgs", Language: "eng"},
+		{Index: 12, Type: "subtitle", Codec: "ass", Language: "eng", Title: "English Forced [MTBB]", Forced: true},
+		{Index: 22, Type: "subtitle", Codec: "ssa", Language: "spa"},
+	}}
+	if got := hlsTextTracks("jellyfin", swiftfinAVPlayerCaps(), info); !slices.Equal(got, []int{4, 12, 22}) {
+		t.Fatalf("tracks %v", got)
+	}
+}
+
+// A client that draws embedded ASS itself keeps its ASS tracks: converting
+// them to WebVTT would drop their styling and stop direct play. Jellyfin
+// likewise prefers such a profile over converting the track for HLS.
+func TestHLSTextTracksLeaveASSToClientsThatRenderIt(t *testing.T) {
+	info := core.MediaInfo{Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc"},
+		{Index: 3, Type: "subtitle", Codec: "subrip", Language: "eng"},
+		{Index: 4, Type: "subtitle", Codec: "ass", Language: "eng"},
+		{Index: 5, Type: "subtitle", Codec: "ssa", Language: "spa"},
+	}}
+	embed := core.ClientCaps{Profiles: &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{
+		{Format: "ass", Method: "Embed"}, {Format: "ssa", Method: "Embed"},
+		{Format: "vtt", Method: "Hls"},
+	}}}
+	if got := hlsTextTracks("jellyfin", embed, info); !slices.Equal(got, []int{3}) {
+		t.Errorf("ASS Embed client: tracks %v, want only the SubRip track", got)
+	}
+	embed.Profiles.Subtitles = []core.ClientSubtitleProfile{
+		{Format: " ASS, SSA ", Method: "Embed"}, {Format: "vtt", Method: "Hls"},
+	}
+	if got := hlsTextTracks("jellyfin", embed, info); !slices.Equal(got, []int{3}) {
+		t.Errorf("combined ASS/SSA Embed profile: tracks %v, want only the SubRip track", got)
+	}
+	// PlaybackInfo offers text sidecars only as WebVTT, so an External ASS
+	// profile never gets the ASS file. Its ASS tracks are renditions like
+	// any other text (TestPlaybackInfoExternalASSClientGetsHLSRenditions).
+	external := core.ClientCaps{Profiles: &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{
+		{Format: "ass", Method: "External"}, {Format: "ssa", Method: "External"},
+		{Format: "vtt", Method: "Hls"},
+	}}}
+	if got := hlsTextTracks("jellyfin", external, info); !slices.Equal(got, []int{3, 4, 5}) {
+		t.Errorf("ASS External client: tracks %v", got)
+	}
+	// Burning in is the server's job: a client that only asks for that still
+	// gets the converted text, as from Jellyfin.
+	encode := core.ClientCaps{Profiles: &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{
+		{Format: "ass", Method: "Encode"}, {Format: "vtt", Method: "Hls"},
+	}}}
+	if got := hlsTextTracks("jellyfin", encode, info); !slices.Equal(got, []int{3, 4, 5}) {
+		t.Errorf("ASS Encode client: tracks %v", got)
+	}
+}
+
+// A client that takes HLS renditions besides its own paths (Silo) delivers
+// ASS through its styled artifact, so only its plain text tracks become
+// renditions.
+func TestHLSTextTracksLeaveASSToRenditionCapableClients(t *testing.T) {
+	info := core.MediaInfo{Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc"},
+		{Index: 3, Type: "subtitle", Codec: "subrip", Language: "eng"},
+		{Index: 4, Type: "subtitle", Codec: "ass", Language: "eng"},
+		{Index: 5, Type: "subtitle", Codec: "ssa", Language: "spa"},
+	}}
+	caps := core.ClientCaps{HLSTextRenditions: true}
+	if got := hlsTextTracks("silo", caps, info); !slices.Equal(got, []int{3}) {
+		t.Fatalf("tracks %v, want only the SubRip track", got)
+	}
+}
+
 type hlsTextTestSession struct {
 	fakeMediaSession
 	tracks []int

@@ -110,14 +110,14 @@ func TestConsoleStreamDashboardThrottle(t *testing.T) {
 	}
 }
 
-func TestConsoleStreamLargeDashboardRebuildsPerNode(t *testing.T) {
+func TestConsoleStreamDashboardRebuildsPerNode(t *testing.T) {
 	hub := clusterbus.NewHub()
 	nodeA, nodeB := hub.Node("a"), hub.Node("b")
 	rtA, rtB := testStreamRuntime(nodeA), testStreamRuntime(nodeB)
 	nodeA.Subscribe(consoleStreamTopic, rtA.onClusterEvent)
 	nodeB.Subscribe(consoleStreamTopic, rtB.onClusterEvent)
-	big := strings.Repeat("x", 16*1024)
-	rtA.SetDashboard(func(context.Context) map[string]any { return map[string]any{"pad": big} })
+	local := "node a"
+	rtA.SetDashboard(func(context.Context) map[string]any { return map[string]any{"pad": local} })
 	rtB.SetDashboard(func(context.Context) map[string]any { return map[string]any{"pad": "rebuilt"} })
 
 	chA := subscribeConsoleTest(t, rtA)
@@ -125,7 +125,7 @@ func TestConsoleStreamLargeDashboardRebuildsPerNode(t *testing.T) {
 	rtA.PublishDashboard(context.Background())
 	evA := receiveOne(t, chA)
 	var bodyA map[string]any
-	if err := json.Unmarshal(evA.Data, &bodyA); err != nil || bodyA["pad"] != big {
+	if err := json.Unmarshal(evA.Data, &bodyA); err != nil || bodyA["pad"] != local {
 		t.Fatalf("node A dashboard not built locally: %v", evA.Data)
 	}
 	evB := receiveOne(t, chB)

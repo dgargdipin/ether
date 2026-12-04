@@ -73,7 +73,9 @@ func TestRenderMPDGolden(t *testing.T) {
 	// TrueHD converted.
 	info := mustParse(t, "mkv_truehd_atmos.json")
 	info.Duration = 2*time.Hour + 500*time.Millisecond
-	d := dashDecision(info, Decide(info, plexWeb, allow(), Policy{}))
+	caps := plexWeb
+	caps.TranscodeAACMaxChannels = 2
+	d := dashDecision(info, Decide(info, caps, allow(), Policy{}))
 	init, media := PlexDASHURLs("abc")
 	checkGolden(t, "truehd-remux.mpd", renderMPD(info.Duration, DefaultDASHSegmentDuration, init, media, dashReps(info, d)))
 }

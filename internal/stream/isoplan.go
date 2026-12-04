@@ -3,6 +3,7 @@ package stream
 import (
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"path"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/disc/dvd"
 	"github.com/braedonsaunders/ether/internal/iso"
 	"github.com/braedonsaunders/ether/internal/nzb"
 )
@@ -23,12 +25,13 @@ func isISOName(name string) bool { return strings.EqualFold(path.Ext(name), ".is
 // planReader reads a plan's bytes as an io.ReaderAt, for parsing the
 // structure of a disc image held in an archive without extracting it.
 type planReader struct {
-	ctx  context.Context
-	e    *Engine
-	rel  *release
-	p    *plan
-	prio core.Priority
-	fo   fetchOpts
+	ctx             context.Context
+	e               *Engine
+	rel             *release
+	p               *plan
+	prio            core.Priority
+	fo              fetchOpts
+	verifyOnFailure bool
 }
 
 func (r planReader) ReadAt(buf []byte, off int64) (int, error) {
@@ -36,6 +39,16 @@ func (r planReader) ReadAt(buf []byte, off int64) (int, error) {
 		return 0, errEOF
 	}
 	n, err := readPlan(r.ctx, r.e, r.rel, r.p, buf, off, r.prio, r.fo)
+	if err != nil && r.p.invalidateLayout != nil {
+		r.p.invalidateLayout()
+	}
+	if err != nil && r.verifyOnFailure {
+		// The menu fast path intentionally avoids whole-image verification.
+		// Escalate to PAR2 only after a range actually needed by the menu fails.
+		if verifyErr := r.rel.verifyPar2(r.ctx, r.p, r.prio, r.fo, true); verifyErr != nil {
+			return n, verifyErr
+		}
+	}
 	if err == nil && n < len(buf) && off+int64(n) >= r.p.size {
 		err = errEOF
 	}
@@ -44,10 +57,11 @@ func (r planReader) ReadAt(buf []byte, off int64) (int, error) {
 
 // disc is one analysed disc image of a release.
 type disc struct {
-	p   *plan
-	an  *iso.Analysis
-	key string
-	num int
+	folder *discFolder
+	p      *plan
+	an     *iso.Analysis
+	key    string
+	num    int
 }
 
 // maxDiscSiblings bounds how many further candidates are planned in search of
@@ -59,19 +73,36 @@ const maxDiscSiblings = 8
 // provider cannot stall starting playback for minutes.
 const isoAnalyzeTimeout = 90 * time.Second
 
-// analyzeDisc reads the structure of the disc image of p. The image's layout
-// must be exact for the remap that follows, so every volume is verified first.
+// analyzeDisc reads the structure of the disc image of p. Ordinary playback
+// verifies every volume before remapping it; menu navigation verifies a range
+// only after a demanded read fails so it can start from the authored metadata.
 func (b *builder) analyzeDisc(ctx context.Context, p *plan) (*disc, error) {
-	all := make([]int, len(p.vols))
-	for k := range all {
-		all[k] = k
-	}
-	if err := p.ensure(ctx, verifier{e: b.e, prio: b.prio, fo: b.fo}, all); err != nil {
-		return nil, err
+	started := time.Now()
+	var verified time.Duration
+	// Ordinary feature playback keeps the exact whole-image verification it
+	// has always used. Disc navigation is deliberately demand-driven: ISO
+	// metadata and authored menu members are range-readable, and readPlan
+	// verifies each archive volume when a requested range first reaches it.
+	// Verifying every volume here turns a few small menu reads into a complete
+	// 25-90 GB cold-disc walk before the VM can start.
+	//
+	// DiscNavigation is set only by the broker after the effective Disc menus
+	// setting has admitted a menu request. Nothing on title detail/Home enters
+	// this path, so disabling Disc menus also prevents these reads entirely.
+	if !core.DiscNavigation(ctx) {
+		all := make([]int, len(p.vols))
+		for k := range all {
+			all[k] = k
+		}
+		verifyStarted := time.Now()
+		if err := p.ensure(ctx, verifier{e: b.e, prio: b.prio, fo: b.fo}, all); err != nil {
+			return nil, err
+		}
+		verified = time.Since(verifyStarted)
 	}
 	actx, cancel := context.WithTimeout(ctx, isoAnalyzeTimeout)
 	defer cancel()
-	rd := planReader{ctx: actx, e: b.e, rel: b.rel, p: p, prio: b.prio, fo: b.fo}
+	rd := planReader{ctx: actx, e: b.e, rel: b.rel, p: p, prio: b.prio, fo: b.fo, verifyOnFailure: core.DiscNavigation(ctx)}
 	an, err := iso.Analyze(actx, rd, p.size, nil)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -87,6 +118,7 @@ func (b *builder) analyzeDisc(ctx context.Context, p *plan) (*disc, error) {
 		// candidate in the release still may.
 		return nil, fmt.Errorf("%w: %s is not a readable disc image: %v", ErrNoPlayableFile, p.name, err)
 	}
+	b.e.log.Debug("disc image analysed", "navigation", core.DiscNavigation(ctx), "volumes", len(p.vols), "verify", verified, "analysis", time.Since(started)-verified, "total", time.Since(started), "format", an.Menus.Format)
 	key, num := iso.GroupKey(an.Label, p.name)
 	return &disc{p: p, an: an, key: key, num: num}, nil
 }
@@ -131,6 +163,9 @@ func (b *builder) expandISO(ctx context.Context, first *plan, siblings func(cont
 	if err != nil {
 		return nil, err
 	}
+	if d0.an.Menus.Format == "dvd" && !core.DiscNavigation(ctx) {
+		return b.expandDVD(ctx, d0)
+	}
 	group := []*disc{d0}
 	if len(d0.an.MainFeature) > 0 && siblings != nil {
 		// One budget for finding and reading every further disc: past it,
@@ -154,13 +189,64 @@ func (b *builder) expandISO(ctx context.Context, first *plan, siblings func(cont
 	}
 	if len(group) > 1 {
 		b.e.log.Debug("multi-disc main feature", "key", d0.key, "discs", len(group))
-		return b.isoPlan(group, strings.ToLower(d0.key)+".m2ts", mainFeature(group))
+		return b.discFeaturePlan(d0, group, strings.ToLower(d0.key)+".m2ts", mainFeature(group))
 	}
 	files, name := isoFeature(d0.an, first.name)
 	if len(files) == 0 {
 		return nil, fmt.Errorf("%w: disc image %s holds no video (%d files)", ErrNoPlayableFile, first.name, len(d0.an.Files))
 	}
-	return b.isoPlan(group, name, discFiles(0, files, d0.an))
+	return b.discFeaturePlan(d0, []*disc{d0}, name, discFiles(0, files, d0.an))
+}
+
+func (b *builder) discFeaturePlan(d *disc, group []*disc, name string, files []isoFile) (*plan, error) {
+	p, err := b.isoPlan(group, name, files)
+	if err == nil {
+		p.disc = d
+		var durationTicks int64
+		for _, part := range group {
+			if part.an.DurationTicks <= 0 {
+				durationTicks = 0
+				break
+			}
+			durationTicks += part.an.DurationTicks
+		}
+		p.authoredDuration = time.Duration(durationTicks/45000)*time.Second + time.Duration(durationTicks%45000)*time.Second/45000
+	}
+	return p, err
+}
+
+// expandDVD resolves the longest authored title from the IFOs and maps its
+// cells through the same disc selection code used after a menu's Play Movie
+// action. This works for images and VIDEO_TS folders, including either form
+// nested in an archive.
+func (b *builder) expandDVD(ctx context.Context, d *disc) (*plan, error) {
+	media := &discImage{ctx: ctx, e: b.e, rel: b.rel, d: d, files: indexDiscFiles(d.an.Files)}
+	ifo, err := dvd.LoadFiles(ctx, func(ctx context.Context, name string) (io.ReadCloser, error) {
+		return media.Open(ctx, name)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("stream: reading DVD IFOs: %w", err)
+	}
+	feature, ok := dvd.ResolveMainFeature(ifo)
+	if !ok {
+		return nil, fmt.Errorf("%w: DVD has no authored main title", ErrNoPlayableFile)
+	}
+	var files []discSelectionFile
+	for i := range feature.Targets {
+		_, selected, err := media.dvdFiles(ctx, &feature.Targets[i])
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, selected...)
+	}
+	group, mapped := mapDiscSelection(files)
+	p, err := b.isoPlan(group, fmt.Sprintf("dvd-title-%d.vob", feature.Title), mapped)
+	if err != nil {
+		return nil, err
+	}
+	p.disc = d
+	p.authoredDuration = feature.Duration
+	return p, nil
 }
 
 // minDiscFeaturePercent is how large, as a percentage of the first disc's

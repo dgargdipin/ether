@@ -37,6 +37,39 @@ BEGIN
 END;
 $$;
 CREATE TRIGGER identity_owner_api_owner_lost AFTER UPDATE OF active,is_owner ON auth_users FOR EACH ROW WHEN (NEW.active<>1 OR NEW.is_owner<>1) EXECUTE FUNCTION identity_revoke_owner_api();`)
+	// A logical import suspends triggers, so the trigger above cannot have
+	// revoked a token whose viewer is not an active owner in the imported
+	// rows; this pass does, inside the import's transaction. A consistent
+	// copy (forming a cluster) keeps every other token. A restored backup
+	// keeps none: they are revoked in the same transaction, so the import
+	// never commits without it.
+	store.RegisterRestore("identity_owner_api", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		return func(ctx context.Context, tx *sql.Tx) error {
+			q := `UPDATE identity_grants SET revoked=1 WHERE surface=? AND revoked=0 AND NOT EXISTS (SELECT 1 FROM auth_users u WHERE u.id=identity_grants.viewer_id AND u.active=1 AND u.is_owner=1 AND u.origin<>'dlna_guest')`
+			if store.BackupRestore(ctx) {
+				q = `UPDATE identity_grants SET revoked=1 WHERE surface=? AND revoked=0`
+			}
+			_, err := tx.ExecContext(ctx, q, SurfaceOwnerAPI)
+			return err
+		}, nil
+	})
+}
+
+// OwnerAPISchema is the identity_grants migration that came with owner
+// API tokens. A node whose binary knows it lists, revokes and ends these
+// tokens correctly; an older node shows them with the console sign-ins and
+// revokes them on sign-out everywhere.
+const OwnerAPISchema = 7
+
+// RevokeAllOwnerAPI revokes every owner API token. A start that restored a
+// backup calls it before serving: the backup may hold tokens revoked since
+// it was taken.
+func RevokeAllOwnerAPI(ctx context.Context, db *sql.DB) (int64, error) {
+	res, err := db.ExecContext(ctx, `UPDATE identity_grants SET revoked=1 WHERE surface=? AND revoked=0`, SurfaceOwnerAPI)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // Owner API tokens are named grants on SurfaceOwnerAPI that a script uses
@@ -49,19 +82,22 @@ const (
 )
 
 // ownerAPINoExpiry (9999-12-31T23:59:59.999Z) is stored as the expiry
-// of every owner API token, so the sliding TTL and Prune's expiry
-// sweep never end one. It is a fixed value: touches leave it alone.
+// of an owner API token created without one, so the sliding TTL and
+// Prune's expiry sweep never end it. An expiry chosen at creation is
+// stored instead. Either is fixed: touches leave it alone.
 const ownerAPINoExpiry int64 = 253402300799999
 
 // OwnerAPIGrant is one owner API token as the console lists it. It never
 // carries the secret. ID is the stored hash RevokeSurface takes; LastUsed
-// is 0 until the token is first used.
+// is 0 until the token is first used; Expires is 0 for a token without an
+// expiry.
 type OwnerAPIGrant struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
 	Scope    string `json:"scope"`
 	Created  int64  `json:"createdAt"`
 	LastUsed int64  `json:"lastUsed"`
+	Expires  int64  `json:"expiresAt"`
 }
 
 func validOwnerAPIScope(scope string) bool { return scope == ScopeRead || scope == ScopeFull }
@@ -79,34 +115,50 @@ func validOwnerAPIName(name string) bool {
 }
 
 // IssueOwnerAPI mints a named owner API token for an active owner with
-// exactly one scope, ScopeRead or ScopeFull. The secret is returned once;
-// only its hash is stored.
-func (g *Grants) IssueOwnerAPI(ctx context.Context, ownerID int64, name, scope string) (string, OwnerAPIGrant, error) {
+// exactly one scope, ScopeRead or ScopeFull. A zero expires gives a token
+// with no expiry; otherwise the token ends at expires, which must be in
+// the future. The secret is returned once; only its hash is stored.
+func (g *Grants) IssueOwnerAPI(ctx context.Context, ownerID int64, name, scope string, expires time.Time) (string, OwnerAPIGrant, error) {
 	if !validOwnerAPIScope(scope) {
 		return "", OwnerAPIGrant{}, errors.New("identity: owner API scope must be read or full")
 	}
 	if !validOwnerAPIName(name) {
 		return "", OwnerAPIGrant{}, errors.New("identity: invalid owner API token name")
 	}
+	created := g.now().UnixMilli()
+	until, listed := ownerAPINoExpiry, int64(0)
+	if !expires.IsZero() {
+		// Compare the times before converting: UnixMilli of a time outside
+		// the int64 millisecond range is undefined and can land in range.
+		if !expires.After(time.UnixMilli(created)) || !expires.Before(time.UnixMilli(ownerAPINoExpiry)) {
+			return "", OwnerAPIGrant{}, ErrOwnerAPIExpiry
+		}
+		until, listed = expires.UnixMilli(), expires.UnixMilli()
+		if until <= created || until >= ownerAPINoExpiry {
+			return "", OwnerAPIGrant{}, ErrOwnerAPIExpiry
+		}
+	}
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", OwnerAPIGrant{}, err
 	}
 	device := core.Device{ID: SurfaceOwnerAPI + "-" + hex.EncodeToString(raw[:]), Client: name, Product: ownerAPIProduct}
-	created := g.now().UnixMilli()
-	token, err := g.insertOwnerAPI(ctx, ownerID, device, scope, created)
+	token, err := g.insertOwnerAPI(ctx, ownerID, device, scope, created, until)
 	if err != nil {
 		return "", OwnerAPIGrant{}, err
 	}
 	hash, _ := grantHash(token)
-	return token, OwnerAPIGrant{ID: hash, Name: name, Scope: scope, Created: created}, nil
+	return token, OwnerAPIGrant{ID: hash, Name: name, Scope: scope, Created: created, Expires: listed}, nil
 }
+
+// ErrOwnerAPIExpiry rejects an owner API expiry that is not in the future.
+var ErrOwnerAPIExpiry = errors.New("identity: owner API token expiry must be in the future")
 
 // insertOwnerAPI stores a new owner API grant. Unlike IssueScoped it locks
 // the owner row first, so the insert serializes with a concurrent disable,
 // demotion or transfer: either that change waits and then revokes this
 // grant, or this lock sees the change and mints nothing.
-func (g *Grants) insertOwnerAPI(ctx context.Context, ownerID int64, device core.Device, scope string, created int64) (string, error) {
+func (g *Grants) insertOwnerAPI(ctx context.Context, ownerID int64, device core.Device, scope string, created, expires int64) (string, error) {
 	if ownerID <= 0 {
 		return "", errors.New("identity: owner required")
 	}
@@ -136,7 +188,7 @@ func (g *Grants) insertOwnerAPI(ctx context.Context, ownerID int64, device core.
 		return "", core.ErrUnauthorized
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,surface,device_id,client,product,version,created,last_used,expires,scopes) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM auth_users WHERE id=? AND active=1 AND is_owner=1 AND origin<>'dlna_guest')`,
-		hash, ownerID, SurfaceOwnerAPI, device.ID, device.Client, device.Product, device.Version, created, 0, ownerAPINoExpiry, scope, ownerID)
+		hash, ownerID, SurfaceOwnerAPI, device.ID, device.Client, device.Product, device.Version, created, 0, expires, scope, ownerID)
 	if err != nil {
 		return "", err
 	}
@@ -185,9 +237,9 @@ func (g *Grants) resolveOwnerAPI(ctx context.Context, credential string) (*core.
 	touch, pending := g.pendingTouch(grantTouchKey{hash: hash, surface: SurfaceOwnerAPI})
 	now := g.now().UnixMilli()
 	var stored, scope string
-	var lastUsed int64
-	err = g.db.QueryRowContext(ctx, `SELECT g.hash,g.scopes,g.last_used FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id WHERE g.hash=? AND g.surface=? AND g.viewer_id=? AND g.revoked=0 AND g.expires>? AND u.active=1 AND u.is_owner=1 AND u.origin<>'dlna_guest' AND (g.scopes=? OR g.scopes=?)`,
-		hash, SurfaceOwnerAPI, viewerID, now, ScopeRead, ScopeFull).Scan(&stored, &scope, &lastUsed)
+	var lastUsed, expires int64
+	err = g.db.QueryRowContext(ctx, `SELECT g.hash,g.scopes,g.last_used,g.expires FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id WHERE g.hash=? AND g.surface=? AND g.viewer_id=? AND g.revoked=0 AND g.expires>? AND u.active=1 AND u.is_owner=1 AND u.origin<>'dlna_guest' AND (g.scopes=? OR g.scopes=?)`,
+		hash, SurfaceOwnerAPI, viewerID, now, ScopeRead, ScopeFull).Scan(&stored, &scope, &lastUsed, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", core.ErrUnauthorized
 	}
@@ -203,7 +255,7 @@ func (g *Grants) resolveOwnerAPI(ctx context.Context, credential string) (*core.
 		lastUsed = touch.now
 	}
 	if now-lastUsed >= (30 * time.Second).Milliseconds() {
-		g.enqueueTouch(grantTouchKey{hash: hash, surface: SurfaceOwnerAPI}, grantTouch{viewerID: viewerID, now: now, expires: ownerAPINoExpiry})
+		g.enqueueTouch(grantTouchKey{hash: hash, surface: SurfaceOwnerAPI}, grantTouch{viewerID: viewerID, now: now, expires: expires})
 	}
 	return &copyViewer, scope, nil
 }
@@ -215,7 +267,7 @@ func (g *Grants) ListOwnerAPI(ctx context.Context, ownerID int64) ([]OwnerAPIGra
 	// Read the queue before the rows, as Resolve does: a touch missing
 	// from the queue has already reached the row.
 	pending, _ := g.snapshotTouches()
-	rows, err := g.db.QueryContext(ctx, `SELECT hash,client,scopes,created,last_used FROM identity_grants WHERE viewer_id=? AND surface=? AND revoked=0 AND expires>? ORDER BY created DESC, hash`, ownerID, SurfaceOwnerAPI, g.now().UnixMilli())
+	rows, err := g.db.QueryContext(ctx, `SELECT hash,client,scopes,created,last_used,expires FROM identity_grants WHERE viewer_id=? AND surface=? AND revoked=0 AND expires>? ORDER BY created DESC, hash`, ownerID, SurfaceOwnerAPI, g.now().UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -223,8 +275,11 @@ func (g *Grants) ListOwnerAPI(ctx context.Context, ownerID int64) ([]OwnerAPIGra
 	out := []OwnerAPIGrant{}
 	for rows.Next() {
 		var r OwnerAPIGrant
-		if err := rows.Scan(&r.ID, &r.Name, &r.Scope, &r.Created, &r.LastUsed); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.Scope, &r.Created, &r.LastUsed, &r.Expires); err != nil {
 			return nil, err
+		}
+		if r.Expires == ownerAPINoExpiry {
+			r.Expires = 0
 		}
 		if touch, ok := pending[grantTouchKey{hash: r.ID, surface: SurfaceOwnerAPI}]; ok && touch.now > r.LastUsed {
 			r.LastUsed = touch.now

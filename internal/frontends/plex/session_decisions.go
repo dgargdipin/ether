@@ -73,6 +73,7 @@ func (s *Server) admitStart(w http.ResponseWriter, r *http.Request) *http.Reques
 			return r // nothing to decide; the start refuses it unarmed
 		}
 		s.decisionArms.Arm(owner, p.key)
+		s.clearAttemptTermination(owner.ID)
 		if isPlayableKey(p.key) {
 			s.recentClients.recordTitle(r, pr, p.key, s.now())
 		}

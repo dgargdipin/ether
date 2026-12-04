@@ -36,6 +36,8 @@ export function SourceEditor({
   descriptors,
   lookupPolicy,
   unavailable,
+  mediaType,
+  label: customLabel,
 }: {
   source: Source;
   onChange: (s: Source) => void;
@@ -46,10 +48,12 @@ export function SourceEditor({
   descriptor?: SourceDescriptor;
   descriptors: readonly SourceDescriptor[];
   unavailable?: string;
+  mediaType?: "movie" | "show";
+  label?: string;
   lookupPolicy?: { storedOnly: boolean; onChange: (storedOnly: boolean) => void };
 }) {
   const n = index + 1;
-  const label = t("Source {n}", { n });
+  const label = customLabel ?? t("Source {n}", { n });
   const plugin = descriptor ? isPluginDescriptor(descriptor) : false;
   return (
     <div className="rounded-lg border border-border bg-surface p-3" role="group" aria-label={label}>
@@ -119,6 +123,7 @@ export function SourceEditor({
             onChange={onChange}
             region={region}
             label={label}
+            fixedMediaType={mediaType}
           />
         </div>
       )}
@@ -139,12 +144,14 @@ function SourceBody({
   onChange,
   region,
   label,
+  fixedMediaType,
 }: {
   source: SourceRecord;
   descriptor?: SourceDescriptor;
   onChange: (s: Source) => void;
   region: string;
   label: string;
+  fixedMediaType?: "movie" | "show";
 }) {
   const set = (patch: Record<string, unknown>) => onChange({ ...source, ...patch } as Source);
   switch (descriptor?.meta?.editor) {
@@ -152,27 +159,29 @@ function SourceBody({
       return null;
     case "tmdbChart": {
       const all = paramOptions(paramField(descriptor, "list"));
-      const mediaType = source.mediaType === "show" ? "show" : "movie";
+      const mediaType = fixedMediaType ?? (source.mediaType === "show" ? "show" : "movie");
       const lists = all.filter((l) => !l.media || l.media.includes(mediaType));
       return (
         <div className="flex flex-wrap items-center gap-2">
-          <Segmented
-            ariaLabel={t("{label} media", { label })}
-            size="sm"
-            value={mediaType}
-            onChange={(m) =>
-              set({
-                mediaType: m,
-                list: all.find((l) => l.value === source.list)?.media?.includes(m)
-                  ? source.list
-                  : "popular",
-              })
-            }
-            options={paramOptions(paramField(descriptor, "mediaType")).map((o) => ({
-              value: o.value,
-              label: o.label,
-            }))}
-          />
+          {!fixedMediaType ? (
+            <Segmented
+              ariaLabel={t("{label} media", { label })}
+              size="sm"
+              value={mediaType}
+              onChange={(m) =>
+                set({
+                  mediaType: m,
+                  list: all.find((l) => l.value === source.list)?.media?.includes(m)
+                    ? source.list
+                    : "popular",
+                })
+              }
+              options={paramOptions(paramField(descriptor, "mediaType")).map((o) => ({
+                value: o.value,
+                label: o.label,
+              }))}
+            />
+          ) : null}
           <div className="min-w-48 flex-1">
             <SearchSelect
               value={String(source.list ?? "")}

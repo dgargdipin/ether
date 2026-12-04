@@ -709,8 +709,11 @@ func (s *Server) projectDetailBlocks(ctx context.Context, pr *Request, t *fronte
 		}
 	}
 	if related && s.recommender() != nil {
-		if hubs, err := s.detailRelated(ctx, pr).Rows(ctx, pr.User, t.Key, 12); err == nil {
-			md.Related = &model.Related{Hub: s.renderHubs(ctx, pr, hubs, hubCtx{related: t.Key})}
+		// Related rows list other titles: the opened title's direct lookup
+		// must not waive browsing rules for them.
+		browseCtx := frontend.WithoutDirectLookup(ctx)
+		if hubs, err := s.detailRelated(browseCtx, pr).Rows(browseCtx, pr.User, t.Key, 12); err == nil {
+			md.Related = &model.Related{Hub: s.renderHubs(browseCtx, pr, hubs, hubCtx{related: t.Key})}
 		} else {
 			s.log.Debug("related hubs", "key", t.Key, "err", err)
 		}

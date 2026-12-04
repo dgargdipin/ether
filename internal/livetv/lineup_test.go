@@ -284,7 +284,7 @@ func TestChannelPageInvalidatesAcrossServices(t *testing.T) {
 	}
 }
 
-func TestSummaryGuideRetainsHealthSweepPolicy(t *testing.T) {
+func TestSummaryGuideRetainsUnavailableChannel(t *testing.T) {
 	ctx := context.Background()
 	s := testService(t, Options{Now: func() time.Time { return guideTestNow }})
 	if _, err := s.ImportSource(ctx, Source{ID: "health", Name: "Health", Playlist: m3uFixture("a=A"), Guide: xmltvFixture(3, "a")}); err != nil {
@@ -307,7 +307,7 @@ func TestSummaryGuideRetainsHealthSweepPolicy(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if u.IsOwner && len(ps) == 0 || !u.IsOwner && len(ps) != 0 {
+				if len(ps) == 0 {
 					t.Fatalf("guide owner=%v span=%s ids=%v programmes=%d", u.IsOwner, span, ids, len(ps))
 				}
 			}
@@ -316,19 +316,19 @@ func TestSummaryGuideRetainsHealthSweepPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if u.IsOwner && len(allowed) != 1 || !u.IsOwner && len(allowed) != 0 {
+		if len(allowed) != 1 || allowed[0].Health != "unavailable" {
 			t.Fatal("lineup health policy")
 		}
 		_, ps, err := s.OnNow(ctx, u, guideTestNow, guideTestNow.Add(time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if u.IsOwner && len(ps) == 0 || !u.IsOwner && len(ps) != 0 {
+		if len(ps) == 0 {
 			t.Fatal("on-now health policy")
 		}
 		rec := httptest.NewRecorder()
 		s.ServeXMLTV(rec, httptest.NewRequest("GET", "/guide.xml", nil), u)
-		if rec.Code != 200 || (!u.IsOwner && strings.Contains(rec.Body.String(), "<programme")) {
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<programme") {
 			t.Fatal("XMLTV health policy", rec.Code)
 		}
 	}

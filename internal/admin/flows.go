@@ -215,167 +215,68 @@ func (a *FlowsAPI) publishRun(ctx context.Context, run *flows.Run) {
 // through Deps.Extensions["flows"] or Deps.Flows. Authentication is the
 // caller's job. The incoming webhook ingress is separate: WebhookHandler.
 func (a *FlowsAPI) Handler() http.Handler {
-	stream := FlowsStreamHandler(a.deps.StreamHub, "", "")
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// A hand-rolled dispatcher: /{id}/enable and
-		// /from-template/{templateId} (likewise /{id}/runs and
-		// /runs/{runId}) overlap in ways http.ServeMux patterns reject.
-		// Reserved first segments win; generated flow IDs (flow_<hex>)
-		// can never collide with them.
-		segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-		if len(segs) == 1 && segs[0] == "" {
-			segs = nil
-		}
-		methodNotAllowed := func(allow string) {
-			w.Header().Set("Allow", allow)
-			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed for this endpoint")
-		}
-		switch {
-		case len(segs) == 0:
-			switch r.Method {
-			case http.MethodGet:
-				a.handleListFlows(w, r)
-			case http.MethodPost:
-				a.handleCreateFlow(w, r)
-			default:
-				methodNotAllowed("GET, POST")
-			}
-		case segs[0] == "validate" && len(segs) == 1:
-			if r.Method != http.MethodPost {
-				methodNotAllowed("POST")
-				return
-			}
-			a.handleValidate(w, r)
-		case segs[0] == "test" && len(segs) == 1:
-			if r.Method != http.MethodPost {
-				methodNotAllowed("POST")
-				return
-			}
-			a.handleTestDraft(w, r)
-		case segs[0] == "describe" && len(segs) == 1:
-			if r.Method != http.MethodPost {
-				methodNotAllowed("POST")
-				return
-			}
-			a.handleDescribeFlow(w, r)
-		case segs[0] == "catalogue" && len(segs) == 2 && (segs[1] == "events" || segs[1] == "actions"):
-			if r.Method != http.MethodGet {
-				methodNotAllowed("GET")
-				return
-			}
-			if segs[1] == "events" {
-				a.handleEventCatalogue(w, r)
-			} else {
-				a.handleActionCatalogue(w, r)
-			}
-		case segs[0] == "templates" && len(segs) == 1:
-			if r.Method != http.MethodGet {
-				methodNotAllowed("GET")
-				return
-			}
-			a.handleListTemplates(w, r)
-		case segs[0] == "from-template" && len(segs) == 2:
-			if r.Method != http.MethodPost {
-				methodNotAllowed("POST")
-				return
-			}
-			r.SetPathValue("templateId", segs[1])
-			a.handleFromTemplate(w, r)
-		case segs[0] == "customize-notification" && len(segs) == 1:
-			if r.Method != http.MethodPost {
-				methodNotAllowed("POST")
-				return
-			}
-			a.handleCustomizeNotification(w, r)
-		case segs[0] == "stats" && len(segs) == 1:
-			if r.Method != http.MethodGet {
-				methodNotAllowed("GET")
-				return
-			}
-			a.handleRunStats(w, r)
-		case segs[0] == "runs":
-			a.routeRuns(w, r, segs, methodNotAllowed)
-		case segs[0] == "stream" && len(segs) == 1:
-			stream.ServeHTTP(w, r)
-		default:
-			a.routeFlow(w, r, segs, methodNotAllowed)
-		}
+	// Hand-written order: /{id}/enable and /from-template/{templateId}
+	// (likewise /{id}/runs and /runs/{runId}) overlap in ways http.ServeMux
+	// patterns reject. Reserved first segments win; generated flow IDs
+	// (flow_<hex>) can never collide with them. Each path's methods are
+	// followed by its 405, before any broader pattern can claim the path.
+	notFound := http.HandlerFunc(serveFlowsNotFound)
+	s := route.NewSwitch(route.TrimmedSegments, notFound)
+	s.HandleFunc(http.MethodGet, "/", a.handleListFlows)
+	s.HandleFunc(http.MethodPost, "/", a.handleCreateFlow)
+	s.Handle("*", "/", flowsMethodNotAllowed("GET, POST"))
+	s.HandleFunc(http.MethodPost, "/validate", a.handleValidate)
+	s.Handle("*", "/validate", flowsMethodNotAllowed("POST"))
+	s.HandleFunc(http.MethodPost, "/test", a.handleTestDraft)
+	s.Handle("*", "/test", flowsMethodNotAllowed("POST"))
+	s.HandleFunc(http.MethodPost, "/describe", a.handleDescribeFlow)
+	s.Handle("*", "/describe", flowsMethodNotAllowed("POST"))
+	s.HandleFunc(http.MethodGet, "/catalogue/events", a.handleEventCatalogue)
+	s.Handle("*", "/catalogue/events", flowsMethodNotAllowed("GET"))
+	s.HandleFunc(http.MethodGet, "/catalogue/actions", a.handleActionCatalogue)
+	s.Handle("*", "/catalogue/actions", flowsMethodNotAllowed("GET"))
+	s.HandleFunc(http.MethodGet, "/templates", a.handleListTemplates)
+	s.Handle("*", "/templates", flowsMethodNotAllowed("GET"))
+	s.HandleFunc(http.MethodPost, "/from-template/{templateId}", a.handleFromTemplate)
+	s.Handle("*", "/from-template/{templateId}", flowsMethodNotAllowed("POST"))
+	s.HandleFunc(http.MethodPost, "/customize-notification", a.handleCustomizeNotification)
+	s.Handle("*", "/customize-notification", flowsMethodNotAllowed("POST"))
+	s.HandleFunc(http.MethodGet, "/stats", a.handleRunStats)
+	s.Handle("*", "/stats", flowsMethodNotAllowed("GET"))
+	s.HandleFunc(http.MethodGet, "/runs", a.handleListRuns)
+	s.Handle("*", "/runs", flowsMethodNotAllowed("GET"))
+	s.HandleFunc(http.MethodGet, "/runs/{runId}", a.handleGetRun)
+	s.Handle("*", "/runs/{runId}", flowsMethodNotAllowed("GET"))
+	s.HandleFunc(http.MethodPost, "/runs/{runId}/cancel", a.handleCancelRun)
+	s.Handle("*", "/runs/{runId}/cancel", flowsMethodNotAllowed("POST"))
+	s.Handle("*", "/runs/{path...}", notFound)
+	s.Handle("*", "/stream", FlowsStreamHandler(a.deps.StreamHub, "", ""))
+	s.HandleFunc(http.MethodGet, "/{id}", a.handleGetFlow)
+	s.HandleFunc(http.MethodPut, "/{id}", a.handleUpdateFlow)
+	s.HandleFunc(http.MethodDelete, "/{id}", a.handleDeleteFlow)
+	s.Handle("*", "/{id}", flowsMethodNotAllowed("GET, PUT, DELETE"))
+	s.HandleFunc(http.MethodGet, "/{id}/runs", a.handleListFlowRuns)
+	s.Handle("*", "/{id}/runs", flowsMethodNotAllowed("GET"))
+	s.HandleFunc(http.MethodPost, "/{id}/enable", a.handleEnableFlow)
+	s.HandleFunc(http.MethodPost, "/{id}/disable", a.handleDisableFlow)
+	s.HandleFunc(http.MethodPost, "/{id}/test", a.handleTestRun)
+	s.HandleFunc(http.MethodPost, "/{id}/run", a.handleManualRun)
+	s.Handle(http.MethodPost, "/{id}/{action}", notFound)
+	s.Handle("*", "/{id}/{action}", flowsMethodNotAllowed("POST"))
+	s.HandleFunc(http.MethodPost, "/{id}/webhook-token/rotate", a.handleRotateWebhookToken)
+	s.Handle("*", "/{id}/webhook-token/rotate", flowsMethodNotAllowed("POST"))
+	return s
+}
+
+func serveFlowsNotFound(w http.ResponseWriter, _ *http.Request) {
+	writeError(w, http.StatusNotFound, "not_found", "no such flows endpoint")
+}
+
+func flowsMethodNotAllowed(allow string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Allow", allow)
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed for this endpoint")
 	})
-}
-
-func (a *FlowsAPI) routeRuns(w http.ResponseWriter, r *http.Request, segs []string, methodNotAllowed func(string)) {
-	switch {
-	case len(segs) == 1:
-		if r.Method != http.MethodGet {
-			methodNotAllowed("GET")
-			return
-		}
-		a.handleListRuns(w, r)
-	case len(segs) == 2:
-		if r.Method != http.MethodGet {
-			methodNotAllowed("GET")
-			return
-		}
-		r.SetPathValue("runId", segs[1])
-		a.handleGetRun(w, r)
-	case len(segs) == 3 && segs[2] == "cancel":
-		if r.Method != http.MethodPost {
-			methodNotAllowed("POST")
-			return
-		}
-		r.SetPathValue("runId", segs[1])
-		a.handleCancelRun(w, r)
-	default:
-		writeError(w, http.StatusNotFound, "not_found", "no such flows endpoint")
-	}
-}
-
-func (a *FlowsAPI) routeFlow(w http.ResponseWriter, r *http.Request, segs []string, methodNotAllowed func(string)) {
-	r.SetPathValue("id", segs[0])
-	switch {
-	case len(segs) == 1:
-		switch r.Method {
-		case http.MethodGet:
-			a.handleGetFlow(w, r)
-		case http.MethodPut:
-			a.handleUpdateFlow(w, r)
-		case http.MethodDelete:
-			a.handleDeleteFlow(w, r)
-		default:
-			methodNotAllowed("GET, PUT, DELETE")
-		}
-	case len(segs) == 2 && segs[1] == "runs":
-		if r.Method != http.MethodGet {
-			methodNotAllowed("GET")
-			return
-		}
-		a.handleListFlowRuns(w, r)
-	case len(segs) == 2:
-		if r.Method != http.MethodPost {
-			methodNotAllowed("POST")
-			return
-		}
-		switch segs[1] {
-		case "enable":
-			a.handleEnableFlow(w, r)
-		case "disable":
-			a.handleDisableFlow(w, r)
-		case "test":
-			a.handleTestRun(w, r)
-		case "run":
-			a.handleManualRun(w, r)
-		default:
-			writeError(w, http.StatusNotFound, "not_found", "no such flows endpoint")
-		}
-	case len(segs) == 3 && segs[1] == "webhook-token" && segs[2] == "rotate":
-		if r.Method != http.MethodPost {
-			methodNotAllowed("POST")
-			return
-		}
-		a.handleRotateWebhookToken(w, r)
-	default:
-		writeError(w, http.StatusNotFound, "not_found", "no such flows endpoint")
-	}
 }
 
 // flowsRoutes mounts the Flows API on the admin mux when Deps.Flows is
@@ -396,7 +297,7 @@ func (h *Handler) flowsRoutes(mux *route.Mux) {
 		// ingress above is ours to add (mounting both would panic).
 		return
 	}
-	owner := h.requireAuth(http.StripPrefix("/api/flows", api.Handler()).ServeHTTP)
+	owner := h.requireAuth(route.StripPrefix("/api/flows", api.Handler()).ServeHTTP)
 	mux.Handle("/api/flows", owner)
 	mux.Handle("/api/flows/", owner)
 }

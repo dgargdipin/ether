@@ -190,6 +190,9 @@ func rankCorpus(t *testing.T) (map[string][]string, map[string]map[string]corpus
 	picks := map[string]map[string]corpusPick{}
 	for _, name := range corpusProfiles {
 		cfg := corpusConfig(t, name)
+		// This corpus snapshots quality and custom-format order. The device
+		// preference has its own Auto and version menu regression tests.
+		cfg.Resolver.PreferDirectVersions = "off"
 		cfg.Resolver.SearchCacheTTL = config.Duration(30 * time.Minute)
 		s := New(&fakeIndexer{}, fakeHealth{}, nil, cfg, Options{Now: func() time.Time { return corpusNow }})
 		for _, cl := range corpusClients {

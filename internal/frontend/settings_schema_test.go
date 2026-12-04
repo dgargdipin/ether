@@ -21,9 +21,9 @@ func TestSettingsSchemasValidate(t *testing.T) {
 		in     Settings
 		ok     bool
 	}{
-		"jellyfin full":        {jf, Settings{"port": 8096.0, "discovery": true, "quickConnect": true, "publicViewerPicker": false, "homeRowCount": 4.0}, true},
+		"jellyfin full":        {jf, Settings{"port": 8096.0, "discovery": true, "quickConnect": true, "publicViewerPicker": false}, true},
 		"jellyfin port range":  {jf, Settings{"port": 70000.0}, false},
-		"jellyfin row count":   {jf, Settings{"homeRowCount": 13.0}, false},
+		"jellyfin row count":   {jf, Settings{"homeRowCount": 4.0}, false},
 		"jellyfin row kinds":   {jf, Settings{"homeRowKinds": []any{"trending"}}, false},
 		"jellyfin unknown":     {jf, Settings{"bogus": true}, false},
 		"jellyfin bool type":   {jf, Settings{"discovery": "yes"}, false},
@@ -66,7 +66,7 @@ func TestSettingsSchemaJSON(t *testing.T) {
 	if err := json.Unmarshal(out, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if !decoded.SettingsSchema.SignInHelp || len(decoded.SettingsSchema.Sections) != 2 {
+	if !decoded.SettingsSchema.SignInHelp || len(decoded.SettingsSchema.Sections) != 1 {
 		t.Fatalf("schema did not round trip: %s", out)
 	}
 }

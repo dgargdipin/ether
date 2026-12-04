@@ -512,16 +512,9 @@ func (s *Server) pluginPersonTitles(ctx context.Context, pr *Request, id int64, 
 // servePluginItemImage serves item artwork (/library/metadata/{key}/{element})
 // for a plugin item, routing absolute URLs through Artwork or channelLogos and
 // resizing when dimensions are requested.
-func (s *Server) servePluginItemImage(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, element string, width int) bool {
-	if !key.IsPluginKey() {
-		return false
-	}
+func (s *Server) servePluginItemImage(w http.ResponseWriter, r *http.Request, t *frontend.Title, element string, width int) {
 	pr := FromContext(r.Context())
-	t, err := s.kindItem(r.Context(), pr, key)
-	if err != nil || t == nil || !s.canSeePluginTitle(pr.User, t) {
-		writeHTTPError(w, http.StatusNotFound)
-		return true
-	}
+	key := t.Key
 	if art := s.getHost().Artwork; art != nil {
 		req := frontend.ArtworkRequest{
 			Viewer: pr.User,
@@ -533,34 +526,34 @@ func (s *Server) servePluginItemImage(w http.ResponseWriter, r *http.Request, ke
 				tr := frontend.ArtworkTransform{Width: width}
 				if data, ct, err := art.Read(r.Context(), req, chosen, tr); err == nil && len(data) > 0 {
 					s.writePluginImageBytes(w, r, data, ct)
-					return true
+					return
 				}
 			}
 		}
 	}
 	rawURL := pluginTitleElementPath(t, element)
 	if rawURL == "" {
-		if s.serveGeneratedPoster(w, r, key, element, width) {
-			return true
+		catalog := &refreshingArtworkCatalog{Catalog: s.catalog(), key: key, element: element}
+		if s.serveGeneratedPoster(w, r, key, element, width, catalog) {
+			return
 		}
 		writeHTTPError(w, http.StatusNotFound)
-		return true
+		return
 	}
 	if strings.HasPrefix(rawURL, "https://") || strings.HasPrefix(rawURL, "http://") {
 		if s.channelLogos == nil {
 			writeHTTPError(w, http.StatusBadGateway)
-			return true
+			return
 		}
 		data, ct, err := s.channelLogos.GetUntrustedURL(r.Context(), rawURL)
 		if err != nil || len(data) == 0 {
 			writeHTTPError(w, http.StatusBadGateway)
-			return true
+			return
 		}
 		s.writePluginImageBytes(w, r, data, ct)
-		return true
+		return
 	}
 	s.serveRemoteImage(w, r, s.svc().imageURL(rawURL, tmdbSize(width)))
-	return true
 }
 
 func pickPluginArtwork(images []frontend.Image, typ frontend.MediaType, element string) (frontend.Image, bool) {

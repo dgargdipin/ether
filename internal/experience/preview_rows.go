@@ -10,8 +10,7 @@ import (
 
 // PreviewRows composes the owner preview using the same source ordering and section projection.
 type PreviewRows struct {
-	Availability func(context.Context, int) []core.Hub
-	Filter       func(context.Context, *core.User, []core.Title) ([]core.Title, error)
+	Availability func(context.Context, *core.User, int) ([]core.Hub, error)
 	Watchlist    func(context.Context, *core.User, int) ([]core.Hub, error)
 	Personal     func(context.Context, *core.User, int) ([]core.Hub, error)
 	Live         func(context.Context, *core.User, int) (core.Hub, error)
@@ -32,11 +31,8 @@ func (a PreviewRows) Rows(ctx context.Context, u *core.User, hc core.HubContext,
 	base, _ := reqmemo.Do(ctx, fmt.Sprintf("experience:previewBase:%d:%t:%s:%v:%d", uid, isOwner, maxRating, allowedSecs, limit), func() ([]core.Hub, error) {
 		var hubs []core.Hub
 		if a.Availability != nil {
-			if a.Filter != nil {
-				hubs = append(hubs, PreviewAvailability(ctx, u, limit, a.Availability, a.Filter)...)
-			} else {
-				hubs = append(hubs, a.Availability(ctx, limit)...)
-			}
+			rows, _ := a.Availability(ctx, u, limit)
+			hubs = append(hubs, rows...)
 		}
 		if a.Watchlist != nil {
 			rows, _ := a.Watchlist(ctx, u, limit)
@@ -77,9 +73,9 @@ func (a PreviewRows) Rows(ctx context.Context, u *core.User, hc core.HubContext,
 	return out
 }
 
-// PreviewAvailability filters suggested titles before the preview's row cap.
+// SelectAvailabilityRows filters suggested titles before the row's item limit.
 // A viewer with no exclusions retains the source's exact first response.
-func PreviewAvailability(ctx context.Context, u *core.User, limit int, load func(context.Context, int) []core.Hub, filter func(context.Context, *core.User, []core.Title) ([]core.Title, error)) []core.Hub {
+func SelectAvailabilityRows(ctx context.Context, u *core.User, limit int, load func(context.Context, int) []core.Hub, filter func(context.Context, *core.User, []core.Title) ([]core.Title, error)) []core.Hub {
 	if limit <= 0 {
 		hubs := load(ctx, limit)
 		out := make([]core.Hub, 0, len(hubs))

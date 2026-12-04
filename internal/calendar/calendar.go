@@ -215,6 +215,9 @@ type Entry struct {
 	Viewers []int64 `json:"viewers"`
 	Watched []int64 `json:"watched,omitempty"`
 
+	// AirAt is set for episodes with a precise air time.
+	AirAt *time.Time `json:"airAt,omitempty"`
+
 	released time.Time
 	pop      float64
 }
@@ -661,7 +664,8 @@ func (s *Service) entry(ctx context.Context, e catalog.ScheduleEntry, in *intere
 		return Entry{}, false
 	}
 	sort.Slice(viewers, func(i, j int) bool { return viewers[i] < viewers[j] })
-	date := t.Released.UTC().Format(time.DateOnly)
+	air := t.Released.UTC()
+	date := air.Format(time.DateOnly)
 	today := dateOf(now.In(q.Location)).Format(time.DateOnly)
 	en := Entry{
 		ID: t.Key.String(), Key: t.Key.String(), Open: t.Key.String(), Date: date, Year: t.Year,
@@ -673,6 +677,10 @@ func (s *Service) entry(ctx context.Context, e catalog.ScheduleEntry, in *intere
 	switch t.Type {
 	case core.TypeEpisode:
 		en.Kind = KindEpisode
+		// The mirror stores date-only episode metadata at UTC midnight.
+		if air.Hour() != 0 || air.Minute() != 0 || air.Second() != 0 {
+			en.AirAt = &air
+		}
 		en.Open = t.ShowKey.String()
 		en.Title = t.ShowTitle
 		en.EpisodeTitle = t.Title

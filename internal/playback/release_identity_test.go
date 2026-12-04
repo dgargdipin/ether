@@ -246,3 +246,16 @@ func TestOpenTimeIdentityAcceptsAliasNumberedFiles(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenTimeAnimeBareEpisodeUsesAbsoluteNumber(t *testing.T) {
+	title := &core.Title{Type: core.TypeEpisode, ShowTitle: "Naruto Shippuden", Title: "Compensation for Power", Season: 5, Episode: 1, AbsoluteEpisode: 89}
+	target := &core.ReleaseTarget{Season: 5, Episode: 1, AbsoluteEpisode: 89, Anime: true, EpisodeTitle: title.Title}
+	wrong := core.Release{Name: "Naruto.Shippuden.E001.1080p", Target: target}
+	if releaseMatchesTitle(wrong, title) {
+		t.Fatal("anime S05E01 absolute 89 accepted season-less E001 at open time")
+	}
+	right := core.Release{Name: "Naruto.Shippuden.E089.1080p", Target: target}
+	if !releaseMatchesTitle(right, title) {
+		t.Fatal("anime S05E01 absolute 89 rejected season-less E089 at open time")
+	}
+}

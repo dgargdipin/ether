@@ -361,7 +361,7 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 		return KindRecord{}, err
 	}
 	rec := KindRecord{
@@ -392,14 +392,18 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 // indexShapeChanged reports whether the parts of a kind declaration that
 // extractIndexData reads (declared fields and search fields) differ.
 func indexShapeChanged(oldDecl, newDecl plugins.MediaKindMeta) bool {
-	o, err1 := json.Marshal(struct {
-		F any
-		S any
-	}{oldDecl.Fields, oldDecl.Browse.SearchFields})
-	n, err2 := json.Marshal(struct {
-		F any
-		S any
-	}{newDecl.Fields, newDecl.Browse.SearchFields})
+	indexShape := func(decl plugins.MediaKindMeta) ([]byte, error) {
+		fields := slices.Clone(decl.Fields)
+		for i := range fields {
+			fields[i].Rules = nil
+		}
+		return json.Marshal(struct {
+			Fields       []plugins.KindField
+			SearchFields []string
+		}{fields, decl.Browse.SearchFields})
+	}
+	o, err1 := indexShape(oldDecl)
+	n, err2 := indexShape(newDecl)
 	return err1 != nil || err2 != nil || string(o) != string(n)
 }
 
@@ -677,11 +681,6 @@ func (s *Service) upsertItemsForSync(ctx context.Context, pluginID, kindKey stri
 	mu.Lock()
 	defer mu.Unlock()
 	stats, err := s.upsertItemsWithStatsLocked(ctx, pluginID, kindKey, items, s.now().Unix(), true, false, false, false)
-	return stats.Accepted, err
-}
-
-func (s *Service) upsertItemsLocked(ctx context.Context, pluginID, kindKey string, items []core.KindItem, seenAt int64, bumpGen bool) (int, error) {
-	stats, err := s.upsertItemsWithStatsLocked(ctx, pluginID, kindKey, items, seenAt, bumpGen, true, true, false)
 	return stats.Accepted, err
 }
 
@@ -1337,7 +1336,7 @@ WHERE item_ref = ?
 			}
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 		return cursor, false, false, err
 	}
 	s.noteWrite()
@@ -1550,7 +1549,7 @@ WHERE item_ref = ?
 				}
 			}
 		}
-		if err := tx.Commit(); err != nil {
+		if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 			return err
 		}
 		s.noteWrite()
@@ -1830,7 +1829,7 @@ func (s *Service) reindexKindChunked(ctx context.Context, isPG bool, pluginID, k
 		currentFTSVersion, pluginID, kindKey); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 		return err
 	}
 	s.syncGen.Add(1)
@@ -2157,7 +2156,7 @@ WHERE item_ref = ?
 			}
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 		return 0, cursor, false, false, err
 	}
 	s.invalidateKindCache(pluginID, kindKey, fallbackLibID)
@@ -3485,7 +3484,7 @@ func (s *Service) PurgeKind(ctx context.Context, pluginID, kindKey string) error
 	if err := s.purgeKindTx(ctx, tx, pluginID, kindKey, core.LibraryID(libID)); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 		return err
 	}
 	s.invalidateKindCache(pluginID, kindKey, core.LibraryID(libID))
@@ -3532,7 +3531,7 @@ func (s *Service) PurgePlugin(ctx context.Context, pluginID string) error {
 		return err
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 		return err
 	}
 	s.invalidatePluginKindCache(pluginID)

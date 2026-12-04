@@ -18,6 +18,8 @@ export interface CalendarEntry {
   episode?: number;
   /** YYYY-MM-DD */
   date: string;
+  /** ISO timestamp when a precise episode air time is known. */
+  airAt?: string;
   year?: number;
   poster?: string;
   backdrop?: string;

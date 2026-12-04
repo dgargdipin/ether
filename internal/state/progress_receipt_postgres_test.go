@@ -3,11 +3,13 @@ package state
 import (
 	"context"
 	"database/sql"
-	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 	"os"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestPostgresProgressReceiptUnavailableDatabase(t *testing.T) {
@@ -51,5 +53,65 @@ func TestPostgresProgressReceiptUnavailableDatabase(t *testing.T) {
 	ctx = context.Background()
 	if err = s.ProgressWithReceipt(ctx, 1, core.MovieKey(1), time.Minute, 10*time.Minute, "playing", receipt); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPostgresOverlappingSeasonAndEpisodeWatchUpdates(t *testing.T) {
+	if os.Getenv(store.TestPostgresEnv) == "" {
+		t.Skip("PostgreSQL fixture required")
+	}
+	db := store.OpenTest(t)
+	a, b := New(db, Options{}), New(db, Options{})
+	season := core.SeasonKey(10, 1)
+	first, second := core.EpisodeKey(10, 1, 1), core.EpisodeKey(10, 1, 2)
+	if _, err := db.Exec(`INSERT INTO state_watch(user_id, rating_key) VALUES(1,?)`, second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO state_watch_listing(user_id) VALUES(1)`); err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	var arrived sync.WaitGroup
+	arrived.Add(2)
+	go func() {
+		arrived.Wait()
+		close(ready)
+	}()
+
+	// Stage the lock each writer would already hold in the failing
+	// interleaving: the season writer has saved its first episode and
+	// acquired the listing row, and the other writer has saved the
+	// second episode but has yet to acquire that same listing row.
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	withFirstLock := func(query string, args ...any) context.Context {
+		var once sync.Once
+		return context.WithValue(ctx, progressReceiptKey{}, func(tx *sql.Tx) error {
+			var locked int64
+			if err := tx.QueryRowContext(ctx, query, args...).Scan(&locked); err != nil {
+				return err
+			}
+			once.Do(arrived.Done)
+			select {
+			case <-ready:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}
+	seasonCtx := withFirstLock(`SELECT user_id FROM state_watch_listing WHERE user_id=1 FOR UPDATE`)
+	episodeCtx := withFirstLock(`SELECT rating_key FROM state_watch WHERE user_id=1 AND rating_key=? FOR UPDATE`, second)
+	results := make(chan error, 2)
+	go func() { results <- a.ScrobbleTree(seasonCtx, 1, season, []core.RatingKey{first, second}, true) }()
+	go func() { results <- b.ScrobbleTree(episodeCtx, 1, second, []core.RatingKey{second}, true) }()
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	got, err := a.Get(ctx, 1, second)
+	if err != nil || got.ViewCount != 2 {
+		t.Fatalf("shared episode views = %d, err = %v", got.ViewCount, err)
 	}
 }

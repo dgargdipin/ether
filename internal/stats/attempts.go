@@ -8,10 +8,12 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const (
+	refusalRowPrefix   = "refusal-"
 	attemptSlotsPerDay = 64
 	attemptRetention   = 30 * 24 * time.Hour
 )
@@ -27,6 +29,22 @@ func attemptRowID(p *core.PlaySession, at time.Time) string {
 	key := fmt.Sprintf("%q/%q/%d/%q", p.Client.Protocol, cmp.Or(p.Client.ClientID, p.ClientID), p.Key, title)
 	hash := sha256.Sum256([]byte(key))
 	return fmt.Sprintf("attempt-%d-%s-%d", p.UserID, at.UTC().Format("2006-01-02"), int(hash[0])%attemptSlotsPerDay)
+}
+
+func (s *Service) writeAttempt(ctx context.Context, p *core.PlaySession, problem string, refused bool) error {
+	now := s.opts.Now().UTC()
+	attempt := *p
+	attempt.ID = attemptRowID(p, now)
+	if refused {
+		// Capacity refusals are visible in Activity and get their own
+		// bounded slots so diagnostic-only retries cannot overwrite them.
+		attempt.ID = refusalRowPrefix + attempt.ID
+		s.ObserveTimeline(playback.TimelineEvent{
+			SessionID: attempt.ID, At: p.LastActive,
+			Kind: "error", Level: "error", Message: "Refused: " + problem, Failing: true,
+		})
+	}
+	return s.writePlayRecord(ctx, playRecord{p: attempt, at: now, ended: true, problem: problem})
 }
 
 func (s *Service) recordAttempt(ctx context.Context, r playRecord, start time.Time, device, problem string) error {

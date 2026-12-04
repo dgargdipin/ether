@@ -331,6 +331,12 @@ describe("Metadata › Ratings", () => {
   it("edits rating sources in place and checks a title's badges", async () => {
     const { fake } = renderAppWith("/metadata/ratings", metadataRoutes());
     const toggle = await screen.findByLabelText("External ratings", {}, WAIT);
+    expect(screen.queryByRole("complementary", { name: "Metadata controls" })).toBeNull();
+    const sources = screen.getByRole("heading", { name: "Rating sources" }).closest("section")!;
+    const badges = screen.getByRole("region", { name: "Title badges" });
+    const scores = screen.getByRole("region", { name: "Available scores" });
+    expect(sources.compareDocumentPosition(badges) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(badges.compareDocumentPosition(scores) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Edit rating sources/ })).toBeNull();
     expect(screen.queryByLabelText("Viewer")).toBeNull();
     expect(screen.queryByRole("region", { name: "Plex rating fields" })).toBeNull();
@@ -361,7 +367,6 @@ describe("Metadata › Ratings", () => {
     );
 
     const name = fake.catalog[0]!.title;
-    const badges = screen.getByRole("region", { name: "Title badges" });
     fireEvent.change(within(badges).getByLabelText("Search titles"), {
       target: { value: name },
     });

@@ -588,6 +588,9 @@ func (s *State) applyRemote(ctx context.Context, userID int64, key core.RatingKe
 	if err := saveTx(ctx, tx, userID, cur); err != nil {
 		return err
 	}
+	if err := clearListingTx(ctx, tx, userID); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -685,6 +688,9 @@ func (s *State) applyRemotePlayback(ctx context.Context, userID int64, key core.
 	cur.watchAt = when
 	cur.ws.UpdatedAt = now
 	if err := saveTx(ctx, tx, userID, cur); err != nil {
+		return err
+	}
+	if err := clearListingTx(ctx, tx, userID); err != nil {
 		return err
 	}
 	if restore && offset > 0 && !complete {

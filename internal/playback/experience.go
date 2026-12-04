@@ -203,9 +203,25 @@ func (m *Manager) NotePlayRequest(id string, at time.Time) {
 // NoteFailedStart marks a play whose client never showed a picture although
 // it reported playing (a stalled start the server ended).
 func (m *Manager) NoteFailedStart(id, reason string) {
+	m.noteFailedStart(id, "Playback failed before first frame", reason, false)
+}
+
+// NoteAdmissionRefusal records a capacity refusal on a prepared session.
+func (m *Manager) NoteAdmissionRefusal(id, reason string) {
+	m.noteFailedStart(id, "Refused: "+reason, reason, true)
+}
+
+func (m *Manager) noteFailedStart(id, message, reason string, refusal bool) {
 	if s := m.lookup(id); s != nil && reason != "" {
 		clean := OwnerError(errors.New(reason))
 		s.mu.Lock()
+		if refusal && (s.closed || s.caps.NoPlaybackTelemetry || !s.exp.pictureAt.IsZero()) {
+			s.mu.Unlock()
+			return
+		}
+		if refusal {
+			s.exp.noteRequest(s.startedAt)
+		}
 		s.exp.failure = clean
 		s.mu.Unlock()
 		m.log.Warn("playback start failed", "session", s.id, "reason", clean)
@@ -213,9 +229,14 @@ func (m *Manager) NoteFailedStart(id, reason string) {
 			Kind:    "error",
 			Level:   "error",
 			Failing: true,
-			Message: "Playback failed before first frame",
+			Message: OwnerError(errors.New(message)),
 			Detail:  clean,
 		})
-		m.emitSessionFailed(s, s.snapshot(m.now()), "start", errors.New(clean))
+		snap := s.snapshot(m.now())
+		m.emitSessionFailed(s, snap, "start", errors.New(clean))
+		if refusal {
+			snap.Source, snap.Resolution = nil, nil
+			m.publishEvent(Event{Kind: "error", At: m.now(), Session: snap, Error: clean})
+		}
 	}
 }

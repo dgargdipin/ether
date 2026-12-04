@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import App from "../App";
-import { api, getToken } from "../lib/api";
+import { api, ApiError, getToken } from "../lib/api";
 import { createFakeServer } from "../mock/server";
 
 const remoteBoot = {
@@ -24,6 +24,45 @@ function renderApp() {
 }
 
 describe("sign-in", () => {
+  it("shows an error for an invalid setup code and lets the browser retry", async () => {
+    vi.spyOn(api, "bootstrap").mockResolvedValue({
+      ...remoteBoot,
+      setupComplete: false,
+      authRequired: false,
+      setupCodeRequired: true,
+    });
+    const redeem = vi
+      .spyOn(api, "redeemSetupCode")
+      .mockRejectedValue(new ApiError(401, "setup_code_invalid", "wrong code"));
+    renderApp();
+    const input = await screen.findByLabelText("Setup code");
+    fireEvent.change(input, { target: { value: "invalid" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Enter a valid setup code.");
+    expect(redeem).toHaveBeenCalledWith("invalid");
+    expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
+  });
+
+  it("redeems a setup link and removes the code from the address bar", async () => {
+    const originalURL = window.location.href;
+    const fake = createFakeServer();
+    vi.stubGlobal("fetch", vi.fn(fake.fetch));
+    const fresh = { ...remoteBoot, setupComplete: false, authRequired: false };
+    vi.spyOn(api, "bootstrap")
+      .mockResolvedValueOnce({ ...fresh, setupCodeRequired: true })
+      .mockResolvedValue({ ...fresh, authenticated: true });
+    const redeem = vi.spyOn(api, "redeemSetupCode").mockResolvedValue({ ok: true });
+    try {
+      window.history.replaceState(null, "", "/ether/?setup=test-code");
+      renderApp();
+      expect(await screen.findByRole("heading", { name: "Set up Ether" })).toBeInTheDocument();
+      expect(redeem).toHaveBeenCalledExactlyOnceWith("test-code");
+      expect(window.location.search).toBe("");
+    } finally {
+      window.history.replaceState(null, "", originalURL);
+    }
+  });
+
   it("requires local-owner sign-in before setup is complete", async () => {
     const fake = createFakeServer();
     vi.stubGlobal("fetch", vi.fn(fake.fetch));

@@ -3,32 +3,73 @@ package app
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/agent"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/mcp"
 )
 
-func mcpAllowedHosts() []string {
-	host, err := os.Hostname()
-	if err != nil || host == "" {
-		return nil
+// mcpAllowedHosts is the MCP endpoint's Host allowlist beyond localhost
+// and IP literals (which the MCP boundary always accepts): this machine's
+// own name, plus the host of every public address Ether is configured to
+// publish — ETHER_PUBLIC_URL, the effective Plex custom URLs and public
+// host, and per-app published addresses — so MCP stays reachable through
+// the reverse proxy that serves those names. Nothing else is accepted, so
+// the DNS-rebinding protection is unchanged for arbitrary Host headers.
+func mcpAllowedHosts(cfg config.Config) []string {
+	var hosts []string
+	seen := map[string]bool{}
+	add := func(host string) {
+		host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(strings.Trim(host, "[]")), "."))
+		if host == "" || host == "localhost" || net.ParseIP(host) != nil || seen[host] {
+			return
+		}
+		seen[host] = true
+		hosts = append(hosts, host)
 	}
-	hosts := []string{host}
-	if !strings.Contains(host, ".") {
-		hosts = append(hosts, host+".local")
+	addURL := func(raw string) {
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.Host != "" {
+			add(u.Hostname())
+		}
+	}
+	if host, err := os.Hostname(); err == nil && host != "" {
+		add(host)
+		if !strings.Contains(host, ".") {
+			add(host + ".local")
+		}
+	}
+	add(config.EnvPublicURLHost())
+	for _, raw := range cfg.Plex.EffectiveCustomURLs() {
+		addURL(raw)
+	}
+	if public := strings.TrimSpace(cfg.Plex.EffectivePublicHost()); public != "" {
+		if strings.Contains(public, "://") {
+			addURL(public)
+		} else if h, _, err := net.SplitHostPort(public); err == nil {
+			add(h)
+		} else {
+			add(strings.TrimSuffix(public, "/"))
+		}
+	}
+	for _, fe := range cfg.Frontends {
+		for _, raw := range fe.EffectivePublishedAddresses() {
+			addURL(raw)
+		}
 	}
 	return hosts
 }
 
 func (a *App) buildMCPPairing() (*mcp.Pairing, error) {
-	if a.db == nil || a.users == nil {
-		return nil, fmt.Errorf("mcp: database and users required")
+	if a.db == nil || a.users == nil || a.cfg == nil {
+		return nil, fmt.Errorf("mcp: database, users and config required")
 	}
 	grants, err := identity.NewGrants(a.db, a.users, 30*24*time.Hour, nil)
 	if err != nil {
@@ -36,7 +77,7 @@ func (a *App) buildMCPPairing() (*mcp.Pairing, error) {
 	}
 	return mcp.NewPairing(mcp.PairingOptions{
 		DB:           a.db,
-		AllowedHosts: mcpAllowedHosts(),
+		AllowedHosts: mcpAllowedHosts(a.cfg.Get()),
 		Grants:       grants,
 		ClientIP:     a.frontendClientIP,
 		Logger:       a.log.With("component", "mcp-pairing"),
@@ -63,8 +104,7 @@ func (a *App) mcpHandlers(m map[string]http.Handler) {
 	m["agent/mcp"] = pairing.Handler()
 }
 
-// mountMCP mounts the LAN-only MCP and OAuth endpoints
-// over the tool catalogue (WS5).
+// mountMCP keeps OAuth browser authorization behind the console gate.
 func (a *App) mountMCP(mux *http.ServeMux) {
 	if a.extendRT == nil || a.extendRT.tools == nil {
 		return
@@ -77,7 +117,7 @@ func (a *App) mountMCP(mux *http.ServeMux) {
 	store := agent.NewStore(a.db)
 	srv, err := mcp.New(mcp.Options{
 		Catalogue:    a.extendRT.tools,
-		AllowedHosts: mcpAllowedHosts(),
+		AllowedHosts: mcpAllowedHosts(a.cfg.Get()),
 		Approvals:    store,
 		Authenticate: pairing.Authenticate,
 		Resources:    mcp.DefaultResources(""),
@@ -103,10 +143,22 @@ func (a *App) mountMCP(mux *http.ServeMux) {
 		a.log.Warn("mcp server unavailable", "err", err)
 		return
 	}
-	mux.Handle("/ether/mcp", a.perf.wrap("mcp", lanOnly(srv.Handler(), a.cfg.TrustedProxyCIDRs, nil)))
-	oauth := lanOnly(pairing.OAuthHandler(), a.cfg.TrustedProxyCIDRs, nil)
-	mux.Handle("/.well-known/oauth-protected-resource", oauth)
-	mux.Handle("/.well-known/oauth-protected-resource/ether/mcp", oauth)
-	mux.Handle("/.well-known/oauth-authorization-server", oauth)
-	mux.Handle("/ether/oauth/", oauth)
+	// A hosted MCP client cannot complete interactive proxy SSO. Only the
+	// OAuth browser step uses the console header. Keep LAN-only access for
+	// direct installations that have not configured proxy authentication.
+	direct := func(h http.Handler) http.Handler {
+		if a.proxyAuth != nil {
+			return h
+		}
+		return lanOnly(h, a.cfg.TrustedProxyCIDRs, nil)
+	}
+	mux.Handle("/ether/mcp", a.perf.wrap("mcp", direct(srv.Handler())))
+	oauth := pairing.OAuthHandler()
+	machineOAuth := direct(oauth)
+	mux.Handle("/ether/oauth/register", machineOAuth)
+	mux.Handle("/ether/oauth/token", machineOAuth)
+	mux.Handle("/.well-known/oauth-protected-resource", machineOAuth)
+	mux.Handle("/.well-known/oauth-protected-resource/ether/mcp", machineOAuth)
+	mux.Handle("/.well-known/oauth-authorization-server", machineOAuth)
+	mux.Handle("/ether/oauth/authorize", a.proxyConsoleNetwork(oauth, nil))
 }

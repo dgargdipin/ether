@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/catalogue"
 	"github.com/braedonsaunders/ether/internal/plugins/kit"
@@ -64,6 +65,17 @@ func runPluginWithContext(ctx context.Context, args []string, stdout, stderr io.
 	}
 	sub := args[0]
 	rest := args[1:]
+	switch sub {
+	case "check", "test", "pack", "dev", "publish":
+		policy, _, err := operatorpolicy.Load()
+		if err == nil {
+			err = policy.Require(operatorpolicy.PluginCode)
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+	}
 
 	switch sub {
 	case "new":

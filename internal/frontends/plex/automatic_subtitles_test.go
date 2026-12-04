@@ -57,9 +57,9 @@ func TestAutomaticSubtitleSelectionProvenance(t *testing.T) {
 			}
 			req.URL.Path = path
 			f.srv.rememberStreamRequest(req, pr.User, key)
-			_, _, manual, err := prefs.AutomaticSubtitleRules(req.Context(), pr.User.ID, key, "en", trackprefs.Scope{})
-			if err != nil || manual != tc.manual {
-				t.Fatalf("remembered manual=%v want %v error=%v", manual, tc.manual, err)
+			_, _, remembered, err := prefs.AutomaticSubtitleRules(req.Context(), pr.User.ID, key, "en", trackprefs.Scope{})
+			if err != nil || (remembered != nil) != tc.manual {
+				t.Fatalf("remembered=%+v want saved=%v error=%v", remembered, tc.manual, err)
 			}
 		})
 	}

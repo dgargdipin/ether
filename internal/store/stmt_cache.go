@@ -227,9 +227,19 @@ func (c *stmtConn) Begin() (driver.Tx, error) {
 
 func (c *stmtConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	// BEGIN IMMEDIATE is where a writer waits for SQLite's write lock.
-	if rec := recorderFrom(ctx); rec != nil {
+	rec := recorderFrom(ctx)
+	debug := storeDebugEnabled(ctx)
+	if rec != nil || debug {
 		start := time.Now()
-		defer func() { rec.waited(time.Since(start)) }()
+		defer func() {
+			d := time.Since(start)
+			if rec != nil {
+				rec.waited(d)
+			}
+			if debug {
+				logSlowTxBegin(ctx, d)
+			}
+		}()
 	}
 	gated := c.gate != nil && !opts.ReadOnly
 	if gated {
@@ -330,14 +340,22 @@ func (s stmtHold) ExecContext(ctx context.Context, args []driver.NamedValue) (dr
 		return nil, err
 	}
 	defer release()
-	if rec := recorderFrom(ctx); rec != nil {
-		start := time.Now()
-		res, err := s.exec(ctx, args)
-		rec.record(s.query, 0, time.Since(start))
-		rec.wrote()
-		return res, err
+	rec := recorderFrom(ctx)
+	debug := storeDebugEnabled(ctx)
+	if rec == nil && !debug {
+		return s.exec(ctx, args)
 	}
-	return s.exec(ctx, args)
+	start := time.Now()
+	res, err := s.exec(ctx, args)
+	d := time.Since(start)
+	if rec != nil {
+		rec.record(s.query, 0, d)
+		rec.wrote()
+	}
+	if debug {
+		logSlowQuery(ctx, "exec", s.query, d)
+	}
+	return res, err
 }
 
 func (s stmtHold) exec(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
@@ -369,16 +387,25 @@ func (s stmtHold) QueryContext(ctx context.Context, args []driver.NamedValue) (d
 }
 
 func (s stmtHold) queryRows(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
-	if rec := recorderFrom(ctx); rec != nil {
-		start := time.Now()
-		rows, err := s.run(ctx, args)
+	rec := recorderFrom(ctx)
+	debug := storeDebugEnabled(ctx)
+	if rec == nil && !debug {
+		return s.run(ctx, args)
+	}
+	start := time.Now()
+	rows, err := s.run(ctx, args)
+	d := time.Since(start)
+	if debug {
+		logSlowQuery(ctx, "query", s.query, d)
+	}
+	if rec != nil {
 		if err != nil {
-			rec.record(s.query, 0, time.Since(start))
+			rec.record(s.query, 0, d)
 			return nil, err
 		}
-		return countRows(rows, rec, s.query, time.Since(start)), nil
+		return countRows(rows, rec, s.query, d), nil
 	}
-	return s.run(ctx, args)
+	return rows, err
 }
 
 func (s stmtHold) run(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {

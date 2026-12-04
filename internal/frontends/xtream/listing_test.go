@@ -75,7 +75,7 @@ func TestXtreamListingNeverServesStaleVisibility(t *testing.T) {
 			}
 			host.Experience = lib
 			host.PageFreshness = func() frontend.PageFreshness { return frontend.PageFreshness{Catalog: lib.catalog.Load()} }
-			streamed := mount(t, host)
+			streamed := mountInstance(t, host)
 			host.CacheDir = t.TempDir()
 			inst, err := (Frontend{}).Mount(context.Background(), host)
 			if err != nil {
@@ -91,14 +91,15 @@ func TestXtreamListingNeverServesStaleVisibility(t *testing.T) {
 					}
 				}
 			}
-			list := func(h0 *httptest.ResponseRecorder) string {
+			list := func(frontend *instance) string {
 				t.Helper()
+				h0 := httptest.NewRecorder()
+				catalogueRequest(t, frontend, h0, "/player_api.php?"+authQuery()+"&action=get_vod_streams")
 				if h0.Code != 200 {
 					t.Fatalf("%d %s", h0.Code, h0.Body.String())
 				}
 				return h0.Body.String()
 			}
-			vod := "/player_api.php?" + authQuery() + "&action=get_vod_streams"
 			request(h, "/player_api.php?"+authQuery())
 			settle()
 			if lib.calls != 0 {
@@ -106,9 +107,9 @@ func TestXtreamListingNeverServesStaleVisibility(t *testing.T) {
 			}
 			// A listing is built on first use. Its cached representation
 			// matches both the first response and the uncached encoder.
-			body := list(request(h, vod))
+			body := list(inst.(*instance))
 			settle()
-			if body != list(request(h, vod)) || body != list(request(streamed, vod)) {
+			if body != list(inst.(*instance)) || body != list(streamed) {
 				t.Fatal("cached listing differs from encoding")
 			}
 			has := func(body string, n int) bool { return strings.Contains(body, fmt.Sprintf(`"name":"Film %d"`, n-1)) }
@@ -117,13 +118,13 @@ func TestXtreamListingNeverServesStaleVisibility(t *testing.T) {
 			}
 			// A policy change: the next listing reads the new policy.
 			lib.set(func(p *policyLibrary) { p.stamp, p.cap = "b", 400 }, false)
-			if body = list(request(h, vod)); has(body, 450) || !has(body, 400) {
+			if body = list(inst.(*instance)); has(body, 450) || !has(body, 400) {
 				t.Fatal("served a listing built under another policy")
 			}
 			settle()
 			// A catalogue write removes a listed title.
 			lib.set(func(p *policyLibrary) { p.removed[10] = true }, true)
-			body = list(request(h, vod))
+			body = list(inst.(*instance))
 			if judged && has(body, 10) {
 				t.Fatal("a judged policy served a listing read before a catalogue write")
 			}
@@ -131,10 +132,10 @@ func TestXtreamListingNeverServesStaleVisibility(t *testing.T) {
 				t.Fatal("an unjudged listing was not served within its staleness bound")
 			}
 			settle()
-			if body = list(request(h, vod)); has(body, 10) || has(body, 450) {
+			if body = list(inst.(*instance)); has(body, 10) || has(body, 450) {
 				t.Fatal("the rebuilt listing is stale")
 			}
-			if body != list(request(streamed, vod)) {
+			if body != list(streamed) {
 				t.Fatal("cached listing differs from encoding")
 			}
 		})

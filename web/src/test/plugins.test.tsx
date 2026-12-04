@@ -58,7 +58,7 @@ describe("Server › Plugins (WS10a)", () => {
     expect(screen.getByText("Ether Wrapped")).toBeTruthy();
 
     // An installed Stremio add-on is listed with the plugins.
-    expect(screen.getByText("Stream Addon")).toBeTruthy();
+    expect(screen.getByText("Community Streams")).toBeTruthy();
 
     expect(screen.getByText("Update v1.3.0")).toBeTruthy();
     expect(

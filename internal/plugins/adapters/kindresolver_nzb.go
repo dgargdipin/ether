@@ -13,14 +13,37 @@ import (
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
+	"github.com/braedonsaunders/ether/internal/releasehealth"
 )
 
 // PluginNZBStore is Ether's shared indexer and vault path.
 type PluginNZBStore interface {
+	PluginReleaseIndexer(context.Context, core.Release) (id, name string)
 	PluginReleaseReferences(context.Context, []core.Release) ([]string, []string)
 	RequestPluginNZB(context.Context, string, core.Release) ([]byte, string, error)
 	PluginLegacyReferences(context.Context, []core.Release) []string
 	ResolvePluginTorrent(context.Context, core.Release) (core.Release, error)
+}
+
+// kindDiagnosticRelease enriches the internal playback release from its
+// host-owned reference. Preserve the playback ID used by version selection.
+func (r *KindResolver) kindDiagnosticRelease(ctx context.Context, src core.PlayableSource, title string) core.Release {
+	rel := playableSourceRelease(src, title)
+	if r.pluginNZBs == nil {
+		return rel
+	}
+	normalized := kindstream.NormalizeNZBSource(src)
+	if normalized.Pattern != "" && !strings.EqualFold(strings.TrimSpace(normalized.Pattern), kindstream.PatternRelease) {
+		return rel
+	}
+	locator, err := releaseFromSource(normalized, title, "")
+	if err != nil || normalized.Container != nil {
+		return rel
+	}
+	if id, name := r.pluginNZBs.PluginReleaseIndexer(ctx, locator); id != "" {
+		rel.IndexerID, rel.Indexer = id, firstNonEmpty(name, rel.Indexer)
+	}
+	return rel
 }
 
 func (r *KindResolver) fetchPluginNZB(ctx context.Context, rel core.Release) ([]byte, error) {
@@ -59,7 +82,7 @@ func (r *KindResolver) openSavedKindSource(ctx context.Context, rec pluginitems.
 	openCtx, cancel := withHardTimeout(newznab.WithVaultedPluginNZB(ctx), r.candidateOpenTimeout)
 	defer cancel()
 	media, err := r.openSingleSource(openCtx, rec, lib, item, partIdx, src, false, nil, nil)
-	if ctx.Err() == nil && errors.Is(err, core.ErrSourceUnavailable) {
+	if ctx.Err() == nil && (errors.Is(err, core.ErrSourceUnavailable) || errors.Is(err, releasehealth.ErrBlocked)) {
 		return nil, nil
 	}
 	return media, err

@@ -500,21 +500,17 @@ func (i *instance) guideWindow(w http.ResponseWriter, r *http.Request) {
 	writeLiveCached(w, r, tag, out)
 }
 
-// Issue signed, current-policy image capabilities for this response page.
-// Source URLs and credentials never enter the Vela wire model.
-//
-// One response reuses a signed URL for an image it already issued (a channel's
-// logo repeats on every programme).
-func (i *instance) liveArtwork(r *http.Request, token string, item frontend.RatingKey, channel string, images []frontend.Image) ([]object, error) {
-	return i.liveArtworkCached(r, token, item, channel, images, nil)
-}
-
 type liveArtCache struct {
 	issued map[string]object
 }
 
 func newLiveArtCache() *liveArtCache { return &liveArtCache{issued: map[string]object{}} }
 
+// Issue signed, current-policy image capabilities for this response page.
+// Source URLs and credentials never enter the Vela wire model.
+//
+// One response reuses a signed URL for an image it already issued (a channel's
+// logo repeats on every programme).
 func (i *instance) liveArtworkCached(r *http.Request, token string, item frontend.RatingKey, channel string, images []frontend.Image, memo *liveArtCache) ([]object, error) {
 	out := []object{}
 	if i.host.ImageGrants == nil || (item == 0 && channel == "") {

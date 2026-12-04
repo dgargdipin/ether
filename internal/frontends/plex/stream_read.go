@@ -63,6 +63,23 @@ func (c *readCapabilityStore) revoke(sessionID string) {
 	}
 }
 
+func (c *readCapabilityStore) restore(token, sessionID, clientID string, userID int64) {
+	if c == nil || token == "" || sessionID == "" || userID == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	binding := readCapability{sessionID: sessionID, clientID: clientID, userID: userID}
+	if existing, ok := c.byToken[token]; ok && existing != binding {
+		return
+	}
+	if old, ok := c.bySession[sessionID]; ok && old != token {
+		delete(c.byToken, old)
+	}
+	c.byToken[token] = binding
+	c.bySession[sessionID] = token
+}
+
 func (c *readCapabilityStore) lookup(token string) (readCapability, bool) {
 	if c == nil || token == "" {
 		return readCapability{}, false
@@ -85,6 +102,9 @@ func (c *readCapabilityStore) token(sessionID string) string {
 func (s *Server) bindTranscodeStarted(entry *transcodeEntry, dec frontend.Decision, offset time.Duration) {
 	entry.decision, entry.offset, entry.started, entry.updatedAt = dec, offset, true, s.now()
 	entry.requested.restartEncoder = false
+	if token := s.transcodes.restoreRetryCredentials(entry, s.now()); token != "" {
+		s.readCaps.restore(token, entry.id, entry.clientID, entry.userID)
+	}
 	s.transcodes.put(entry)
 	s.mintReadCapability(entry.id, entry.clientID, entry.userID)
 	s.retireSupersededTranscodes(entry)
@@ -157,8 +177,9 @@ func (s *Server) dropTranscode(id string) {
 		_ = storage.DeleteBinding(ctx, id)
 	}
 
+	readToken := s.readCaps.token(id)
 	s.revokeReadCapability(id)
-	s.transcodes.retire(id, s.now())
+	s.transcodes.retire(id, readToken, s.now())
 	s.starts.Forget(id)
 	cleared := false
 	for _, act := range s.sessions.list() {

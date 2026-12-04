@@ -33,14 +33,12 @@ import (
 func (a *App) registerBuiltinTools(c *tools.Catalogue) error {
 	startedAt := time.Now()
 	deps := builtin.Deps{
-		OnAir:        a.onair,
 		Status:       &appStatusService{a: a, startedAt: startedAt},
 		Playback:     a.state,
 		Resolver:     &appResolverService{a: a},
 		Logs:         &appLogService{a: a},
 		Catalog:      a.catalog,
 		Collections:  a.collections,
-		LiveTV:       a.livetv,
 		Sources:      &appSourceService{a: a},
 		Plugins:      &appPluginService{a: a},
 		Approvals:    &appApprovalReader{a: a},
@@ -56,6 +54,12 @@ func (a *App) registerBuiltinTools(c *tools.Catalogue) error {
 			return a.users.Owner(ctx)
 		},
 		Routes: a.consoleRoutes,
+	}
+	if a.livetv != nil {
+		deps.LiveTV = a.livetv
+	}
+	if a.onair != nil {
+		deps.OnAir = a.onair
 	}
 	built := builtin.All(deps)
 	if err := c.Register(built...); err != nil {
@@ -300,6 +304,12 @@ func (s *appStatusService) Health(ctx context.Context) ([]builtin.HealthCheck, e
 			det = cap.Notice
 		}
 		out = append(out, builtin.HealthCheck{Name: "Transcoder", Status: st, Detail: det})
+	}
+
+	if cs := s.a.clientsStatusValue(); cs.ReadOnly {
+		if summary := missingClientsSummary(cs); summary != "" {
+			out = append(out, builtin.HealthCheck{Name: "Web clients", Status: "attention", Detail: summary})
+		}
 	}
 
 	return out, nil

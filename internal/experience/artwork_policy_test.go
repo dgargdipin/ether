@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 func TestArtworkAuthorizationPropagatesCacheFailure(t *testing.T) {
@@ -80,5 +81,19 @@ func TestVirtualSeasonArtworkInheritsShowPolicy(t *testing.T) {
 	show.Adult = true
 	if _, err := s.AuthorizeArtwork(ctx, viewer, core.Device{}, key); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("hidden parent allowed: %v", err)
+	}
+}
+
+func TestArtworkRowsReuseAuthorizedSearchFacts(t *testing.T) {
+	key := core.MovieKey(455)
+	ctx := frontend.WithArtworkRows(t.Context())
+	frontend.ArtworkRowsFrom(ctx).Put(core.Title{Key: key, Type: core.TypeMovie, Title: "Search card"})
+	s := &Service{d: ServiceDeps{ArtworkRows: func(context.Context, []core.RatingKey, core.TitleFacts) (map[core.RatingKey]core.Title, error) {
+		t.Fatal("artwork reloaded the authorized search row")
+		return nil, nil
+	}}}
+	got, err := s.artworkRows(ctx, &core.User{ID: 1}, []core.RatingKey{key})
+	if err != nil || got[key].Title != "Search card" {
+		t.Fatalf("authorized artwork facts = %v, %v", got, err)
 	}
 }

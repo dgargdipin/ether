@@ -53,13 +53,13 @@ type Filter struct {
 // CompilePolicy compiles ordered rules. fallback is "show" or "hide" for
 // titles that match nothing; empty means show.
 func CompilePolicy(specs []core.LibraryExclusion, fallback string) (*Filter, error) {
-	return compilePolicy(specs, fallback, nil)
+	return compilePolicy(specs, fallback, nil, false)
 }
 
 // BrowseCompiler validates a kind's field and compiles its indexed predicate.
 type BrowseCompiler func(string, json.RawMessage) (string, []any, error)
 
-func compilePolicy(specs []core.LibraryExclusion, fallback string, browse BrowseCompiler) (*Filter, error) {
+func compilePolicy(specs []core.LibraryExclusion, fallback string, browse BrowseCompiler, plugin bool) (*Filter, error) {
 	switch fallback {
 	case "", "show":
 		fallback = "show"
@@ -110,7 +110,7 @@ func compilePolicy(specs []core.LibraryExclusion, fallback string, browse Browse
 			return nil, fmt.Errorf("group %d: scope must be everywhere, discovery or library", i+1)
 		}
 		for _, r := range s.Rules {
-			c, err := compileConditionDepth(r, 0, browse)
+			c, err := compileConditionDepth(r, 0, browse, plugin)
 			if err != nil {
 				return nil, fmt.Errorf("rule %d (%s): %w", i+1, name, err)
 			}
@@ -177,7 +177,7 @@ func (f *Filter) RuleName(index int) string {
 	return f.rules[index].name
 }
 
-func compileConditionDepth(r core.CollectionRule, depth int, browse BrowseCompiler) (condition, error) {
+func compileConditionDepth(r core.CollectionRule, depth int, browse BrowseCompiler, plugin bool) (condition, error) {
 	if depth > 8 {
 		return condition{}, fmt.Errorf("rule groups may nest at most eight levels")
 	}
@@ -194,7 +194,7 @@ func compileConditionDepth(r core.CollectionRule, depth int, browse BrowseCompil
 		}
 		c := condition{field: r.Field, op: r.Op}
 		for _, s := range specs {
-			child, err := compileConditionDepth(s, depth+1, browse)
+			child, err := compileConditionDepth(s, depth+1, browse, plugin)
 			if err != nil {
 				return condition{}, err
 			}
@@ -219,6 +219,14 @@ func compileConditionDepth(r core.CollectionRule, depth int, browse BrowseCompil
 			}
 			if g.LastViewedAfter < 0 || g.LastViewedBefore < 0 {
 				return condition{}, fmt.Errorf("viewer timestamp bounds must be non-negative")
+			}
+			if g.RatingAtLeast != nil {
+				if !plugin {
+					return condition{}, fmt.Errorf("ratingAtLeast is only available for plugin sources")
+				}
+				if *g.RatingAtLeast <= 0 || *g.RatingAtLeast > 10 {
+					return condition{}, fmt.Errorf("ratingAtLeast must be greater than 0 and at most 10")
+				}
 			}
 			if !viewerGroupHasCondition(&g) {
 				return condition{}, fmt.Errorf("viewer condition needs at least one activity filter")
@@ -1417,7 +1425,7 @@ func viewerGroupHasCondition(g *core.FilterGroup) bool {
 		return false
 	}
 	return g.Watched != nil || g.Unwatched != nil || g.InProgress != nil || g.History != nil ||
-		g.Favorite != nil || g.Watchlist != nil || g.OnWatchlist != nil ||
+		g.Favorite != nil || g.RatingAtLeast != nil || g.Watchlist != nil || g.OnWatchlist != nil ||
 		g.LastViewedAfter > 0 || g.LastViewedBefore > 0 || g.StateField != ""
 }
 

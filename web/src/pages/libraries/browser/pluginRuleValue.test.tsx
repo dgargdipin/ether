@@ -3,7 +3,7 @@ import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Rule } from "../../../lib/contract";
 import { librariesApi, type MediaKind } from "../api";
-import { ExtendedCondition, conditionTitle } from "./RuleCondition";
+import { ExtendedCondition, browseFields, conditionTitle } from "./RuleCondition";
 import {
   buildNumericCondition,
   buildTextCondition,
@@ -46,6 +46,28 @@ const BOOK_KIND: MediaKind = {
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+it("omits hidden indexed and people fields from new rules and labels saved rules", () => {
+  const kind: MediaKind = {
+    ...BOOK_KIND,
+    fields: [
+      ...(BOOK_KIND.fields ?? []),
+      { key: "externalID", type: "string", label: "External ID", indexed: true, rules: false },
+      { key: "legacyPeople", type: "people", label: "Legacy people", rules: false },
+      { key: "internal", type: "bool", label: "Internal", indexed: true, rules: false },
+      { key: "publicID", type: "string", label: "Public ID", indexed: true, rules: true },
+    ],
+  };
+
+  const fields = browseFields(kind).map(([key]) => key);
+  expect(fields).toEqual(expect.arrayContaining(["year", "author", "subject", "publicID"]));
+  expect(fields).not.toContain("externalID");
+  expect(fields).not.toContain("legacyPeople");
+  expect(fields).not.toContain("internal");
+  expect(conditionTitle({ field: "browse:internal", op: "is", value: "true" }, kind)).toBe(
+    "Internal",
+  );
 });
 
 describe("pluginRuleValue chip combining", () => {

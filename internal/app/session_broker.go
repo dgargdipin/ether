@@ -5,14 +5,17 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/disc"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/extras"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	playlimits "github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/sessions"
@@ -52,7 +55,21 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			tc = a.spikeLibrary.Transcoder()
 		}
 	}
+	discCacheDir := filepath.Join(a.opts.DataDir, "cache", "disc-menus")
+	if a.cache != nil {
+		discCacheDir = filepath.Join(a.cache.Directory(), "disc-menus")
+	}
 	return sessions.NewBroker(sessions.BrokerDeps{SurfacePolicy: sessionPolicy,
+		DiscCacheDir: discCacheDir,
+		DiscPrewarmAllowed: func(format disc.DiscFormat) bool {
+			if !a.discMenusEnabled() {
+				return false
+			}
+			if format != disc.BDJ {
+				return true
+			}
+			return a.cfg.Read().DiscMenus.Java && a.cfg.OperatorPolicy().Allows(operatorpolicy.DiscMenusJava)
+		},
 		ExtraLookup: func(key core.RatingKey) (frontend.Extra, bool) {
 			if a.extras == nil || !a.extras.Enabled() {
 				return frontend.Extra{}, false
@@ -98,6 +115,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			return sessions.PreviewSource{}, core.ErrNotFound
 		},
 		OnActualPlaying:     a.automaticSubtitleWork,
+		StartupSubtitleWait: a.opts.fixtureStartupSubtitleWait,
 		DistributedHLS:      a.distributedHLS(),
 		Trickplay:           a.trickplay.Borrow(),
 		Coordination:        a.sessionCoordination,
@@ -121,6 +139,13 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 				return ""
 			}
 			return a.resolver.SourceOverrideID(req)
+		},
+		DiscVariants: func(ctx context.Context, v *core.Viewer, t *core.Title, caps core.ClientCaps, exact string, exclude []string) ([]core.ReleaseVariant, error) {
+			if a.resolver == nil {
+				return nil, core.ErrNotAvailable
+			}
+			ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
+			return a.resolver.DiscVariants(ctx, core.ResolveRequest{Title: t, User: a.withEffectiveLanguages(ctx, v), Client: caps}, exact, exclude)
 		},
 		SelectScopedTracks: func(ctx context.Context, viewer *core.Viewer, device core.Device, title *core.Title, info core.MediaInfo, opts core.DecideOptions, audioSet, subtitleSet bool) (core.DecideOptions, error) {
 			if a.trackprefs == nil {
@@ -193,10 +218,11 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 				a.prefetch.OnTimeline(v, key, pos, dur, playState)
 			}
 		},
-		Events:           events,
-		DomainEvents:     a.eventBus,
-		OpenSubtitle:     a.subtitles.OpenFormat,
-		OpenSubtitleFrom: a.subtitles.OpenFormatFrom,
+		Events:              events,
+		DomainEvents:        a.eventBus,
+		OpenSubtitle:        a.subtitles.OpenFormat,
+		OpenSubtitleFrom:    a.subtitles.OpenFormatFrom,
+		OpenStartupSubtitle: a.subtitles.OpenFormatAtStart,
 		ExtractSubtitle: func(ctx context.Context, input string, index int, codec string, w io.Writer) error {
 			if a.transcoder == nil {
 				return core.ErrNotAvailable
@@ -291,7 +317,15 @@ func (a *App) cachedTrailerSource(ctx context.Context, clip extras.Extra) (sessi
 	if err != nil {
 		return sessions.PreviewSource{}, err
 	}
-	return sessions.PreviewSource{MIMEType: cached.MIMEType, SourceGeneration: cached.SourceGeneration, Open: func() (*os.File, error) { return a.extras.OpenCachedTrailer(cached) }}, nil
+	src := sessions.PreviewSource{MIMEType: cached.MIMEType, SourceGeneration: cached.SourceGeneration, Open: func() (*os.File, error) { return a.extras.OpenCachedTrailer(cached) }}
+	var ffmpeg, ffprobe string
+	if a.transcoder != nil {
+		ffmpeg, ffprobe = a.transcoder.FFmpegPath(), a.transcoder.FFprobePath()
+	}
+	src.ActivePicture = func() *frontend.ActivePicture {
+		return a.extras.TrailerActivePicture(cached, ffmpeg, ffprobe)
+	}
+	return src, nil
 }
 
 // admissionSessionTitle separates current publication from retained playback.

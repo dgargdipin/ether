@@ -255,8 +255,16 @@ export function RulesPanel({
     );
     if (key) pluginFields[field] = key;
   }
+  const hiddenPluginFields = new Set(
+    pluginLibrary?.kind?.fields?.filter((field) => field.rules === false).map((field) => field.key),
+  );
   const allowedFields = pluginLibrary
-    ? FIELDS.filter((f) => f === "year" || f === "rating" || !!pluginFields[f])
+    ? FIELDS.filter(
+        (f) =>
+          f === "year" ||
+          f === "rating" ||
+          (pluginFields[f] && !hiddenPluginFields.has(pluginFields[f])),
+      )
     : FIELDS;
   const newCondition = (): Rule =>
     pluginLibrary ? newBrowseCondition("year", pluginLibrary.kind) : blank();
@@ -388,7 +396,11 @@ export function RulesPanel({
         kind="include"
         mediaType={mediaType ?? editing?.mediaType ?? "mixed"}
         region={region}
-        allowedFields={allowedFields}
+        allowedFields={
+          hiddenPluginFields.has(pluginFields[rule.field] ?? "")
+            ? [...allowedFields, rule.field]
+            : allowedFields
+        }
         facetLibraryId={pluginLibrary?.id}
         facetFields={pluginFields}
         metaFor={metaFor}

@@ -99,7 +99,7 @@ func TestHomeRowAssemblyStableForSameCandidates(t *testing.T) {
 	}
 }
 
-func TestHeroReadyHomeHubsOmitsColdAndArtlessHero(t *testing.T) {
+func TestHeroReadyHomeHubsKeepsArtlessRowsAndCards(t *testing.T) {
 	artless := model.Metadata{Title: "No Art", Thumb: "/library/metadata/1/thumb/1", RatingKey: "1"}
 	ready := model.Metadata{Title: "Ready", Thumb: "/library/metadata/2/thumb/1", Art: "/library/metadata/2/art/1", RatingKey: "2"}
 	because := model.Hub{HubIdentifier: "home.because", Title: "Because You Watched", Style: "shelf", Size: 1, HubKey: "/library/metadata/2", Metadata: []model.Metadata{ready}}
@@ -111,10 +111,10 @@ func TestHeroReadyHomeHubsOmitsColdAndArtlessHero(t *testing.T) {
 		because,
 		short,
 	}))
-	if len(cold) != 2 || cold[0].HubIdentifier != "home.because" || cold[0].Style != "hero" || cold[0].Size != 1 || cold[0].Metadata[0].Art == "" {
+	if len(cold) != 3 || cold[0].HubIdentifier != "home.trending" || cold[0].Style != "shelf" || cold[0].Size != 1 || cold[0].Metadata[0].RatingKey != "1" {
 		t.Fatalf("cold hero = %+v", cold)
 	}
-	if cold[1].HubIdentifier != "home.shortontime" || cold[1].Style != "shelf" {
+	if cold[1].HubIdentifier != "home.because" || cold[2].HubIdentifier != "home.shortontime" {
 		t.Fatalf("cold shelves = %+v", cold)
 	}
 
@@ -122,7 +122,7 @@ func TestHeroReadyHomeHubsOmitsColdAndArtlessHero(t *testing.T) {
 		HubIdentifier: "home.trending", Title: "Trending Now", Style: "shelf", Size: 2,
 		HubKey: "/library/metadata/1,2", Metadata: []model.Metadata{artless, ready},
 	}})
-	if len(mixed) != 1 || mixed[0].Style != "hero" || mixed[0].Size != 1 || mixed[0].HubKey != "/library/metadata/2" || mixed[0].Metadata[0].RatingKey != "2" {
+	if len(mixed) != 1 || mixed[0].Style != "shelf" || mixed[0].Size != 2 || mixed[0].HubKey != "/library/metadata/1,2" || mixed[0].Metadata[0].RatingKey != "1" || mixed[0].Metadata[1].RatingKey != "2" {
 		t.Fatalf("mixed trending = %+v", mixed)
 	}
 

@@ -72,7 +72,11 @@ func (a *App) diagnosticsHandler() http.Handler {
 		default:
 			steps = append(steps, diagnostic{"External reachability", "unknown", "Plex has not supplied an external connectivity result yet.", "Refresh registration and allow the connectivity check to complete."})
 		}
-		add("Secure connection", st.Cert.Present && !st.Cert.SelfSigned && st.CertError == "", "Official clients prefer a valid plex.direct or custom certificate.", "Check certificate renewal, local DNS rebinding protection, and the device clock.")
+		if st.PlexDirectCertNotNeeded {
+			add("plex.direct certificate", true, "Not needed. The HTTPS public URL provides TLS.", "")
+		} else {
+			add("Secure connection", st.Cert.Present && !st.Cert.SelfSigned && st.CertError == "", "Official clients prefer a valid plex.direct or custom certificate.", "Check certificate renewal, local DNS rebinding protection, and the device clock.")
+		}
 		key, err := os.Stat(filepath.Join(a.opts.DataDir, config.CredentialKeyFile))
 		private := err == nil && key.Mode().Perm()&0077 == 0
 		add("Credential storage", private, "Configuration secrets use authenticated encryption with a private local key.", "Keep the data directory and complete backup bundles private.")

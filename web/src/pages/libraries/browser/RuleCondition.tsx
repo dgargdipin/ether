@@ -50,7 +50,9 @@ export function browseFields(kind?: MediaKind): [string, string][] {
       ...(kind.fields ?? [])
         .filter(
           (f) =>
-            (f.indexed || f.type === "people") && !["year", "rating", "released"].includes(f.key),
+            f.rules !== false &&
+            (f.indexed || f.type === "people") &&
+            !["year", "rating", "released"].includes(f.key),
         )
         .map((f): [string, string] => [f.key, f.label]),
     ];
@@ -119,7 +121,12 @@ export function conditionTitle(rule: Rule, kind?: MediaKind): string {
   if (rule.field === "group")
     return rule.op === "in" ? t("Any") : rule.op === "isNot" ? t("Not") : t("All");
   if (rule.field === "viewer") return t("Viewer activity");
-  return browseFields(kind).find(([key]) => `browse:${key}` === rule.field)?.[1] ?? t("Rule");
+  const declared = kind?.fields?.find((f) => `browse:${f.key}` === rule.field && f.rules === false);
+  return (
+    declared?.label ??
+    browseFields(kind).find(([key]) => `browse:${key}` === rule.field)?.[1] ??
+    t("Rule")
+  );
 }
 
 function valueLabel(key: string): string {

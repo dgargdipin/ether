@@ -6,7 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -601,5 +603,76 @@ func TestThumbnailsInspectorCoverageAndSeekIslands(t *testing.T) {
 	}
 	if snap2.State.CoverageUntil != duration || snap2.State.Revision <= snap.State.Revision {
 		t.Fatalf("filled state = %+v (prev rev=%d)", snap2.State, snap.State.Revision)
+	}
+}
+
+type previewBatchRunner struct {
+	commands []Command
+}
+
+func (r *previewBatchRunner) Start(Command) (Process, error) {
+	panic("seek preview tests expect bounded Run calls")
+}
+
+func (r *previewBatchRunner) Run(_ context.Context, cmd Command) error {
+	r.commands = append(r.commands, cmd)
+	for _, arg := range cmd.Args {
+		switch filepath.Ext(arg) {
+		case ".mkv":
+			if strings.HasPrefix(filepath.Base(arg), "keyframe-") && !slices.Contains(cmd.Args, "-skip_frame") {
+				if err := os.WriteFile(arg, []byte{1}, 0600); err != nil {
+					return err
+				}
+			}
+		case ".jpg":
+			if err := os.WriteFile(arg, fakeJPEG(77, 48), 0600); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func TestPreviewDemandPersistsOnlyRequestedWindow(t *testing.T) {
+	ctx := context.Background()
+	runner := &previewBatchRunner{}
+	options := ThumbOptions{Runner: runner, FFmpeg: "ffmpeg", CacheDir: t.TempDir(), OnDemand: true}
+	store := NewThumbnails(options)
+	source := core.TrickplaySource{
+		ReleaseID: "preview-key", InputURL: "http://example.test/video",
+		Info: core.MediaInfo{Duration: 121 * time.Second},
+	}
+	store.EnsureTrickplay(ctx, source)
+	if len(runner.commands) != 0 || store.TrickplayAvailable(source.ReleaseID) {
+		t.Fatal("playback without a preview request started extraction")
+	}
+	source.Request = &core.TrickplayRequest{Start: time.Minute, Slots: 1}
+	store.RequestTrickplay(ctx, source)
+	store.wg.Wait()
+	if len(runner.commands) != 2 {
+		t.Fatalf("want one packet copy and one JPEG decode, got %d invocations", len(runner.commands))
+	}
+	if _, ok := store.TrickplayFrame(source.ReleaseID, time.Minute); !ok {
+		t.Fatal("requested minute has no JPEG")
+	}
+	if _, ok := store.TrickplayFrame(source.ReleaseID, 0); ok {
+		t.Fatal("unrequested minute has a JPEG")
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := NewThumbnails(options)
+	t.Cleanup(func() { _ = reopened.Close() })
+	reopened.RequestTrickplay(ctx, source)
+	reopened.wg.Wait()
+	if _, ok := reopened.TrickplayFrame(source.ReleaseID, time.Minute); !ok || len(runner.commands) != 2 {
+		t.Fatal("preview replay did not reuse the durable JPEG")
+	}
+	reopened.SetPreviewEnabled(false)
+	reopened.RequestTrickplay(ctx, source)
+	reopened.wg.Wait()
+	if _, ok := reopened.TrickplayFrame(source.ReleaseID, time.Minute); ok || len(runner.commands) != 2 {
+		t.Fatal("disabled previews remained visible or started work")
 	}
 }

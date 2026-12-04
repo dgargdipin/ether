@@ -5,12 +5,14 @@ import (
 	"net/http"
 
 	"github.com/braedonsaunders/ether/internal/mdblist"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/simkl"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/cardigann"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/resolver"
 )
 
@@ -18,7 +20,7 @@ import (
 // and CSRF boundaries as the existing admin API.
 func (a *App) extensionHandlers() map[string]http.Handler {
 	m := map[string]http.Handler{"safety/policies": a.safety.Handler()}
-	m["viewer-plex-defaults"] = a.users.PlexDefaultsHandler()
+	m["viewer-plex-defaults"] = route.Leaf(a.users.PlexDefaultsHandler())
 	m["simkl"] = simkl.Handler(simkl.HandlerDeps{Device: a.simklDevice, Service: a.simklService, Enabled: func() bool { c := a.cfg.Get().Simkl; return c.Enabled && c.ClientID != "" }, Viewer: func(ctx context.Context, id int64) bool {
 		users, err := a.users.Users(ctx)
 		if err != nil {
@@ -54,18 +56,23 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 		m["experience"] = a.stats.ExperienceHandler()
 		m["activity"] = a.stats.ActivityHandler()
 	}
-	m["indexer-usage"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	m["indexer-order"] = route.Leaf(a.indexerOrderHandler())
+	m["indexer-usage"] = route.Leaf(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if a.indexers == nil {
 			http.NotFound(w, r)
 			return
 		}
 		a.indexers.UsageHandler().ServeHTTP(w, r)
-	})
+	}))
 	if a.notifications != nil {
 		m["notifications"] = a.notifications.Handler()
 	}
 	if a.livetv != nil {
-		m["livetv"] = a.livetv.Handler()
+		m["livetv"] = route.Opaque(a.livetv.Handler()) // chi behind gzip
+	} else if !a.cfg.OperatorPolicy().Allows(operatorpolicy.LiveTV) {
+		m["livetv"] = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.LiveTV)
+		})
 	}
 	if a.onair != nil {
 		m["onair"] = a.onair.Handler()
@@ -85,7 +92,7 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 	}
 
 	m["stream-preferences"] = a.trackprefs.Handler()
-	m["markers"] = a.markers.Handler()
+	m["markers"] = route.Leaf(a.markers.Handler())
 	m["subtitle-sync"] = a.subtitleSyncHandler()
 	m["metadata"] = a.episodeorder.Router()
 	m["updates"] = a.updatesHandler()

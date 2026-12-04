@@ -133,6 +133,9 @@ func (e *continuousEncoder) recoverFromEncoderFailure(child **continuousChild, t
 // StartEncoder starts a fixed rendition. Scaling stays in ffmpeg (one scale per
 // rendition); callers send the same largest working frame to every rendition.
 func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (ContinuousEncoder, error) {
+	if m.videoEncodeBlocked() {
+		return nil, ErrVideoTranscodingDisabled
+	}
 	if e := validateRaw(r.Source); e != nil {
 		return nil, e
 	}

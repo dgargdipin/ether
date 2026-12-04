@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 )
 
 func siloCatchUpSort(r *http.Request) frontend.CatchUpSort {
@@ -311,6 +310,20 @@ func catchUpNext(page frontend.CatchUpPage, offset int, cursor func(int) string)
 }
 
 func (i *instance) catchUpCatalog(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, token string, offset, limit int) {
+	lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary)
+	if !ok {
+		notFound(w)
+		return
+	}
+	visible, err := lib.CatchUpLibraryVisible(r.Context(), v)
+	if err != nil {
+		sectionReadError(w, err)
+		return
+	}
+	if !visible {
+		notFound(w)
+		return
+	}
 	items, page, ok := i.catchUpPage(w, r, v, token, frontend.CatchUpQuery{Parent: frontend.CatchUpLibraryID, Offset: offset, Limit: limit})
 	if !ok {
 		return
@@ -319,20 +332,41 @@ func (i *instance) catchUpCatalog(w http.ResponseWriter, r *http.Request, v *fro
 	reply(w, 200, map[string]any{"items": items, "total": page.Total, "total_exact": siloCatchUpSort(r) != frontend.CatchUpSortRecent || !next["has_more"].(bool), "window_cursor": "", "page": next})
 }
 
-func (i *instance) catchUpSections(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, token string) {
-	limit, err := paging.ParseLimit(r.URL.Query().Get("item_limit"), 24, 100)
-	if err != nil {
-		http.Error(w, "Bad Request", 400)
+func (i *instance) catchUpSections(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, token string, layout bool, rowID string, limit int) {
+	if rowID != "" && rowID != frontend.CatchUpLibraryID {
+		notFound(w)
 		return
 	}
-	items, page, ok := i.catchUpPage(w, r, v, token, frontend.CatchUpQuery{Parent: frontend.CatchUpLibraryID, Limit: limit})
-	if !ok {
-		return
+	if limit == 0 {
+		limit = 24
 	}
 	section := map[string]any{"id": frontend.CatchUpLibraryID, "title": frontend.CatchUpPresentationFor(r.Header.Get("Accept-Language")).Library, "section_type": "custom",
-		"customized": false, "featured": false, "is_custom": false, "item_limit": len(items), "items": items}
-	if len(items) >= page.Total {
-		section["total_count"] = page.Total
+		"customized": false, "featured": false, "is_custom": false, "item_limit": limit}
+	lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary)
+	if !ok {
+		notFound(w)
+		return
+	}
+	visible, err := lib.CatchUpLibraryVisible(r.Context(), v)
+	if err != nil {
+		sectionReadError(w, err)
+		return
+	}
+	if !visible {
+		notFound(w)
+		return
+	}
+	if !layout {
+		items, page, ok := i.catchUpPage(w, r, v, token, frontend.CatchUpQuery{Parent: frontend.CatchUpLibraryID, Limit: limit})
+		if !ok {
+			return
+		}
+		section["items"], section["total_count"] = items, page.Total
+	}
+
+	if rowID != "" {
+		reply(w, 200, section)
+		return
 	}
 	reply(w, 200, map[string]any{"sections": []any{section}})
 }

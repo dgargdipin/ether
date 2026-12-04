@@ -321,9 +321,14 @@ function ManualUpdate({ s }: { s: UpdateStatus }) {
 
 export function UpdatesStatus({
   onStatus,
+  openAvailableNotes = false,
+  onCloseAvailableNotes,
 }: {
   onStatus?: (status: UpdateStatus | null) => void;
+  openAvailableNotes?: boolean;
+  onCloseAvailableNotes?: () => void;
 } = {}) {
+  const app = useAppOptional();
   const status = useAsync(() => api.updateStatus(), []);
   const [busy, setBusy] = useState(false);
   const [notes, setNotes] = useState<{ version: string; available?: boolean } | null>(null);
@@ -331,6 +336,13 @@ export function UpdatesStatus({
   useEffect(() => {
     onStatus?.(s ?? null);
   }, [onStatus, s]);
+  const deepLinkVersion = s?.available?.version;
+  const deepLinkHasNotes = Boolean(s?.available?.notes?.trim());
+  useEffect(() => {
+    if (openAvailableNotes && deepLinkVersion && deepLinkHasNotes) {
+      setNotes({ version: deepLinkVersion, available: true });
+    }
+  }, [openAvailableNotes, deepLinkVersion, deepLinkHasNotes]);
   const starting =
     status.error instanceof ApiError &&
     status.error.code === "starting" &&
@@ -379,6 +391,7 @@ export function UpdatesStatus({
         force ? t("Installing update now") : t("Update will install once nobody is watching"),
       );
       await status.reload();
+      void app?.refreshDashboard();
     } catch (e) {
       toast.error(t("Couldn't start the update"), {
         description: describeUpdaterMessage((e as Error).message),
@@ -413,7 +426,15 @@ export function UpdatesStatus({
   return (
     <SettingsSection title={t("Status")}>
       {notes ? (
-        <UpdateNotesDrawer key={notes.version} {...notes} onClose={() => setNotes(null)} />
+        <UpdateNotesDrawer
+          key={notes.version}
+          {...notes}
+          onClose={() => {
+            const closingAvailable = Boolean(notes.available);
+            setNotes(null);
+            if (closingAvailable && openAvailableNotes) onCloseAvailableNotes?.();
+          }}
+        />
       ) : null}
       <SettingsRow
         title={t("Installed")}
@@ -536,7 +557,10 @@ export function UpdatesStatus({
               setBusy(true);
               void api
                 .checkUpdates()
-                .then(status.setData)
+                .then((next) => {
+                  status.setData(next);
+                  void app?.refreshDashboard();
+                })
                 .catch((e) => toast.error(describeUpdaterMessage((e as Error).message)))
                 .finally(() => setBusy(false));
             }}

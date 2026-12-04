@@ -31,6 +31,8 @@ import type {
   OpenStreamResponse,
   ReleaseFilesRequest,
   ReleaseFilesResponse,
+  FileCoverageRequest,
+  FileCoverageResponse,
   SourceSearchRequest,
   SourceSearchResponse,
   RankKeyFn,
@@ -105,6 +107,7 @@ export interface PluginRoutes<S = Record<string, unknown>> {
   meta?: (req: MetaRequest, ctx: PluginContext<S>) => MaybePromise<MetaResponse>;
   stream?: (req: StreamRequest, ctx: PluginContext<S>) => MaybePromise<StreamResponse>;
   openStream?: (req: OpenStreamRequest, ctx: PluginContext<S>) => MaybePromise<OpenStreamResponse>;
+  fileCoverage?: (req: FileCoverageRequest, ctx: PluginContext<S>) => MaybePromise<FileCoverageResponse>;
   sourceSearch?: (req: SourceSearchRequest, ctx: PluginContext<S>) => MaybePromise<SourceSearchResponse>;
   releaseFiles?: (req: ReleaseFilesRequest, ctx: PluginContext<S>) => MaybePromise<ReleaseFilesResponse>;
   subtitles?: (req: SubtitlesRequest, ctx: PluginContext<S>) => MaybePromise<SubtitlesResponse>;
@@ -547,6 +550,18 @@ export function plugin<S = Record<string, unknown>>(
       const fileIndex = Number.parseInt(query.fileIndex ?? "", 10);
       if (Number.isInteger(fileIndex) && fileIndex >= 0) open.fileIndex = fileIndex;
       return mapResult(routes.openStream(open, ctx));
+    }
+
+    if (method === "POST" && path === "/ether/source/file-coverage") {
+      if (!routes.fileCoverage) {
+        return errorResponse(404, "not_found", "File coverage handler is not registered.");
+      }
+      const body = parseJsonBody(req.body);
+      const { root, paths } = body;
+      if (typeof root !== "string" || !root || !Array.isArray(paths) || paths.length > 32 || paths.some((path) => typeof path !== "string")) {
+        return errorResponse(400, "invalid_request", "File coverage requires a root and up to 32 paths.");
+      }
+      return mapResult(routes.fileCoverage({ root, paths }, ctx));
     }
 
     if (method === "GET" && path === "/ether/search") {

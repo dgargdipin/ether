@@ -42,6 +42,18 @@ func TestInterlacedPictureContract(t *testing.T) {
 	}
 }
 
+func TestQSVInterlaceUsesProbedDeinterlacer(t *testing.T) {
+	info := mustParse(t, "mp4_h264_aac.json")
+	info.Video().Interlaced = true
+	s := baseSpec(info, core.Decision{Kind: core.DecisionTranscode, Container: ContainerMatroska, VideoCodec: "h264", MaxHeight: 720})
+	s.Accel = core.HWAccel{Name: AccelQSV, Encoders: []string{"h264_qsv"}, QSVDeinterlace: true}
+	s.Features.hwaccels = map[string]bool{"qsv": true}
+	s.Features.filters["vpp_qsv"] = true
+	args := buildArgs(s)
+	mustContain(t, args, "-hwaccel qsv -hwaccel_output_format qsv", "deinterlace_qsv=mode=advanced,vpp_qsv=w=1280:h=720:format=nv12")
+	mustNotContain(t, args, "yadif=mode=")
+}
+
 func TestGPUFramePipeline(t *testing.T) {
 	for _, tc := range []struct {
 		name, accel, filter, frameFormat string

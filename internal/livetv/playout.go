@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/streamgrant"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -55,6 +56,7 @@ type DirectStream struct {
 }
 
 type session struct {
+	sweepEvidence       *sweepProbeEvidence
 	archiveInput        bool // staged relay grants have a finite upstream
 	catchUp             *catchUpSession
 	outputProvider      *providerChange // direct DASH or HTTP input
@@ -480,8 +482,9 @@ func (s *Service) TuneWithSession(ctx context.Context, u *core.User, channelID s
 		u = confirmed
 	}
 	if caps.Remote && s.o.RemoteUploadCap != nil {
-		if limit, fromBudget := s.o.RemoteUploadCap(ctx, attemptID, true, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
+		if limit, fromBudget := s.o.RemoteUploadCap(ctx, attemptID, caps, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 			caps.MaxBitrateKbps = limit
+			caps.UploadBudgetCapKbps = limit
 		}
 	}
 	ctx, policy, err := s.withPolicy(ctx, u)
@@ -788,8 +791,9 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 		}
 	}
 	if caps.Remote && s.o.RemoteUploadCap != nil {
-		if limit, fromBudget := s.o.RemoteUploadCap(ctx, attemptID, true, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
+		if limit, fromBudget := s.o.RemoteUploadCap(ctx, attemptID, caps, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 			caps.MaxBitrateKbps = limit
+			caps.UploadBudgetCapKbps = limit
 		}
 	}
 
@@ -1140,6 +1144,10 @@ func (s *Service) startIPTVSession(ctx context.Context, ss *session) error {
 }
 
 func writeStreamError(w http.ResponseWriter, err error) {
+	if errors.Is(err, core.ErrVideoTranscodingDisabled) {
+		http.Error(w, frontend.MsgVideoTranscodingOff, http.StatusUnprocessableEntity)
+		return
+	}
 	var bedtime *core.ErrBedtime
 	if errors.As(err, &bedtime) {
 		http.Error(w, bedtime.Error(), http.StatusForbidden)
@@ -1224,9 +1232,10 @@ func (s *Service) startIPTVSource(ctx context.Context, ss *session, sniffBudget,
 	c.StreamURL = ss.inputURL
 	analyze := len(ss.caps.VideoCodecs) > 0 || len(ss.caps.AudioCodecs) > 0 || ss.caps.ProbeLiveWithoutCodecs || (ss.caps.MultiviewGroup != "" && ss.caps.MaxHeight > 0) || broadcastUsesFMP4(ss.caps)
 	probe := analyze || c.Transcode || ss.caps.ProbeLiveInput
-	// Codec analysis overlaps the playlist prefix read. The first tune of a
-	// channel still waits on the probe; a retune inside liveProbeTTL does not.
-	probeCh, probeCancel := s.startEarlyProbe(probeCtx, ss, probe)
+	// A cold tune overlaps codec analysis with the prefix read. When a
+	// previous tune supplied facts, verify them while the relay starts.
+	facts := s.lastTuneFacts(ss)
+	probeCh, probeCancel := s.startEarlyProbe(probeCtx, ss, probe && facts == nil)
 	if probeCancel != nil {
 		defer probeCancel()
 	}
@@ -1289,6 +1298,13 @@ func (s *Service) startIPTVSource(ctx context.Context, ss *session, sniffBudget,
 	if s.transcoder() == nil {
 		return core.ErrNotAvailable
 	}
+	if facts != nil && len(prefix) > 0 && prefix[0] == 0x47 {
+		startCtx, stopStart := armStartBudget()
+		defer stopStart()
+		if used, err := s.startFromTuneFacts(startCtx, probeCtx, ss, facts, deferSilent); used {
+			return err
+		}
+	}
 	info, err = s.takeEarlyProbe(probeCtx, ss, probeCh)
 	if err != nil {
 		return Diagnose("probe", err)
@@ -1343,12 +1359,15 @@ func (s *Service) takeEarlyProbe(ctx context.Context, ss *session, ch <-chan pro
 // outer budget expires while at least one segment is already pending, it lets
 // the timeline's bounded startup depth wait finish rather than failing a
 // live stream that is about to publish.
-func waitOwnedRelayStart(parent, deadlineCtx context.Context, lease *ownedLease) error {
-	err := lease.tl.waitStarted(deadlineCtx)
+func waitOwnedRelayStart(parent, deadlineCtx context.Context, lease *ownedLease, segments int) error {
+	if segments > 1 {
+		lease.tl.requestOpeningWindow(segments)
+	}
+	err := lease.tl.waitStartedSegments(deadlineCtx, segments)
 	if errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil && lease.tl.hasPending() {
 		gctx, cancel := context.WithTimeout(parent, lease.tl.startWaitRemaining()+2*ownedTick)
 		defer cancel()
-		err = lease.tl.waitStarted(gctx)
+		err = lease.tl.waitStartedSegments(gctx, segments)
 	}
 	return err
 }
@@ -1356,9 +1375,7 @@ func waitOwnedRelayStart(parent, deadlineCtx context.Context, lease *ownedLease)
 // awaitOwnedStart holds the tune until a Direct session's owned timeline has
 // its first playlist. An Apple player hangs a live item for good when the
 // first playlist response takes a target duration, so the wait for the
-// first segments belongs to the tune, never to that response. Silo's
-// passthrough start keeps its sub-second budget (700 ms); relay sessions
-// wait for their startup depth so the first playlist request returns ready.
+// first playable segments belongs to the tune.
 func (s *Service) awaitOwnedStart(ctx context.Context, ss *session) error {
 	ss.mu.Lock()
 	lease := ss.owned
@@ -1373,23 +1390,19 @@ func (s *Service) awaitOwnedStart(ctx context.Context, ss *session) error {
 		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
+	segments := 1
+	if browserRelayStartup(ss.caps) {
+		segments = browserOpeningSegments
+	}
 	var err error
 	if lease.relay != nil {
-		err = waitOwnedRelayStart(parentCtx, ctx, lease)
+		err = waitOwnedRelayStart(parentCtx, ctx, lease, segments)
 	} else {
-		wait := ctx
-		if ss.caps.BestEffortLiveStart {
-			var cancel context.CancelFunc
-			wait, cancel = context.WithTimeout(ctx, 700*time.Millisecond)
-			defer cancel()
-		}
-		err = lease.tl.waitStarted(wait)
+		err = lease.tl.waitStartedSegments(ctx, segments)
 		if errors.Is(err, errNeedsRelay) {
 			if lease, err = s.passthroughToRelay(ctx, ss); err == nil {
-				err = waitOwnedRelayStart(parentCtx, ctx, lease)
+				err = waitOwnedRelayStart(parentCtx, ctx, lease, segments)
 			}
-		} else if err != nil && wait.Err() != nil && ctx.Err() == nil {
-			return nil // The playlist request waits for the rest
 		}
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -1418,20 +1431,7 @@ func (s *Service) serveOwnedPlaylist(w http.ResponseWriter, r *http.Request, ss 
 	lease.tl.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), target/2)
 	defer cancel()
-	var err error
-	if lease.relay != nil {
-		err = waitOwnedRelayStart(r.Context(), ctx, lease)
-	} else {
-		err = lease.tl.waitStarted(ctx)
-		if errors.Is(err, errNeedsRelay) {
-			rctx, rcancel := context.WithTimeout(r.Context(), iptvStartFloor)
-			defer rcancel()
-			lease, err = s.passthroughToRelay(rctx, ss)
-			if err == nil {
-				err = waitOwnedRelayStart(r.Context(), rctx, lease)
-			}
-		}
-	}
+	err := lease.tl.waitStarted(ctx)
 	if err != nil {
 		if r.Context().Err() == nil {
 			s.sessionLog(ss).Warn("owned live playlist unavailable", Diagnose("playlist", err).LogAttrs()...)

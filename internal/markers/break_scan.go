@@ -95,9 +95,11 @@ func hardwareBreakArgs(hw core.HWAccel) []string {
 	name := hw.Name
 	if name == "nvenc" {
 		name = "cuda"
+	} else if name == "amf" {
+		name = "d3d11va"
 	}
 	switch name {
-	case "videotoolbox", "vaapi", "qsv", "cuda":
+	case "videotoolbox", "vaapi", "qsv", "cuda", "d3d11va":
 		out := []string{"-hwaccel", name}
 		if hw.Device != "" {
 			out = append(out, "-hwaccel_device", hw.Device)

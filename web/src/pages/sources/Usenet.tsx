@@ -1,3 +1,4 @@
+import { SourceConnection } from "../../components/ProxyRules";
 import {
   providerSpeedMetric,
   ProviderSpeedButton,
@@ -28,12 +29,14 @@ import { api, newId } from "../../lib/api";
 import { formatBytes, formatThroughput, isPlainObject } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import type { EtherConfig, UsenetProvider } from "../../lib/types";
+import { ReleaseHealthSettings } from "./ReleaseHealthSettings";
 import { PluginSourceCards, SourceCard, usenetFix } from "./cards";
 import {
   BoolRow,
   NumRow,
   OrderButtons,
   RecordDrawer,
+  orderProviders,
   TextRow,
   recordErrors,
   swap,
@@ -121,6 +124,93 @@ const DEFAULT_REPAIR: NonNullable<EtherConfig["usenet"]["repair"]> = {
   aheadWait: "1m30s",
 };
 
+/** Node-local streaming parallelism (usenet.readAheadParallel and friends). */
+type StreamSpeed = {
+  readAheadParallel: number;
+  readParallel: number;
+  prefetchParallel: number;
+  prefetchSharePercent: number;
+};
+type SpeedProfile = "standard" | "fast" | "custom";
+
+/** The built-in defaults: what a 0 (or absent) setting means. */
+const STANDARD_SPEED: StreamSpeed = {
+  readAheadParallel: 8,
+  readParallel: 16,
+  prefetchParallel: 4,
+  prefetchSharePercent: 25,
+};
+/** Gigabit lines with 100+ connections across the accounts. */
+const FAST_SPEED: StreamSpeed = {
+  readAheadParallel: 32,
+  readParallel: 32,
+  prefetchParallel: 16,
+  prefetchSharePercent: 50,
+};
+const SPEED_LIMITS: Record<keyof StreamSpeed, [number, number]> = {
+  readAheadParallel: [1, 64],
+  readParallel: [1, 64],
+  prefetchParallel: [1, 32],
+  prefetchSharePercent: [5, 90],
+};
+const SPEED_KEYS = Object.keys(STANDARD_SPEED) as (keyof StreamSpeed)[];
+
+function streamSpeed(u: EtherConfig["usenet"]): StreamSpeed {
+  const out = { ...STANDARD_SPEED };
+  for (const k of SPEED_KEYS) {
+    const v = u[k];
+    // As stored, even outside the limits (a hand-edited config.json), so the
+    // owner sees the value validation reports; saving the drawer clamps it.
+    if (typeof v === "number" && v > 0) out[k] = v;
+  }
+  return out;
+}
+
+function speedProfile(s: StreamSpeed): SpeedProfile {
+  const same = (o: StreamSpeed) => SPEED_KEYS.every((k) => s[k] === o[k]);
+  return same(STANDARD_SPEED) ? "standard" : same(FAST_SPEED) ? "fast" : "custom";
+}
+
+function speedProfileDescription(p: SpeedProfile, s: StreamSpeed) {
+  return p === "standard"
+    ? t("Suits most homes: up to about 300 Mbit/s and 20–50 connections.")
+    : p === "fast"
+      ? t("For a gigabit line with 100 or more connections that no other downloader uses.")
+      : t(
+          "{readAhead} ahead · {read} per read · {prefetch} for the buffer · {share}% of connections for background downloads",
+          {
+            readAhead: s.readAheadParallel,
+            read: s.readParallel,
+            prefetch: s.prefetchParallel,
+            share: s.prefetchSharePercent,
+          },
+        );
+}
+
+function speedProfileLabel(p: SpeedProfile) {
+  return p === "standard"
+    ? t("Standard (recommended)")
+    : p === "fast"
+      ? t("Fast connection")
+      : t("Custom");
+}
+
+/**
+ * Saved form: 0 (or an emptied field) keeps the default, other values are
+ * kept within their limits (fields are not clamped while typing), and a value
+ * equal to the default is stored as 0 so it follows the default.
+ */
+function speedPatch(s: StreamSpeed): StreamSpeed {
+  const out = { ...s };
+  for (const k of SPEED_KEYS) {
+    const [lo, hi] = SPEED_LIMITS[k];
+    const v = out[k];
+    out[k] = Number.isFinite(v) && v > 0 ? Math.min(hi, Math.max(lo, v)) : 0;
+    if (out[k] === STANDARD_SPEED[k]) out[k] = 0;
+  }
+  return out;
+}
+
 /** Usenet providers in priority order; each provider is edited in a drawer. */
 export function UsenetProviders({
   addNonce,
@@ -130,12 +220,14 @@ export function UsenetProviders({
   /** Changes when the add gallery asks for a new provider. */
   addNonce?: number | null;
 } = {}) {
-  const { dashboard, refreshDashboard } = useApp();
-  const config = useAsync(() => api.getConfig(), [importVersion]);
+  const { boot, dashboard, refreshDashboard } = useApp();
+  const isFileSource = (id: string) => boot.sourcesFile?.usenet?.includes(id) ?? false;
+  const config = useAsync(() => api.getSection<EtherConfig["usenet"]>("usenet"), [importVersion]);
   const seenAdd = useRef(0);
   const [repairDraft, setRepairDraft] = useState<NonNullable<
     EtherConfig["usenet"]["repair"]
   > | null>(null);
+  const [speedDraft, setSpeedDraft] = useState<StreamSpeed | null>(null);
   const [editing, setEditing] = useState<{ index: number; draft: UsenetProvider } | null>(null);
   const [errors, setErrors] = useState<Errors>({});
   const [error, setError] = useState<unknown>(null);
@@ -143,8 +235,8 @@ export function UsenetProviders({
   const [savingLoad, setSavingLoad] = useState(false);
   const { tests, runTest, reset } = useTests();
 
-  const cfg = config.data;
-  const providers = cfg?.usenet.providers ?? [];
+  const cfg = config.data?.value;
+  const providers = cfg?.providers ?? [];
   const status = dashboard?.sections?.providers;
   const live = Array.isArray(status) ? status.filter(isPlainObject) : [];
   // Reuse dashboard samples while this drawer is open; no extra polling or requests.
@@ -179,7 +271,7 @@ export function UsenetProviders({
   async function commit(list: UsenetProvider[], message: string) {
     if (!cfg) return;
     await api.putSection("usenet", {
-      providers: list.map((p, priority) => ({ ...p, priority })),
+      providers: list,
     });
     toast.success(message);
     await config.reload();
@@ -216,6 +308,21 @@ export function UsenetProviders({
       setSaving(false);
     }
   }
+  async function saveSpeed() {
+    if (!cfg || !speedDraft) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await api.putSection("usenet", speedPatch(speedDraft));
+      toast.success(t("Speed settings saved"));
+      setSpeedDraft(null);
+      await config.reload();
+    } catch (e) {
+      setError(e);
+    } finally {
+      setSaving(false);
+    }
+  }
   const open = (index: number, draft: UsenetProvider) => {
     setErrors({});
     setError(null);
@@ -225,14 +332,18 @@ export function UsenetProviders({
   useEffect(() => {
     if (!addNonce || !cfg || seenAdd.current === addNonce) return;
     seenAdd.current = addNonce;
-    open(providers.length, blankProvider(providers.length));
+    open(providers.length, blankProvider((providers.at(-1)?.priority ?? -1) + 1));
   }, [addNonce, cfg, providers.length]);
   const close = () => {
     if (!saving) setEditing(null);
   };
 
   async function save() {
-    if (!editing) return;
+    if (!editing || fileLocked) return;
+    if (isNew && !editing.draft.id) {
+      setErrors({ id: t("Required") });
+      return;
+    }
     const { index, draft } = editing;
     const list =
       index < providers.length
@@ -267,10 +378,11 @@ export function UsenetProviders({
     setSaving(true);
     setError(null);
     try {
-      await commit(
-        providers.filter((_, j) => j !== index),
-        t("Provider removed"),
-      );
+      const remaining = providers.filter((_, j) => j !== index);
+      const list = boot.sourcesFile?.usenet?.length
+        ? remaining
+        : orderProviders(remaining, isFileSource);
+      await commit(list, t("Provider removed"));
       setEditing(null);
     } catch (e) {
       setError(e);
@@ -279,9 +391,9 @@ export function UsenetProviders({
     }
   }
 
-  async function move(i: number, d: -1 | 1) {
+  async function reorder(list: typeof providers) {
     try {
-      await commit(swap(providers, i, i + d), t("Provider order saved"));
+      await commit(orderProviders(list, isFileSource), t("Provider order saved"));
     } catch (e) {
       toastError(t("Couldn't reorder providers"), e);
     }
@@ -293,9 +405,17 @@ export function UsenetProviders({
   if (config.error) return <ErrorPanel error={config.error} onRetry={() => void config.reload()} />;
   if (!cfg) return <LoadingRows rows={3} />;
 
-  const balanced = cfg.usenet.loadMode === "balanced";
+  const balanced = cfg.loadMode === "balanced";
+  const streamSettings = streamSpeed(cfg);
+  // Not clamped per keystroke (typing 15 passes through 1); speedPatch
+  // clamps on save.
+  const setSpeedField = (k: keyof StreamSpeed, n: number) =>
+    setSpeedDraft((d) => (d ? { ...d, [k]: n } : d));
   const primaries = providers.filter((p) => p.enabled && !p.backfill).length;
   const draft = editing?.draft;
+  const fileLocked = Boolean(
+    editing && editing.index < providers.length && isFileSource(editing.draft.id),
+  );
   const selectedStatus = live.find((p) => p.id === draft?.id);
   const set = (patch: Partial<UsenetProvider>) =>
     setEditing((e) => (e ? { ...e, draft: { ...e.draft, ...patch } } : e));
@@ -322,7 +442,12 @@ export function UsenetProviders({
               )
         }
         actions={
-          <Button size="sm" onClick={() => open(providers.length, blankProvider(providers.length))}>
+          <Button
+            size="sm"
+            onClick={() =>
+              open(providers.length, blankProvider((providers.at(-1)?.priority ?? -1) + 1))
+            }
+          >
             <Plus size={14} /> {t("Add a Usenet provider")}
           </Button>
         }
@@ -341,7 +466,8 @@ export function UsenetProviders({
             items={providers}
             getId={(p) => p.id}
             className="space-y-3"
-            onReorder={(next) => void commit(next, t("Provider order saved"))}
+            onReorder={(next) => void reorder(next)}
+            canDrag={(p) => !isFileSource(p.id)}
             renderItem={(p, handle, i) => {
               const stat = live.find((s) => s.id === p.id);
               const label = providerName(p, i);
@@ -360,6 +486,9 @@ export function UsenetProviders({
                   problem={usenetFix(p.enabled, stat?.state, stat?.lastError)}
                   meta={
                     <>
+                      {isFileSource(p.id) ? (
+                        <Badge variant="outline">{t("From the sources file")}</Badge>
+                      ) : null}
                       {!p.enabled ? <Badge variant="secondary">{t("Disabled")}</Badge> : null}
                       {stat ? (
                         <Badge variant={stat.state === "ok" ? "success" : "warning"}>
@@ -377,11 +506,17 @@ export function UsenetProviders({
                       label={label}
                       i={i}
                       n={providers.length}
-                      onMove={(d) => void move(i, d)}
+                      onMove={(d) => void reorder(swap(providers, i, i + d))}
+                      disabled={isFileSource(p.id)}
                     />
                   }
-                  handle={handle}
-                  editLabel={t("Edit {name}", { name: label })}
+                  handle={isFileSource(p.id) ? undefined : handle}
+                  fileLocked={isFileSource(p.id)}
+                  editLabel={
+                    isFileSource(p.id)
+                      ? t("View {name}", { name: label })
+                      : t("Edit {name}", { name: label })
+                  }
                   onEdit={() => open(i, p)}
                 />
               );
@@ -417,6 +552,16 @@ export function UsenetProviders({
         ) : null}
       </Section>
 
+      <ReleaseHealthSettings
+        saved={cfg.releaseHealth}
+        operatorLists={config.data?.environment?.operatorReleaseBlocklistUrls}
+        operatorHub={config.data?.environment?.operatorReleaseHealthHubUrl}
+        operatorDefaults={config.data?.environment?.operatorReleaseHealthDefaults}
+        listsLocked={config.data?.environment?.releaseBlocklistUrls}
+        hubLocked={config.data?.environment?.releaseHealthHubUrl}
+        onSaved={config.reload}
+      />
+
       <PluginSourceCards
         classes={["usenet"]}
         sectionTitle={t("Usenet plugins")}
@@ -426,19 +571,125 @@ export function UsenetProviders({
       />
 
       <Section
+        title={t("Streaming speed")}
+        description={t(
+          "How many articles Ether downloads at once for each video. More at once starts, seeks and buffers faster, as long as your internet line and Usenet accounts have room.",
+        )}
+      >
+        <SettingsRow
+          title={speedProfileLabel(speedProfile(streamSettings))}
+          description={speedProfileDescription(speedProfile(streamSettings), streamSettings)}
+          control={
+            <Button
+              variant="outline"
+              onClick={() => {
+                setError(null);
+                setSpeedDraft(streamSettings);
+              }}
+            >
+              {t("Configure speed")}
+            </Button>
+          }
+        />
+      </Section>
+      <RecordDrawer
+        open={speedDraft !== null}
+        onClose={() => {
+          if (!saving) setSpeedDraft(null);
+        }}
+        title={t("Streaming speed")}
+        description={t(
+          "Each article downloading at once adds roughly 1–3 MB/s. Keep read-ahead per stream times the number of people watching at once below your accounts' total connections.",
+        )}
+        onSave={() => void saveSpeed()}
+        saving={saving}
+        saveLabel={t("Save speed settings")}
+        error={error}
+      >
+        {speedDraft ? (
+          <SettingsSection title={t("Streaming speed")}>
+            <SettingsRow
+              title={t("Profile")}
+              description={speedProfileDescription(speedProfile(speedDraft), speedDraft)}
+              control={
+                <Select
+                  aria-label={t("Profile")}
+                  value={speedProfile(speedDraft)}
+                  onChange={(e) => {
+                    const v = e.currentTarget.value;
+                    if (v === "standard") setSpeedDraft({ ...STANDARD_SPEED });
+                    else if (v === "fast") setSpeedDraft({ ...FAST_SPEED });
+                  }}
+                >
+                  <option value="standard">{t("Standard (recommended)")}</option>
+                  <option value="fast">{t("Fast connection")}</option>
+                  <option value="custom" disabled>
+                    {t("Custom")}
+                  </option>
+                </Select>
+              }
+            />
+            <MoreOptions label={t("More options")}>
+              <NumRow
+                label={t("Read-ahead per stream")}
+                value={speedDraft.readAheadParallel}
+                min={SPEED_LIMITS.readAheadParallel[0]}
+                max={SPEED_LIMITS.readAheadParallel[1]}
+                help={t(
+                  "Articles fetched at once just ahead of each viewer. Raise it if playback stalls while your line is mostly idle; lower it if your accounts have few connections. Standard: 8.",
+                )}
+                onChange={(n) => setSpeedField("readAheadParallel", n)}
+              />
+              <NumRow
+                label={t("Articles per read")}
+                value={speedDraft.readParallel}
+                min={SPEED_LIMITS.readParallel[0]}
+                max={SPEED_LIMITS.readParallel[1]}
+                help={t(
+                  "Articles fetched at once when a title starts or you skip ahead. Raise it if starting or seeking is slow; lower it if a provider reports too many connections. Standard: 16.",
+                )}
+                onChange={(n) => setSpeedField("readParallel", n)}
+              />
+              <NumRow
+                label={t("Buffer fill per stream")}
+                value={speedDraft.prefetchParallel}
+                min={SPEED_LIMITS.prefetchParallel[0]}
+                max={SPEED_LIMITS.prefetchParallel[1]}
+                help={t(
+                  "Fills the Read ahead while playing buffer and warms the next episode, using at most half of read-ahead per stream. Raise it to fill the buffer faster; lower it to leave bandwidth for other devices. Standard: 4.",
+                )}
+                onChange={(n) => setSpeedField("prefetchParallel", n)}
+              />
+              <NumRow
+                label={t("Background share")}
+                value={speedDraft.prefetchSharePercent}
+                min={SPEED_LIMITS.prefetchSharePercent[0]}
+                max={SPEED_LIMITS.prefetchSharePercent[1]}
+                unit="%"
+                help={t(
+                  "Share of each account's connections that buffering may hold; viewers always go first. Raise it when only Ether uses your accounts; lower it if a downloader shares them. Standard: 25%.",
+                )}
+                onChange={(n) => setSpeedField("prefetchSharePercent", n)}
+              />
+            </MoreOptions>
+          </SettingsSection>
+        ) : null}
+      </RecordDrawer>
+
+      <Section
         title={t("Repair missing pieces")}
         description={t(
           "While a video is playing, Ether can fetch a little extra to fill gaps. Playback still switches sources if that cannot finish in time. This uses extra bandwidth.",
         )}
       >
         <SettingsRow
-          title={cfg?.usenet.repair?.enabled ? t("Repair enabled") : t("Repair disabled")}
+          title={cfg?.repair?.enabled ? t("Repair enabled") : t("Repair disabled")}
           control={
             <Button
               variant="outline"
               onClick={() => {
                 setError(null);
-                setRepairDraft(cfg?.usenet.repair ?? DEFAULT_REPAIR);
+                setRepairDraft(cfg?.repair ?? DEFAULT_REPAIR);
               }}
             >
               {t("Configure repair")}
@@ -501,6 +752,15 @@ export function UsenetProviders({
       </RecordDrawer>
 
       <RecordDrawer
+        fileLocked={fileLocked}
+        afterFields={
+          savedProvider?.host && (
+            <SourceConnection
+              address={`nntp://${savedProvider.host.includes(":") && !savedProvider.host.startsWith("[") ? `[${savedProvider.host}]` : savedProvider.host}:${savedProvider.port}`}
+              route="usenet"
+            />
+          )
+        }
         summary={
           draft && !isNew ? (
             <div className="space-y-5">
@@ -614,21 +874,52 @@ export function UsenetProviders({
               <SecretInput
                 ariaLabel={t("Password")}
                 value={draft.password}
+                disabled={fileLocked}
                 onChange={(v) => set({ password: v })}
               />
             </SettingsRow>
-            <MoreOptions label={t("More options")}>
-              <NumRow
-                label={t("Connections")}
-                value={draft.connections}
-                min={0}
-                max={500}
-                error={errors.connections}
-                help={t(
-                  "How many downloads Ether opens at once. 20 suits a typical plan. Lower it only if the provider cuts you off.",
-                )}
-                onChange={(n) => set({ connections: n })}
+            <NumRow
+              label={t("Connections")}
+              value={draft.connections}
+              min={0}
+              max={500}
+              error={errors.connections}
+              help={t(
+                "How many downloads Ether opens at once. 20 suits a typical plan. Lower it only if the provider cuts you off.",
+              )}
+              onChange={(n) => set({ connections: n })}
+            />
+            <BoolRow
+              label={t("Backfill only")}
+              value={draft.backfill}
+              help={t(
+                "Use for block accounts: only consulted when an article is missing elsewhere.",
+              )}
+              onChange={(v) => set({ backfill: v })}
+            />
+            <MoreOptions label={t("More options")} reveal={fileLocked || Boolean(errors.id)}>
+              <TextRow
+                label={t("Source ID")}
+                value={draft.id}
+                readOnly={!isNew}
+                onChange={(id) => set({ id })}
+                error={errors.id}
               />
+              <NumRow
+                label={t("Priority")}
+                value={draft.priority}
+                onChange={(priority) => set({ priority })}
+                help={t("Lower numbers are tried first.")}
+              />
+              <NumRow
+                label={t("Warm connections")}
+                value={draft.minIdle ?? 0}
+                onChange={(minIdle) => set({ minIdle })}
+                help={t(
+                  "0 inherits the Usenet setting. A negative number disables warm connections for this provider.",
+                )}
+              />
+
               <TextRow
                 label={t("Backbone")}
                 value={draft.backbone ?? ""}
@@ -639,14 +930,6 @@ export function UsenetProviders({
                 onChange={(v) => set({ backbone: v })}
               />
             </MoreOptions>
-            <BoolRow
-              label={t("Backfill only")}
-              value={draft.backfill}
-              help={t(
-                "Use for block accounts: only consulted when an article is missing elsewhere.",
-              )}
-              onChange={(v) => set({ backfill: v })}
-            />
           </SettingsSection>
         ) : null}
       </RecordDrawer>

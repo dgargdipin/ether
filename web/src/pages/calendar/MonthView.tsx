@@ -1,17 +1,9 @@
-import { Popover, cn } from "@braedonsaunders/appkit-ui";
+import { cn } from "@braedonsaunders/appkit-ui";
 import { Check } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { t, tn } from "../../i18n";
-import { DayList } from "./DayList";
 import { EntryArt, StateDot, entryLabel } from "./parts";
-import {
-  addDays,
-  episodeCode,
-  formatDay,
-  stateOn,
-  type CalendarEntry,
-  type CalendarViewer,
-} from "./model";
+import { addDays, episodeCode, formatDay, stateOn, type CalendarEntry } from "./model";
 
 /** Chip height plus the gap above it, and the day header with padding. */
 const CHIP = 28;
@@ -20,34 +12,29 @@ const CELL_CHROME = 42;
 /**
  * Six weeks around the month, Sonarr-style: each day lists its releases as
  * colour-coded chips (green available, teal today, blue upcoming, amber not
- * playable yet). Arrow keys move between days; Enter opens a day.
+ * playable yet). Arrow keys move between days; Enter or Space opens a day.
  */
 export function MonthView({
   from,
   month,
   byDay,
   today,
-  viewers,
   focusDay,
   onFocusDay,
   selectedDay,
   onSelectDay,
   onOpen,
-  wide,
 }: {
   from: string;
   /** YYYY-MM of the month being shown. */
   month: string;
   byDay: Map<string, CalendarEntry[]>;
   today: string;
-  viewers: Map<number, CalendarViewer>;
   focusDay: string;
   onFocusDay: (day: string, opts?: { focus?: boolean }) => void;
   selectedDay: string | null;
-  onSelectDay: (day: string | null) => void;
+  onSelectDay: (day: string) => void;
   onOpen: (e: CalendarEntry) => void;
-  /** Wide screens show chips and day popovers; narrow ones dots and a day panel. */
-  wide: boolean;
 }) {
   const days = Array.from({ length: 42 }, (_, i) => addDays(from, i));
   const weekdays = days.slice(0, 7);
@@ -157,7 +144,10 @@ export function MonthView({
                     if (!focused) onFocusDay(day);
                   }}
                   onClick={(e) => {
-                    if (e.target === e.currentTarget) onSelectDay(day);
+                    if (e.target instanceof Element && !e.target.closest("button")) {
+                      e.currentTarget.focus();
+                      onSelectDay(day);
+                    }
                   }}
                   className={cn(
                     "group/day relative flex min-h-0 min-w-0 flex-col gap-1 overflow-hidden p-1.5 outline-none transition-colors focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60",
@@ -168,39 +158,16 @@ export function MonthView({
                   )}
                 >
                   <div className="flex items-center justify-between gap-1">
-                    {list.length && wide ? (
-                      <Popover
-                        open={selectedDay === day}
-                        onOpenChange={(o) => onSelectDay(o ? day : null)}
-                        align="start"
-                        className="w-80 p-0"
-                        trigger={
-                          <button
-                            type="button"
-                            tabIndex={-1}
-                            aria-label={t("Show {day}", { day: formatDay.long(day) })}
-                            onClick={() => onSelectDay(selectedDay === day ? null : day)}
-                            className={cn(dayNumber, "hover:ring-2 hover:ring-border-strong")}
-                          >
-                            {label}
-                          </button>
-                        }
-                      >
-                        <DayList
-                          day={day}
-                          entries={list}
-                          today={today}
-                          viewers={viewers}
-                          onOpen={(e) => {
-                            onSelectDay(null);
-                            onOpen(e);
-                          }}
-                          compact
-                        />
-                      </Popover>
-                    ) : (
-                      <span className={cn(dayNumber, "pointer-events-none")}>{label}</span>
-                    )}
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      aria-haspopup="dialog"
+                      aria-label={t("Show {day}", { day: formatDay.long(day) })}
+                      onClick={() => onSelectDay(day)}
+                      className={cn(dayNumber, "hover:ring-2 hover:ring-border-strong")}
+                    >
+                      {label}
+                    </button>
                     {list.length ? (
                       <span className="pointer-events-none hidden text-[10px] font-medium tabular-nums text-fg-subtle sm:inline">
                         {list.length}
@@ -224,7 +191,8 @@ export function MonthView({
                     <button
                       type="button"
                       tabIndex={-1}
-                      onClick={() => onSelectDay(selectedDay === day ? null : day)}
+                      aria-haspopup="dialog"
+                      onClick={() => onSelectDay(day)}
                       className="hidden w-full rounded-md px-1.5 py-0.5 text-left text-[11px] font-semibold text-fg-muted hover:bg-surface-hover hover:text-fg sm:block"
                     >
                       {t("+{count} more", { count: extra })}

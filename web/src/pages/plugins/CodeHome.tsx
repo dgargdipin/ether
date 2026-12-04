@@ -4,7 +4,6 @@ import {
   Bot,
   FileCode2,
   FileJson,
-  Film,
   FolderOpen,
   LayoutTemplate,
   ListOrdered,
@@ -12,7 +11,6 @@ import {
   PanelLeftOpen,
   PanelsTopLeft,
   Play,
-  Tv,
   type LucideIcon,
 } from "lucide-react";
 import { Suspense, lazy, useEffect, useState } from "react";
@@ -32,18 +30,6 @@ interface Template {
 
 /** Starters in the order an owner most often wants them. */
 const STARTERS: { id: string; icon: LucideIcon; title: () => string; about: () => string }[] = [
-  {
-    id: "channels",
-    icon: Tv,
-    title: () => t("Live TV channels"),
-    about: () => t("Channels with a programme guide, shown in Live TV."),
-  },
-  {
-    id: "video_source",
-    icon: Film,
-    title: () => t("Video sources"),
-    about: () => t("Playable copies of catalogue titles, found when someone presses play."),
-  },
   {
     id: "list",
     icon: LayoutTemplate,

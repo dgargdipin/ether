@@ -14,18 +14,34 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type testRemoteLogo struct{}
 
 func (testRemoteLogo) GetUntrustedURL(context.Context, string) ([]byte, string, error) {
 	return []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#f00"/></svg>`), "image/svg+xml", nil
+}
+
+// Wait until an asynchronous visibility check has published the expected flag.
+func requireLiveTVAvailability(t *testing.T, live surfaceLiveTV, viewer *core.User, want bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for live.VisibleTo(ctx, viewer) != want {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("Live TV availability never became %v for %s on %q", want, viewer.Username, live.surface)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 func TestFrontendLiveTVUsesViewerPolicy(t *testing.T) {
@@ -72,6 +88,11 @@ func TestFrontendLiveTVUsesViewerPolicy(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].ID != c.ID {
 		t.Fatal(rows, err)
 	}
+	requireLiveTVAvailability(t, facade, viewer, false)
+	cacheCtx, stats := store.WithQueryStats(ctx)
+	if facade.VisibleTo(cacheCtx, viewer) || stats.Queries() != 1 {
+		t.Fatalf("warm Live TV availability should read one revision row, got %d queries", stats.Queries())
+	}
 	if _, err := facade.ResolveChannelGUID(ctx, owner, channelGUID); err != nil {
 		t.Fatal(err)
 	}
@@ -114,6 +135,10 @@ func TestFrontendLiveTVUsesViewerPolicy(t *testing.T) {
 	if _, err := facade.Channels(ctx, nil); !errors.Is(err, core.ErrUnauthorized) {
 		t.Fatal(err)
 	}
+	if err := a.livetv.SetChannelViewers(ctx, c.ID, livetv.ChannelViewers{Allow: []int64{viewerID}}); err != nil {
+		t.Fatal(err)
+	}
+	requireLiveTVAvailability(t, facade, viewer, true)
 }
 
 func TestChannelArtworkGrantFollowsLiveTVPolicy(t *testing.T) {
@@ -297,15 +322,35 @@ func TestFrontendLiveTVHonoursPerAppVisibility(t *testing.T) {
 	channelGUID, _ := ids.StringGUID(ids.Channel, c.ID)
 	now := time.Now().UTC()
 	q := frontend.LiveGuideQuery{From: now, Until: now.Add(2 * time.Hour)}
+	requireLineup := func(facade surfaceLiveTV, want int) {
+		t.Helper()
+		lineupCtx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		for {
+			rows, err := facade.Channels(lineupCtx, owner)
+			// Visibility can advertise Live TV while the virtual guide is
+			// preparing. Once ready, the lineup must still match exactly.
+			if want == 0 || !errors.Is(err, core.ErrPreparing) {
+				if err != nil || len(rows) != want {
+					t.Fatalf("%q lineup: got %v, %v, want %d channels", facade.surface, rows, err, want)
+				}
+				return
+			}
+			select {
+			case <-lineupCtx.Done():
+				t.Fatalf("%q lineup still preparing: %v", facade.surface, lineupCtx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
 	for _, app := range []string{"", "jellyfin", "emby", "silo", "xtream", "m3u"} {
 		want := 1
 		if app == "jellyfin" || app == "xtream" {
 			want = 0
 		}
 		facade := surfaceLiveTV{app: a, surface: app}
-		if rows, err := facade.Channels(ctx, owner); err != nil || len(rows) != want {
-			t.Fatalf("%q lineup: %v %v", app, rows, err)
-		}
+		requireLiveTVAvailability(t, facade, owner, want == 1)
+		requireLineup(facade, want)
 		if _, err := facade.ResolveChannelGUID(ctx, owner, channelGUID); (err == nil) != (want == 1) {
 			t.Fatalf("%q resolve: %v", app, err)
 		}
@@ -318,6 +363,29 @@ func TestFrontendLiveTVHonoursPerAppVisibility(t *testing.T) {
 		if rows, err := (liveForApp{svc: a.livetv, app: app}).AllowedChannels(ctx, owner); err != nil || len(rows) != want {
 			t.Fatalf("%q Home rows: %v %v", app, rows, err)
 		}
+	}
+	facade := surfaceLiveTV{app: a, surface: "vela"}
+	for _, offer := range []bool{false, true} {
+		if err := a.cfg.Update(func(cfg *config.Config) error {
+			cfg.LiveTV.OfferToApps = &offer
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := facade.VisibleTo(ctx, owner); got != offer {
+			t.Fatalf("offer %v: visibility %v", offer, got)
+		}
+		want := 0
+		if offer {
+			want = 1
+		}
+		requireLineup(facade, want)
+	}
+	if err := a.livetv.DeleteChannel(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if facade.VisibleTo(ctx, owner) {
+		t.Fatal("deleted channel remained advertised")
 	}
 }
 

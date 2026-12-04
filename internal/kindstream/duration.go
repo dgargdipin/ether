@@ -262,6 +262,7 @@ func probeViaLoopback(ctx context.Context, bs ByteSource, size int64, name strin
 	}
 	srv := &http.Server{
 		ReadHeaderTimeout: 5 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rs := &ctxReadSeeker{
 				ctx:     r.Context(),

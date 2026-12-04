@@ -21,7 +21,7 @@ import (
 // registrar, providers, resolver, source ownership, cache or encoder.
 func (a *App) buildDeliveryRole(ctx context.Context, cfg config.Config) error {
 	var err error
-	a.users, err = auth.New(ctx, a.db, auth.Options{Logger: a.log})
+	a.users, err = auth.New(ctx, a.db, auth.Options{Logger: a.log.With("component", "auth")})
 	if err != nil {
 		return err
 	}
@@ -38,7 +38,7 @@ func (a *App) buildDeliveryRole(ctx context.Context, cfg config.Config) error {
 	if err = a.buildClusterPlayback(ctx, cfg); err != nil {
 		return err
 	}
-	a.certs, err = plextv.NewCertManager(plextv.CertManagerOptions{Dir: filepath.Join(a.opts.DataDir, "certs"), Shared: a.sharedCerts(), CustomCertFile: cfg.Plex.CertFile, CustomKeyFile: cfg.Plex.KeyFile, Logger: a.log})
+	a.certs, err = plextv.NewCertManager(plextv.CertManagerOptions{Dir: filepath.Join(a.opts.DataDir, "certs"), Shared: a.sharedCerts(), CustomCertFile: cfg.Plex.CertFile, CustomKeyFile: cfg.Plex.KeyFile, Logger: a.log.With("component", "certs")})
 	if err != nil {
 		return err
 	}
@@ -76,11 +76,11 @@ func (a *App) authorizeDeliveryPlex(ctx context.Context, r *http.Request, _ stri
 	if err != nil || fresh == nil || fresh.ID != user.ID {
 		return core.ErrUnauthorized
 	}
-	ip, lan := identity.ClientNet(r, a.trustedProxyPrefixes()...)
+	ip, _ := identity.ClientNet(r, a.trustedProxyPrefixes()...)
 	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() {
 		return core.ErrUnauthorized
 	}
-	if _, err := a.safety.ConfirmPlayback(ctx, fresh, !lan, time.Now()); err != nil {
+	if _, err := a.safety.ConfirmPlayback(ctx, fresh, !a.playbackLAN(ip), time.Now()); err != nil {
 		return core.ErrUnauthorized
 	}
 	// The owner receives the ORIGINAL credential and repeats the complete public

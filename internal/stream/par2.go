@@ -8,6 +8,8 @@ import (
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/par2"
 )
@@ -70,7 +72,9 @@ func (r *release) par2IndexFile() *postedFile {
 		r.p2.mu.Unlock()
 		if first {
 			r.e.par2Skipped.Add(1)
-			r.e.log.Debug("par2 index too large; not read", "name", pf.Name(), "bytes", f.Bytes(), "parts", pf.numSlots())
+			if debuggate.Enabled(context.Background(), r.e.log) {
+				r.e.log.Debug("par2 index too large; not read", "bytes", f.Bytes(), "parts", pf.numSlots())
+			}
 		}
 		return nil
 	}
@@ -160,13 +164,17 @@ func (r *release) fetchPar2(ctx context.Context, prio core.Priority, fo fetchOpt
 		if final {
 			r.e.par2Failed.Add(1)
 		}
-		r.e.log.Debug("par2 index unusable", "name", pf.Name(), "bytes", len(data), "err", err)
+		if debuggate.Enabled(ctx, r.e.log) {
+			r.e.log.Debug("par2 index unusable", "bytes", len(data), "outcome", logredact.ErrorKind(err))
+		}
 		return nil, final
 	}
 	if final {
 		r.e.par2Loaded.Add(1)
 	}
-	r.e.log.Debug("par2 index loaded", "name", pf.Name(), "files", len(set.Files), "packets", set.Packets, "skipped", set.Skipped)
+	if debuggate.Enabled(ctx, r.e.log) {
+		r.e.log.Debug("par2 index loaded", "files", len(set.Files), "packets", set.Packets, "skipped", set.Skipped)
+	}
 	return set, final
 }
 
@@ -189,10 +197,11 @@ func identifyByPar2(set *par2.Set, pf *postedFile, head *segData) *par2.File {
 
 // nameFromPar2 gives a posted file the real name recorded in PAR2.
 func (b *builder) nameFromPar2(pf *postedFile, f *par2.File) bool {
+	isDisc := pf.rememberDiscName(f.Name)
 	name := f.BaseName()
 	info := nzb.Classify(name)
 	if name == "" || name == "." || info.Kind == nzb.KindUnknown {
-		return false
+		return isDisc
 	}
 	if pf.Name() != name {
 		b.e.par2Named.Add(1)
@@ -275,7 +284,7 @@ func (e *Engine) checkPar2(ctx context.Context, r *release, p *plan, set *par2.S
 		}
 	}
 	e.par2Mismatches.Add(1)
-	e.log.Warn("release content does not match its par2", "name", pf.Name(), "err", first)
+	e.log.Warn("release content does not match its par2", "outcome", logredact.ErrorKind(first))
 	return true, fmt.Errorf("%w: %w", ErrPar2Mismatch, first)
 }
 

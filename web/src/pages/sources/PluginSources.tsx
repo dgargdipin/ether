@@ -1,3 +1,4 @@
+import { PluginConnections } from "../../components/ProxyRules";
 import { Badge, Button, SettingsSection, toast } from "@braedonsaunders/appkit-ui";
 import { Puzzle } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
@@ -15,18 +16,27 @@ import { useAsync } from "../../lib/hooks";
 import { SourceCard } from "./cards";
 import { OrderButtons, swap, useTests } from "./form";
 
-type SourceClass = "debrid" | "usenet" | "indexer" | "direct";
+export type SourceClass = "debrid" | "usenet" | "indexer" | "direct";
+
+/**
+ * A source's declared limits. Manifests declare dailySearches/dailyGrabs
+ * (internal/plugins/adapters sourceLimits); searchesPerDay/grabsPerDay are
+ * older spellings.
+ */
+export type SourceLimits = {
+  dailySearches?: number;
+  dailyGrabs?: number;
+  searchesPerDay?: number;
+  grabsPerDay?: number;
+};
 
 type SourceKindMeta = {
   class?: SourceClass | string;
   abilities?: string[];
-  limits?: {
-    searchesPerDay?: number;
-    grabsPerDay?: number;
-  };
+  limits?: SourceLimits;
 };
 
-type PluginRecord = {
+export type PluginRecord = {
   id: string;
   name?: string;
   enabled?: boolean;
@@ -36,7 +46,7 @@ type PluginRecord = {
   lastError?: string;
 };
 
-function normalizeClass(value: string | undefined): SourceClass {
+export function normalizeClass(value: string | undefined): SourceClass {
   switch (value) {
     case "debrid":
     case "usenet":
@@ -48,7 +58,7 @@ function normalizeClass(value: string | undefined): SourceClass {
   }
 }
 
-function classBadgeLabel(cls: SourceClass): string {
+export function classBadgeLabel(cls: SourceClass): string {
   switch (cls) {
     case "debrid":
       return t("Debrid plugin");
@@ -62,7 +72,7 @@ function classBadgeLabel(cls: SourceClass): string {
   }
 }
 
-function abilityLabel(ability: string): string {
+export function abilityLabel(ability: string): string {
   switch (ability) {
     case "cache-check":
       return t("Cache checks");
@@ -77,16 +87,18 @@ function abilityLabel(ability: string): string {
     case "Direct":
     case "direct":
       return t("Direct streams");
+    case "file":
+      return t("Local files");
     default:
       return ability;
   }
 }
 
-function limitsSummary(limits: SourceKindMeta["limits"] | undefined): string[] {
+export function limitsSummary(limits: SourceLimits | null | undefined): string[] {
   if (!limits) return [];
   const out: string[] = [];
-  const searches = Number(limits.searchesPerDay ?? 0);
-  const grabs = Number(limits.grabsPerDay ?? 0);
+  const searches = Number(limits.dailySearches ?? limits.searchesPerDay ?? 0);
+  const grabs = Number(limits.dailyGrabs ?? limits.grabsPerDay ?? 0);
   if (searches > 0) {
     out.push(tn(searches, "{count} search a day", "{count} searches a day"));
   }
@@ -120,7 +132,7 @@ function PluginStateBadge({ plugin }: { plugin?: PluginRecord }) {
   }
 }
 
-async function testPluginSource(
+export async function testPluginSource(
   pluginId: string,
 ): Promise<{ ok: boolean; message?: string; error?: string; durationMs: number }> {
   const started = Date.now();
@@ -339,33 +351,41 @@ export function PluginSourceCards({
         }
       >
         {active ? (
-          <SettingsSection title={t("Plugin source")}>
-            <SettingsRow
-              title={t("Plugin ID")}
-              control={<span className="font-mono text-xs text-fg-muted">{active.owner}</span>}
-            />
-            <SettingsRow title={t("Status")} control={<PluginStateBadge plugin={activePlugin} />} />
-            {activeAbilities.length > 0 ? (
+          <>
+            <SettingsSection title={t("Plugin source")}>
               <SettingsRow
-                title={t("Abilities")}
-                control={
-                  <div className="flex flex-wrap justify-end gap-1.5">
-                    {activeAbilities.map((ab) => (
-                      <Badge key={ab} variant="outline">
-                        {abilityLabel(ab)}
-                      </Badge>
-                    ))}
-                  </div>
-                }
+                title={t("Plugin ID")}
+                control={<span className="font-mono text-xs text-fg-muted">{active.owner}</span>}
               />
-            ) : null}
-            {activeLimits.length > 0 ? (
               <SettingsRow
-                title={t("Declared limits")}
-                control={<span className="text-xs text-fg-muted">{activeLimits.join(" · ")}</span>}
+                title={t("Status")}
+                control={<PluginStateBadge plugin={activePlugin} />}
               />
-            ) : null}
-          </SettingsSection>
+              {activeAbilities.length > 0 ? (
+                <SettingsRow
+                  title={t("Abilities")}
+                  control={
+                    <div className="flex flex-wrap justify-end gap-1.5">
+                      {activeAbilities.map((ab) => (
+                        <Badge key={ab} variant="outline">
+                          {abilityLabel(ab)}
+                        </Badge>
+                      ))}
+                    </div>
+                  }
+                />
+              ) : null}
+              {activeLimits.length > 0 ? (
+                <SettingsRow
+                  title={t("Declared limits")}
+                  control={
+                    <span className="text-xs text-fg-muted">{activeLimits.join(" · ")}</span>
+                  }
+                />
+              ) : null}
+            </SettingsSection>
+            <PluginConnections pluginId={active.owner} />
+          </>
         ) : null}
       </Drawer>
     </>

@@ -13,6 +13,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -699,5 +701,41 @@ func TestSourceRefreshReleasePinUnpinAndSetVariable(t *testing.T) {
 	}
 	if _, err := sv.Execute(ctx, flows.ActionContext{}, map[string]any{"key": "123-bad", "value": "x"}); err == nil {
 		t.Fatal("expected invalid variable key error")
+	}
+}
+
+func TestReleaseOutcomeWebhookKeepsCompleteMessageIDs(t *testing.T) {
+	ids := make([]string, 20_000)
+	for i := range ids {
+		ids[i] = strconv.Itoa(i) + "@news.example.net"
+	}
+	payload := events.ReleasePlayOutcomePayload{
+		Keys: []string{"nh1:example"}, Host: "news.example.net", Outcome: "ok", MessageIDs: ids,
+	}
+	ev, err := events.NewEnvelope(events.EventReleasePlayOutcome, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var got events.ReleasePlayOutcomePayload
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+		}
+		if !slices.Equal(got.MessageIDs, ids) {
+			t.Errorf("webhook received %d of %d message IDs", len(got.MessageIDs), len(ids))
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	action := actions.NewHTTPWebhook(actions.Deps{HTTPClient: srv.Client()})
+	params := map[string]any{"url": srv.URL, "body": string(ev.Payload)}
+	if len(ev.Payload) <= 256<<10 {
+		t.Fatal("fixture does not exercise the higher webhook limit")
+	}
+	if _, err := action.Execute(t.Context(), flows.ActionContext{Event: ev}, params); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := action.Execute(t.Context(), flows.ActionContext{}, params); err == nil {
+		t.Fatal("ordinary events should still honor the original webhook limit")
 	}
 }

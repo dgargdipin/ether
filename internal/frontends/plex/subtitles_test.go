@@ -236,6 +236,27 @@ func TestSidecarStreamServesRequestedFormat(t *testing.T) {
 	}
 }
 
+func TestRokuUnselectedSidecarProbeReturnsImmediately(t *testing.T) {
+	f, _ := newSubtitleFixture(t)
+	headers := []string{
+		"X-Plex-Product", "Plex for Roku", "X-Plex-Platform", "Roku",
+		"X-Plex-Client-Identifier", "roku-sidecar-probe",
+	}
+	f.get(t, "/library/metadata/"+fightClub.Key.String(), headers...)
+	id := externalID(fightClub.Key, "ether-subtitle:cached-en")
+	f.srv.transcodes.put(&transcodeEntry{
+		id: "roku-sidecar-session", userID: ownerUser.ID, clientID: "roku-sidecar-probe",
+		key: fightClub.Key, started: true, subtitle: -1,
+		requested: playRequest{subSet: true, subSel: -1},
+	})
+	if rec := f.get(t, fmt.Sprintf("/library/streams/%d", id), headers...); rec.Code != http.StatusNoContent {
+		t.Fatalf("unselected Roku sidecar probe = %d %q, want immediate 204", rec.Code, rec.Body.String())
+	}
+	if rec := f.get(t, fmt.Sprintf("/library/streams/%d", id)); rec.Code != http.StatusOK || rec.Body.String() != sampleSRT {
+		t.Fatalf("non-Roku sidecar changed: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
 func TestSidecarSelectionSurvivesProbeAndRemux(t *testing.T) {
 	f, _ := newSubtitleFixture(t)
 	key := fightClub.Key.String()

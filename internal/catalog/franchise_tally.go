@@ -824,3 +824,24 @@ func (c *Catalog) FranchiseFilteredPage(ctx context.Context, f core.Filter, offs
 	}
 	return page, total, nil
 }
+
+// FranchiseItemWindow uses the same viewer predicates as franchise counts and
+// hydrates only one page of indexed movie members.
+func (c *Catalog) FranchiseItemWindow(ctx context.Context, id int64, filters []core.Filter, offset, limit int) ([]core.Title, error) {
+	if id <= 0 || len(filters) == 0 || limit <= 0 {
+		return nil, nil
+	}
+	clauses := make([]string, 0, len(filters))
+	args := []any{id}
+	for _, filter := range filters {
+		where, binds, err := c.franchiseMemberWhere(filter)
+		if err != nil {
+			return nil, err
+		}
+		clauses = append(clauses, "("+where+")")
+		args = append(args, binds...)
+	}
+	return c.queryPagedTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t
+		WHERE t.collection_id=? AND (`+strings.Join(clauses, " OR ")+`)
+		ORDER BY t.released_ts ASC, t.key ASC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+}

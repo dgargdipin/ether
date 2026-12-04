@@ -66,9 +66,6 @@ func MediaBrowserSchema(quickConnect bool) SettingsSchema {
 	return SettingsSchema{
 		SignInHelp: true,
 		Sections: []SettingsSection{
-			{Key: "home", Fields: []SettingsField{
-				{Key: "homeRowCount", Kind: "number", Min: intp(0), Max: intp(12)},
-			}},
 			{Key: "find", Fields: find},
 		},
 	}

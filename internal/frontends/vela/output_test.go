@@ -140,3 +140,43 @@ func TestVelaPlaybackOutputInvariants(t *testing.T) {
 		}
 	})
 }
+
+func TestPublishedSessionOutputRefreshIsolation(t *testing.T) {
+	output := &outputFixture{rungs: []core.HLSRung{{ID: "base", Width: 1920, Height: 1080, Bandwidth: 8000000, OutputCodecs: "avc1.640029,mp4a.40.2"}}}
+	i := &instance{host: frontend.Host{Sessions: &frontendtest.Sessions{
+		TranscodeForFunc: func(context.Context, string) (core.HLSSession, bool) { return output, true },
+	}}}
+	s := &playSession{source: 1, seek: 1, plan: object{"paths": []object{{
+		"id": "primary", "transport": "hls", "url": "/sessions/media/session/grant/master.m3u8", "qualities": []object{},
+	}}}}
+
+	// A published plan may be snapshotted by the output watcher at any time.
+	// Refreshing its private copy must never mutate the live map concurrently.
+	s.mu.Lock()
+	refresh := s.outputSnapshot()
+	s.mu.Unlock()
+	start := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-start
+		for range 100 {
+			s.mu.Lock()
+			_ = s.outputSnapshot()
+			s.mu.Unlock()
+		}
+	}()
+	close(start)
+	for range 100 {
+		i.refreshOutput(context.Background(), "session", refresh)
+	}
+	<-done
+
+	s.mu.Lock()
+	s.applyOutput(refresh)
+	codec := s.plan["paths"].([]object)[0]["qualities"].([]object)[0]["videoCodec"]
+	s.mu.Unlock()
+	if codec != "avc1.640029" {
+		t.Fatalf("refreshed codec = %v, want avc1.640029", codec)
+	}
+}

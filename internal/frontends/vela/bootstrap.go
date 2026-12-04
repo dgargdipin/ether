@@ -120,6 +120,8 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		plexHomeSwitchAllowed := i.plexHomeSwitchAllowed(v)
+		live := i.liveTVAvailable(r.Context(), v)
+		r = r.WithContext(context.WithValue(r.Context(), liveTVCapabilityKey{}, live))
 		downloads := i.downloadsFeature(r.Context(), v)
 		r = r.WithContext(context.WithValue(r.Context(), downloadCapabilityKey{}, downloads))
 		dev := requestDevice(r)
@@ -136,7 +138,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		// Credentials scope the image grants and cursor scope includes the complete
 		// viewer policy. Do not reuse wire responses between refresh families/devices,
 		// certificate-region preferences, or viewer spoiler-free preferences.
-		scope := hashJSON([]any{v, dev, token, avatar, spoilerFree, downloads, plexHomeSwitchAllowed, r.URL.RequestURI(), i.appearanceDocument().etag, i.livePreviewMode(), i.trailerPlaybackMode(), i.liveEventsAvailable(), i.extrasAvailable(), i.extraPlaybackAvailable(), i.previewAvailable(), i.themeAvailable(), i.capabilitiesRevision(), i.signInMethods(), i.preferredRatingRegions(r), i.screensGeneration(), screenClient(r), frontend.ScreenPreviewFrom(r.Context())})
+		scope := hashJSON([]any{v, dev, token, avatar, spoilerFree, downloads, live, plexHomeSwitchAllowed, r.URL.RequestURI(), i.appearanceDocument().etag, i.livePreviewMode(), i.trailerPlaybackMode(), i.liveEventsAvailable(), i.extrasAvailable(), i.extraPlaybackAvailable(), i.previewAvailable(), i.themeAvailable(), i.capabilitiesRevision(), i.signInMethods(), i.preferredRatingRegions(r), i.screensGeneration(), screenClient(r), frontend.ScreenPreviewFrom(r.Context())})
 		freshness := i.bootstrapFreshness()
 		var before frontend.HomeRevision
 		cacheable := false
@@ -221,21 +223,32 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		if buildErr == nil {
 			payload, buildErr = json.Marshal(out)
 		}
+		// playheadMoved: only the viewer's resume positions changed during
+		// assembly (playback on another device persists progress about once a
+		// second). Rows, cursors and policy still match, so the payload is
+		// served, but it is not cached under a revision it may not reflect.
+		playheadMoved := false
+		// Validate with fresh request reads, independent from assembly and
+		// previous attempts. Share those reads across the revision and rows.
+		finalCtx := reqmemo.With(request.Context())
 		if buildErr == nil && cacheable {
-			after, available, revisionErr := source.HomeRevision(request.Context(), v)
-			afterSpoilerFree, sfErr := i.viewerSpoilerFree(request.Context(), v)
+			after, available, revisionErr := source.HomeRevision(finalCtx, v)
+			afterSpoilerFree, sfErr := i.viewerSpoilerFree(finalCtx, v)
 			if revisionErr != nil {
 				buildErr = revisionErr
 			} else if sfErr != nil {
 				buildErr = sfErr
-			} else if !available || before != after || freshness != i.bootstrapFreshness() || afterSpoilerFree != spoilerFree || i.plexHomeSwitchAllowed(v) != plexHomeSwitchAllowed {
+			} else if !available || freshness != i.bootstrapFreshness() || afterSpoilerFree != spoilerFree || i.plexHomeSwitchAllowed(v) != plexHomeSwitchAllowed {
 				buildErr = frontend.ErrRowViewStale
+			} else if before != after {
+				playheadMoved = before.Listing != "" && before.Listing == after.Listing && before.Policy == after.Policy
+				if !playheadMoved {
+					buildErr = frontend.ErrRowViewStale
+				}
 			}
 		}
 		if buildErr == nil {
-			// Use the original context so the final check reads current
-			// policy rather than the proof memoized during assembly.
-			buildErr = i.validateBootstrapRows(request.Context(), lease.rows, lease.expires)
+			buildErr = i.validateBootstrapRows(finalCtx, lease.rows, lease.expires)
 		}
 		if pending != nil {
 			i.bootstrapMu.Lock()
@@ -245,7 +258,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 					total += len(old.payload)
 				}
 			}
-			if buildErr == nil && !lease.partial && total <= bootstrapBytes {
+			if buildErr == nil && !lease.partial && !playheadMoved && total <= bootstrapBytes {
 				pending.payload = payload
 				pending.expires = lease.expires
 				pending.rows = lease.rows

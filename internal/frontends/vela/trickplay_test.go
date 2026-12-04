@@ -307,8 +307,8 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 	wantInt(tp, "height", thumbH)
 	wantInt(tp, "intervalMs", 10000)
 	wantInt(tp, "count", 3) // ceil(25000 / 10000)
-	wantInt(tp, "cols", 10)
-	wantInt(tp, "rows", 10)
+	wantInt(tp, "cols", 5)
+	wantInt(tp, "rows", 2)
 	wantInt(tp, "coverageUntilMs", 0)
 	initialRev, _ := tp["revision"].(float64)
 	if initialRev < 1 {
@@ -365,8 +365,8 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode sheet JPEG: %v", err)
 	}
-	if cfg.Width != thumbW*10 || cfg.Height != thumbH*10 {
-		t.Fatalf("sheet dimensions = %dx%d, want %dx%d", cfg.Width, cfg.Height, thumbW*10, thumbH*10)
+	if cfg.Width != thumbW*5 || cfg.Height != thumbH*2 {
+		t.Fatalf("sheet dimensions = %dx%d, want %dx%d", cfg.Width, cfg.Height, thumbW*5, thumbH*2)
 	}
 
 	// 5. Conditional 304 with matching If-None-Match.
@@ -401,7 +401,7 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 		}
 	}
 
-	// 7. Playback observation triggers progressive extraction -> real frames fill
+	// 7. Seed real frames in the fixture after verifying playback does not generate them. Real frames fill
 	// all 3 slots, advancing coverageUntilMs to duration and revision monotonically,
 	// flipping X-Ether-Trickplay-Fallback to false, and invalidating the old ETag.
 	w, _ = callJSON("tok-1", "dev-1", "POST", "/vela/v0/sessions/"+sessionID+"/observations", object{
@@ -415,6 +415,14 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("observation status=%d body=%s", w.Code, w.Body.String())
 	}
+
+	if got := runner.calls.Load(); got != 0 {
+		t.Fatalf("playback observation started preview extraction: %d ffmpeg calls", got)
+	}
+	thumbs.EnsureTrickplay(ctx, core.TrickplaySource{
+		ReleaseID: readyKey, InputURL: "fixture", Info: core.MediaInfo{Duration: 25 * time.Second},
+		AvailableUntil: 25 * time.Second,
+	})
 
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -454,49 +462,7 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 		t.Fatalf("new ETag conditional status=%d fb=%q", res304New.Code, res304New.Header().Get("X-Ether-Trickplay-Fallback"))
 	}
 
-	// 8. Cold session started with no plan.trickplay: once playback triggers
-	// generation, watchSession publishes a full plan event carrying trickplay.
-	coldSessionID, _ := coldPlan["sessionId"].(string)
-	w, _ = callJSON("tok-1", "dev-cold", "POST", "/vela/v0/sessions/"+coldSessionID+"/observations", object{
-		"sourceGeneration": 1,
-		"seekGeneration":   1,
-		"sequence":         1,
-		"positionSeconds":  25.0,
-		"state":            "playing",
-		"selectedPathId":   "primary",
-	})
-	if w.Code != 200 {
-		t.Fatalf("cold observation status=%d body=%s", w.Code, w.Body.String())
-	}
-	coldSess := velaInst.sessions[coldSessionID]
-	sseDeadline := time.Now().Add(3 * time.Second)
-	var publishedTP map[string]any
-	for publishedTP == nil {
-		coldSess.mu.Lock()
-		for _, ev := range coldSess.events {
-			if ev["type"] != "plan" {
-				continue
-			}
-			if evPlan, ok := ev["plan"].(object); ok {
-				if tpObj, ok := evPlan["trickplay"].(map[string]any); ok {
-					publishedTP = tpObj
-				}
-			}
-		}
-		coldSess.mu.Unlock()
-		if publishedTP != nil {
-			break
-		}
-		if time.Now().After(sseDeadline) {
-			t.Fatalf("timed out waiting for full plan event carrying trickplay")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	wantInt(publishedTP, "width", thumbW)
-	wantInt(publishedTP, "height", thumbH)
-	wantInt(publishedTP, "count", 3)
-
-	// 9. Stopping the session invalidates the route even with a matching If-None-Match.
+	// 8. Stopping the session invalidates the route even with a matching If-None-Match.
 	w, _ = callJSON("tok-1", "dev-1", "POST", "/vela/v0/sessions/"+sessionID+"/commands", object{
 		"kind":             "stop",
 		"sourceGeneration": 1,

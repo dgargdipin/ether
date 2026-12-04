@@ -66,6 +66,34 @@ envelope names (`id`, `title`, …); declarations are **additive across
 versions** — removing or retyping a field/level is refused at upgrade
 unless the owner agrees to replace the library's contents.
 
+Set `rules: false` on a field to hide it from new Rules conditions and
+library facet pickers. Existing rules, stored values, and indexed lookups
+through `kinds.browse` still work. Add this flag on an update to keep a
+retired field declared while the plugin stops writing it, or set it on an
+internal lookup field the plugin continues to populate.
+
+### Sort by an indexed field
+
+Starting in Ether v0.3.28, declare a numeric ordering in `browse.sorts` with
+`"sorts": ["released", "field:performerCount"]`. The field key is case-sensitive.
+Declare the field with `"indexed": true` and type `int`, `float`, `date`, or
+`duration`.
+
+Call `kinds.browse` with `sort: "field:performerCount"` for ascending order.
+Use `desc: true` or `sort: "field:performerCount:desc"` for descending order.
+An explicit `:asc` or `:desc` suffix takes precedence over `desc`.
+Items with equal values are ordered by item ref in the same direction. Items
+without a value come last in either direction, ordered by title and then item
+ref, both ascending. Use `empty: {performerCount: false}` to return only items
+with a value. Stored zeros participate in numeric ordering.
+
+Pass `nextCursor` back with the same sort, direction, and filters. The server
+uses the existing numeric field index for the ordered browse. Use
+`total: "cheap"` (the default) or `total: "none"` for paging without an exact
+filtered count. Field sorts are available to frontend adapters, the console,
+and Vela. Text search uses relevance order, and Plex clients continue to use
+their existing sort options.
+
 ### Library presentation, sub-tabs, sorts and facets in Vela
 
 `library` and `browse` shape how Vela renders the library without per-plugin client logic:
@@ -78,7 +106,7 @@ unless the owner agrees to replace the library's contents.
 - `library.tabs`: up to 50 entries of `{key, label, kind, level?, facet?, order?, card?, layout?, search?, searchPlaceholder?, sort?, direction?, filters?}` where `kind` is `"recommended"`, `"library"`, `"collections"`, `"people"`, `"view"`, or `"live"`. Keys match `^[a-z][a-z0-9-]{0,31}$` and are unique within the library; labels support `$t:` keys and follow copy rules (≤40 characters). Omitting `tabs` defaults to `Recommended` (`recommended`) and `Library` (`library`). `library`, `view`, `collections`, and `people` tabs may set optional `level` (naming a declared `levels[].key`) to scope browsing, facets, facet collections, and people lists to a non-root hierarchy level (for example an `Albums` or `Tracks` tab on an `artist -> album -> track` kind). Vela exposes `level` on each tab and accepts `?level=<key>` on `/items` and `/facets/{field}` (or inherits the tab's `level` from `?tab=<key>`); Plex `?type=8/9/10` and Jellyfin `IncludeItemTypes=MusicArtist/MusicAlbum/Audio` resolve to matching declared levels on the indexed SQL path.
   - **`"collections"` tabs**: may set `facet` (one of `browse.facets`), `order` (`"count"` default, or `"name"` for case-insensitive alphabetical ordering), `search` (`true` by default; set `false` to hide in-tab search), `searchPlaceholder` (optional localizable `$t:` or literal copy, ≤60 characters, when `search` is enabled), `sort` (one of `browse.sorts` or `"lastViewed"`), and `direction` (`"asc"` or `"desc"`, defaulting to `released` `desc` when `released` is declared). `GET /vela/v0/libraries/{id}/collections?tab=<tabKey>&query=<text>` pages those facet buckets (optionally filtered by case- and diacritic-insensitive word prefix on `query`, 1–100 characters after trimming) with the newest item's artwork, and opening one navigates to `/vela/v0/libraries/{id}/items?facet.<field>=<valueId>&sort=&direction=` (or `?collectionId=facet:<field>:<valueId>`).
   - **`"people"` tabs**: require `facet` referencing a declared `browse.facets` entry whose field has `type: "people"`, and accept `order` (`"name"` case-insensitive alphabetical by default, or `"count"`), `search` (`true` by default), and `searchPlaceholder` (optional localizable `$t:` or literal copy, ≤60 characters, when `search` is enabled). `sort` and `direction` are not used on `"people"` tabs. `GET /vela/v0/libraries/{id}/collections?tab=<tabKey>&query=<text>` pages the distinct root-level people in that field (with the same `query` word-prefix filter when `search` is enabled) as `{"id":"person:<personId>","kind":"person","person":{"id":"<personId>","name":"…","photo":…},"itemCount":N,"receiptToken":""}`, with portraits resolved in one batch per page; `<personId>` opens `GET /vela/v0/people/{id}` and `/vela/v0/people/{id}/titles`.
-  - **`"view"` tabs (Smart Views)**: define filtered, sorted sub-views inside the library — including per-viewer History, Watchlist, Favorites, Unwatched, or field-filtered tabs. Accepts optional `layout` (`"grid"` default, `"list"`, or `"timeline"`), `sort` (one of `browse.sorts` or `"lastViewed"`), `direction` (`"asc"` or `"desc"`, defaulting to `"desc"` for `"lastViewed"`), `search` (`true` by default), `searchPlaceholder` (≤60 characters when `search` is enabled), and `filters` (`{match?: "all"|"any", rules: [...], exclude?: [...]}`). Filter rules may target declared indexed fields (`"browse:<field>"`, `"year"`, `"rating"`, or mapped indexed facts) and per-viewer state (`{"field":"viewer","op":"is","value":{...}}` supporting `history`, `watched`, `unwatched`, `inProgress`, `favorite`, `watchlist`, `lastViewedAfter`, and `lastViewedBefore`, evaluated strictly for the requesting viewer). Vela reads items via `GET /vela/v0/libraries/{id}/items?tab=<tabKey>` and receives `title.watch.lastViewedAt` (RFC3339 UTC) on viewed items.
+  - **`"view"` tabs (Smart Views)**: define filtered, sorted sub-views inside the library — including per-viewer History, Watchlist, Favorites, Unwatched, or field-filtered tabs. Accepts optional `layout` (`"grid"` default, `"list"`, or `"timeline"`), `sort` (one of `browse.sorts` or `"lastViewed"`), `direction` (`"asc"` or `"desc"`, defaulting to `"desc"` for `"lastViewed"`), `search` (`true` by default), `searchPlaceholder` (≤60 characters when `search` is enabled), and `filters` (`{match?: "all"|"any", rules: [...], exclude?: [...]}`). Filter rules may target declared indexed fields (`"browse:<field>"`, `"year"`, `"rating"`, or mapped indexed facts) and per-viewer state (`{"field":"viewer","op":"is","value":{...}}` supporting `history`, `watched`, `unwatched`, `inProgress`, `favorite`, `ratingAtLeast`, `watchlist`, `lastViewedAfter`, and `lastViewedBefore`, evaluated strictly for the requesting viewer). Vela reads items via `GET /vela/v0/libraries/{id}/items?tab=<tabKey>` and receives `title.watch.lastViewedAt` (RFC3339 UTC) on viewed items.
   - **`"live"` tabs**: surface ephemeral currently-live streams inside the library without registering Live TV channels or requiring Live TV setup. Accepts optional `card` (`"landscape"` default, `"poster"`, or `"square"`), `search` (`true` by default), and `searchPlaceholder` (≤60 characters when `search` is enabled); `facet`, `order`, `sort`, and `direction` are not used. Vela lists items via `GET /vela/v0/libraries/{id}/live?tab=&query=&filter=&cursor=&limit=` and starts playback via `POST /vela/v0/libraries/{id}/live/play` (returning a standard Vela `PlaybackPlan` and session). Thumbnails are proxied and signed by Ether — upstream URLs never reach clients.
   - For example, a documentary & broadcasts library can combine dated items (`dateDisplay: "date"`), a searchable `"live"` tab, tournament collections, and a per-viewer `"view"` History tab:
     ```json
@@ -131,6 +159,7 @@ unless the owner agrees to replace the library's contents.
     - `direction` (optional, default `"desc"`): `"desc"` or `"asc"`.
     - Optional filtering: either `facet` plus `value` or `values` (OR), or `filters` as either a legacy facet map (`{ "<facet>": ["..."] }`, AND across facets, OR within each facet), a `TabFilter` object (`{ match?, rules, exclude? }`), a single rule object, or a list of rules (`[{ "field": "viewer", "value": { "history": true } }]`; omitted `"op"` on `"viewer"` rules defaults to `"is"`). Every referenced field must be a declared indexed field (or `people` field, or envelope facet `year`/`released`/`rating`, or `"viewer"`). Viewer history filters and `lastViewed` ordering roll descendant playback up to ancestor containers (so playing a track surfaces its album on an `album`-level `lastViewed` shelf without ever leaking unviewed items).
     - `purpose` (optional): what the shelf is for, so apps can draw it their own way and keep its titles out of other rows: `recentContexts` (a "Jump back in" of albums, playlists and artists the viewer played) or `liked` (the viewer's liked items, such as Liked songs with `filters: [{ "field": "viewer", "value": { "favorite": true } }]`). Omitted, the shelf is a plain recommendation.
+    - Use separate `viewer` rules with `{"favorite":true}` and `{"ratingAtLeast":8}` in a filter with `"match":"any"` to include favourites and tracks rated 4 or 5 stars. `ratingAtLeast` compares the viewer's own rating on the 0–10 scale and requires a threshold greater than 0 and at most 10.
     - `layout` (optional): the shelf's default look, `standard`, `hero`, `wide`, `tiles` or `tracks` (a track list, for track-level shelves in listening libraries). An owner's look for the row on a Recommendations page wins.
 
 ## The item envelope
@@ -175,6 +204,29 @@ query the client sent:
 | `/ether/v1/kinds/{kind}/match` | Resolve-time matching, console re-match | `{item, candidates}` → `{matches:[{candidateRef, score 0..1, reasons}]}` best first. |
 | `/ether/v1/setup/{step}/test` | The setup wizard | `{step, fields}` → `{ok, detail, fields?}`. Secrets arrive via `SecretGet`, never in this body. |
 | `/ether/v1/frontend/{key}/…` | Your frontend adapter's traffic | Any method, and the original query string (repeated keys flatten to the first value for remote plugins; hosted plugins receive every value of a repeated key, such as Subsonic's `id=1&id=2`, as an array). Ether authenticated the viewer first; you get `X-Ether-Viewer` headers, `X-Ether-Origin` (`scheme://host[:port][/prefix]` derived from the request using Ether's trusted proxy policy, with any client-supplied `X-Ether-Origin` stripped), and a request-scoped `X-Ether-Viewer-Token` for `kinds.visible`, `kinds.browse`, and remote `frontend.streamURL` callbacks — never a credential. Outside declared upload routes, bodies are capped at 1 MiB (larger gets 413). The exact request bytes always arrive base64-encoded in `bodyBase64` with the client's `contentType`; `body` additionally holds the parsed JSON value when the bytes are valid JSON, and is absent for non-JSON bodies (multipart, form-encoded, binary). The TypeScript SDK's `frontendBodyBytes(req)` returns the exact bytes. |
+
+### Resolver source exclusions
+
+`client.exclude` is an optional list of source IDs and release IDs to leave out
+of a `/resolve` answer. Use stable `PlayableSource.id` values so Ether can
+identify the same copy across calls. A typical request can carry
+`{"client":{"exclude":["copy-a"],"host_refused":["copy-a"]}}`.
+
+`client.host_refused` is the optional subset of `exclude` that Ether refused
+while opening bytes, for example when an archive lacked the requested track.
+Ether remembers these IDs per plugin, kind, item and part for up to 10 minutes
+after the last refusal. The hint carries copy IDs and is shared across viewers
+who can access that item. It carries no viewer choices or raw URL release IDs.
+Explicit “play another version” requests can include remembered IDs in
+`exclude` and omit `host_refused`. Older hosts may omit both fields.
+
+After an unsuccessful open that encountered a refusal, Ether may make one
+short `/resolve` call during the same press. Use `X-Ether-Deadline` or
+`ether.runtime.limits()` to stay within its budget of at most three seconds.
+Return an already-known alternative outside `exclude`, or `{sources:[]}` if
+none is ready. The hint is optional. The SDK exposes it as
+`req.client?.host_refused` in TypeScript, `req.HostRefused()` in Go, and
+`req.get("client", {}).get("host_refused", [])` in Python.
 
 Clients are **always served from Ether's store** — browse, search
 and detail never call you live, so nothing scales with your catalogue
@@ -648,6 +700,20 @@ to `source.size`, and setting `release.fileHint` to an exact member path from
 `members` or `release.track` when matching by disc/track/title); the choice is
 honoured on Usenet as on debrid.
 
+A Usenet `release_files` call can carry `skipProbe: true` to skip the content
+probe. By default Ether reads the release's PAR2 index and the first article of
+each file to learn exact decoded sizes, which is most of the listing time. With
+`skipProbe` Ether lists straight from the NZB when every file name is readable:
+a file whose size is already known keeps that exact size, and every other file
+gets the NZB segment total less yEnc overhead, marked `sizeApproximate: true`
+(check the flag per file). The answer carries `probeSkipped: true`. If any
+non-PAR2 file name looks obfuscated, Ether still probes (without it the files
+could not be identified), and `probeSkipped` is absent, as it is when an Ether
+that does not know the field ignores it. A listing made without the probe is
+cached separately: a later `release_files` call without `skipProbe` runs the
+full listing rather than reading it. Torrent and plugin-release candidates
+ignore `skipProbe`.
+
 A candidate with `pluginRelease: {plugin, id}` came from a source plugin's
 category search (below). It has no `infoHash` or `nzbUrl`: hand the candidate
 back to `release_files` (Ether asks the plugin for its files) and return it in
@@ -699,10 +765,92 @@ every other add-on keeps refusing scoped searches:
 A `pluginRelease` handed back by a caller is honoured only for an enabled
 plugin that declares `source.search`.
 
+### Source plugins that answer a whole season
+
+The console's "Pin a release for every episode" lists every aired episode of
+a season. By default it asks each source per episode
+(`/stream/series/{id}:{season}:{episode}.json`, up to four at a time) and once
+more for season packs: the season's first episode (`{id}:{season}:1`) with the
+`season` query hint and no `episode` hint. A source that answers that season
+lookup with every release of the season, single episodes as well as packs,
+declares it:
+
+```json
+"contributes": {
+  "source": { "class": "indexer", "season": true }
+}
+```
+
+Ether then asks it at most once per drawer open for that season, and fills
+the pack list and every episode row from that one answer instead of asking
+per episode. Rows already cached from an earlier search need no call at all.
+A show whose TVDB season numbering differs from the drawer's also asks the
+TVDB season, for packs only, as the pack lookup always has.
+
+A plugin with `ether.stremio: true` can declare it too (unlike
+`source.search`, which is not a Stremio route). The route names the season's
+first episode. Return the whole season when `season` is present and `episode`
+is absent. Forwarding the path alone to an episode-only add-on returns only
+that episode. A Stremio-style season request gets up to 20 seconds of
+execution, plus any hosted pool wait.
+
+An episode row takes the answer's single-episode releases whose names number
+that episode (a range such as `S01E02-E03` counts for both episodes).
+`ether.file` decides when it supplies episode numbers. Without `ether.file`, a
+non-lazy stream can use the base name of its video filename hint (an `.nzb` or
+`.torrent` name does not count). The stream is then placed by the file's own
+episode numbers, and its row carries the file's whole episode identity
+(seasons, episodes, pack flag and cour), so a range or pack name on a
+single-episode file puts it on that episode only. For a stream with `ether.file`, both its
+release name and its file name must name this show or no show at all (a file
+named `S01E02.mkv` names none). The releases then go through the same title,
+season and episode checks as an episode lookup's results. Releases named only
+by a miniseries part or an episode title, without episode numbers, are not
+placed from a season answer.
+
+The drawer's episode searches use their own lookups, and their rows are not
+cached or recorded as an episode's answer. A live search for the same episode
+that is still waiting on another source can show the drawer's rows in the
+meantime. The drawer leaves the season answer's releases out of what it
+records by release, so another source's copy of the same release in that
+drawer is left out with it.
+
+Only the season call goes through your source's budget check and its pause
+after repeated failures, and only it is counted: when a pause ends it is the
+trial request, and the episode searches wait for its answer instead of being
+turned away as paused. A successful season call counts as one search whose
+results are the streams of the whole season answer. Season requests of your
+source in one drawer run one after another, and a rate limit from the first
+is recorded before the next asks. If the season lookup fails, the one call is
+charged once and is one failed search in your source's usage statistics; it
+counts toward the pause as any search of your source does (a timeout counts,
+an error status your plugin answers with, such as 500, does not). Every
+search reading that season answer receives its error, and Ether does not fall
+back to asking per episode. As when an episode lookup fails, an episode left
+with no results and an error fails the drawer; because one season call stands
+for every episode of your source, a season timeout can fail a drawer in which
+other episodes had results. The drawer waits for the request, and a failure
+or timeout removes that source from rows relying on its answer.
+
+Play is unchanged: it makes its own call for its one episode and never joins
+the drawer's lookup. A hosted plugin limited to one instance serves one call at
+a time, so a Play can queue behind the drawer, as it can behind the drawer's
+episode lookups today.
+
+Set it when your upstream answers a season search with every release of the
+season and asking it per episode costs calls or rate limit. Leave it unset
+when your season lookup returns only packs, or the drawer shows no
+single-episode releases from your source. Specials (season 0), titles your
+source can only be asked about by an anime database id, and episodes that
+also have to be asked by another numbering (absolute or alias numbers) are
+still asked per episode. A filename in `description` can affect placement
+through release-name selection. For explicit file-based placement, supply
+`ether.file` or a video `behaviorHints.filename` on a non-lazy stream.
+
 `ResolveSources({kind: "usenet_check", candidate})` (or `nzbRef`) checks an
 NZB's article availability before your resolver offers it, returning a single
 candidate with `usenetCheck: {available, checked, missing, cached?,
-playbackFailed?, reason?, checkedAt?}`:
+playbackFailed?, reason?, checkedAt?, probe?, probeError?}`:
 
 - **Bounded & playback-safe:** runs Ether's sampled, bounded STAT/BODY check
   (capped at 32 articles per NZB, regardless of file or segment count) at
@@ -721,8 +869,21 @@ playbackFailed?, reason?, checkedAt?}`:
   record `playbackFailed: true` and `available: false` and are never
   overwritten by a sampled check while live. Transient provider or indexer
   errors are not cached as unavailable.
+- **Optional container facts (`probe: true`):** after a passing check, Ether
+  uses the same NZB and background NNTP pool to read the selected file's
+  container metadata. Pass `candidate.fileIndex` to select a file, or omit it
+  to probe the default playable file. Use the same selection on the
+  playable source to reuse the durable `release_probes` entry during duration
+  verification. The verdict's `probe` object contains `durationSec`,
+  `container`, `width`, `height`, and `sizeBytes`. Ether bounds the
+  probe at 10 seconds and 32 MiB of NNTP downloads, including file layout
+  reads. Background reads share the daily verification byte allowance.
+  If a passing check leaves too little allowance, `probeError` is
+  `budget_exhausted` and `available` stays true. Other probe failures report
+  `timeout` or `unavailable`. A cached article verdict and cached probe
+  facts can be returned without spending allowance.
 - **On-demand viewer calls (`permissions.sources: "search"` or `"acquire"`):**
-  never count against the daily background allowance; bounded only by the
+  never count against the daily background allowance. Calls are subject to the
   per-plugin burst limit (`20` checks per minute; excess calls fail with
   `rate_limited` / HTTP 429 carrying `retryAfterSec` / `retryAt` /
   `Retry-After`).
@@ -734,8 +895,8 @@ playbackFailed?, reason?, checkedAt?}`:
   candidate checks per UTC day per plugin, configurable under
   **Sources › Indexers › Daily budgets**; `0` disables background checks) using
   Ether's `availability` admission machinery and foreground indexer reserve.
-  Cached verdict hits do not consume the daily allowance. Once spent, further
-  uncached background checks answer `rate_limited` (HTTP 429) with
+  Cached verdict hits skip admission unless a requested probe still needs to
+  run. Once spent, further uncached background checks answer `rate_limited` (HTTP 429) with
   `retryAfterSec`, `retryAt` (next UTC midnight), and `Retry-After`.
 
 ### Multi-file items (`hints.parts` and resolve-time `parts`)

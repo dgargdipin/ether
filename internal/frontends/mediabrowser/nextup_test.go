@@ -16,6 +16,7 @@ import (
 
 func TestShowsNextUpHonoursSeriesId(t *testing.T) {
 	series := core.ShowKey(10)
+	season := core.SeasonKey(10, 1)
 	other := core.ShowKey(99)
 	first := frontend.Title{Key: core.EpisodeKey(10, 1, 1), Type: "episode", Title: "Kick Off", ShowKey: series, Season: 1, Episode: 1, ShowTitle: "Match of the Day"}
 	second := frontend.Title{Key: core.EpisodeKey(10, 1, 2), Type: "episode", Title: "Second Half", ShowKey: series, Season: 1, Episode: 2, ShowTitle: "Match of the Day"}
@@ -33,6 +34,8 @@ func TestShowsNextUpHonoursSeriesId(t *testing.T) {
 			{name: "no history", query: "seriesId=" + ids.RatingKeyGUID(series) + "&limit=1", want: first.Title},
 			{name: "SeriesId", query: "SeriesId=" + ids.RatingKeyGUID(series) + "&Limit=1", want: first.Title},
 			{name: "parentId", query: "parentId=" + ids.RatingKeyGUID(series) + "&limit=1", want: first.Title},
+			{name: "season as parentId", query: "parentId=" + ids.RatingKeyGUID(season) + "&limit=1", want: first.Title},
+			{name: "season as seriesId", query: "seriesId=" + ids.RatingKeyGUID(season) + "&limit=1", want: first.Title},
 			{name: "partial history", query: "seriesId=" + ids.RatingKeyGUID(series) + "&limit=1", state: map[frontend.RatingKey]frontend.WatchStatus{first.Key: {ViewCount: 1}, lupin.Key: {ViewCount: 1}}, want: second.Title},
 			{name: "EnableResumable false", query: "seriesId=" + ids.RatingKeyGUID(series) + "&limit=1&EnableResumable=false", state: map[frontend.RatingKey]frontend.WatchStatus{first.Key: {ViewCount: 1}, lupin.Key: {ViewCount: 1, ViewOffset: 1}}, want: second.Title},
 		} {
@@ -72,6 +75,9 @@ func TestShowsNextUpHonoursSeriesId(t *testing.T) {
 						}
 						if req.Key == series {
 							return frontend.ItemDetail{Title: frontend.Title{Key: series, Type: "show", Title: "Match of the Day"}}, nil
+						}
+						if req.Key == season {
+							return frontend.ItemDetail{Title: frontend.Title{Key: season, Type: frontend.TypeSeason, ShowKey: series, Season: 1}}, nil
 						}
 						return frontend.ItemDetail{}, core.ErrNotFound
 					},

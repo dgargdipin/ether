@@ -267,16 +267,7 @@ func (s *ImageGrantService) Issue(ctx context.Context, req frontend.ImageGrantRe
 	if err != nil {
 		return "", err
 	}
-	claims := imageClaims{
-		Viewer:   viewer.ID,
-		Item:     int64(req.Item),
-		Channel:  req.Channel,
-		Kind:     req.Image.Kind,
-		Path:     req.Image.Path,
-		Tag:      req.Image.Tag,
-		Subject:  req.Image.Subject,
-		Language: req.Device.Language,
-	}
+	claims := artworkClaims(viewer.ID, req)
 	if !validateImageClaims(claims) {
 		return "", core.ErrUnauthorized
 	}
@@ -287,6 +278,36 @@ func (s *ImageGrantService) Issue(ctx context.Context, req frontend.ImageGrantRe
 		return "", err
 	}
 	return s.sealClaims(claims)
+}
+
+func (s *ImageGrantService) PrepareGuideArtwork(ctx context.Context, credential string, viewerID int64) (func(frontend.ImageGrantRequest) (string, error), error) {
+	viewer, _, err := s.resolveCredential(ctx, credential)
+	if err != nil {
+		return nil, err
+	}
+	if viewer.ID != viewerID {
+		return nil, core.ErrUnauthorized
+	}
+	return func(req frontend.ImageGrantRequest) (string, error) {
+		claims := artworkClaims(viewerID, req)
+		if !validateImageClaims(claims) {
+			return "", core.ErrUnauthorized
+		}
+		return s.sealClaims(claims)
+	}, nil
+}
+
+func artworkClaims(viewerID int64, req frontend.ImageGrantRequest) imageClaims {
+	return imageClaims{
+		Viewer:   viewerID,
+		Item:     int64(req.Item),
+		Channel:  req.Channel,
+		Kind:     req.Image.Kind,
+		Path:     req.Image.Path,
+		Tag:      req.Image.Tag,
+		Subject:  req.Image.Subject,
+		Language: req.Device.Language,
+	}
 }
 
 // IssueChannelLogo seals the channel's own artwork descriptor for the
@@ -513,10 +534,11 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 	}
 	// Direct sources retain their immutable descriptor contract. Shared
 	// artwork descriptors authorize a selection and can resolve to new pixels
-	// after a provider refresh. Collage URLs include their source identity.
+	// after a provider refresh. Collage grants must revalidate because their
+	// selection can become unauthorized when the viewer's policy changes.
 	immutable := (s.artwork == nil && !strings.HasPrefix(img.Path, frontend.LibraryLiveThumbPrefix) &&
-		!strings.HasPrefix(img.Path, frontend.PluginImagePrefix)) ||
-		strings.HasPrefix(img.Path, frontend.ImmutableArtworkPrefix) || strings.HasPrefix(img.Path, frontend.LibraryCollagePrefix)
+		!strings.HasPrefix(img.Path, frontend.PluginImagePrefix) && !strings.HasPrefix(img.Path, frontend.LibraryCollagePrefix)) ||
+		strings.HasPrefix(img.Path, frontend.ImmutableArtworkPrefix)
 	var etag string
 	if immutable {
 		etag = imageETag(img, width, height, format+strconv.Itoa(quality), blur)

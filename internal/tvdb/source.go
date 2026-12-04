@@ -2,6 +2,7 @@ package tvdb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"slices"
@@ -17,7 +18,7 @@ const personType core.MediaType = "person"
 var _ core.MetadataSource = (*Client)(nil)
 
 func (c *Client) ID() core.MetadataSourceID { return core.MetadataTVDB }
-func (c *Client) Configured() bool          { return c.key() != "" }
+func (c *Client) Configured() bool          { key, _ := c.credential(); return key != "" }
 
 func (c *Client) Capabilities() core.MetadataCaps {
 	return core.MetadataCaps{
@@ -134,6 +135,23 @@ func (c *Client) extended(ctx context.Context, ref core.ProviderRef, lang string
 		err = ErrInvalidResponse
 	}
 	return out, path, err
+}
+
+// ShowExternalIDs fetches only the series record needed for identity checks.
+func (c *Client) ShowExternalIDs(ctx context.Context, id int64) (core.IDs, error) {
+	path, _, err := recordPath(reference(id, core.TypeShow))
+	if err != nil {
+		return core.IDs{}, err
+	}
+	resp, err := c.fetchResponse(ctx, path+"/extended")
+	if err != nil {
+		return core.IDs{}, err
+	}
+	var show record
+	if err := json.Unmarshal(resp.Data, &show); err != nil || show.ID != id {
+		return core.IDs{}, ErrInvalidResponse
+	}
+	return externalIDs(show.ID, show.RemoteIDs), nil
 }
 
 func (c *Client) Lookup(ctx context.Context, ref core.ProviderRef) (*core.Title, error) {

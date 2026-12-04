@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/atomicfile"
 	"log/slog"
+	"math"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -42,6 +44,8 @@ type CertInfo struct {
 	Verified bool `json:"verified"`
 	// VerifyReason is chain, identity, handshake, or dates when Verified is false.
 	VerifyReason string `json:"verifyReason,omitempty"`
+
+	rateLimitFailures int
 }
 
 // CertManagerOptions configures a CertManager.
@@ -128,11 +132,12 @@ const certCloseWait = 10 * time.Second
 const shareTimeout = 5 * time.Second
 
 type certState struct {
-	LastAttempt     time.Time     `json:"lastAttempt"`
-	LastError       string        `json:"lastError"`
-	Hash            string        `json:"hash"`
-	RetryAfter      time.Duration `json:"retryAfter,omitempty"`
-	ReissueRequired bool          `json:"reissueRequired,omitempty"`
+	LastAttempt       time.Time     `json:"lastAttempt"`
+	LastError         string        `json:"lastError"`
+	Hash              string        `json:"hash"`
+	RetryAfter        time.Duration `json:"retryAfter,omitempty"`
+	ReissueRequired   bool          `json:"reissueRequired,omitempty"`
+	RateLimitFailures int           `json:"rateLimitFailures,omitempty"`
 }
 
 // NewCertManager returns a manager and loads any certificate on disk.
@@ -269,6 +274,7 @@ func (m *CertManager) load() error {
 	}
 	m.mu.Lock()
 	m.info.LastAttempt, m.info.LastError, m.info.RetryAfter = st.LastAttempt, st.LastError, st.RetryAfter
+	m.info.rateLimitFailures = st.RateLimitFailures
 	m.info.ReissueRequired = st.ReissueRequired
 	m.mu.Unlock()
 	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
@@ -306,6 +312,7 @@ func (m *CertManager) install(pair *tls.Certificate, leaf *x509.Certificate, cer
 	m.mu.Lock()
 	info.LastAttempt, info.LastError, info.RetryAfter = m.info.LastAttempt, m.info.LastError, m.info.RetryAfter
 	info.ReissueRequired = m.info.ReissueRequired
+	info.rateLimitFailures = m.info.rateLimitFailures
 	m.cert = pair
 	m.info = info
 	m.mu.Unlock()
@@ -389,8 +396,8 @@ func (m *CertManager) NeedsRenewal() bool {
 
 // Ensure makes sure a usable certificate is installed. With a server token
 // and a missing, self-signed or expiring certificate it requests a
-// plex.direct certificate (at most once per RetryAfter after a failure,
-// unless force). If none can be obtained and there is no valid certificate,
+// plex.direct certificate. Force can bypass ordinary failures. A plex.tv
+// rate limit applies to every caller. If there is no valid certificate,
 // it installs a self-signed one for hosts. It returns the resulting info;
 // the error reports the plex.tv failure, if any, even when a fallback is
 // in place.
@@ -415,29 +422,40 @@ func (m *CertManager) Ensure(ctx context.Context, serverToken string, hosts []st
 	now := m.o.Now()
 	cur := m.Info()
 	var reqErr error
+	throttled := now.Before(cur.NextAttempt) && (!force || cur.rateLimitFailures > 0)
+	canRequest := serverToken != "" && m.o.Client != nil
 	needPlex := cur.ReissueRequired || !cur.Present || cur.SelfSigned || now.After(cur.NotAfter.Add(-m.renewBefore(cur)))
 	// Local expiry does not establish that the current device record owns the
 	// certificate. A claim may have recreated that record since issuance.
-	if !needPlex && serverToken != "" && m.o.Client != nil {
+	if !needPlex && canRequest && !throttled {
 		_, hash, err := m.o.Client.CertificateSubject(ctx, serverToken)
 		if err != nil {
+			if rateLimitError(err) != nil {
+				m.recordCertFailure(ctx, cur, err)
+				cur = m.Info()
+			}
 			return cur, fmt.Errorf("plextv: check device certificate subject: %w", err)
 		}
 		needPlex = cur.Hash == "" || !strings.EqualFold(cur.Hash, hash)
+		if !needPlex && cur.rateLimitFailures > 0 {
+			// The device still owns the installed certificate. The subject
+			// check recovered, so there is no failed renewal left to retry.
+			st := certState{LastAttempt: cur.LastAttempt, Hash: cur.Hash}
+			m.mu.Lock()
+			m.info.LastError, m.info.RetryAfter, m.info.rateLimitFailures = "", 0, 0
+			m.mu.Unlock()
+			m.saveState(st)
+			m.shareState(ctx, st)
+		}
 	}
-	retryAfter := cur.RetryAfter
-	if retryAfter <= 0 {
-		retryAfter = m.o.RetryAfter
-	}
-	throttled := !force && cur.LastError != "" && now.Before(cur.LastAttempt.Add(retryAfter))
 	switch {
+	case canRequest && throttled:
+		reqErr = fmt.Errorf("plextv: certificate request deferred until %s after: %s", cur.NextAttempt.Format(time.RFC3339), cur.LastError)
 	case !needPlex:
-	case serverToken == "" || m.o.Client == nil:
+	case !canRequest:
 		reqErr = errors.New("plextv: not claimed; cannot request a plex.direct certificate")
 	case !m.renewalAllowed():
 		reqErr = ErrRenewalDeferred
-	case throttled:
-		reqErr = fmt.Errorf("plextv: certificate request deferred until %s after: %s", cur.LastAttempt.Add(retryAfter).Format(time.RFC3339), cur.LastError)
 	default:
 		reqErr = m.requestPlexDirect(ctx, serverToken, cur, now)
 	}
@@ -454,6 +472,40 @@ func (m *CertManager) Ensure(ctx context.Context, serverToken string, hosts []st
 	return m.Info(), reqErr
 }
 
+func rateLimitError(err error) *APIError {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusTooManyRequests {
+		return apiErr
+	}
+	return nil
+}
+
+func (m *CertManager) recordCertFailure(ctx context.Context, cur CertInfo, err error) {
+	st := certState{
+		LastAttempt: m.o.Now(), Hash: cur.Hash, LastError: err.Error(),
+		RetryAfter: m.o.RetryAfter, ReissueRequired: cur.ReissueRequired,
+	}
+	var apiErr *APIError
+	if limited := rateLimitError(err); limited != nil {
+		// Double the configured delay for consecutive rate limits up to 8x.
+		// A server-specified delay is a floor. Add up to 25% jitter (at most
+		// one hour) so simultaneous rate limits don't synchronize retries.
+		st.RateLimitFailures = min(max(cur.rateLimitFailures, 0), 3) + 1
+		base := min(max(time.Minute, m.o.RetryAfter), time.Duration(math.MaxInt64>>3))
+		delay := max(base<<(st.RateLimitFailures-1), limited.RetryAfter)
+		jitter := min(delay/4, time.Hour, time.Duration(math.MaxInt64)-delay)
+		st.RetryAfter = delay + rand.N(jitter+1)
+	} else if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 {
+		st.RetryAfter = m.o.ClientErrorRetryAfter
+	}
+	m.mu.Lock()
+	m.info.LastAttempt, m.info.LastError, m.info.RetryAfter = st.LastAttempt, st.LastError, st.RetryAfter
+	m.info.rateLimitFailures = st.RateLimitFailures
+	m.mu.Unlock()
+	m.saveState(st)
+	m.shareState(ctx, st)
+}
+
 func (m *CertManager) requestPlexDirect(ctx context.Context, token string, cur CertInfo, now time.Time) error {
 	req := m.o.Request
 	req.Key = nil
@@ -465,30 +517,21 @@ func (m *CertManager) requestPlexDirect(ctx context.Context, token string, cur C
 	}
 	m.o.Logger.Info("requesting plex.direct certificate", "reason", req.Reason)
 	bundle, err := m.o.Client.RequestPlexDirectCertificate(ctx, token, req)
-	st := certState{LastAttempt: now, Hash: cur.Hash, RetryAfter: m.o.RetryAfter, ReissueRequired: cur.ReissueRequired}
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && rateLimitError(err) == nil {
 			return err
 		}
-		st.LastError = err.Error()
-		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 && apiErr.Status != http.StatusTooManyRequests {
-			st.RetryAfter = m.o.ClientErrorRetryAfter
-		}
-		m.saveState(st)
-		m.mu.Lock()
-		m.info.LastAttempt, m.info.LastError, m.info.RetryAfter = st.LastAttempt, st.LastError, st.RetryAfter
-		m.mu.Unlock()
+		m.recordCertFailure(ctx, cur, err)
 		m.o.Logger.Warn("plex.direct certificate request failed", "err", err)
-		m.shareState(ctx, st)
 		return err
 	}
-	st.Hash = bundle.Hash
+	st := certState{LastAttempt: now, Hash: bundle.Hash, RetryAfter: m.o.RetryAfter, ReissueRequired: cur.ReissueRequired}
 	if err := m.write(bundle); err != nil {
 		st.LastError = err.Error()
 		m.saveState(st)
 		m.mu.Lock()
 		m.info.LastAttempt, m.info.LastError, m.info.RetryAfter = st.LastAttempt, st.LastError, st.RetryAfter
+		m.info.rateLimitFailures = 0
 		m.mu.Unlock()
 		m.shareState(ctx, st)
 		return err
@@ -500,6 +543,7 @@ func (m *CertManager) requestPlexDirect(ctx context.Context, token string, cur C
 	m.mu.Lock()
 	m.info.LastAttempt, m.info.LastError, m.info.RetryAfter = st.LastAttempt, "", 0
 	m.info.ReissueRequired = false
+	m.info.rateLimitFailures = 0
 	m.mu.Unlock()
 	m.shareState(ctx, st)
 	m.o.Logger.Info("plex.direct certificate installed", "subject", bundle.Subject, "expires", bundle.Leaf.NotAfter)
@@ -602,15 +646,17 @@ func (m *CertManager) RequireReissue(ctx context.Context) error {
 	}
 	st := m.currentState()
 	st.ReissueRequired = true
-	st.LastError = ""
-	st.LastAttempt = time.Time{}
+	if st.RateLimitFailures == 0 {
+		st.LastError = ""
+		st.LastAttempt = time.Time{}
+	}
 	if err := m.persistState(st); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	m.info.ReissueRequired = true
-	m.info.LastError = ""
-	m.info.LastAttempt = time.Time{}
+	m.info.LastError = st.LastError
+	m.info.LastAttempt = st.LastAttempt
 	m.mu.Unlock()
 	return m.pushSharedLocked(ctx, st)
 }

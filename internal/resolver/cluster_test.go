@@ -2,6 +2,9 @@ package resolver
 
 import (
 	"context"
+	"reflect"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -171,4 +174,118 @@ func TestPinsFollowOtherNode(t *testing.T) {
 	b.SetBus(hub.Node("b"))
 	hub.Resync("b")
 	waitUntil(t, "resync drops the stale pin", func() bool { _, ok := b.PinFor(key); return !ok })
+}
+
+// The release index beside the owner pins follows every pin change: two
+// titles sharing a release, a repin, an unpin, a restart and a peer's
+// change, single or by resync.
+func TestPinReleaseIndexFollowsPinChanges(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	a := New(&fakeIndexer{}, nil, db, testCfg(), Options{})
+	b := New(&fakeIndexer{}, nil, db, testCfg(), Options{})
+	defer a.Close()
+	defer b.Close()
+	hub := clusterbus.NewHub()
+	a.SetBus(hub.Node("a"))
+	b.SetBus(hub.Node("b"))
+	shared := core.Release{ID: "rel-shared", Name: "The.Signal.1999.1080p.BluRay.x264-GRP", Indexer: "idx"}
+	other := core.Release{ID: "rel-other", Name: "The.Signal.1999.2160p.WEB-DL.x265-GRP", Indexer: "idx"}
+	k1, k2 := core.MovieKey(11), core.MovieKey(12)
+	// indexed returns the titles indexed for each release, after checking
+	// the index holds exactly the pins.
+	indexed := func(s *Service) map[string][]core.RatingKey {
+		s.con.mu.Lock()
+		defer s.con.mu.Unlock()
+		out := map[string][]core.RatingKey{}
+		n := 0
+		for id, keys := range s.con.pinsByRelease {
+			for _, k := range keys {
+				if p, ok := s.con.pins[k]; !ok || p.Release.ID != id || slices.Contains(out[id], k) {
+					t.Fatalf("index lists %s for %s, pin %+v", k, id, p)
+				}
+				out[id] = append(out[id], k)
+				n++
+			}
+			slices.Sort(out[id])
+		}
+		if n != len(s.con.pins) {
+			t.Fatalf("index holds %d titles for %d pins", n, len(s.con.pins))
+		}
+		return out
+	}
+	is := func(s *Service, want map[string][]core.RatingKey) bool { return reflect.DeepEqual(indexed(s), want) }
+	found := func(s *Service, id string, keys ...core.RatingKey) bool {
+		rel, key, ok := s.LookupReleaseMeta(id)
+		if len(keys) == 0 {
+			return !ok
+		}
+		return ok && rel.ID == id && slices.Contains(keys, key)
+	}
+	pin := func(key core.RatingKey, rel core.Release) {
+		t.Helper()
+		if _, err := a.Pin(ctx, key, "", rel, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pin(k1, shared)
+	pin(k2, shared)
+	want := map[string][]core.RatingKey{shared.ID: {k1, k2}}
+	if !is(a, want) || !found(a, shared.ID, k1, k2) {
+		t.Fatalf("two pins of one release: %v", indexed(a))
+	}
+	waitUntil(t, "B indexes both pins", func() bool { return is(b, want) && found(b, shared.ID, k1, k2) })
+
+	pin(k1, other) // repin
+	want = map[string][]core.RatingKey{shared.ID: {k2}, other.ID: {k1}}
+	if !is(a, want) || !found(a, shared.ID, k2) || !found(a, other.ID, k1) {
+		t.Fatalf("repin: %v", indexed(a))
+	}
+	waitUntil(t, "B follows the repin", func() bool { return is(b, want) && found(b, shared.ID, k2) })
+
+	if _, err := a.Unpin(ctx, k2); err != nil {
+		t.Fatal(err)
+	}
+	want = map[string][]core.RatingKey{other.ID: {k1}}
+	if !is(a, want) || !found(a, shared.ID) || !found(a, other.ID, k1) {
+		t.Fatalf("unpin: %v", indexed(a))
+	}
+	waitUntil(t, "B drops the unpinned title", func() bool { return is(b, want) && found(b, shared.ID) })
+
+	restarted := New(&fakeIndexer{}, nil, db, testCfg(), Options{})
+	defer restarted.Close()
+	if !is(restarted, want) || !found(restarted, other.ID, k1) || !found(restarted, shared.ID) {
+		t.Fatalf("restart: %v", indexed(restarted))
+	}
+
+	b.SetBus(nil) // misses the next changes
+	pin(k2, shared)
+	pin(k1, shared)
+	b.SetBus(hub.Node("b"))
+	hub.Resync("b")
+	want = map[string][]core.RatingKey{shared.ID: {k1, k2}}
+	waitUntil(t, "resync rebuilds the index", func() bool { return is(b, want) && found(b, other.ID) && found(b, shared.ID, k1, k2) })
+}
+
+// A lookup that misses the recent results reads the pin index, so its cost
+// does not grow with the number of unrelated pins.
+func BenchmarkLookupReleaseMetaWithUnrelatedPins(b *testing.B) {
+	for _, n := range []int{10, 10_000, 100_000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			s := New(&fakeIndexer{}, nil, nil, testCfg(), Options{})
+			defer s.Close()
+			s.con.mu.Lock()
+			for i := range n {
+				s.con.setPinLocked(Pin{TitleKey: core.MovieKey(int64(1000 + i)), Release: core.Release{ID: "unrelated-" + strconv.Itoa(i)}})
+			}
+			s.con.setPinLocked(Pin{TitleKey: core.MovieKey(1), Release: core.Release{ID: "wanted"}})
+			s.con.mu.Unlock()
+			for b.Loop() {
+				if _, key, ok := s.LookupReleaseMeta("wanted"); !ok || key != core.MovieKey(1) {
+					b.Fatal("pinned release not found")
+				}
+			}
+		})
+	}
 }

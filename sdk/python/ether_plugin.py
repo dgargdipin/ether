@@ -1920,6 +1920,16 @@ class PluginInstance:
                 open_req["fileIndex"] = int(raw_index)
             return _ok_response(fn(open_req, ctx))
 
+        if method == "POST" and path == "/ether/source/file-coverage":
+            fn = self.routes.get("file_coverage") or self.routes.get("fileCoverage")
+            if not fn:
+                return _error_response(404, "not_found", "File coverage handler is not registered.")
+            body = _parse_json_body(req.get("body"))
+            root, paths = body.get("root"), body.get("paths")
+            if not isinstance(root, str) or not root or not isinstance(paths, list) or len(paths) > 32 or not all(isinstance(path, str) for path in paths):
+                return _error_response(400, "invalid_request", "File coverage requires a root and up to 32 paths.")
+            return _ok_response(fn({"root": root, "paths": paths}, ctx))
+
         if method == "GET" and path == "/ether/search":
             fn = self.routes.get("source_search") or self.routes.get("sourceSearch")
             if not fn:
@@ -4100,7 +4110,10 @@ class KindLibraryShelf(TypedDict, total=False):
 
 
 class KindLibraryTab(TypedDict, total=False):
-    """One sub-tab declared on a kind library (up to 50)."""
+    """One sub-tab declared on a kind library (up to 50).
+
+    A view or collections tab can use a sort declared in browse.sorts.
+    """
 
     key: str
     label: str
@@ -4112,7 +4125,7 @@ class KindLibraryTab(TypedDict, total=False):
     layout: Literal["grid", "list", "timeline"]
     search: bool
     searchPlaceholder: str
-    sort: Literal["title", "added", "released", "year", "rating", "index", "lastViewed"]
+    sort: str
     direction: Literal["asc", "desc"]
     filters: Dict[str, Any]
     shelves: List[KindLibraryShelf]
@@ -4127,7 +4140,10 @@ class KindBrowseExpand(TypedDict, total=False):
 
 
 class KindBrowseDecl(TypedDict, total=False):
-    """Browse configuration on a contributed content kind."""
+    """Browse configuration on a contributed content kind.
+
+    Sort IDs include field:<key> for indexed int, float, date and duration fields.
+    """
 
     sorts: List[str]
     facets: List[str]
@@ -4157,7 +4173,10 @@ class KindBrowseFacetGroup(TypedDict, total=False):
 
 
 class KindBrowseQuery(TypedDict, total=False):
-    """Query passed to kinds.browse from a frontend adapter (#615, #767, #807)."""
+    """Query passed to kinds.browse from a frontend adapter.
+
+    Sort IDs include field:<key> and accept :asc or :desc.
+    """
 
     parentId: str
     level: str
@@ -4264,16 +4283,27 @@ class ScreenMeta(TypedDict, total=False):
     frontends: List[str]
 
 
+class UsenetMissingFile(TypedDict):
+    """Posted file with confirmed missing articles, indexed in NZB document order."""
+
+    index: int
+    path: str
+    missing: int
+
+
 class UsenetCheckResult(TypedDict, total=False):
     """Sampled Usenet article availability verdict for one NZB (usenet_check)."""
 
     available: bool
     checked: int
     missing: int
+    missingFiles: List[UsenetMissingFile]
     cached: bool
     playbackFailed: bool
     reason: str
     checkedAt: int
+    probe: MediaProbeResult
+    probeError: Literal["budget_exhausted", "timeout", "unavailable"]
 
 
 class ReleaseFile(TypedDict, total=False):
@@ -4307,6 +4337,7 @@ class SourceCandidate(TypedDict, total=False):
     nzbRef: str
     torrentRef: str
     fileIndex: int
+    file: str
     title: str
     size: int
     seeders: int
@@ -4356,6 +4387,7 @@ class SourceResolveResult(TypedDict, total=False):
     pending: List[IndexerRef]
     searchId: str
     done: bool
+    probeSkipped: bool  # release_files ran without the content probe; files without a known size are approximate (see sizeApproximate)
 
 
 class NZBIdentity(TypedDict):
@@ -4399,7 +4431,9 @@ class SourceQuery(TypedDict, total=False):
     torrentRef: str
     nzbIdentity: NZBIdentity
     candidate: SourceCandidate
+    probe: bool
     fileCount: int
+    skipProbe: bool  # release_files, Usenet only: skip the PAR2/yEnc probe when file names are readable
 
 
 class TrackHint(TypedDict, total=False):
@@ -4483,6 +4517,22 @@ class PlayableSource(TypedDict, total=False):
     parts: List[Dict[str, Any]]
 
 
+class KindResolveClient(TypedDict, total=False):
+    """Source constraints. host_refused is the host-refused subset of exclude."""
+
+    accept: List[str]
+    exclude: List[str]
+    host_refused: List[str]
+
+
+class KindResolveRequest(TypedDict, total=False):
+    libraryKey: str
+    item: Dict[str, Any]
+    partIndex: int
+    source: str
+    client: KindResolveClient
+
+
 class KindResolveResponse(TypedDict, total=False):
     """Ordered sources with optional pending preparation if cache policy blocks them all."""
 
@@ -4512,7 +4562,7 @@ class CatalogProvider:
 class KindResolver:
     """Turn a playable item into ordered playable sources."""
 
-    def resolve(self, ctx: PluginContext, req: Dict[str, Any]) -> KindResolveResponse:
+    def resolve(self, ctx: PluginContext, req: KindResolveRequest) -> KindResolveResponse:
         raise NotImplementedError
 
 

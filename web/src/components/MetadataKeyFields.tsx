@@ -7,6 +7,7 @@ export function MetadataKeyFields({
   value,
   test,
   disabled,
+  readOnly,
   allowEmptyTest,
   onChange,
   onTest,
@@ -15,6 +16,8 @@ export function MetadataKeyFields({
   value: string;
   test: TestState;
   disabled?: boolean;
+  /** Locks the key input but still allows testing the effective key. */
+  readOnly?: boolean;
   allowEmptyTest?: boolean;
   onChange: (value: string) => void;
   onTest: () => void;
@@ -26,7 +29,7 @@ export function MetadataKeyFields({
         <SecretInput
           ariaLabel={provider.label()}
           value={value}
-          disabled={disabled || test.status === "running"}
+          disabled={disabled || readOnly || test.status === "running"}
           onChange={onChange}
         />
       </Field>

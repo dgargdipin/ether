@@ -395,7 +395,7 @@ func (s *Service) runWriteChunk(ctx context.Context, write func(context.Context,
 		defer timer.Stop()
 	}
 	if err = write(workCtx, tx); err == nil {
-		err = tx.Commit()
+		err = s.commitCatalogueWrite(workCtx, tx)
 	}
 	if err != nil && ctx.Err() == nil && errors.Is(context.Cause(workCtx), errWriteChunkBudget) {
 		return 0, errWriteChunkBudget

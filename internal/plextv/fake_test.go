@@ -43,6 +43,7 @@ type fakePlexTV struct {
 	connectivity  int
 	certHash      string
 	csrStatus     int    // status to fail CSR upload with
+	csrRetryAfter string // Retry-After header on rejected CSR uploads
 	csrUploads    int    // CSR PUTs received
 	subjectAttr   string // overrides the base64 DER "subject" attribute
 	lastCSR       *x509.CertificateRequest
@@ -417,6 +418,9 @@ func (f *fakePlexTV) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if f.csrStatus != 0 {
+			if f.csrRetryAfter != "" {
+				w.Header().Set("Retry-After", f.csrRetryAfter)
+			}
 			f.jsonErr(w, f.csrStatus, 1003, "API rate limit exceeded")
 			return
 		}

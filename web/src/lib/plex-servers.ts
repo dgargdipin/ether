@@ -51,6 +51,7 @@ export interface PMSServer {
   machineId: string;
   version: string;
   owner: string;
+  sharesUplink?: boolean;
   stepAside?: boolean;
   stepAsideStatus?: PMSStepAsideStatus | null;
   checkedAt: number;
@@ -171,6 +172,12 @@ export const setPlexServerStepAside = (id: number, stepAside: boolean) =>
   });
 
 /** Read-only view of one viewer's owner-run Plex Media Server mappings. */
+export const setPlexServerSharedUplink = (id: number, sharesUplink: boolean) =>
+  apiFetch<PMSServer>(`/plex-servers/${id}/shared-uplink`, {
+    method: "PUT",
+    body: JSON.stringify({ sharesUplink }),
+  });
+
 export const listViewerPlexServers = (viewerId: number, signal?: AbortSignal) =>
   apiFetch<PMSViewerMapping[]>(`/viewers/${viewerId}/plex-servers`, { signal });
 

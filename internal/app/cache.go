@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/segcache"
@@ -33,7 +34,7 @@ func (a *App) cacheNodeID() string {
 // adoptMountedCache points a fresh install at the Docker /cache volume before
 // the cache opens, so the wizard does not ask for a restart to use it.
 func (a *App) adoptMountedCache(cfg config.Config) config.Config {
-	if !admin.ShouldAdoptCacheVolume(cfg.SetupComplete, cfg.Cache.Storage, cfg.Cache.Dir, a.opts.DataDir, admin.CacheVolumeMounted()) {
+	if !a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) || !admin.ShouldAdoptCacheVolume(cfg.SetupComplete, cfg.Cache.Storage, cfg.Cache.Dir, a.opts.DataDir, admin.CacheVolumeMounted()) {
 		return cfg
 	}
 	if err := a.cfg.Update(func(c *config.Config) error {
@@ -265,6 +266,9 @@ func (a *App) cacheHandler() http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{"files": files, "policy": a.runningCacheConfig(), "shared": a.cache.Shared(), "clustered": a.clustered(), "storageError": a.cache.StorageError(), "restartRequired": a.cacheRestartRequired(), "used": used, "budget": budget, "directory": a.cache.Directory(), "protectedBytes": pinnedBytes, "releases": releases, "metrics": a.cache.Metrics(), "prefetch": a.prefetch.Stats(), "preload": preload})
 	})
 	mux.HandleFunc("POST /warm", func(w http.ResponseWriter, r *http.Request) {
+		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.PersistentCache) {
+			return
+		}
 		cfg := a.runningCacheConfig()
 		if cfg.DisableSpeculation || cfg.Mode == "off" || !cfg.KeepInProgressWarm {
 			http.Error(w, "Enable resume warming first", http.StatusConflict)
@@ -274,6 +278,9 @@ func (a *App) cacheHandler() http.Handler {
 		w.WriteHeader(http.StatusAccepted)
 	})
 	mux.HandleFunc("POST /pin", func(w http.ResponseWriter, r *http.Request) {
+		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.PersistentCache) {
+			return
+		}
 		var body struct {
 			ReleaseID string `json:"releaseId"`
 			Pinned    bool   `json:"pinned"`
@@ -311,6 +318,9 @@ func (a *App) cacheHandler() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /preload", func(w http.ResponseWriter, r *http.Request) {
+		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.PersistentCache) {
+			return
+		}
 		var body struct {
 			Paused bool `json:"paused"`
 		}

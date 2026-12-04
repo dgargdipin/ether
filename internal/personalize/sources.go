@@ -218,6 +218,8 @@ func plainDescription(s string) string {
 // row id instead (pageRowID).
 func sourceOf(hubID, kind string) (source, param string) {
 	switch {
+	case strings.HasPrefix(hubID, "library.recent."):
+		return KindRecentlyAdded, ""
 	case strings.HasPrefix(kind, KindCollectionPrefix):
 		return SourceCollection, strings.TrimPrefix(kind, KindCollectionPrefix)
 	case strings.HasPrefix(hubID, "plugin:") && strings.Contains(hubID, ":shelf:"):

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -435,7 +436,7 @@ func TestBedrockPlayQueueProbesVersionsConcurrentlyWithAuto(t *testing.T) {
 	var media4K *xmlMedia
 	for i := range mc.Video[0].Media {
 		m := &mc.Video[0].Media[i]
-		if m.ID != int64(fightClub.Key) && strings.Contains(m.Title, "FOURK1") {
+		if m.ID != int64(fightClub.Key) && strings.HasPrefix(m.Title, "4K ") && strings.HasSuffix(m.Title, " · 10.0 GB") {
 			media4K = m
 			break
 		}
@@ -452,6 +453,78 @@ func TestBedrockPlayQueueProbesVersionsConcurrentlyWithAuto(t *testing.T) {
 	}
 	if !hasSelectedSub {
 		t.Fatalf("POST /playQueues 4K Media entry missing rule-selected subtitle:\n%s", pq.Body.String())
+	}
+}
+
+type queueDeadlinePlayback struct {
+	*fakePlayback
+	deadlines []time.Time
+}
+
+func (p *queueDeadlinePlayback) ProbePlayMetadata(ctx context.Context, _ *core.User, _ core.RatingKey, _ core.ClientCaps) error {
+	deadline, _ := ctx.Deadline()
+	p.deadlines = append(p.deadlines, deadline)
+	return core.ErrPrepareSlow
+}
+
+func TestQueuePlayIntentSharesProbeDeadline(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	pb := &queueDeadlinePlayback{fakePlayback: f.playback}
+	f.srv.setPlayback(pb)
+
+	const clientID = "plex-linux-queue-deadline"
+	headers := map[string]string{
+		"Accept": "application/json", "X-Plex-Product": "Plex for Linux",
+		"X-Plex-Client-Identifier": clientID,
+	}
+	path := "/library/metadata/" + fightClub.Key.String()
+	uri := url.QueryEscape("server://" + f.srv.identity().MachineIdentifier + "/com.plexapp.plugins.library" + path)
+	post := f.request(t, http.MethodPost, "/playQueues?type=video&uri="+uri, headers)
+	queue := decodeJSON(t, post)
+	queuePath := fmt.Sprintf("/playQueues/%.0f?own=1", queue["playQueueID"])
+	get := func(target string) {
+		t.Helper()
+		rec := f.request(t, http.MethodGet, target, headers)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", target, rec.Code, rec.Body.String())
+		}
+	}
+	get(queuePath)
+	get(path)
+	if len(pb.deadlines) != 3 || pb.deadlines[0].IsZero() ||
+		!pb.deadlines[0].Equal(pb.deadlines[1]) || !pb.deadlines[0].Equal(pb.deadlines[2]) {
+		t.Fatalf("POST, GET queue, and GET metadata should share one deadline, got %v", pb.deadlines)
+	}
+
+	itemID := int64(queue["playQueueSelectedItemID"].(float64))
+	key := queueProbeKey{ownerUser.ID, clientID, itemID}
+	f.srv.queueProbeWaits.items.Add(key, time.Now().Add(-time.Second))
+	get(queuePath)
+	get(path)
+	if len(pb.deadlines) != 3 {
+		t.Fatalf("requests restarted an expired wait: %v", pb.deadlines)
+	}
+}
+
+// slowAutoPick models the gap between a completed search and the Auto pick
+// being returned to playback.
+type slowAutoPick struct {
+	core.Resolver
+}
+
+func (r slowAutoPick) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+	res, err := r.Resolver.Resolve(ctx, req)
+	if err != nil || req.Title.Key != bbE1.Key {
+		return res, err
+	}
+	timer := time.NewTimer(4250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return res, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -561,10 +634,15 @@ func TestDirectPlayDesktopFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t 
 					{Index: 3, Type: "subtitle", Codec: "subrip", Language: "eng", Title: "SDH", HearingImpaired: &hi},
 				},
 			}
+			var sourceResolver core.Resolver = rs
+			if client.name == "plex-for-linux" {
+				sourceResolver = slowAutoPick{rs}
+			}
+
 			mgr, err := playback.New(playback.Deps{
 				Catalog:       f.catalog,
 				State:         f.state,
-				Resolver:      rs,
+				Resolver:      sourceResolver,
 				Engine:        &shieldLocalEngine{size: relSize},
 				Transcoder:    f.trans,
 				SelectProfile: func(c core.ClientCaps, u *core.User, _ string) core.QualityProfile { return rs.ProfileFor(c, u) },

@@ -925,9 +925,14 @@ func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier brows
 		marks := make([]string, len(f.CatalogueSources))
 		for i, id := range f.CatalogueSources {
 			marks[i] = "?"
-			args = append(args, id)
+			args = append(args, core.CatalogueSourceStorageKey(id))
 		}
-		clause := "t.key IN (SELECT lcm.key FROM libraries_catalogue_members lcm WHERE lcm.source_id IN (" + strings.Join(marks, ",") + "))"
+		sourceMembers := " FROM libraries_catalogue_members lcm WHERE lcm.source_id IN (" + strings.Join(marks, ",") + ")"
+		clause := "t.key IN (SELECT lcm.key" + sourceMembers + ")"
+		if f.IncludeKeys != nil {
+			// Probe the candidate's membership through (source_id, key).
+			clause = "EXISTS (SELECT 1" + sourceMembers + " AND lcm.key=t.key)"
+		}
 		if slices.Contains(f.CatalogueSources, string(core.MetadataManual)) {
 			clause = "(" + clause + " OR t.manual_type<>'')"
 		} else if f.ManualLibraryID != 0 {
@@ -942,7 +947,11 @@ func (c *Catalog) browseWhereTier(f core.Filter, membershipOnly bool, tier brows
 		// SQLite and PostgreSQL drive from collections_members instead of
 		// scanning catalog_titles. Only a shared member is shown to everyone;
 		// per-viewer rules are the collection engine's business, not this page's.
-		conds = append(conds, "t.key IN (SELECT cm.key FROM collections_members cm WHERE cm.spec_id=? AND cm.shared=1)")
+		clause := "t.key IN (SELECT cm.key FROM collections_members cm WHERE cm.spec_id=? AND cm.shared=1)"
+		if f.IncludeKeys != nil {
+			clause = "EXISTS (SELECT 1 FROM collections_members cm WHERE cm.spec_id=? AND cm.key=t.key AND cm.shared=1)"
+		}
+		conds = append(conds, clause)
 		args = append(args, f.CollectionMembers)
 	}
 	if f.IncludeKeys != nil {
@@ -1415,11 +1424,36 @@ func (c *Catalog) countBrowseCheap(ctx context.Context, f core.Filter, ckey, whe
 		return 0, false, err
 	}
 	if !ok {
-		if !cheapCountableFilter(f) {
+		if f.FirstCharacter != "" && (f.Type == core.TypeMovie || f.Type == core.TypeShow) {
+			// A rule-group letter count may not have a maintained tally.
+			// Prove the indexed title range is small before counting its
+			// matches. Large ranges remain inexact.
+			rangeSQL, rangeArgs := sortNameRangeOf(f).sql("t.sort_title")
+			if rangeSQL != "" {
+				const maxLetterCandidates = 2048
+				var candidates int
+				query := `WITH candidates AS MATERIALIZED (
+					SELECT t.key FROM catalog_titles t WHERE ` + rangeSQL + `
+					ORDER BY t.sort_title LIMIT ?
+				)
+				SELECT COUNT(*), COUNT(CASE WHEN ` + where + ` THEN 1 END)
+				FROM candidates k JOIN catalog_titles t ON t.key=k.key`
+				bind := append(append(rangeArgs, maxLetterCandidates+1), args...)
+				err := c.db.QueryRowContext(ctx, query, bind...).Scan(&candidates, &total)
+				if err != nil || candidates > maxLetterCandidates {
+					return 0, false, err
+				}
+				ok = true
+			}
+		}
+
+		if !ok && !cheapCountableFilter(f) {
 			return 0, false, nil
 		}
-		if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles t`+c.topicIndexHint(f)+` WHERE `+where, args...).Scan(&total); err != nil {
-			return 0, false, err
+		if !ok {
+			if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles t`+c.topicIndexHint(f)+` WHERE `+where, args...).Scan(&total); err != nil {
+				return 0, false, err
+			}
 		}
 	}
 	if cacheable {
@@ -1499,6 +1533,24 @@ func (c *Catalog) FacetFilter(ctx context.Context, f core.Filter, facet string) 
 	}
 	if cached && ent.gen == gen && ent.minute == minBucket {
 		return append([]core.FacetValue(nil), ent.vals...), nil
+	}
+	if core.IndexedFacetReads(ctx) {
+		base, args, err := c.browseWhere(f)
+		if err != nil {
+			return nil, err
+		}
+		if values, ok, err := c.facetFromTally(ctx, f, facet, base, args); err != nil || ok {
+			return values, err
+		}
+		if cacheable {
+			_ = c.hydrate(ctx, "facet:"+fkey, 0, func(ctx context.Context) error {
+				ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				_, err := c.countFacet(ctx, f, facet)
+				return err
+			})
+		}
+		return []core.FacetValue{}, nil
 	}
 	if cached && facet == "firstCharacter" && time.Since(ent.counted) < jumpBarRecountEvery {
 		// The jump bar's counts must match the listing, so they are not

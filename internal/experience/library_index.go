@@ -65,7 +65,16 @@ func (s *Service) indexedLibraryPage(ctx context.Context, v *core.User, library 
 		bq.NoTotal = true
 		bq.CheapTotal = false
 	}
-	page, err := s.browsePageEnd(ctx, v, bq)
+	var page core.Page
+	if q.After != 0 && core.BrowseSeekable(bq) {
+		bq.AfterKey, bq.Offset = q.After, 0
+		page, err = s.d.Browse(ctx, bq)
+		if !page.TotalExact {
+			page.Total += q.Offset
+		}
+	} else {
+		page, err = s.browsePageEnd(ctx, v, bq)
+	}
 	if err != nil {
 		return core.Page{}, false, err
 	}

@@ -34,7 +34,7 @@ func (a *App) viewerCapabilities(local *identity.Local, experience frontend.Expe
 		owner := v.IsOwner && !v.Delegated
 		out.IsOwner = &owner
 		if ip.IsValid() && !ip.IsUnspecified() && !ip.IsMulticast() {
-			remote := !identity.LAN(ip)
+			remote := !a.playbackLAN(ip)
 			out.PeerRemote = &remote
 		}
 		if a.safety != nil {

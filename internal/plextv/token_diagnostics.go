@@ -12,23 +12,28 @@ import (
 // TokenDiagnostics deliberately excludes tokens, device names, machine
 // identifiers, addresses and connections. SourceTitle is account display metadata. Status and change-only logs are safe for support bundles.
 type TokenDiagnostics struct {
-	ClaimResponseShapes      []string `json:"claimResponseShapes,omitempty"`
-	OwnerCredentialAvailable bool     `json:"ownerCredentialAvailable"`
-	OwnerResourcesStatus     int      `json:"ownerResourcesStatus"`
-	TokenPresent             bool     `json:"tokenPresent"`
-	ResourcesStatus          int      `json:"resourcesStatus"`
-	MatchingDevices          int      `json:"matchingDevices"`
-	SameNameServers          int      `json:"sameNameServers"`
-	TokenMatchesDevice       bool     `json:"tokenMatchesDevice"`
-	Provides                 string   `json:"provides,omitempty"`
-	Owned                    bool     `json:"owned"`
-	Product                  string   `json:"product,omitempty"`
-	SourceTitle              string   `json:"sourceTitle,omitempty"`
-	SourceTitlePresent       bool     `json:"sourceTitlePresent"`
+	ClaimResponseShapes        []string `json:"claimResponseShapes,omitempty"`
+	OwnerCredentialAvailable   bool     `json:"ownerCredentialAvailable"`
+	OwnerResourcesStatus       int      `json:"ownerResourcesStatus"`
+	TokenPresent               bool     `json:"tokenPresent"`
+	ResourcesStatus            int      `json:"resourcesStatus"`
+	ClaimIdentityMatchesConfig bool     `json:"claimIdentityMatchesConfig"`
+	DeviceTokenPresent         bool     `json:"deviceTokenPresent"`
+	MatchingDevices            int      `json:"matchingDevices"`
+	SameNameServers            int      `json:"sameNameServers"`
+	TokenMatchesDevice         bool     `json:"tokenMatchesDevice"`
+	Provides                   string   `json:"provides,omitempty"`
+	Owned                      bool     `json:"owned"`
+	Product                    string   `json:"product,omitempty"`
+	SourceTitle                string   `json:"sourceTitle,omitempty"`
+	SourceTitlePresent         bool     `json:"sourceTitlePresent"`
 }
 
 func (r *Registrar) diagnoseServerToken(ctx context.Context, cfg config.Config, ownerToken string) {
-	d := TokenDiagnostics{TokenPresent: cfg.Plex.Token != ""}
+	d := TokenDiagnostics{
+		TokenPresent:               cfg.Plex.Token != "",
+		ClaimIdentityMatchesConfig: r.client.id.ClientIdentifier == cfg.Server.MachineIdentifier,
+	}
 	r.client.diagnosticShapes.Range(func(key, value any) bool {
 		d.ClaimResponseShapes = append(d.ClaimResponseShapes, key.(string))
 		return true
@@ -56,6 +61,7 @@ func (r *Registrar) diagnoseServerToken(ctx context.Context, cfg config.Config, 
 				d.Provides, d.Owned, d.Product = device.Provides, device.Owned, device.Product
 				d.SourceTitlePresent = device.SourceTitle != ""
 				d.SourceTitle = device.SourceTitle
+				d.DeviceTokenPresent = d.DeviceTokenPresent || device.AccessToken != ""
 				d.TokenMatchesDevice = d.TokenMatchesDevice || device.AccessToken == cfg.Plex.Token
 			}
 			if device.ProvidesServer() && device.Name == cfg.Server.FriendlyName && device.ClientIdentifier != cfg.Server.MachineIdentifier {

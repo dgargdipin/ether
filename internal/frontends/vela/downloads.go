@@ -2,6 +2,7 @@ package vela
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"mime"
@@ -98,6 +99,9 @@ func (i *instance) downloadsFeature(ctx context.Context, v *frontend.Viewer) dow
 }
 
 func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
+	if i.host.HostConfig != nil && !i.host.HostConfig().OperatorPolicy().AdmitHTTP(w, frontend.OperatorDownloads) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), downloadGrantTimeout)
 	defer cancel()
 	r = r.WithContext(ctx)
@@ -222,11 +226,57 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := frontend.VersionScope{Viewer: v, Device: dev, Protocol: "vela", Caps: caps}
-	release := binding.Release
+	listed := func(id string) string {
+		if handles, ok := i.host.VersionHandles.(frontend.ListedVersionHandles); ok {
+			return handles.ListedHandle(scope, k, id)
+		}
+		return ""
+	}
+	// The receipt stores the version the viewer asked for, empty for Auto:
+	// an omitted versionId or the Auto slot's handle, which Vela sends when
+	// the viewer did not pick a version. expectedETag is set only when an
+	// Auto receipt's release has since been blocklisted and the grant
+	// resolves a replacement file.
+	autoHandle := ""
+	if !k.IsPluginKey() {
+		autoHandle = listed(frontend.KindAutoVersionID)
+	}
+	viaAuto := autoHandle != "" && sameVersionHandle(req.VersionID, autoHandle)
+	// matches reports whether the request names the version receipt b holds.
+	// A retry of a rebound Auto receipt that names the release it was bound
+	// to before is the same request when the receipt issued that release's
+	// handle: its response was lost, or a competing retry rebound the
+	// receipt first.
+	matches := func(b frontend.OfflineDownloadBinding) bool {
+		version := b.VersionID
+		if version == "" {
+			version = listed(b.Release)
+		}
+		viaPrevious := b.VersionID == "" && b.PreviousRelease != "" && b.HandleIssued &&
+			sameVersionHandle(req.VersionID, listed(b.PreviousRelease))
+		return req.VersionID == "" || sameVersionHandle(req.VersionID, version) || b.VersionID == "" && viaAuto || viaPrevious
+	}
+	release, expectedETag := binding.Release, ""
 	if binding.ETag != "" {
-		if req.VersionID != "" && req.VersionID != binding.VersionID {
+		if !matches(binding) {
 			conflict("version_changed")
 			return
+		}
+		if !k.IsPluginKey() {
+			blocked, err := i.host.OfflineDownloads.ReleaseBlocked(ctx, binding.Release)
+			if err != nil {
+				failed("blocklist_lookup_failed", err)
+				return
+			}
+			// A receipt rebinds once: with its replacement blocked as well,
+			// no other file is tried.
+			if blocked && (binding.VersionID != "" || binding.Day == "" || binding.PreviousRelease != "") {
+				conflict("version_unavailable")
+				return
+			}
+			if blocked {
+				release, expectedETag = "", binding.ETag
+			}
 		}
 	} else if req.VersionID != "" {
 		target, err := i.resolveDownloadVersion(ctx, scope, k, req.VersionID)
@@ -242,7 +292,36 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		release = target.Release
-		binding.VersionID = req.VersionID
+		if autoHandle == "" || !frontend.IsAutoVersionSelector(target.Release) {
+			binding.VersionID = req.VersionID
+		}
+		if !k.IsPluginKey() && release != "" && !strings.HasPrefix(release, frontend.VersionSelectorPrefix) {
+			blocked, err := i.host.OfflineDownloads.ReleaseBlocked(ctx, release)
+			if err != nil {
+				failed("blocklist_lookup_failed", err)
+				return
+			}
+			if blocked {
+				conflict("version_unavailable")
+				return
+			}
+		}
+	}
+	// An Auto receipt answers with the Auto slot's handle when the title
+	// lists one, so the client can resend it before and after a rebind; only
+	// a title confirmed to list no Auto slot answers with the release's own
+	// handle.
+	answerAuto := viaAuto
+	if !answerAuto && binding.VersionID == "" && autoHandle != "" {
+		target, err := i.resolveDownloadVersion(ctx, scope, k, autoHandle)
+		switch {
+		case err == nil:
+			answerAuto = frontend.IsAutoVersionSelector(target.Release)
+		case errors.Is(err, frontend.ErrNotFound), errors.Is(err, frontend.ErrVersionUnavailable):
+		default:
+			failed("version_lookup_failed", err)
+			return
+		}
 	}
 	if !i.downloads.reserve() {
 		refuse(http.StatusServiceUnavailable, "capacity", "resource_capacity", 5)
@@ -260,42 +339,110 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 		caps.MaxHeight = lowerDownloadHeight(caps.MaxHeight, policy.DownloadAllowance(v).MaxHeight)
 	}
 	caps.MaxHeight = lowerDownloadHeight(caps.MaxHeight, i.host.HostConfig().Downloads.MaxHeight)
-	source, err = i.host.OfflineDownloads.OpenOfflineDownload(ctx, v, &detail.Title, caps, release, declared.OriginalPlayback)
-	if err != nil {
-		switch {
-		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, frontend.ErrPreparing):
-			failed("source_open_failed", err)
-		case errors.Is(err, frontend.ErrUnreleased):
-			conflict("title_unavailable")
-		case errors.Is(err, frontend.ErrSourceChanged):
-			conflict("version_changed")
-		case errors.Is(err, frontend.ErrVersionUnavailable), errors.Is(err, frontend.ErrNotAvailable):
-			conflict("version_unavailable")
-		default:
-			failed("source_open_failed", err)
-		}
-		return
-	}
-	if source == nil || source.ReaderAt == nil || source.Size <= 0 || source.Release == "" || source.ETag == "" {
-		conflict("version_unavailable")
-		return
-	}
-	if binding.ETag != "" && (binding.ETag != source.ETag || binding.Release != source.Release) {
-		conflict("version_changed")
-		return
-	}
-	if binding.VersionID == "" {
-		if handles, ok := i.host.VersionHandles.(frontend.ListedVersionHandles); ok {
-			binding.VersionID = handles.ListedHandle(scope, k, source.Release)
-		}
-	}
-	binding.Release, binding.ETag = source.Release, source.ETag
 	token, err := mintReadTicketToken()
 	if err != nil {
 		failed("ticket_mint_failed", err)
 		return
 	}
-	decision, err := quota.AdmitOfflineDownload(ctx, v, k, receipt, binding, source.Size)
+	replaced := binding.Release
+	var decision frontend.DownloadLimitDecision
+	var versionID string
+	var openErr error
+	for retried := false; ; retried = true {
+		source, openErr = i.host.OfflineDownloads.OpenOfflineDownload(ctx, v, &detail.Title, caps, release, declared.OriginalPlayback)
+		if openErr == nil {
+			if source == nil || source.ReaderAt == nil || source.Size <= 0 || source.Release == "" || source.ETag == "" {
+				conflict("version_unavailable")
+				return
+			}
+			if expectedETag != "" {
+				// Only another file that is not blocked itself replaces the bad one.
+				if source.Release == binding.Release {
+					conflict("version_unavailable")
+					return
+				}
+				blocked, err := i.host.OfflineDownloads.ReleaseBlocked(ctx, source.Release)
+				if err != nil {
+					failed("blocklist_lookup_failed", err)
+					return
+				}
+				if blocked {
+					conflict("version_unavailable")
+					return
+				}
+			} else if binding.ETag != "" && (binding.ETag != source.ETag || binding.Release != source.Release) {
+				conflict("version_changed")
+				return
+			}
+			binding.Release, binding.ETag = source.Release, source.ETag
+			// The receipt records the release's own handle only when this
+			// response returns it.
+			versionID = binding.VersionID
+			if answerAuto {
+				versionID = autoHandle
+			} else if versionID == "" {
+				versionID = listed(source.Release)
+			}
+			binding.HandleIssued = binding.VersionID == "" && !answerAuto && versionID != ""
+			decision, err = quota.AdmitOfflineDownload(ctx, v, k, receipt, binding, expectedETag, source.Size)
+		}
+		// An exact replay can lose the old source while opening it, before
+		// admission can detect that another node already rebound the receipt.
+		followRebind := errors.Is(err, frontend.ErrSourceChanged)
+		if openErr != nil {
+			followRebind = expectedETag == "" && binding.VersionID == "" && binding.Day != "" && binding.PreviousRelease == "" &&
+				(errors.Is(openErr, frontend.ErrSourceChanged) || errors.Is(openErr, frontend.ErrVersionUnavailable) || errors.Is(openErr, frontend.ErrNotAvailable))
+		}
+		if retried || !followRebind {
+			break
+		}
+		// A competing retry rebound the receipt away from the same release
+		// first, whether this request rebinds too or replays it. Discard this
+		// file and answer with the one it chose, if the request still names
+		// the rebound receipt's version.
+		current, lookupErr := quota.OfflineDownloadReceipt(ctx, v, receipt)
+		if lookupErr != nil {
+			failed("receipt_lookup_failed", lookupErr)
+			return
+		}
+		if replaced == "" || current.ETag == "" || current.VersionID != "" || current.PreviousRelease != replaced {
+			break
+		}
+		if !matches(current) {
+			conflict("version_changed")
+			return
+		}
+		// The owner may have blocked the winner's file since.
+		blocked, err := i.host.OfflineDownloads.ReleaseBlocked(ctx, current.Release)
+		if err != nil {
+			failed("blocklist_lookup_failed", err)
+			return
+		}
+		if blocked {
+			conflict("version_unavailable")
+			return
+		}
+		if source != nil && source.Closer != nil {
+			_ = source.Close()
+		}
+		source = nil
+		binding, release, expectedETag = current, current.Release, ""
+	}
+	if openErr != nil {
+		switch {
+		case errors.Is(openErr, context.Canceled), errors.Is(openErr, context.DeadlineExceeded), errors.Is(openErr, frontend.ErrPreparing):
+			failed("source_open_failed", openErr)
+		case errors.Is(openErr, frontend.ErrUnreleased):
+			conflict("title_unavailable")
+		case errors.Is(openErr, frontend.ErrSourceChanged):
+			conflict("version_changed")
+		case errors.Is(openErr, frontend.ErrVersionUnavailable), errors.Is(openErr, frontend.ErrNotAvailable):
+			conflict("version_unavailable")
+		default:
+			failed("source_open_failed", openErr)
+		}
+		return
+	}
 	if errors.Is(err, frontend.ErrSourceChanged) {
 		conflict("version_changed")
 		return
@@ -322,7 +469,7 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	send(w, http.StatusOK, downloadGrant{
-		TitleID: ids.RatingKeyGUID(k), VersionID: binding.VersionID, URL: url,
+		TitleID: ids.RatingKeyGUID(k), VersionID: versionID, URL: url,
 		ExpiresAt: expires, ETag: source.ETag, SourceID: source.ETag, ByteLength: source.Size, MIMEType: source.MIME, Filename: filename,
 		Container: source.Media.Container, OriginalVideo: originalVideo(source.Media),
 		AudioTracks: audio, SubtitleTracks: append(subs, external...), Chapters: chapters(source.Media), Markers: markers,
@@ -335,6 +482,23 @@ func (i *instance) resolveDownloadVersion(ctx context.Context, scope frontend.Ve
 		return frontend.VersionTarget{}, frontend.ErrVersionUnavailable
 	}
 	return handles.ResolveOfflineVersion(ctx, scope, key, version)
+}
+
+// sameVersionHandle compares version ids in the canonical form
+// ResolveOfflineVersion accepts: a UUID in any case, with or without
+// hyphens. Anything else must match exactly.
+func sameVersionHandle(a, b string) bool {
+	canonical := func(id string) string {
+		hexID := id
+		if len(id) == 36 && id[8] == '-' && id[13] == '-' && id[18] == '-' && id[23] == '-' {
+			hexID = strings.ReplaceAll(id, "-", "")
+		}
+		if raw, err := hex.DecodeString(hexID); err == nil && len(raw) == 16 {
+			return hex.EncodeToString(raw)
+		}
+		return id
+	}
+	return canonical(a) == canonical(b)
 }
 
 func lowerDownloadHeight(current, limit int) int {
@@ -375,6 +539,9 @@ func downloadProblem(w http.ResponseWriter, status int, class, code, message str
 }
 
 func (i *instance) downloadFile(w http.ResponseWriter, r *http.Request) {
+	if i.host.HostConfig != nil && !i.host.HostConfig().OperatorPolicy().AdmitHTTP(w, frontend.OperatorDownloads) {
+		return
+	}
 	ticket := i.downloads.acquire(r.PathValue("ticket"), i.serverNow())
 	if ticket == nil {
 		http.NotFound(w, r)

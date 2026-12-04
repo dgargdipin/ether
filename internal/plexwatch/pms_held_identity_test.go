@@ -14,6 +14,70 @@ func (c *heldIdentityCatalog) StoredTitle(ctx context.Context, key core.RatingKe
 	return c.Get(ctx, key)
 }
 
+func (c *heldIdentityCatalog) KeysByProviderID(_ context.Context, source, id string, types []core.MediaType) ([]core.RatingKey, error) {
+	var keys []core.RatingKey
+	for _, typ := range types {
+		if key := c.external[source+":"+id+":"+string(typ)]; key != 0 {
+			keys = append(keys, key)
+		}
+	}
+	return keys, nil
+}
+
+func TestHeldSpecialAlsoHoldsStandaloneMovieWithMatchingIMDb(t *testing.T) {
+	h := newPMSHarness(t)
+	h.svc.catalog = &heldIdentityCatalog{*h.catalog}
+	f, srv := h.server("held-special", 100, 0)
+	movie := core.MovieKey(1219926)
+	special := core.EpisodeKey(showS.TMDB(), 0, 48)
+	const title = "South Park (Not Suitable for Children)"
+	const imdb = "tt30505159"
+	h.catalog.titles[movie] = core.Title{Key: movie, Type: core.TypeMovie, Title: title, Year: 2023}
+	h.catalog.external["imdb:"+imdb+":movie"] = movie
+	md := pmsMetadata{RatingKey: 148, Type: "episode", Title: title, OriginallyAvailableAt: "2023-12-20", GrandparentRatingKey: 110, Index: 48}
+	md.GUIDs = append(md.GUIDs, struct {
+		ID string `json:"id"`
+	}{ID: "imdb://" + imdb})
+	f.addItem(md)
+	if _, err := h.svc.SetStepAside(h.ctx, srv.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(wantMovie bool) {
+		t.Helper()
+		if !h.svc.Held().HasEpisode(special) {
+			t.Fatal("the episode must retain its normal held key")
+		}
+		explain, err := h.svc.ExplainStepAside(h.ctx, movie)
+		if err != nil || explain.Hidden != wantMovie || h.svc.Held().HasMovie(movie) != wantMovie {
+			t.Fatalf("want movie held=%v, explanation=%+v, err=%v", wantMovie, explain, err)
+		}
+	}
+	check(true)
+
+	// Repeat against an already cached episode key. Its movie alias must
+	// still reflect the identifiers and year from the current inventory.
+	for _, tc := range []struct {
+		imdb string
+		year flexInt
+		want bool
+	}{
+		{imdb, 2023, true},
+		{"tt9999999", 2023, false},
+		{imdb, 1997, false},
+	} {
+		md.GUIDs = append(md.GUIDs[:0:0], struct {
+			ID string `json:"id"`
+		}{ID: "imdb://" + tc.imdb})
+		md.Year = tc.year
+		f.addItem(md)
+		if capped, err := h.svc.runHeldPass(h.ctx, srv.ID); err != nil || capped {
+			t.Fatalf("refresh inventory: capped=%v, err=%v", capped, err)
+		}
+		check(tc.want)
+	}
+}
+
 func TestHeldNamesakeYearIdentity(t *testing.T) {
 	ctx := context.Background()
 	modern, old := core.MovieKey(770), core.MovieKey(550)

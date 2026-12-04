@@ -702,6 +702,9 @@ func (n *Namespace) readOwnerQuota() error {
 
 // SetOwnerQuota persists an owner override independently of the manifest.
 func (n *Namespace) SetOwnerQuota(q Quota) error {
+	if n.cache.options.Disabled {
+		return ErrTooLarge
+	}
 	if q.MaxBytes < 0 || q.TTL < 0 {
 		return errors.New("invalid library quota")
 	}
@@ -791,6 +794,9 @@ func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, siz
 		return "", errors.New("blobcache: sha256 mismatch")
 	}
 	result, err := p.commit(ctx, key, mime, &stat)
+	if err == nil && n.cache.debugOn(ctx) {
+		n.cache.logger.Debug("blobcache: put", "namespace_hash", blobKeyHash(n.key), "ref", result.Ref, "size", p.size, "key_hash", blobKeyHash(key), "unified", true)
+	}
 	return result.Ref, err
 }
 

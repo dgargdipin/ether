@@ -51,13 +51,23 @@ func (s *Service) ServeContinuous(w http.ResponseWriter, r *http.Request, id str
 	w.Header().Set("Content-Type", "video/mp2t")
 	w.Header().Set("Cache-Control", "no-store")
 	observed := s.observeContinuousMedia(w, ss)
+	releaseOnDisconnect := false
+	defer func() {
+		if releaseOnDisconnect {
+			s.releaseDisconnectedContinuous(ss)
+		}
+	}()
 	defer observed.done()
 	observed.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return true
 	}
 	ss.activeReads.Add(1)
-	defer ss.activeReads.Add(-1)
+	defer func() {
+		if ss.activeReads.Add(-1) == 0 && (r.Context().Err() != nil || observed.writeFailed) {
+			releaseOnDisconnect = true
+		}
+	}()
 	for {
 		seg, err := tl.segment(r.Context(), seq)
 		if errors.Is(err, core.ErrNotFound) && r.Context().Err() == nil && !ss.isClosed() {
@@ -102,13 +112,23 @@ func (s *Service) serveBroadcastContinuous(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Content-Type", "video/mp2t")
 	w.Header().Set("Cache-Control", "no-store")
 	observed := s.observeContinuousMedia(w, ss)
+	releaseOnDisconnect := false
+	defer func() {
+		if releaseOnDisconnect {
+			s.releaseDisconnectedContinuous(ss)
+		}
+	}()
 	defer observed.done()
 	observed.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return
 	}
 	ss.activeReads.Add(1)
-	defer ss.activeReads.Add(-1)
+	defer func() {
+		if ss.activeReads.Add(-1) == 0 && (r.Context().Err() != nil || observed.writeFailed) {
+			releaseOnDisconnect = true
+		}
+	}()
 	for {
 		seg, err := index.Wait(r.Context(), after)
 		if err != nil || !s.broadcastSegmentAllowed(r.Context(), ss, seg) || ss.isClosed() {
@@ -121,11 +141,36 @@ func (s *Service) serveBroadcastContinuous(w http.ResponseWriter, r *http.Reques
 		part.Header.Del("Range")
 		part.Method = http.MethodGet
 		index.ServeTS(&broadcastTSWriter{ResponseWriter: observed, header: make(http.Header)}, part, seg.Seq)
+		if observed.writeFailed {
+			return
+		}
 		if flush, ok := w.(http.Flusher); ok {
 			flush.Flush()
 		}
 		after = seg.Seq
 	}
+}
+
+// releaseDisconnectedContinuous closes a live session immediately once its last
+// continuous ".ts" reader disconnects, freeing single-connection IPTV provider
+// slots for fast channel switches instead of waiting for idle expiration.
+func (s *Service) releaseDisconnectedContinuous(ss *session) {
+	if ss == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.sessions[ss.info.ID] != ss || ss.activeReads.Load() > 0 {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.sessions, ss.info.ID)
+	s.mu.Unlock()
+	s.sessionLog(ss).Info("live continuous reader disconnected")
+	ss.close(s)
+	if s.o.SessionExpired != nil {
+		s.o.SessionExpired(ss.info.ID)
+	}
+	s.notifySessionsChanged()
 }
 
 func (ss *session) isClosed() bool {

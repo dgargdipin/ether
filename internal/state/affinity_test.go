@@ -43,3 +43,31 @@ func TestFamiliarLevelsMoviesAndShows(t *testing.T) {
 		t.Fatalf("no keys = %v, %v", got, err)
 	}
 }
+
+// Exercise both a full chunk and a short tail with neighbouring allocated
+// keys, so packing the window cannot round identities or lose a chunk.
+func TestFamiliarChunkedAllocatedMovies(t *testing.T) {
+	s, _ := newTestState(t)
+	keys := make([]core.RatingKey, 103)
+	want := map[core.RatingKey]int{}
+	for n := range keys {
+		key, ok := core.AllocatedKey(core.KindMovie, int64(n+1))
+		if !ok {
+			t.Fatal("allocated key")
+		}
+		keys[n] = key
+		if n%2 == 0 {
+			if err := s.Scrobble(t.Context(), 1, key); err != nil {
+				t.Fatal(err)
+			}
+			want[key] = core.AffinityViewer
+		}
+	}
+	got, err := s.Familiar(t.Context(), 1, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("affinity = %v, want %v", got, want)
+	}
+}

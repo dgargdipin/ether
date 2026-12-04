@@ -273,6 +273,39 @@ func TestClusterAdmissionFailsOpen(t *testing.T) {
 	}
 }
 
+// A reserved live TV channel has no session, but it is admitted playback on
+// its own node and on the others; an unreadable registry is an error.
+func TestClusterAdmittedCountsReservedChannels(t *testing.T) {
+	a, b, _ := twoNodes(t, nil)
+	ctx := context.Background()
+	admitted := func(h *harness) bool {
+		on, err := h.m.Admitted(ctx)
+		return on && err == nil
+	}
+	if admitted(a) || admitted(b) {
+		t.Fatal("admitted before anything plays")
+	}
+	group := "abcdef0123456789abcdef0123456789"
+	if err := a.m.BeginChannel(owner, defaultCaps("iptv"), group); err != nil {
+		t.Fatal(err)
+	}
+	if !admitted(a) {
+		t.Fatal("a reserved channel is not admitted on its node")
+	}
+	eventually(t, "channel admitted on the other node", func() bool { return admitted(b) })
+	a.m.EndChannel(group)
+	eventually(t, "channel ended on the other node", func() bool { return !admitted(b) })
+	if admitted(a) {
+		t.Fatal("ended channel still admitted on its node")
+	}
+	broken := store.OpenTest(t)
+	broken.Close()
+	r := newRegistry(a.m, broken, clusterbus.NewHub().Node("x"))
+	if _, err := r.admitted(ctx); err == nil {
+		t.Fatal("read with a closed database did not fail")
+	}
+}
+
 // Standalone managers (no Cluster) never touch the shared table.
 func TestStandaloneWritesNoSessionRows(t *testing.T) {
 	h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute)}, []string{"A"})

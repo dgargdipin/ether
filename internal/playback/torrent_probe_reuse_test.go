@@ -11,6 +11,38 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+func TestAuthoredDiscGenerationUsesVerifiedRetainedProbe(t *testing.T) {
+	var probes atomic.Int32
+	h := newHarness(t, []*fakeRelease{mkv("feature", 10000, time.Minute)}, []string{"feature"},
+		withNativeProbe(func(_ context.Context, src core.MediaSource) (*core.MediaInfo, error) {
+			probes.Add(1)
+			return nativeInfo(src), nil
+		}, nil))
+	for _, tc := range []struct {
+		name       string
+		match      bool
+		wantProbes int32
+	}{{"same selected bytes", true, 0}, {"different selection", false, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSession(tc.name, identity{userID: owner.ID, key: movieKey, discNavigation: true}, owner, defaultCaps("disc"), h.catalog.titles[movieKey], "", h.clock.Now())
+			s.kindOpen = func(context.Context) (core.MediaSource, error) { return nil, nil }
+			source := &fakeSource{rel: h.engine.releases["feature"]}
+			ctx := core.WithDiscProbe(t.Context(), func(src core.MediaSource) (core.MediaInfo, bool) {
+				return *nativeInfo(src), tc.match && src == source
+			})
+			res := &core.Resolution{Release: core.Release{ID: "disc:authored"}}
+			g, err := h.m.probeGeneration(ctx, s, res, source, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.m.dropGeneration(g)
+			if got := probes.Load(); got != tc.wantProbes {
+				t.Fatalf("probe calls = %d, want %d", got, tc.wantProbes)
+			}
+		})
+	}
+}
+
 func TestTorrentProbeRenewalIdentity(t *testing.T) {
 	ctx := context.Background()
 	var probes atomic.Int32

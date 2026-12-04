@@ -281,7 +281,7 @@ func mergeDetail(t *frontend.Title, d *frontend.Title) {
 // warmTitleDetails schedules, in one batch, the detail a list's rendering
 // will ask the detail cache for (enrich, showOfOpts): movies and shows that
 // lack it, and the shows of seasons and episodes.
-func (s *Server) warmTitleDetails(ts []frontend.Title, storedOnly bool) {
+func (s *Server) warmTitleDetails(ts []frontend.Title) {
 	titles := s.titleDetails()
 	if titles == nil {
 		return
@@ -302,9 +302,6 @@ func (s *Server) warmTitleDetails(ts []frontend.Title, storedOnly bool) {
 				add(t.Key)
 			}
 		case frontend.TypeSeason, frontend.TypeEpisode:
-			if storedOnly {
-				continue
-			}
 			show := t.ShowKey
 			if show == 0 {
 				show = t.Key.Parent()

@@ -44,9 +44,9 @@ func RegisterRetiredTable(table string) {
 	retiredTables[strings.ToLower(table)] = true
 }
 
-// RegisterLocalTable records a working table that exists only on one engine
-// (a SQLite trigger marker, say). A logical dump never exports it, and a
-// restore skips it when an older dump still carries it.
+// RegisterLocalTable records a working table whose contents are local to the
+// database (such as a trigger marker or cache revision). A logical dump never
+// exports it, and a restore skips it when an older dump still carries it.
 func RegisterLocalTable(table string) {
 	retiredMu.Lock()
 	defer retiredMu.Unlock()

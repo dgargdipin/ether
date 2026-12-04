@@ -5,11 +5,75 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestSourceSecretMigrationSerializesWithDeletePostgres(t *testing.T) {
+	if os.Getenv(store.TestPostgresEnv) == "" {
+		t.Skip("requires PostgreSQL")
+	}
+	s := testService(t, Options{Sealer: upgradedSealer(t)})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for _, id := range []string{"a", "b"} {
+		raw := `{"id":"` + id + `","name":"Source","playlistUrl":"https://iptv.invalid/list.m3u?token=fixture"}`
+		if _, err := s.o.DB.ExecContext(ctx, `INSERT INTO livetv_sources(id,data) VALUES(?,?)`, id, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Pause the migration after it updates A and holds the viewer-policy
+	// epoch. A delete of B must wait before it can take B's row lock.
+	paused, resume := make(chan struct{}), make(chan struct{})
+	migrated := make(chan error, 1)
+	go func() {
+		_, err := s.MigrateSecrets(store.WithWorkProgress(ctx, func(name string, done, _ int) {
+			if name == "sources" && done == 1 {
+				close(paused)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			}
+		}))
+		migrated <- err
+	}()
+	select {
+	case <-paused:
+	case err := <-migrated:
+		t.Fatalf("migration exited before its second row: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	deleted := make(chan error, 1)
+	go func() { deleted <- s.DeleteSource(ctx, "b") }()
+	const waitingOnWriter = `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'
+		AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+		AND ((classid::bigint << 32) | objid::bigint) = ? AND NOT granted)`
+	for {
+		var waiting bool
+		if err := s.o.DB.QueryRowContext(ctx, waitingOnWriter, store.LockHash(channelWriterLockKey)).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(resume)
+	if err := <-migrated; err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if err := <-deleted; err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+}
 
 func upgradedSealer(t *testing.T) *config.Store {
 	t.Helper()

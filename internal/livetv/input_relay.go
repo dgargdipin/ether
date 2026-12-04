@@ -78,6 +78,7 @@ type cachedManifest struct {
 }
 
 type inputGrant struct {
+	sweepEvidence       *sweepProbeEvidence
 	policy              streamURLPolicy
 	finite              bool
 	variantCaps         core.ClientCaps // immutable input quality ceilings
@@ -287,6 +288,11 @@ func (s *Service) grantInputForContext(ctx context.Context, ss *session, src Str
 	if err != nil {
 		return err
 	}
+	// Health sweeps retain the plugin's normal permissions. Only a tune
+	// can use the owner's source-specific CDN grant.
+	if ss.sweepEvidence != nil {
+		policy.allowCDN = nil
+	}
 	if _, _, err := policy.authorizeURL(ctx, u); err != nil {
 		return err
 	}
@@ -306,7 +312,7 @@ func (s *Service) grantInputForContext(ctx context.Context, ss *session, src Str
 	if ss.inputSource.ID != "" {
 		histSrc = ss.inputSource
 	}
-	g := &inputGrant{policy: policy, finite: ss.archiveInput, variantCaps: core.ClientCaps{MaxHeight: ss.caps.MaxHeight, MaxBitrateKbps: ss.caps.MaxBitrateKbps}, login: lease, provider: providerForInput(entry, src, lease), reserve: reserve, lead: lead, steady: steady, service: s, direct: direct, directGen: directGen, histChannel: c.ID, histSrc: histSrc,
+	g := &inputGrant{sweepEvidence: ss.sweepEvidence, policy: policy, finite: ss.archiveInput, variantCaps: core.ClientCaps{MaxHeight: ss.caps.MaxHeight, MaxBitrateKbps: ss.caps.MaxBitrateKbps}, login: lease, provider: providerForInput(entry, src, lease), reserve: reserve, lead: lead, steady: steady, service: s, direct: direct, directGen: directGen, histChannel: c.ID, histSrc: histSrc,
 		log:   s.sessionLog(ss).With("input", src.ID),
 		token: base64.RawURLEncoding.EncodeToString(b[:]), origin: relayOrigin(u), headers: headers.Clone(), mediaHeaders: redirectMediaHeaders(src.Headers),
 		ctx: grantCtx, cancel: cancel, releaseSlot: release, slots: make(chan struct{}, relayConcurrency), source: source,
@@ -777,6 +783,13 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 		segment = h.isSegment(raw)
 	}
 	res, err := s.relayFetchAs(ctx, cancel, g, raw, r, segment)
+	if root && g.sweepEvidence != nil {
+		if err != nil {
+			g.sweepEvidence.noteRootStatus(0)
+		} else {
+			g.sweepEvidence.noteRootStatus(res.StatusCode)
+		}
+	}
 	if err == nil && res.StatusCode >= 400 || err != nil && r.Context().Err() == nil {
 		if err == nil && ((!segment && isExpiredStatus(res.StatusCode)) || (segment && res.StatusCode == http.StatusForbidden)) {
 			g.noteExpiredManifest(res.StatusCode)
@@ -1373,6 +1386,16 @@ func (s *Service) relayFetchAs(ctx context.Context, cancel context.CancelFunc, g
 	ua := defaultUserAgent()
 	origin, headers, mediaHeaders := g.requestScope()
 	scopeInputRedirects(&client, origin, headers, ua, mediaHeaders)
+	if observe, ok := ctx.Value(tapRedirectObserverKey{}).(func(*http.Request)); ok {
+		validate := client.CheckRedirect
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := validate(req, via); err != nil {
+				return err
+			}
+			observe(req)
+			return nil
+		}
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, errRelayUnsupported
@@ -1381,7 +1404,7 @@ func (s *Service) relayFetchAs(ctx context.Context, cancel context.CancelFunc, g
 	// A provider that sells connections counts every attempt; it gets one,
 	// not a burst of retries.
 	attempts := 3
-	if g.admitting.Load() && !segment {
+	if cached, _ := ctx.Value(tapRedirectAttemptKey{}).(bool); cached || g.admitting.Load() && !segment {
 		attempts = 1
 	} else if segment {
 		attempts = 2

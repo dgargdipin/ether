@@ -80,7 +80,7 @@ func pipelineDialGate(tb testing.TB, window int, replies []string, observed chan
 			}
 			// A following STAT proves the previous body framing was completely drained.
 			if line, err := r.ReadString('\n'); err == nil && strings.HasPrefix(line, "STAT ") {
-				io.WriteString(server, "223 yes\r\n")
+				io.WriteString(server, "223 0 "+strings.TrimSpace(strings.TrimPrefix(line, "STAT "))+"\r\n")
 			}
 		}()
 		return client, nil
@@ -127,7 +127,7 @@ func TestBodyPipelineIntegratedBoundAndWire(t *testing.T) {
 	reply := pipelineReply(t, "payload")
 	opts := Options{MinIdle: -1, KeepAlive: -1, BodyPipelineDepth: 4, DialContext: pipelineDial(t, 4, []string{reply, reply, reply, reply}, wire), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	opts.withDefaults()
-	p := newPool("test", config.UsenetProvider{Host: "test", Connections: 1}, &opts, opts.Logger, -1)
+	p := newPool("test", config.UsenetProvider{Host: "test", Connections: 1}, &opts, opts.Logger, -1, nil)
 	defer p.close()
 	c, err := p.get(context.Background(), core.PriorityLive)
 	if err != nil {
@@ -277,21 +277,23 @@ func TestBreakerSingleRecoveryCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Second)
-	if probe, err := b.admit(); !probe || err != nil {
-		t.Fatalf("probe %v %v", probe, err)
+	id, err := b.admit()
+	if id == 0 || err != nil {
+		t.Fatalf("probe %v %v", id, err)
 	}
 	for i := 0; i < 20; i++ {
 		if _, err := b.admit(); !errors.Is(err, ErrProviderBackoff) {
 			t.Fatal("recovery herd admitted")
 		}
 	}
-	b.releaseProbe() // A canceled request must not wedge half-open recovery.
-	if probe, err := b.admit(); !probe || err != nil {
-		t.Fatalf("retry %v %v", probe, err)
+	b.releaseProbe(id) // A canceled request must not wedge half-open recovery.
+	id, err = b.admit()
+	if id == 0 || err != nil {
+		t.Fatalf("retry %v %v", id, err)
 	}
 	b.success()
-	b.releaseProbe()
-	if probe, err := b.admit(); probe || err != nil {
+	b.releaseProbe(id)
+	if probe, err := b.admit(); probe != 0 || err != nil {
 		t.Fatalf("healthy %v %v", probe, err)
 	}
 }
@@ -304,7 +306,7 @@ func TestBodyPipelineCanceledMemberDoesNotAbortPeers(t *testing.T) {
 	reply := pipelineReply(t, "payload")
 	o := Options{MinIdle: -1, KeepAlive: -1, BodyPipelineDepth: 4, DialContext: pipelineDialGate(t, 3, []string{reply, reply, reply}, wire, gate), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	o.withDefaults()
-	p := newPool("test", config.UsenetProvider{Host: "test", Connections: 1}, &o, o.Logger, -1)
+	p := newPool("test", config.UsenetProvider{Host: "test", Connections: 1}, &o, o.Logger, -1, nil)
 	defer p.close()
 	c, err := p.get(ctx, core.PriorityLive)
 	if err != nil {

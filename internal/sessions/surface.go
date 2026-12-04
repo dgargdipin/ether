@@ -179,6 +179,15 @@ func (s surface) PlayingRelease(ctx context.Context, a frontend.SessionAccess, i
 	return core.Release{}, core.MediaInfo{}, core.ErrNotAvailable
 }
 
+func (s surface) PreferredSubtitleAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) (core.StreamInfo, bool) {
+	if a.Protocol == s.protocol {
+		if reader, ok := s.broker.(frontend.StartupSubtitleReader); ok {
+			return reader.PreferredSubtitleAtStart(ctx, a, id, revision)
+		}
+	}
+	return core.StreamInfo{}, false
+}
+
 func (s surface) SubtitleURL(ctx context.Context, a frontend.SessionAccess, id string, index int, format string) (string, error) {
 	if a.Protocol != s.protocol {
 		return "", core.ErrUnauthorized
@@ -978,4 +987,29 @@ func (s surface) DeleteMultiviewGroup(ctx context.Context, a frontend.SessionAcc
 		return core.ErrNotAvailable
 	}
 	return mv.DeleteMultiviewGroup(ctx, a, groupID)
+}
+
+func (s surface) SourceTrickplay(ctx context.Context, ps *core.PlaySession, request bool, frame *time.Duration) bool {
+	provider, ok := s.broker.(frontend.SourceTrickplay)
+	return ok && provider.SourceTrickplay(ctx, ps, request, frame)
+}
+
+func (s surface) ItemTrickplayBIF(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) ([]byte, error) {
+	if a.Protocol != s.protocol {
+		return nil, core.ErrUnauthorized
+	}
+	if provider, ok := s.broker.(frontend.ItemTrickplayBIF); ok {
+		return provider.ItemTrickplayBIF(ctx, a, item)
+	}
+	return nil, core.ErrNotFound
+}
+
+func (s surface) ItemTrickplayFrame(ctx context.Context, a frontend.SessionAccess, item core.RatingKey, at time.Duration) ([]byte, error) {
+	if a.Protocol != s.protocol {
+		return nil, core.ErrUnauthorized
+	}
+	if provider, ok := s.broker.(frontend.ItemTrickplayBIF); ok {
+		return provider.ItemTrickplayFrame(ctx, a, item, at)
+	}
+	return nil, core.ErrNotFound
 }

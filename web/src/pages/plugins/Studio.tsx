@@ -1,7 +1,7 @@
 import { AgentPanel, type AgentMessage } from "@braedonsaunders/appkit-ai/react";
 import { Badge, Button, Dialog, toast } from "@braedonsaunders/appkit-ui";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, Film, LayoutTemplate, Library, Sparkles, Tv } from "lucide-react";
+import { ArrowLeft, LayoutTemplate, Library, Sparkles } from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Segmented } from "../../components/fields";
 import { Workspace } from "../../components/workspace";
@@ -275,7 +275,7 @@ export default function Studio() {
 
 type StudioMode = "ai" | "code";
 
-/** Templates whose data shows in Ether's own surfaces while drafting. */
+/** Project types whose data shows in Ether's own surfaces, including saved legacy drafts. */
 const NATIVE_PREVIEW = new Set(["channels", "video_source", "addon", "content_kind"]);
 
 /** Chat and Code are two views of the same Studio and the same draft. */
@@ -307,20 +307,6 @@ const STARTERS = [
       ),
     prompt: () =>
       t("Build a library of field recordings, grouped into albums of tracks, from my source"),
-  },
-  {
-    template: "channels",
-    icon: Tv,
-    title: () => t("Live TV channels"),
-    description: () => t("Free channels with a programme guide, straight into Live TV."),
-    prompt: () => t("Add free live channels to Live TV, with a programme guide"),
-  },
-  {
-    template: "video_source",
-    icon: Film,
-    title: () => t("Video sources"),
-    description: () => t("Playable copies of titles in your catalogue, found when you press play."),
-    prompt: () => t("Find free, legal copies of classic films for movies in my catalogue"),
   },
   {
     template: "list",
@@ -363,7 +349,7 @@ function LiveHome({
           <ModeSwitch mode={mode} onMode={onMode} />
         </div>
       </div>
-      <section aria-label={t("Start from")} className="grid gap-3 sm:grid-cols-3">
+      <section aria-label={t("Start from")} className="grid gap-3 sm:grid-cols-2">
         {STARTERS.map((c) => (
           <button
             key={c.template}
@@ -685,11 +671,7 @@ function LiveWorkspace({
               enabled={enabled}
               initialMessages={messages}
               send={send}
-              suggestions={[
-                t("Add free live channels to Live TV, with a programme guide"),
-                t("Find free, legal copies of classic films for movies in my catalogue"),
-                t("Make a Home row from an external list of films"),
-              ]}
+              suggestions={STARTERS.map((starter) => starter.prompt())}
               labels={{
                 title: t("Build with Ether"),
                 welcomeTitle: t("Describe your plugin"),

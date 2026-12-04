@@ -1,5 +1,5 @@
 import { Play, CalendarDays, Zap } from "lucide-react";
-import { Input, SettingsSection, toast } from "@braedonsaunders/appkit-ui";
+import { Input, SettingsSection, Switch, toast } from "@braedonsaunders/appkit-ui";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { MoreOptions } from "../../../components/ConfigSection";
@@ -293,6 +293,35 @@ function PluginUsenetCheckBudget({
   );
 }
 
+/**
+ * The opt-in daily check that the debrid accounts still hold each preferred
+ * pin's torrent (`availability.pinUpkeep`); it only reads account lists.
+ */
+function PinUpkeepSetting({
+  availability,
+  onChange,
+}: {
+  availability: AvailabilityConfig;
+  onChange: (next: AvailabilityConfig) => void;
+}) {
+  return (
+    <SettingsRow
+      setting="check-preferred-pins"
+      title={t("Check preferred pins")}
+      description={t(
+        "Once a day, while nothing plays, read each debrid account's torrent list and show on the Pinned page whether each preferred pin's torrent is still there. It only reads: it never adds, removes or blocks a release.",
+      )}
+      control={
+        <Switch
+          aria-label={t("Check preferred pins")}
+          checked={availability.pinUpkeep ?? false}
+          onChange={(e) => onChange({ ...availability, pinUpkeep: e.currentTarget.checked })}
+        />
+      }
+    />
+  );
+}
+
 /** The `availability` section (new-release modes, budget) as a draft with its own save. */
 export function useAvailabilityDraft() {
   const config = useAsync(() => api.getConfig(), []);
@@ -335,6 +364,7 @@ export function NewReleaseBudgetSection() {
   if (!availability.draft) return null;
   return (
     <SettingsSection title={t("Daily budgets")}>
+      <PinUpkeepSetting availability={availability.draft} onChange={availability.setDraft} />
       <MoreOptions
         setting="daily-budgets"
         label={t("More options: {title}", { title: t("Daily budgets") })}

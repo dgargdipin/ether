@@ -118,3 +118,16 @@ test("folders match by provider ID tag, and titles match without punctuation", a
   const page = await p.dispatch({ path: "/ether/view/matches" });
   assert.equal((page.body as any).data.folder0, "/media/Wrong Kind (2000) {tmdb-5}");
 });
+
+test("scheduled scan succeeds when no folder grant is available", async () => {
+  const host = createMockHostClient();
+  (host.folders as any).roots = () => {
+    throw new Error("unknown host method folders.roots");
+  };
+  const p = createPlugin(host);
+  const scan = await p.dispatch({ method: "POST", path: "/ether/job/scan" });
+  assert.equal(scan.status, 200);
+  assert.deepEqual(scan.body, { ok: true });
+  const page = await p.dispatch({ path: "/ether/view/matches" });
+  assert.equal((page.body as any).spec.body.at(-1).content, "$t:noFolder");
+});

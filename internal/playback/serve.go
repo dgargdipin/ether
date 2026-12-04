@@ -278,6 +278,9 @@ func (m *Manager) ServeRange(w http.ResponseWriter, r *http.Request, sessionID s
 		}
 	}
 	s.mu.Unlock()
+	if policy.FilterContentType != nil {
+		rep.contentType = policy.FilterContentType(rep.contentType)
+	}
 	rep.body = func(w io.Writer, start, length int64) error {
 		s.activeReads.Add(1)
 		defer s.activeReads.Add(-1)
@@ -635,6 +638,8 @@ var readProducers = make(chan struct{}, maxReadProducers)
 // first bytes go out once one block has arrived rather than two or three.
 const firstReadAlign = 512 << 10
 
+type encoderRangeKey struct{}
+
 // copyFrom copies up to length bytes of g's source starting at off into w,
 // reading ahead of the writer in ChunkSize pieces. It returns the bytes
 // written, the read error that stopped it (nil when length was copied) and
@@ -660,6 +665,7 @@ func (m *Manager) copyFrom(ctx context.Context, w io.Writer, g *generation, off,
 			return 0, core.ErrNotAvailable, nil
 		}
 		var requestDone, inputDone func()
+		var inputCtx context.Context
 		if tracker != nil {
 			var ok bool
 			requestDone, ok = tracker.Begin()
@@ -670,7 +676,7 @@ func (m *Manager) copyFrom(ctx context.Context, w io.Writer, g *generation, off,
 		}
 		if input != nil {
 			var ok bool
-			inputDone, ok = input.begin(g)
+			inputCtx, inputDone, ok = input.begin(g)
 			if !ok {
 				<-readProducers
 				if requestDone != nil {
@@ -679,7 +685,18 @@ func (m *Manager) copyFrom(ctx context.Context, w io.Writer, g *generation, off,
 				return 0, errRetired, nil
 			}
 		}
+		var stopInputCancel func() bool
+		if inputCtx != nil {
+			readCtx, cancel := context.WithCancel(ctx)
+			stop := context.AfterFunc(inputCtx, cancel)
+			defer cancel()
+			stopInputCancel = stop
+			ctx = readCtx
+		}
 		retired = func() {
+			if stopInputCancel != nil {
+				stopInputCancel()
+			}
 			<-readProducers
 			if requestDone != nil {
 				requestDone()
@@ -702,6 +719,8 @@ func (m *Manager) copyFrom(ctx context.Context, w io.Writer, g *generation, off,
 			g.prewarmReads.Observe(off)
 		}
 	}
+	encoderRange, _ := ctx.Value(encoderRangeKey{}).(bool)
+	meter := !background && !core.IsPlaybackProbe(ctx)
 	ctx = core.WithReadOrigin(ctx, "playback.loopback", "client Range")
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -754,7 +773,7 @@ func (m *Manager) copyFrom(ctx context.Context, w io.Writer, g *generation, off,
 			var err error
 			readAt := time.Now()
 			var readFinished func()
-			if !background && g.sess.current() == g {
+			if meter && g.sess.current() == g {
 				readFinished = g.reads.begin(m.now())
 			}
 			if background {
@@ -791,10 +810,11 @@ func (m *Manager) copyFrom(ctx context.Context, w io.Writer, g *generation, off,
 			if readFinished != nil {
 				readFinished()
 			}
-			if n > 0 && g.sess.isRegistered() && g.sess.current() == g && !background {
+			if n > 0 && meter && g.sess.isRegistered() && g.sess.current() == g {
 				now := m.now()
-				warmup := g.sess.noteReadPos(pos, n, now, m.opts.SpeedGrace)
-				if !warmup {
+				// An encoder can open several overlapping HTTP ranges in
+				// one playback epoch. Seek evidence comes from the muxer.
+				if encoderRange || !g.sess.noteReadPos(pos, n, now, m.opts.SpeedGrace) {
 					g.sess.noteFetch(n, time.Since(readAt), now)
 				}
 				if rep, ok := g.src.(core.SourceDeliveryReporter); ok {
@@ -901,6 +921,15 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		contentType: contentTypeForInfo(g.infoSnapshot(), g.src.Name(), sourceMIME(g.src)),
 	}
 	background := r.URL.Query().Get("background") == "1"
+	preview, valid := m.previewRead(r)
+	if !valid {
+		http.Error(w, "expired preview input", http.StatusGone)
+		return
+	}
+	readCtx := context.WithValue(r.Context(), encoderRangeKey{}, true)
+	if r.URL.Query().Get("probe") == "1" {
+		readCtx = core.WithPlaybackProbe(readCtx)
+	}
 	if background {
 		g.backgroundRequests.Add(1)
 		defer g.backgroundRequests.Add(-1)
@@ -914,6 +943,22 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rep.body = func(w io.Writer, start, length int64) error {
+		if preview != nil {
+			var release func()
+			length, release = preview.reserve(length)
+			defer release()
+			if length == 0 {
+				return io.EOF
+			}
+			ctx, cancel := context.WithCancel(readCtx)
+			defer cancel()
+			stop := context.AfterFunc(preview.ctx, cancel)
+			defer stop()
+			// Quantities reserved for this read are refunded for bytes not sent.
+			n, rerr, werr := m.copyFrom(ctx, w, g, start, length, count, true)
+			preview.remaining.Add(-n)
+			return errors.Join(rerr, werr)
+		}
 		began, first := time.Now(), true
 		timed := func(n int) {
 			if first {
@@ -925,7 +970,7 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 			}
 			count(n)
 		}
-		n, rerr, werr := m.copyFrom(r.Context(), w, g, start, length, timed, background)
+		n, rerr, werr := m.copyFrom(readCtx, w, g, start, length, timed, background)
 		if m.opts.TracePlayback {
 			m.log.Info("loopback read", "session", s.id, "offset", start, "length", length, "written", n,
 				"took", time.Since(began), "background", background, "err", errors.Join(rerr, werr))

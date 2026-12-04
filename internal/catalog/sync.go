@@ -13,6 +13,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/schedule"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
@@ -162,7 +164,16 @@ func (c *Catalog) Run(ctx context.Context) {
 	warm := schedule.New(c.now(), 90*time.Second)
 	recent := schedule.New(c.now(), 4*time.Hour)
 	failures := 0
+	seenDemand := c.tmdbDemand()
 	for ctx.Err() == nil {
+		// A library added for a type that had none brings the type back:
+		// the next pass is now, and it catches the type up.
+		d := c.tmdbDemand()
+		if (d.Movies && !seenDemand.Movies) || (d.Shows && !seenDemand.Shows) {
+			full = schedule.New(c.now(), 0)
+			recent = schedule.New(c.now(), 0)
+		}
+		seenDemand = d
 		if full.Remaining(c.now()) == 0 {
 			err := c.Sync(ctx)
 			delay := c.refreshInterval()
@@ -298,6 +309,7 @@ func (c *Catalog) runSync(ctx context.Context, full bool) error {
 		trigger = "manual"
 	}
 	startedAt := c.now()
+	c.log.Info("catalog: sync started", "trigger", trigger)
 	c.setProgress(func(p *SyncProgress) {
 		*p = SyncProgress{Running: true, StartedAt: startedAt, LastError: c.getMeta(ctx, "sync_error")}
 	})
@@ -342,8 +354,10 @@ func (c *Catalog) runSync(ctx context.Context, full bool) error {
 	if err != nil && !transient {
 		_ = c.setMeta(ctx, "sync_error", err.Error())
 	}
-	var addedCount int
+	var pagesDone, titlesSeen, addedCount int
 	c.setProgress(func(p *SyncProgress) {
+		pagesDone = p.PagesDone
+		titlesSeen = p.TitlesSeen
 		addedCount = p.TitlesAdded
 		p.Running = false
 		p.FinishedAt = c.now()
@@ -357,11 +371,30 @@ func (c *Catalog) runSync(ctx context.Context, full bool) error {
 			p.LastError = err.Error()
 		}
 	})
+	dur := c.now().Sub(startedAt).Milliseconds()
+	if dur < 0 {
+		dur = 0
+	}
+	if err == nil {
+		c.log.Info("catalog: sync completed",
+			"trigger", trigger,
+			"pages_done", pagesDone,
+			"titles_seen", titlesSeen,
+			"titles_added", addedCount,
+			"duration_ms", dur,
+		)
+	} else if !errors.Is(err, tmdb.ErrNoKey) && !errors.Is(err, context.Canceled) {
+		c.log.Warn("catalog: sync failed",
+			"trigger", trigger,
+			"transient", transient,
+			"pages_done", pagesDone,
+			"titles_seen", titlesSeen,
+			"titles_added", addedCount,
+			"duration_ms", dur,
+			"outcome", logredact.ErrorKind(err),
+		)
+	}
 	if c.onSyncEvent != nil {
-		dur := c.now().Sub(startedAt).Milliseconds()
-		if dur < 0 {
-			dur = 0
-		}
 		if err == nil {
 			c.onSyncEvent(SyncEvent{Phase: "completed", Added: addedCount, DurationMS: dur})
 		} else if !errors.Is(err, tmdb.ErrNoKey) && !errors.Is(err, context.Canceled) {
@@ -410,7 +443,14 @@ func (c *Catalog) syncLocked(ctx context.Context) error {
 		return tmdb.ErrNoKey // before any download: a fresh install waits for setup
 	}
 	cfg := c.config()
+	demand := c.tmdbDemand()
 	for _, tv := range []bool{false, true} {
+		if !demand.of(tv) {
+			// No library draws on this type: drop its queued fill; a
+			// library added later brings the type back with a fresh pass.
+			c.fill.set(tv, nil)
+			continue
+		}
 		typ := "movie"
 		if tv {
 			typ = "tv"
@@ -446,6 +486,9 @@ func (c *Catalog) syncLocked(ctx context.Context) error {
 		}
 		now := backlog[:min(len(backlog), syncFillBudget)]
 		c.setProgress(func(p *SyncProgress) { p.Phase = typ + "/fill" })
+		if len(now) > 0 {
+			c.log.Info("catalog: fill backlog", "type", typ, "batch", len(now), "remaining", len(backlog)-len(now))
+		}
 		if _, err := c.fillByID(ctx, tv, now); err != nil {
 			return err
 		}
@@ -566,7 +609,18 @@ func (c *Catalog) qualifiesNewRelease(t core.Title) bool {
 // ignored so minimal test fixtures are unaffected.
 func (c *Catalog) syncNewReleases(ctx context.Context) {
 	if !c.TMDBConfigured() || ctx.Err() != nil {
+		if ctx.Err() == nil && debuggate.Enabled(ctx, c.log) {
+			c.log.DebugContext(ctx, "catalog: new releases sync skipped", "reason", "tmdb_not_configured")
+		}
 		return
+	}
+	demand := c.tmdbDemand()
+	if !demand.any() {
+		return
+	}
+	start := debuggate.Start(ctx, c.log)
+	if !start.IsZero() {
+		c.log.DebugContext(ctx, "catalog: new releases sync started")
 	}
 	var batch []core.Title
 	seen := map[core.RatingKey]bool{}
@@ -579,18 +633,25 @@ func (c *Catalog) syncNewReleases(ctx context.Context) {
 			batch = append(batch, t)
 		}
 	}
-	for _, list := range []string{"now_playing", "trending_day", "trending_week"} {
-		if items, err := c.fetchList(ctx, list, core.TypeMovie, 40); err == nil {
-			collect(items)
+	if demand.Movies {
+		for _, list := range []string{"now_playing", "trending_day", "trending_week"} {
+			if items, err := c.fetchList(ctx, list, core.TypeMovie, 40); err == nil {
+				collect(items)
+			}
 		}
 	}
-	for _, list := range []string{"airing_today", "on_the_air", "trending_day", "trending_week"} {
-		if items, err := c.fetchList(ctx, list, core.TypeShow, 40); err == nil {
-			collect(items)
+	if demand.Shows {
+		for _, list := range []string{"airing_today", "on_the_air", "trending_day", "trending_week"} {
+			if items, err := c.fetchList(ctx, list, core.TypeShow, 40); err == nil {
+				collect(items)
+			}
 		}
 	}
 	if len(batch) > 0 {
 		_ = c.upsertMany(ctx, batch, upsertOpts{browsable: true})
+	}
+	if !start.IsZero() {
+		c.log.DebugContext(ctx, "catalog: new releases sync finished", "added", len(batch), "took", time.Since(start))
 	}
 }
 
@@ -604,37 +665,58 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 	if !c.TMDBConfigured() || limit <= 0 {
 		return 0, nil
 	}
+	demand := c.tmdbDemand()
+	if !demand.any() {
+		return 0, nil
+	}
+	start := debuggate.Start(ctx, c.log)
 	now := c.now()
 	recentCutoff := now.Add(-120 * 24 * time.Hour).Unix()
 	staleCutoff := now.Add(-c.staleAfter).Unix()
-	// Three bounded reads, in priority order: undetailed recent releases
-	// (the last 120 days of the release index), undetailed titles by
-	// popularity (catalog_titles_browse_warm is in that order, ties by key),
-	// then stale returning series (catalog_titles_warm_stale holds returning
-	// series by detail time, so only the stale ones are read). One query
-	// ordering all three read every browsable title on every pass: 1.3M
-	// rows every 90 seconds on a full mirror.
-	const eligible = ` browsable=1 AND adult=0 AND type IN ('movie','show') AND release_known=1 AND released_ts<=?`
+	// Bounded reads, in priority order: undetailed recent releases (the
+	// last 120 days of the release index), undetailed titles by popularity
+	// (an index in that order, ties by key), then stale returning series
+	// (catalog_titles_warm_stale holds returning series by detail time, so
+	// only the stale ones are read). One query ordering all three read
+	// every browsable title on every pass: 1.3M rows every 90 seconds on a
+	// full mirror.
+	//
+	// Only types with a TMDB library are read. With both, the shared queue
+	// serves; with one, that type's own partial queue does, because the
+	// shared queue cannot seek by type and would be walked past every
+	// undetailed title of the type nobody wants.
+	var typeTerm string
+	switch {
+	case demand.Movies && demand.Shows:
+		typeTerm = `type IN ('movie','show')`
+	case demand.Movies:
+		typeTerm = `type='movie'`
+	default:
+		typeTerm = `type='show'`
+	}
+	eligible := ` browsable=1 AND adult=0 AND ` + typeTerm + ` AND release_known=1 AND released_ts<=?`
 	var keys []core.RatingKey
 	seen := map[core.RatingKey]bool{}
-	for _, q := range []struct {
+	type warmQuery struct {
 		sql  string
 		args []any
-	}{
+	}
+	queries := []warmQuery{
 		{`SELECT key FROM catalog_titles WHERE detail=0 AND` + eligible + ` AND released_ts>=?
 			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`, []any{now.Unix(), recentCutoff}},
-		{`SELECT key FROM catalog_titles` + c.indexHint("catalog_titles_browse_warm") + ` WHERE detail=0 AND` + eligible + `
-			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`, []any{now.Unix()}},
-		{`SELECT key FROM catalog_titles` + c.indexHint("catalog_titles_warm_stale") + ` WHERE type='show' AND status='Returning Series' AND detail=1 AND detail_at>0 AND detail_at<? AND` + eligible + `
-			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`, []any{staleCutoff, now.Unix()}},
-	} {
+		{c.warmQueueSQL(demand, eligible), []any{now.Unix()}},
+	}
+	if demand.Shows {
+		queries = append(queries, warmQuery{`SELECT key FROM catalog_titles` + c.indexHint("catalog_titles_warm_stale") + ` WHERE type='show' AND status='Returning Series' AND detail=1 AND detail_at>0 AND detail_at<? AND` + eligible + `
+			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`, []any{staleCutoff, now.Unix()}})
+	}
+	for _, q := range queries {
 		if len(keys) >= limit {
 			break
 		}
-		stmt := q.sql
 		// The full limit each time: the recent releases come round again
 		// in the popularity read.
-		rows, err := c.db.QueryContext(ctx, stmt, append(q.args, limit)...)
+		rows, err := c.db.QueryContext(ctx, q.sql, append(q.args, limit)...)
 		if err != nil {
 			return 0, err
 		}
@@ -654,7 +736,26 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 			return 0, err
 		}
 	}
-	return c.warmKeys(ctx, keys)
+	warmed, err := c.warmKeys(ctx, keys)
+	if !start.IsZero() {
+		c.log.DebugContext(ctx, "catalog: warm details batch", "candidates", len(keys), "warmed", warmed, "took", time.Since(start), "outcome", logredact.ErrorKind(err))
+	}
+	return warmed, err
+}
+
+// warmQueueSQL is the undetailed-by-popularity read of WarmDetails. The
+// per-type partial queues repeat their WHERE terms literally so SQLite
+// (and PostgreSQL) can use them.
+func (c *Catalog) warmQueueSQL(demand TMDBDemand, eligible string) string {
+	hint := c.indexHint("catalog_titles_browse_warm")
+	switch {
+	case demand.Movies && !demand.Shows:
+		hint = c.indexedBy("catalog_titles_warm_queue_movie")
+	case demand.Shows && !demand.Movies:
+		hint = c.indexedBy("catalog_titles_warm_queue_show")
+	}
+	return `SELECT key FROM catalog_titles` + hint + ` WHERE detail=0 AND` + eligible + `
+			ORDER BY popularity DESC, vote_count DESC, key ASC LIMIT ?`
 }
 
 // warmDetailsWorkers is how many detail fetches WarmDetails keeps in flight.

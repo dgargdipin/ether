@@ -7,10 +7,11 @@ package langfeat
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/llm"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,18 +20,20 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
+	"github.com/braedonsaunders/ether/internal/llm"
 	"github.com/braedonsaunders/ether/internal/subtitles"
 	"github.com/braedonsaunders/ether/internal/textclip"
 )
 
 const (
-	// TranslateOfferID and TranscribeOfferID are reserved subtitle offer
-	// ids. They sit above ordinary provider file ids and inside the range
-	// JavaScript can round-trip, because some clients keep the id in a number.
+	// TranslateOfferID is the stable file ID of a manual translation in the cache.
+	// TranscribeOfferID also identifies the existing transcription offer.
 	TranslateOfferID  int64 = 9000000000000001
 	TranscribeOfferID int64 = 9000000000000002
 
-	offerTTL = time.Hour
+	offerTTL                   = time.Hour
+	translationOfferBase int64 = 1 << 52
+	translationOfferMask int64 = (1 << 32) - 1
 )
 
 // Gates are the switches and whether each requirement is configured.
@@ -65,7 +68,7 @@ type Options struct {
 	Audio func(ctx context.Context, user *core.User, title *core.Title) (wavPath string, cleanup func(), err error)
 	// SourceText reads an embedded subtitle when nothing is cached yet.
 	// It runs only when a viewer picks the translated track.
-	SourceText func(ctx context.Context, user *core.User, title *core.Title, exceptLang string) (lang, text string, err error)
+	SourceText func(ctx context.Context, user *core.User, title *core.Title, exceptLang, clientID string) (lang, text string, err error)
 	Now        func() time.Time
 }
 
@@ -78,6 +81,7 @@ type Service struct {
 	pending   map[pendingKey]pendingOffer
 	gateCache Gates
 	gatesAt   time.Time
+	jobs      translationJobs
 }
 
 type pendingKey struct {
@@ -103,7 +107,9 @@ func New(o Options) *Service {
 	if o.Gates == nil {
 		o.Gates = func() Gates { return Gates{} }
 	}
-	return &Service{o: o, pending: map[pendingKey]pendingOffer{}}
+	s := &Service{o: o, pending: map[pendingKey]pendingOffer{}}
+	s.initTranslationJobs()
+	return s
 }
 
 // ResetGates drops the short-lived copy of Gates. Tests use it after a save.
@@ -153,7 +159,17 @@ func (s *Service) noted(title core.RatingKey, id int64) (string, bool) {
 
 // IsReserved reports whether id belongs to a language feature offer.
 func IsReserved(id int64) bool {
-	return id == TranslateOfferID || id == TranscribeOfferID
+	return IsTranslationOffer(id) || id == TranscribeOfferID
+}
+
+// IsTranslationOffer identifies a manual offer without relying on its TTL.
+func IsTranslationOffer(id int64) bool {
+	return id == TranslateOfferID || (id >= translationOfferBase && id <= translationOfferBase+translationOfferMask)
+}
+
+func translationOfferID(lang string) int64 {
+	sum := sha256.Sum256([]byte(lang))
+	return translationOfferBase + int64(binary.BigEndian.Uint64(sum[:8])&uint64(translationOfferMask))
 }
 
 // Offers lists the tracks a viewer may ask for. It does not translate,
@@ -169,9 +185,10 @@ func (s *Service) Offers(title *core.Title, lang string) []Offer {
 	g := s.gates()
 	var out []Offer
 	if g.SubtitleTranslate && g.TextReady {
-		s.note(title.Key, TranslateOfferID, lang)
+		id := translationOfferID(lang)
+		s.note(title.Key, id, lang)
 		out = append(out, Offer{
-			ID: TranslateOfferID, Language: lang,
+			ID: id, Language: lang,
 			Title: "Translated from the existing subtitles", Provider: "Ether",
 		})
 	}
@@ -187,52 +204,45 @@ func (s *Service) Offers(title *core.Title, lang string) []Offer {
 
 // Fulfill builds the track a viewer picked. A cached track is returned
 // without calling a model.
-func (s *Service) Fulfill(ctx context.Context, user *core.User, title *core.Title, id int64) (core.StreamInfo, error) {
+func (s *Service) Fulfill(ctx context.Context, user *core.User, title *core.Title, id int64, clientID string) (core.StreamInfo, error) {
 	if s == nil || title == nil || s.o.Subtitles == nil {
 		return core.StreamInfo{}, core.ErrNotFound
 	}
-	if st, ok := s.o.Subtitles.StreamByFileID(title, id); ok {
-		return st, nil
+	lang, offered := s.noted(title.Key, id)
+	if IsTranslationOffer(id) {
+		if !offered {
+			return core.StreamInfo{}, core.ErrNotFound
+		}
+		if _, ok := s.o.Subtitles.GeneratedText(title, lang, TranslatedSubtitleLabel, TranslateOfferID); ok {
+			return s.o.Subtitles.StoreText(title, lang, TranslatedSubtitleLabel, "", TranslateOfferID)
+		}
+		g := s.gates()
+		if !g.SubtitleTranslate || !g.TextReady || s.o.Translate == nil {
+			return core.StreamInfo{}, core.ErrNotAvailable
+		}
+		return s.waitTranslation(ctx, user, title, lang, clientID)
 	}
-	lang, ok := s.noted(title.Key, id)
-	if !ok {
-		return core.StreamInfo{}, core.ErrNotFound
+	if id == TranscribeOfferID {
+		if st, ok := s.o.Subtitles.StreamByFileID(title, id); ok {
+			return st, nil
+		}
+		if offered {
+			return s.transcribeTrack(ctx, user, title, lang)
+		}
 	}
-	switch id {
-	case TranslateOfferID:
-		return s.translateTrack(ctx, user, title, lang)
-	case TranscribeOfferID:
-		return s.transcribeTrack(ctx, user, title, lang)
-	default:
-		return core.StreamInfo{}, core.ErrNotFound
-	}
+	return core.StreamInfo{}, core.ErrNotFound
 }
 
-func (s *Service) translateTrack(ctx context.Context, user *core.User, title *core.Title, lang string) (core.StreamInfo, error) {
-	if s.o.Translate == nil {
-		return core.StreamInfo{}, errors.New("language model is off")
-	}
-	from, text, ok := s.o.Subtitles.SourceText(title.Key, lang)
-	if !ok && s.o.SourceText != nil {
-		var err error
-		from, text, err = s.o.SourceText(ctx, user, title, lang)
-		if err != nil {
-			return core.StreamInfo{}, err
-		}
-		ok = strings.TrimSpace(text) != ""
-	}
-	if !ok {
-		return core.StreamInfo{}, errors.New("this title has no subtitle track to translate yet")
-	}
+func (s *Service) translateText(ctx context.Context, from, lang, text string) (string, error) {
 	cues, err := subtitles.ParseCues(text)
 	if err != nil {
-		return core.StreamInfo{}, err
+		return "", err
 	}
 	translated, err := translateCues(ctx, s.o.Translate, cues, from, lang)
 	if err != nil {
-		return core.StreamInfo{}, err
+		return "", err
 	}
-	return s.o.Subtitles.StoreText(title, lang, "Translated from the existing subtitles", subtitles.RenderSRT(translated), TranslateOfferID)
+	return subtitles.RenderSRT(translated), nil
 }
 
 func (s *Service) transcribeTrack(ctx context.Context, user *core.User, title *core.Title, lang string) (core.StreamInfo, error) {

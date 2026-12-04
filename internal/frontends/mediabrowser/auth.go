@@ -72,6 +72,10 @@ func device(r *http.Request) frontend.Device {
 		if values := route.Query(r.URL.Query(), key); len(values) == 1 {
 			return values[0]
 		}
+		// Emby Web sends its X-Emby-* fields as query parameters.
+		if values := route.Query(r.URL.Query(), header); len(values) == 1 {
+			return values[0]
+		}
 		return ""
 	}
 	client := get("Client", "X-Emby-Client")
@@ -233,6 +237,8 @@ func (i *instance) userDTO(r *http.Request, v *frontend.Viewer) map[string]any {
 		}
 	}
 	i.applyOrderedViews(r, v, configuration)
+	liveAccess := i.liveTVEnabled(r.Context(), v)
+	policy["EnableLiveTvAccess"] = liveAccess
 	if i.protocol == "emby" && !v.CreatedAt.IsZero() {
 		result["DateCreated"] = wireTime(v.CreatedAt)
 	}
@@ -257,7 +263,7 @@ func (i *instance) userDTO(r *http.Request, v *frontend.Viewer) map[string]any {
 		policy["EnableMediaPlayback"] = *caps.CanPlay
 	}
 	if caps.CanUseLiveTV != nil {
-		policy["EnableLiveTvAccess"] = *caps.CanUseLiveTV
+		policy["EnableLiveTvAccess"] = *caps.CanUseLiveTV && (i.host.LiveTV == nil || liveAccess)
 	}
 	if caps.CanTranscode != nil {
 		policy["EnableVideoPlaybackTranscoding"] = *caps.CanTranscode

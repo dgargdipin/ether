@@ -16,7 +16,7 @@ func TestPreferLocalFilesRanksGrantedFileFirst(t *testing.T) {
 	lazy := rel("lazy", "The.Signal.1999.480p.WEB-DL.AAC2.0.H264-GRP.mkv", 900)
 	lazy.Protocol = "direct"
 	lazy.GUID = "plugin:tv.ether.examples.local-folders:lazy:abc"
-	remote := rel("remote", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H264-GRP", 6000)
+	remote := rel("remote", "The.Signal.1999.1080p.WEB-DL.AAC2.0.H264-GRP", 6000)
 
 	for _, prefer := range []bool{false, true} {
 		cfg := testCfg()

@@ -204,3 +204,31 @@ func TestStoredViewerRulesRecovery(t *testing.T) {
 		t.Fatal("reload lost independent recovery state")
 	}
 }
+
+func TestSearchVisibilityMaskMatchesStrictViewerPolicy(t *testing.T) {
+	ctx := t.Context()
+	c := newChunkTestCatalog(t)
+	setTestPolicies(t, c, []core.LibraryExclusion{{
+		Name: "Hide horror", MediaType: "movie", Scope: core.VisibilityEverywhere,
+		Match: "all", Rules: []core.CollectionRule{{Field: "genre", Op: "is", Value: json.RawMessage(`"Horror"`)}},
+	}}, "")
+	viewer := &core.User{ID: 23, MaxContentRating: "PG"}
+	ctx = core.WithCatalogViewer(core.WithExplicitSearch(ctx), viewer)
+	titles := []core.Title{
+		{Key: core.MovieKey(21), Type: core.TypeMovie, Title: "Unknown genres"},
+		{Key: core.MovieKey(22), Type: core.TypeMovie, Genres: []string{"Horror"}},
+		{Key: core.MovieKey(23), Type: core.TypeMovie, Genres: []string{"Comedy"}},
+	}
+	local := make(map[core.RatingKey]bool)
+	for _, title := range titles {
+		local[title.Key] = true
+	}
+	filter := c.visibilityFor(ctx)
+	mask := c.searchVisibilityMask(ctx, filter, titles, local)
+	for i, title := range titles {
+		got := mask[i/64]&(1<<(i%64)) != 0
+		if want := c.visibleFor(ctx, filter, &title); got != want {
+			t.Errorf("title %v: mask %t, policy %t", title.Key, got, want)
+		}
+	}
+}

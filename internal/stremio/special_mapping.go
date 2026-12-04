@@ -9,9 +9,23 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
+
+// DefaultCinemetaURL is the default Cinemeta base URL used for special-episode
+// numbering lookups.
+const DefaultCinemetaURL = "https://v3-cinemeta.strem.io"
+
+// CinemetaURLEnv overrides the Cinemeta base URL for this process.
+const CinemetaURLEnv = config.CinemetaURLEnv
+
+// EffectiveCinemetaURL returns the validated ETHER_CINEMETA_URL override, or
+// DefaultCinemetaURL when unset or invalid.
+func EffectiveCinemetaURL() string {
+	return config.EffectiveMetadataBaseURL(CinemetaURLEnv, DefaultCinemetaURL)
+}
 
 // SpecialEpisodes translates a catalogue special into the numbering used by
 // IMDb stream routes. A missing or ambiguous title must return ok=false.
@@ -42,7 +56,11 @@ type SpecialMapper struct {
 }
 
 func NewSpecialMapper(client *http.Client, base string) *SpecialMapper {
-	return &SpecialMapper{client: client, base: strings.TrimRight(base, "/"), entries: map[string]specialEntry{}, loading: map[string]bool{}}
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if base == "" {
+		base = EffectiveCinemetaURL()
+	}
+	return &SpecialMapper{client: client, base: base, entries: map[string]specialEntry{}, loading: map[string]bool{}}
 }
 
 func (m *SpecialMapper) LookupSpecial(ctx context.Context, req core.SearchRequest) (int, bool) {

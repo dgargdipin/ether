@@ -18,6 +18,9 @@ const (
 var (
 	_ core.SearchCacheRefiller       = (*Service)(nil)
 	_ core.WarmupSearchCacheRefiller = (*Service)(nil)
+
+	errRecentEmptyRefill = errors.New("speculative search skipped after a recent empty answer")
+	errSpeculativePaused = errors.New("speculative search paused after a budget refusal")
 )
 
 type refillSearchContextKey struct{}
@@ -41,8 +44,8 @@ const (
 // refillMark records a finished detail discovery: no other discovery for
 // the title until until; missed reports that it left no search answer.
 type refillMark struct {
-	until  time.Time
-	missed bool
+	until    time.Time
+	emptyFor *core.SearchRequest
 }
 
 // RefillSearchCache recovers candidates for an open detail page. It never
@@ -140,6 +143,7 @@ func (s *Service) refillSearchCache(title *core.Title, kind refillKind) <-chan s
 	go func() {
 		defer s.bgWG.Done()
 		var err error
+		mark := refillMark{}
 		defer func() {
 			s.finishLiveSearch(ls, nil)
 			cancel()
@@ -149,17 +153,11 @@ func (s *Service) refillSearchCache(title *core.Title, kind refillKind) <-chan s
 			}
 			boundMap(s.refillRetryAfter, maxSearchCache, func(m refillMark) bool { return !s.now().Before(m.until) })
 			next := cooloff
-			if errors.Is(err, core.ErrBudgetExhausted) {
-				// Refused before any request: pause further speculative discovery
-				// for this purpose instead of fanning out on every browsed item.
+			if errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, errSpeculativePaused) {
 				next = refillRetryDelay
-				if s.speculativeBudgetUntil == nil {
-					s.speculativeBudgetUntil = make(map[string]time.Time)
-				}
-				s.speculativeBudgetUntil[purpose] = s.now().Add(refillRetryDelay)
 			}
-			found, _ := s.peekSearchCache(key)
-			s.refillRetryAfter[key] = refillMark{until: s.now().Add(next), missed: len(found) == 0}
+			mark.until = s.now().Add(next)
+			s.refillRetryAfter[key] = mark
 			delete(s.refills, key)
 			close(done)
 			s.bgMu.Unlock()
@@ -186,6 +184,9 @@ func (s *Service) refillSearchCache(title *core.Title, kind refillKind) <-chan s
 			s.log.Info("indexer prefetch finished", "key", title.Key, "purpose", purpose,
 				"duration", time.Since(start), "candidates", len(results), "cached", cached,
 				"complete", err == nil && !coverage.Incomplete(), "request_id", profile.ID, "phases", profile.Snapshot())
+		}
+		if err == nil && len(results) == 0 && !coverage.Incomplete() && searchCacheKey(sreq) == key {
+			mark.emptyFor = &sreq
 		}
 		if !unattended && err == nil && len(results) > 0 {
 			s.warmReleaseTitlesForSearch(title, sreq, results)

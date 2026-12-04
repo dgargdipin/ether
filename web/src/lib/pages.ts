@@ -72,7 +72,16 @@ export interface RowPlacement {
   daysPerWeek?: number;
   priority?: number;
 }
+export interface CollectionPageRow {
+  id: string;
+  name?: string;
+  source: RowSource;
+}
+export interface CollectionPageLayout {
+  rows: CollectionPageRow[];
+}
 export interface PageRow {
+  collectionPage?: CollectionPageLayout;
   id: string;
   source: RowSource;
   scope: RowScope;
@@ -277,6 +286,7 @@ export interface PreviewRequest {
   count?: number;
 }
 export interface RowPreview {
+  collectionPage?: { name: string; rows: PreviewRow[] };
   rows: PreviewRow[] | null;
   total: number;
 }

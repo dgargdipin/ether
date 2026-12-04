@@ -14,6 +14,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -463,18 +465,20 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 		shareKey := clients[i].Name() + "|" + purpose
 		outcomes[i] = searchOutcome{results: s.results, err: s.err, skipped: s.skipped}
 		if s.err != nil {
-			if errors.Is(s.err, errSpeculativeShare) {
-				if m.shouldLogSpeculativeShare(shareKey, day) {
-					m.log.Debug("indexer search failed", "indexer", clients[i].Name(), "err", s.err)
-				}
-			} else {
-				m.log.Debug("indexer search failed", "indexer", clients[i].Name(), "err", s.err)
+			if !errors.Is(s.err, errSpeculativeShare) || m.shouldLogSpeculativeShare(shareKey, day) {
+				m.logSearchFailure(ctx, clients[i], req, s.err)
 			}
 		} else if !s.skipped {
 			m.clearSpeculativeShareLog(shareKey)
 		}
 	}
-	return classifySearchOutcomes(ctx, outcomes)
+	out, err := classifySearchOutcomes(ctx, outcomes)
+	if m.log != nil {
+		if debuggate.Enabled(ctx, m.log) {
+			m.log.Debug("newznab manager search", append([]any{"indexers", len(clients), "results", len(out), "duration_ms", time.Since(searchStart).Milliseconds(), "outcome", logredact.ErrorKind(err)}, safeRequestLogAttrs(req)...)...)
+		}
+	}
+	return out, err
 }
 
 // foldDuplicate adds r, a duplicate of winner, to winner's Fallbacks. When

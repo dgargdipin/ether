@@ -129,6 +129,25 @@ func (h *Handler) ownerCredentialChanged(r *http.Request) {
 		h.deps.OwnerCredentialChanged(r.Context())
 	}
 }
+func (h *Handler) handleOwnerReset(w http.ResponseWriter, r *http.Request) {
+	if !csrfOK(r) || !sameOrigin(r) {
+		writeError(w, 403, "csrf", "request rejected")
+		return
+	}
+	controller := http.NewResponseController(w)
+	if err := controller.SetReadDeadline(time.Now().Add(5 * time.Second)); err == nil {
+		defer controller.SetReadDeadline(time.Time{})
+	}
+	select {
+	case h.loginBodySlots <- struct{}{}:
+		defer func() { <-h.loginBodySlots }()
+	default:
+		writeError(w, 503, "unavailable", "too many sign-in requests")
+		return
+	}
+	h.deps.OwnerReset(w, r)
+}
+
 func (h *Handler) handleLocalOwnerLogin(w http.ResponseWriter, r *http.Request) {
 	h.localLogin(w, r, "owner")
 }
@@ -136,7 +155,7 @@ func (h *Handler) handleLocalViewerLogin(w http.ResponseWriter, r *http.Request)
 	h.localLogin(w, r, "viewer-portal")
 }
 func (h *Handler) handleLocalSetup(w http.ResponseWriter, r *http.Request) {
-	if !csrfOK(r) || !setupOpen(h.setupClosed(r), r, h.proxyPrefixes()...) {
+	if !csrfOK(r) || !h.setupAccess(r, h.setupClosed(r)) {
 		writeError(w, 403, "forbidden", "setup is local only")
 		return
 	}

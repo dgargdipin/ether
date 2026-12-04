@@ -62,6 +62,7 @@ type httpSession struct {
 	proc            Process
 	pipe            *io.PipeReader
 	spool           *audioSpool
+	mux             *progressiveMux
 	requestSeq      uint64
 	closed          bool
 	softwareDecode  bool
@@ -177,6 +178,8 @@ func (s *httpSession) SwapInput(ctx context.Context, inputURL string, info core.
 		_ = os.Remove(s.spool.path)
 		s.spool = nil
 	}
+	s.mux.close()
+	s.mux = nil
 	s.req.InputURL = inputURL
 	s.req.Info = info
 	s.req.StartOffset = at
@@ -223,7 +226,12 @@ func (s *httpSession) Closed() bool {
 func (s *httpSession) busy() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.proc != nil
+	if s.mux == nil {
+		return s.proc != nil
+	}
+	s.mux.mu.Lock()
+	defer s.mux.mu.Unlock()
+	return s.mux.readers > 0
 }
 
 // rangeStartsAfterZero reports whether a Range header asks for bytes
@@ -570,7 +578,7 @@ func (s *httpSession) serveAudioSpool(w http.ResponseWriter, r *http.Request) bo
 }
 
 func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s.serveAudioSpool(w, r) {
+	if s.serveAudioSpool(w, r) || s.serveProgressiveMux(w, r) {
 		return
 	}
 	s.mu.Lock()
@@ -580,16 +588,12 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.lastAccess = time.Now()
-	// A byte range cannot resume an encoder's Matroska output: a new encoder
-	// writes a different header and its offsets do not describe the old stream.
-	// Roku retries a stalled progressive stream with a nonzero Range (#650):
-	// answering 200 with a restarted encode corrupts its demuxer, and the
-	// restart also supersedes (kills) the connection it is still playing,
-	// whose clean EOF then looks like the end of the title. Refuse the
-	// range without touching the running encoder; a range from byte 0 is
-	// just a fresh GET and is served normally.
+	// A nonzero range needs the existing mux's bytes. A fresh encoder emits
+	// a new header and would also interrupt the original connection (#650).
 	if rng := r.Header.Get("Range"); rng != "" && (s.forceCPU || rangeStartsAfterZero(rng)) {
 		s.mu.Unlock()
+		start, _, _ := progressiveRange(rng)
+		s.log.Warn("progressive byte range unavailable", "offset", start)
 		http.Error(w, "progressive transcode does not support byte ranges", http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
@@ -739,7 +743,8 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		procErr := proc.Err()
 		s.mu.Lock()
 		current := !s.closed && s.requestSeq == seq
-		hardwareFailed := current && r.Context().Err() == nil && !clientWriteFailed && spec.usesHW() && procErr != nil && looksLikeEncoderFailure(stderr.String(), spec)
+		streamFailed := current && r.Context().Err() == nil && !clientWriteFailed && (procErr != nil || copyErr != nil)
+		hardwareFailed := streamFailed && spec.usesHW() && procErr != nil && looksLikeEncoderFailure(stderr.String(), spec)
 		if hardwareFailed && decodeInitFailure(stderr.String(), spec) {
 			s.softwareDecode = true
 			if caps := spec.Features.decode; caps != nil {
@@ -760,7 +765,10 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.mu.Unlock()
 		if n > 0 {
-			if hardwareFailed {
+			if streamFailed {
+				if !hardwareFailed {
+					s.log.Warn("progressive mux interrupted after writing media")
+				}
 				// net/http closes the HTTP/1 connection (or resets an HTTP/2
 				// stream) without a final chunk. A clean EOF looks like a
 				// completed movie to clients and can advance the play queue.
@@ -814,6 +822,8 @@ func (s *httpSession) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.mux.close()
+	s.mux = nil
 	proc := s.proc
 	pipe := s.pipe
 	spool := s.spool
@@ -928,6 +938,8 @@ func (s *httpSession) detachOwnedHTTP() {
 	s.mu.Lock()
 	s.closed = true
 	s.requestSeq++
+	s.mux.close()
+	s.mux = nil
 	proc, pipe, spool := s.proc, s.pipe, s.spool
 	s.proc, s.pipe, s.spool = nil, nil, nil
 	s.mu.Unlock()

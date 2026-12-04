@@ -34,9 +34,10 @@ type DetectedEpisode struct {
 type FavoriteEpisodeDetector struct {
 	Preferences *ViewerAlerts
 	// Episodes must return only visible, currently favorited shows and episodes.
-	Episodes   func(context.Context, *core.User) ([]core.Title, error)
-	Now        func() time.Time
-	OnDetected func([]DetectedEpisode)
+	Episodes      func(context.Context, *core.User) ([]core.Title, error)
+	Now           func() time.Time
+	OnDetected    func([]DetectedEpisode)
+	OnViewerAlert func(context.Context, int64, core.RatingKey)
 }
 
 func (d *FavoriteEpisodeDetector) Scan(ctx context.Context) error {
@@ -141,6 +142,9 @@ func (d *FavoriteEpisodeDetector) Scan(ctx context.Context) error {
 			return err
 		}
 		for _, ep := range viewerDetected {
+			if d.OnViewerAlert != nil {
+				d.OnViewerAlert(ctx, p.id, ep.Key)
+			}
 			cur, ok := detectedByKey[ep.Key]
 			if !ok {
 				showKey := ep.ShowKey

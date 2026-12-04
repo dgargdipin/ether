@@ -282,3 +282,20 @@ func (c *Catalog) PersonByFacetID(ctx context.Context, id string) (int64, bool, 
 	}
 	return tmdb, true, nil
 }
+
+// HasNamedFacet tests the exact name using the genre index or studio
+// vocabulary primary key. It does not depend on the facet ID fold queue.
+func (c *Catalog) HasNamedFacet(ctx context.Context, kind, name string) (bool, error) {
+	var query string
+	switch kind {
+	case "genre":
+		query = `SELECT EXISTS(SELECT 1 FROM catalog_genres WHERE genre=?)`
+	case "studio":
+		query = `SELECT EXISTS(SELECT 1 FROM catalog_studio_names WHERE studio=? AND titles>0)`
+	default:
+		return false, nil
+	}
+	var exists bool
+	err := c.db.QueryRowContext(ctx, query, name).Scan(&exists)
+	return exists, err
+}

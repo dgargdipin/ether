@@ -52,6 +52,9 @@ type fakeRunner struct {
 	dashEnd  time.Duration
 	dashHold bool // keep the bounded producer alive until Stop, to test cleanup before exit
 
+	// Progressive Matroska simulation.
+	httpPayload []byte
+
 	// Chunked HLS simulation (keyframe-planned sessions): source keyframe
 	// interval (default 2.5s), end of video input (0 = never) and end of
 	// trailing audio in the final Matroska chunk (0 = same as chunkEnd).
@@ -177,15 +180,33 @@ func (f *fakeRunner) Run(ctx context.Context, cmd Command) error {
 	case argValue(args, "-h") == "filter=vpp_qsv":
 		w(cmd.Stdout, "  tonemap <int> Perform tonemapping (0=disable tonemapping, 1=enable tonemapping)\n")
 		return nil
+	case strings.HasPrefix(argValue(args, "-h"), "filter=overlay_"):
+		name := strings.TrimPrefix(argValue(args, "-h"), "filter=")
+		f.mu.Lock()
+		missing := f.failEncode["help:"+name]
+		f.mu.Unlock()
+		if missing {
+			w(cmd.Stdout, "  x <string> Overlay x position\n")
+		} else {
+			w(cmd.Stdout, "  eof_action <int> Action at secondary EOF\n  repeatlast <boolean> Repeat the last overlay frame\n")
+		}
+		return nil
 	case argValue(args, "-f") == "lavfi":
 		enc := argValue(args, "-c:v")
 		rc := argValue(args, "-rc_mode")
 		vf := argValue(args, "-vf")
+		graph := argValue(args, "-filter_complex")
 		f.mu.Lock()
 		fail := f.failEncode[enc] ||
 			(rc != "" && (f.failEncode["rc:"+rc] || f.failEncode[enc+":"+rc])) ||
+			(f.failEncode[enc+":"+argValue(args, "-profile:v")]) ||
 			(f.failEncode["scale_vaapi"] && strings.Contains(vf, "scale_vaapi")) ||
 			(f.failEncode["tonemap_vaapi"] && strings.Contains(vf, "tonemap_vaapi"))
+		for name, shouldFail := range f.failEncode {
+			if shouldFail && strings.HasPrefix(name, "filter:") && strings.Contains(vf+graph, strings.TrimPrefix(name, "filter:")) {
+				fail = true
+			}
+		}
 		f.mu.Unlock()
 		if fail {
 			w(cmd.Stderr, "Error while opening encoder - maybe incorrect parameters")
@@ -202,6 +223,15 @@ func (f *fakeRunner) Start(cmd Command) (Process, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.starts = append(f.starts, cmd.Args)
+	// Text subtitle tee outputs (appendSoftSubtitleOutput) follow the media
+	// output; the fake writes only the media output.
+	for i := 0; i+1 < len(cmd.Args); i++ {
+		if cmd.Args[i] == "-f" && cmd.Args[i+1] == "ass" && i >= 4 && cmd.Args[i-4] == "-map" {
+			end := i - 4
+			cmd.Args = cmd.Args[:end:end]
+			break
+		}
+	}
 	if f.startError != nil {
 		return nil, f.startError
 	}
@@ -237,7 +267,7 @@ func (f *fakeRunner) Start(cmd Command) (Process, error) {
 		emptyAt = startNum
 	}
 	if argValue(cmd.Args, "-f") == "matroska" {
-		go p.simulateHTTP(cmd)
+		go p.simulateHTTP(cmd, f.httpPayload)
 	} else if argValue(cmd.Args, "-f") == "dash" {
 		go p.simulateDASH(cmd, f.segDelay, f.dashEnd, f.dashHold, f.failAfter, fail, stderr)
 	} else if fakeChunked(cmd.Args) {
@@ -328,10 +358,13 @@ func (p *fakeProc) Resume() error {
 	return nil
 }
 
-func (p *fakeProc) simulateHTTP(cmd Command) {
+func (p *fakeProc) simulateHTTP(cmd Command, payload []byte) {
 	defer close(p.done)
 	if cmd.Stdout != nil {
-		_, _ = io.WriteString(cmd.Stdout, "\x1aE\xdf\xa3fake-matroska")
+		if payload == nil {
+			payload = []byte("\x1aE\xdf\xa3fake-matroska")
+		}
+		_, _ = cmd.Stdout.Write(payload)
 	}
 	select {
 	case <-p.kill:

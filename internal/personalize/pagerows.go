@@ -119,13 +119,22 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 
 // pageCandRow makes the candidate row for a page row (or one library of it).
 func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sourceTitle string) *candRow {
+	if base.source == core.RowSourceOwner && base.title != "" {
+		// A picked collection or plugin list is named by what was picked
+		// ("Marvel Cinematic Universe Movies"), as the designer's
+		// placeholder shows, not by its source kind ("Collection Movies").
+		sourceTitle = base.title
+	}
 	title := sourceTitle
 	if r.Name != "" {
-		title = strings.ReplaceAll(r.Name, "{library}", library)
+		title = fillLibraryName(r.Name, library)
 	} else if library != "" {
 		title = sourceTitle + " " + library
 	}
 	title = strings.TrimSpace(title)
+	if title == "" {
+		title = sourceTitle
+	}
 	info := infoFor(base.kind)
 	c := &candRow{kind: base.kind, id: id, title: title, reason: base.reason, context: info.context, source: base.source,
 		items: items, minItems: 1, scale: 1, keepOrder: base.keepOrder}
@@ -133,6 +142,16 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 		c.source = core.RowSourceEngine
 	}
 	return c
+}
+
+// fillLibraryName fills an owner's row name for one library: "{library}"
+// becomes the library's name. A row over several libraries (or none) drops
+// the placeholder and the space before it, as the designer shows it.
+func fillLibraryName(name, library string) string {
+	if library == "" {
+		name = strings.ReplaceAll(name, " {library}", "")
+	}
+	return strings.TrimSpace(strings.ReplaceAll(name, "{library}", library))
 }
 
 // scopeLibraries are the libraries a Home row draws from: the row's own
@@ -380,7 +399,7 @@ func (e *Engine) homeShelfRows(ctx context.Context, pl *pagePlan, r *rule, user 
 	var out []*candRow
 	var merged []candItem
 	seen := map[core.RatingKey]bool{}
-	title := r.Name
+	var title string
 	for _, lib := range pl.scopeLibraries(r.row, user, []string{core.CapShelves}) {
 		for _, cand := range plugin(ctx, lib.ID) {
 			if src, param := sourceOf(cand.HubID, cand.Kind); src != SourceShelf || param != key {

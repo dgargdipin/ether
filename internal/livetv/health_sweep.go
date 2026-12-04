@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"github.com/braedonsaunders/ether/internal/core"
 )
 
 type sweepResult struct {
@@ -75,14 +75,13 @@ func (s *Service) hasSweepableIPTV(ctx context.Context) bool {
 	return false
 }
 
-// A skipped provider keeps the sweep inconclusive. Lazy inputs don't
-// participate in the sweep result at all.
-func (s *Service) sweepInputPolicy(ctx context.Context, c Channel, in StreamSource) (allowed, skipped bool) {
-	if !in.Enabled || isPluginStreamURL(in.URL) {
-		return false, false
+// An enabled input that cannot be probed leaves the channel inconclusive.
+func (s *Service) sweepInputAllowed(ctx context.Context, c Channel, in StreamSource) bool {
+	if isPluginStreamURL(in.URL) {
+		return false
 	}
 	entry, err := s.sourceEntry(ctx, providerSourceID(c, in))
-	return err == nil && entry.limit <= 0, entry.limit > 0 || errors.Is(err, core.ErrNotAvailable)
+	return err == nil && entry.limit <= 0
 }
 
 func (s *Service) hasSweepableInput(ctx context.Context, c Channel) bool {
@@ -90,7 +89,7 @@ func (s *Service) hasSweepableInput(ctx context.Context, c Channel) bool {
 		return false
 	}
 	for _, in := range c.StreamSources {
-		if allowed, _ := s.sweepInputPolicy(ctx, c, in); allowed {
+		if in.Enabled && s.autoDonorActive(in.AutoFrom) && s.sweepInputAllowed(ctx, c, in) {
 			return true
 		}
 	}
@@ -154,42 +153,31 @@ func (s *Service) sweepChannels(ctx context.Context) {
 			defer wg.Done()
 			for c := range jobs {
 				signature := sweepSignature(c)
-				var playable, skipped, attempted bool
+				var playable, inconclusive bool
+				var dead int
 				if normalizeStreamSources(&c) != nil {
 					continue
 				}
 				for _, input := range c.StreamSources {
-					allowed, deferred := s.sweepInputPolicy(ctx, c, input)
-					if !allowed {
-						skipped = skipped || deferred
+					if !input.Enabled || !s.autoDonorActive(input.AutoFrom) {
 						continue
 					}
-					attempted = true
-					probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-					headers, err := s.upstreamHeaders(probeCtx, c, input)
-					ss := &session{info: SessionInfo{Channel: c}}
-					if err == nil {
-						err = s.grantInput(ss, input, headers)
+					if !s.sweepInputAllowed(ctx, c, input) {
+						inconclusive = true
+						continue
 					}
-					if err == nil {
-						var relay string
-						relay, err = s.relayInput(ss)
-						if err == nil {
-							var infoErr error
-							info, e := s.probeLiveCached(probeCtx, sourceHealthKey(c.ID, input), relay)
-							infoErr = e
-							if infoErr == nil && info != nil && info.Video() != nil {
-								playable = true
-							}
-						}
-					}
-					s.revokeInput(ss)
-					cancel()
+					var gone bool
+					playable, gone = s.sweepProbe(ctx, c, input)
 					if playable || ctx.Err() != nil {
 						break
 					}
+					if gone {
+						dead++
+					} else {
+						inconclusive = true
+					}
 				}
-				if !attempted || (!playable && skipped) {
+				if !playable && (inconclusive || dead == 0) {
 					continue
 				}
 				mu.Lock()
@@ -222,4 +210,53 @@ feed:
 		s.bumpHealthRevision()
 		s.bumpLineup()
 	}
+}
+
+// Only an explicit permanent removal of the root stream is definitive. A
+// decoder error, an ambiguous HTTP error or no upstream response can all
+// happen while a working provider is busy. Record evidence at the relay
+// because the decoder's error cannot distinguish these cases reliably.
+type sweepProbeEvidence struct{ responses atomic.Uint32 }
+
+const (
+	sweepRootGone = 1 << iota
+	sweepRootOther
+)
+
+func (e *sweepProbeEvidence) noteRootStatus(status int) {
+	if e == nil {
+		return
+	}
+	if status == http.StatusGone {
+		e.responses.Or(sweepRootGone)
+	} else {
+		e.responses.Or(sweepRootOther)
+	}
+}
+
+func (s *Service) sweepProbe(ctx context.Context, c Channel, input StreamSource) (playable, gone bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	headers, err := s.upstreamHeaders(probeCtx, c, input)
+	if err != nil {
+		return false, false
+	}
+	evidence := &sweepProbeEvidence{}
+	ss := &session{info: SessionInfo{Channel: c}, sweepEvidence: evidence}
+	if err := s.grantInputForContext(probeCtx, ss, input, headers, false, 0); err != nil {
+		return false, false
+	}
+	defer s.revokeInput(ss)
+	relay, err := s.relayInput(ss)
+	if err != nil {
+		return false, false
+	}
+	info, err := s.probeLiveCached(probeCtx, sourceHealthKey(c.ID, input), relay)
+	if probeCtx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false, false
+	}
+	if err == nil && info != nil && info.Video() != nil {
+		return true, false
+	}
+	return false, evidence.responses.Load() == sweepRootGone
 }

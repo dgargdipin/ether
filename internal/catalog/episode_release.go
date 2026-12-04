@@ -176,7 +176,10 @@ func (c *Catalog) releaseTitlesForCoordinates(ctx context.Context, layout Episod
 			continue
 		}
 		t.EpisodeOrder, t.EpisodeAirDate = layout.Order, ep.AirDate
-		t.ParentKey, t.Season, t.Episode, t.AbsoluteEpisode = ep.ParentKey, ep.Season, ep.Episode, ep.Absolute
+		t.ParentKey, t.Season, t.Episode = ep.ParentKey, ep.Season, ep.Episode
+		if ep.Absolute > 0 {
+			t.AbsoluteEpisode = ep.Absolute
+		}
 		if !ep.AirDate.IsZero() {
 			t.Released = ep.AirDate
 			if at := evidence[ep.Key]; !at.IsZero() && at.Before(t.Released) {

@@ -24,6 +24,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
 // PinnedYTDLPVersion is the default official yt-dlp standalone release version
@@ -87,16 +88,17 @@ type DownloaderStatus struct {
 
 // DownloaderOptions configures managed yt-dlp discovery, installation and media downloads.
 type DownloaderOptions struct {
-	ToolsDir   string
-	Config     func() config.Extras
-	Runner     CommandRunner
-	LookPath   func(string) (string, error)
-	FFmpeg     func() string
-	ReleaseURL string
-	Client     *http.Client
-	GOOS       string
-	GOARCH     string
-	Now        func() time.Time
+	OperatorPolicy operatorpolicy.Policy
+	ToolsDir       string
+	Config         func() config.Extras
+	Runner         CommandRunner
+	LookPath       func(string) (string, error)
+	FFmpeg         func() string
+	ReleaseURL     string
+	Client         *http.Client
+	GOOS           string
+	GOARCH         string
+	Now            func() time.Time
 }
 
 type managedMetadata struct {
@@ -117,6 +119,7 @@ type verifiedBinaryCache struct {
 // Downloader manages the owner-initiated yt-dlp binary in Ether's data dir and
 // runs bounded single-video downloads using the shared Extras resolver config.
 type Downloader struct {
+	policy     operatorpolicy.Policy
 	toolsDir   string
 	cfgFn      func() config.Extras
 	runner     CommandRunner
@@ -154,6 +157,7 @@ func NewDownloader(o DownloaderOptions) *Downloader {
 		o.Now = time.Now
 	}
 	return &Downloader{
+		policy:     o.OperatorPolicy,
 		toolsDir:   o.ToolsDir,
 		cfgFn:      o.Config,
 		runner:     o.Runner,
@@ -233,6 +237,9 @@ func (d *Downloader) VerifiedManagedBinary() (string, string, bool) {
 // 2. Verified managed yt-dlp binary in Ether's data dir;
 // 3. Default "yt-dlp" on PATH.
 func (d *Downloader) EffectiveCommand() (cmd string, source string, version string, ok bool) {
+	if !d.policy.Allows(operatorpolicy.ExternalCommands) {
+		return "", "none", "", false
+	}
 	cfg := d.cfgFn()
 	if custom := strings.TrimSpace(cfg.ResolverCommand); custom != "" {
 		if resolved, err := d.look(custom); err == nil && resolved != "" {
@@ -256,7 +263,7 @@ func (d *Downloader) EffectiveCommand() (cmd string, source string, version stri
 // Status reports the current resolver/downloader state for the console.
 func (d *Downloader) Status() DownloaderStatus {
 	_, supported := d.platformAsset()
-	canManage := supported && d.managedDir() != ""
+	canManage := supported && d.managedDir() != "" && d.policy.Allows(operatorpolicy.ExternalCommands)
 	_, source, version, ok := d.EffectiveCommand()
 	switch source {
 	case "configured":
@@ -299,6 +306,9 @@ func (d *Downloader) Status() DownloaderStatus {
 // into Ether's data dir after verifying its SHA-256 against the release's
 // published SHA2-256SUMS (and the pinned digest for PinnedYTDLPVersion).
 func (d *Downloader) Install(ctx context.Context, update bool) (DownloaderStatus, error) {
+	if err := d.policy.Require(operatorpolicy.ExternalCommands); err != nil {
+		return d.Status(), err
+	}
 	if strings.TrimSpace(d.cfgFn().ResolverCommand) != "" {
 		return d.Status(), errors.New("a custom resolver command is already configured in Playback settings")
 	}
@@ -631,6 +641,9 @@ var progressPercentRe = regexp.MustCompile(`\[download\]\s+([0-9]+(?:\.[0-9]+)?)
 // Download resolves and downloads a single video or audio clip from a page URL
 // using the configured yt-dlp-compatible command without a shell.
 func (d *Downloader) Download(ctx context.Context, req DownloadRequest) (DownloadResult, error) {
+	if err := d.policy.Require(operatorpolicy.ExternalCommands); err != nil {
+		return DownloadResult{}, err
+	}
 	u, err := url.Parse(req.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		return DownloadResult{}, errors.New("a public HTTP or HTTPS link is required")

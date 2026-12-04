@@ -17,3 +17,16 @@ type TransactionalMarkedPlaylists interface {
 	DeleteMarkedPlaylistTx(context.Context, *sql.Tx, int64, string) error
 	MarkedPlaylistKeyTx(context.Context, *sql.Tx, int64, string) (RatingKey, error)
 }
+
+type hideFavoritesPlaylistKey struct{}
+
+// WithHiddenFavoritesPlaylist suppresses the compatibility playlist for
+// this request while leaving the viewer's favorite signals intact.
+func WithHiddenFavoritesPlaylist(ctx context.Context) context.Context {
+	return context.WithValue(ctx, hideFavoritesPlaylistKey{}, true)
+}
+
+func FavoritesPlaylistHidden(ctx context.Context) bool {
+	hidden, _ := ctx.Value(hideFavoritesPlaylistKey{}).(bool)
+	return hidden
+}

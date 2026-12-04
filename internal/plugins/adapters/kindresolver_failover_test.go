@@ -373,15 +373,15 @@ func TestKindResolverPluginAnswerFallbackDropsCandidateCacheSoNextPlayReResolves
 					},
 				}
 			} else {
-				// Second resolve (after fix): candidate 0 now succeeds cleanly.
+				// Second resolve returns the usable fallback again.
 				resp = core.KindResolveResponse{
 					TTLSec: 600,
 					Sources: []core.PlayableSource{
 						{
-							ID:      "fixed-primary",
+							ID:      "fallback",
 							Pattern: "release",
 							MIME:    "application/octet-stream",
-							Release: &core.ReleaseHint{InfoHash: hashBad, File: "primary.bin"},
+							Release: &core.ReleaseHint{InfoHash: hashGood, File: "fallback.bin"},
 						},
 					},
 				}
@@ -441,8 +441,7 @@ func TestKindResolverPluginAnswerFallbackDropsCandidateCacheSoNextPlayReResolves
 		t.Fatalf("broken candidates remained persisted: ok=%v err=%v", ok, err)
 	}
 
-	// Second play must call /resolve again (not replay cached candidates) and
-	// now open the fixed primary source.
+	// Second play must call /resolve again and open the usable candidate.
 	m2, err := kr.OpenKind(ctx, viewer, trk1.Key, nil)
 	if err != nil {
 		t.Fatalf("second OpenKind: %v", err)
@@ -452,7 +451,7 @@ func TestKindResolverPluginAnswerFallbackDropsCandidateCacheSoNextPlayReResolves
 	if resolveCalls.Load() != 2 {
 		t.Fatalf("resolve calls = %d, want 2 (broken candidate cache was not dropped)", resolveCalls.Load())
 	}
-	if string(got2) != "FIRST-CANDIDATE-BYTES" {
-		t.Fatalf("second play served %q, want fixed primary", got2)
+	if string(got2) != "FALLBACK-CANDIDATE-BYTES" {
+		t.Fatalf("second play served %q, want the usable fallback", got2)
 	}
 }

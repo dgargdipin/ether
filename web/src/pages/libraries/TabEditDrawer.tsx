@@ -240,7 +240,9 @@ export function facetOptionLabel(facet: LibraryFacetOption): string {
 }
 
 function defaultDirectionForSort(sort: string): "asc" | "desc" {
-  return sort === "title" || sort === "index" || sort === "server" ? "asc" : "desc";
+  return sort === "title" || sort === "index" || sort === "server" || sort.startsWith("field:")
+    ? "asc"
+    : "desc";
 }
 
 function directionOptions(sort: string): { value: "asc" | "desc"; label: string }[] {
@@ -1455,7 +1457,8 @@ function TabEditDrawerInner({
                 >
                   {availableSorts.map((s) => (
                     <option key={s} value={s}>
-                      {sortFieldLabel(s)}
+                      {library.kind?.fields?.find((f) => `field:${f.key}` === s)?.label ??
+                        sortFieldLabel(s)}
                     </option>
                   ))}
                 </Select>

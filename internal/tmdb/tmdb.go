@@ -3,16 +3,19 @@
 package tmdb
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/httpclient"
@@ -25,6 +28,15 @@ var BundledKey string
 
 const DefaultBaseURL = "https://api.themoviedb.org/3"
 const defaultImageBase = "https://image.tmdb.org/t/p/"
+
+// BaseURLEnv overrides the TMDB API v3 base URL for this process.
+const BaseURLEnv = config.TMDBBaseURLEnv
+
+// EffectiveBaseURL returns the validated ETHER_TMDB_BASE_URL override, or
+// DefaultBaseURL when unset or invalid.
+func EffectiveBaseURL() string {
+	return config.EffectiveMetadataBaseURL(BaseURLEnv, DefaultBaseURL)
+}
 
 // ErrNoKey is returned when no TMDB key is configured or bundled.
 var ErrNoKey = errors.New("tmdb: no API key configured")
@@ -53,15 +65,63 @@ func IsBearerKey(key string) bool {
 	return strings.Count(key, ".") >= 2 || len(key) > 64
 }
 
-// ResolveKey picks the owner key or bundled key when TMDB is enabled.
+// APIKeyEnv supplies the TMDB key for this process, so container and service
+// deployments can keep it out of config.json. When set it takes precedence
+// over the key saved in Catalog settings; it is never written to config.json,
+// and "Use TMDB" switched off still disables it.
+const APIKeyEnv = "ETHER_TMDB_API_KEY"
+
+const DefaultAPIKeyEnv = "ETHER_TMDB_DEFAULT_API_KEY"
+
+func EnvDefaultKey() string { return config.EnvMetadataDefaultKey(DefaultAPIKeyEnv) }
+
+// Where the effective TMDB key comes from, as the console reports it.
+const (
+	KeySourceEnvironment = "environment"
+	KeySourceOwner       = "owner"
+	KeySourceBuiltIn     = "built-in"
+	KeySourceNone        = "none"
+)
+
+// EnvKey returns the trimmed ETHER_TMDB_API_KEY value, or "".
+func EnvKey() string { return strings.TrimSpace(os.Getenv(APIKeyEnv)) }
+
+// KeySource reports which key ResolveKey uses while TMDB is enabled.
+func KeySource(cfg config.Catalog) string {
+	switch {
+	case EnvKey() != "":
+		return KeySourceEnvironment
+	case strings.TrimSpace(cfg.TMDBKey) != "":
+		return KeySourceOwner
+	case EnvDefaultKey() != "" || strings.TrimSpace(BundledKey) != "":
+		return KeySourceBuiltIn
+	}
+	return KeySourceNone
+}
+
+// ResolveKey picks the environment key, the owner key, the environment default or the bundled key,
+// in that order, when TMDB is enabled.
 func ResolveKey(cfg config.Catalog) string {
+	key, _ := ResolveCredential(cfg)
+	return key
+}
+
+// ResolveCredential also reports whether the selected key belongs to the operator.
+func ResolveCredential(cfg config.Catalog) (key string, operator bool) {
 	if cfg.TMDBDisabled {
-		return ""
+		return "", false
+	}
+	if key := EnvKey(); key != "" {
+		return key, true
 	}
 	if key := strings.TrimSpace(cfg.TMDBKey); key != "" {
-		return key
+		return key, false
 	}
-	return strings.TrimSpace(BundledKey)
+	if key := EnvDefaultKey(); key != "" {
+		return key, true
+	}
+	key = strings.TrimSpace(BundledKey)
+	return key, key != ""
 }
 
 type options struct {
@@ -73,8 +133,11 @@ type options struct {
 	maxRetries int
 	userAgent  string
 	// Response cache bounds; zero means the package defaults.
-	cacheMaxEntries int
-	cacheMaxBytes   int64
+	cacheMaxEntries   int
+	cacheMaxBytes     int64
+	cacheDir          string
+	diskCacheSlots    int
+	diskCacheMaxEntry int
 }
 
 // Option customises a Client.
@@ -84,10 +147,15 @@ func WithBaseURL(u string) Option { return func(o *options) { o.baseURL = string
 
 func WithMaxRetries(n int) Option { return func(o *options) { o.maxRetries = n } }
 
+// WithCacheDir enables persistent on-disk caching of TMDB JSON responses and
+// ETags in dir. An empty dir disables disk caching.
+func WithCacheDir(dir string) Option { return func(o *options) { o.cacheDir = dir } }
+
 // Client is a TMDB API client. Safe for concurrent use.
 type Client struct {
 	key      string
 	bearer   bool
+	operator bool
 	language string
 	region   string
 	log      *slog.Logger
@@ -98,6 +166,7 @@ type Client struct {
 
 	mu         sync.Mutex
 	cache      *respCache
+	disk       *diskCache
 	flights    flight.Group[string, []byte]
 	generation uint64
 	cacheEpoch uint64 // advances when an authoritative fetch updates the cache
@@ -126,11 +195,14 @@ func NewFromConfig(cfg config.Catalog, log *slog.Logger, opts ...Option) *Client
 	if region == "" {
 		region = "US"
 	}
-	return newClient(ResolveKey(cfg), lang, region, log, opts...)
+	key, operator := ResolveCredential(cfg)
+	c := newClient(key, lang, region, log, opts...)
+	c.operator = operator
+	return c
 }
 
 func newClient(key, lang, region string, log *slog.Logger, opts ...Option) *Client {
-	o := options{baseURL: DefaultBaseURL, httpClient: egress.Client(egress.CapMetadata, 30*time.Second),
+	o := options{baseURL: EffectiveBaseURL(), httpClient: egress.Client(egress.CapMetadata, 30*time.Second),
 		ratePerSec: 40, burst: 40, cacheTTL: 10 * time.Minute, maxRetries: 3, userAgent: httpclient.UserAgent()}
 	for _, fn := range opts {
 		fn(&o)
@@ -141,7 +213,8 @@ func newClient(key, lang, region string, log *slog.Logger, opts ...Option) *Clie
 	key = strings.TrimSpace(key)
 	return &Client{key: key, bearer: IsBearerKey(key), language: lang, region: region, log: log,
 		opts: o, lim: newRateLimiter(o.ratePerSec, o.burst),
-		cache: newRespCache(o.cacheMaxEntries, o.cacheMaxBytes)}
+		cache: newRespCache(o.cacheMaxEntries, o.cacheMaxBytes),
+		disk:  newDiskCache(o.cacheDir, o.diskCacheSlots, o.diskCacheMaxEntry)}
 }
 
 // MinClusterRate is the floor, in requests per second, of a node's TMDB
@@ -179,21 +252,22 @@ func (c *Client) Region() string { return c.settings().region }
 // clientSettings is one immutable request snapshot, including its cache generation.
 type clientSettings struct {
 	key, language, region string
-	bearer                bool
+	bearer, operator      bool
 	generation            uint64
 }
 
 func (c *Client) settings() clientSettings {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return clientSettings{c.key, c.language, c.region, c.bearer, c.generation}
+	return clientSettings{c.key, c.language, c.region, c.bearer, c.operator, c.generation}
 }
 
 // UpdateConfig changes credentials and locale without replacing the client held
 // by catalogue workers. Existing requests finish with their original snapshot;
 // they cannot populate the new configuration's cache.
 func (c *Client) UpdateConfig(cfg config.Catalog) {
-	key, lang, region := ResolveKey(cfg), cfg.Language, cfg.Region
+	key, operator := ResolveCredential(cfg)
+	lang, region := cfg.Language, cfg.Region
 	if lang == "" {
 		lang = "en-US"
 	}
@@ -201,11 +275,17 @@ func (c *Client) UpdateConfig(cfg config.Catalog) {
 		region = "US"
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.key == key && c.language == lang && c.region == region {
+	if c.key == key && c.operator == operator && c.language == lang && c.region == region {
+		c.mu.Unlock()
 		return
 	}
 	c.key, c.bearer, c.language, c.region = key, IsBearerKey(key), lang, region
+	c.operator = operator
 	c.generation++
 	c.cache = newRespCache(c.opts.cacheMaxEntries, c.opts.cacheMaxBytes)
+	generation := c.generation
+	c.mu.Unlock()
+	if debuggate.Enabled(context.Background(), c.log) {
+		c.log.Debug("tmdb: config updated", "has_key", key != "", "generation", generation)
+	}
 }

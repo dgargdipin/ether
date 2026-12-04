@@ -113,7 +113,7 @@ func (s *Service) SaveParts(ctx context.Context, itemRef core.ItemRef, parts []c
 		if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_item_parts WHERE item_ref = ?`, string(itemRef)); err != nil {
 			return nil, err
 		}
-		if err := tx.Commit(); err != nil {
+		if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 			return nil, err
 		}
 		s.partsState.Store(0)
@@ -203,7 +203,7 @@ RETURNING part_index, seq`, string(itemRef), len(parts))
 	if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_item_parts WHERE item_ref = ? AND part_index >= ?`, string(itemRef), len(parts)); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitCatalogueWrite(ctx, tx); err != nil {
 		return nil, err
 	}
 	s.partsState.Store(2)

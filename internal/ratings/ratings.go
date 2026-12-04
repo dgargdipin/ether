@@ -47,6 +47,9 @@ type Badge struct {
 	Value  float64 `json:"value"`
 	Scale  float64 `json:"scale"`
 	Votes  int64   `json:"votes,omitempty"`
+	// State preserves an explicit provider classification that cannot be
+	// derived from the score. Today MDBList uses it for Certified Fresh.
+	State string `json:"state,omitempty"`
 }
 
 func (b Badge) PlexValue() float64 {
@@ -132,7 +135,7 @@ func New(db *sql.DB, o Options) *Service {
 		o.OMDbBaseURL = "https://www.omdbapi.com/"
 	}
 	if o.MDBListBaseURL == "" {
-		o.MDBListBaseURL = "https://api.mdblist.com"
+		o.MDBListBaseURL = config.EffectiveMetadataBaseURL(config.MDBListBaseURLEnv, "https://api.mdblist.com")
 	}
 	return &Service{db: db, o: o, queue: make(chan core.Title, 128), queued: map[core.RatingKey]bool{}, retryAt: map[core.RatingKey]time.Time{}}
 }
@@ -550,7 +553,8 @@ func valid(v, scale float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) &
 // parseMDBList returns the badges and MDBList's US certification.
 func parseMDBList(data []byte) ([]Badge, string, error) {
 	var response struct {
-		Certification string `json:"certification"`
+		Certification string            `json:"certification"`
+		Keywords      []json.RawMessage `json:"keywords"`
 		Ratings       []struct {
 			Source string          `json:"source"`
 			Value  json.RawMessage `json:"value"`
@@ -560,21 +564,46 @@ func parseMDBList(data []byte) ([]Badge, string, error) {
 	if json.Unmarshal(data, &response) != nil {
 		return nil, "", errors.New("invalid MDBList response")
 	}
+	certifiedFresh := false
+	for _, raw := range response.Keywords {
+		var name string
+		if json.Unmarshal(raw, &name) != nil {
+			var keyword struct {
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(raw, &keyword) == nil {
+				name = keyword.Name
+			}
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "certified-fresh" || strings.HasSuffix(name, ".certified-fresh") {
+			certifiedFresh = true
+			break
+		}
+	}
 	var out []Badge
 	for _, r := range response.Ratings {
+		source := r.Source
 		scale := 100.
-		switch r.Source {
+		switch source {
 		case "imdb":
 			scale = 10
-		case "letterboxd":
+		case "letterbox", "letterboxd":
+			source = "letterboxd"
 			scale = 5
-		case "tomatoes", "popcorn", "metacritic":
+		case "popcorn", "tomatoesaudience":
+			source = "popcorn"
+		case "tomatoes", "metacritic", "tmdb", "trakt":
 		default:
 			continue
 		}
 		value, e := strconv.ParseFloat(strings.Trim(string(r.Value), "\""), 64)
 		if e == nil && valid(value, scale) {
-			out = append(out, Badge{Source: r.Source, Value: value, Scale: scale, Votes: r.Votes})
+			badge := Badge{Source: source, Value: value, Scale: scale, Votes: r.Votes}
+			if source == "tomatoes" && certifiedFresh {
+				badge.State = "certified"
+			}
+			out = append(out, badge)
 		}
 	}
 	return out, response.Certification, nil
@@ -722,6 +751,10 @@ func (s *Service) fetchProvider(ctx context.Context, t *core.Title, provider, ap
 	q.Set("apikey", apiKey)
 	if provider == "omdb" {
 		q.Set("i", t.IDs.IMDB)
+	} else {
+		// Certified Fresh is provider metadata, not a score threshold. MDBList
+		// includes it in the optional keyword payload.
+		q.Set("append_to_response", "keyword")
 	}
 	u.RawQuery = q.Encode()
 	req, e := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)

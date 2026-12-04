@@ -424,7 +424,10 @@ func (s *Service) ReleaseBlocked(ctx context.Context, id string) (bool, error) {
 	} else if !errors.Is(err, core.ErrNotFound) {
 		return false, err
 	}
-	contentKeys := s.idContentKeysDB(ctx, id)
+	contentKeys, err := s.idContentKeysDBErr(ctx, id)
+	if err != nil {
+		return false, err
+	}
 	for _, k := range contentKeys {
 		if k == "" {
 			continue
@@ -441,6 +444,8 @@ func (s *Service) ReleaseBlocked(ctx context.Context, id string) (bool, error) {
 			if manual == 1 || s.now().Sub(time.Unix(updated, 0)) < badRetention {
 				return true, nil
 			}
+		} else if !errors.Is(qerr, sql.ErrNoRows) {
+			return false, qerr
 		}
 	}
 	return false, nil

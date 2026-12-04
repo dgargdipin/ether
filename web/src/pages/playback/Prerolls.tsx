@@ -17,6 +17,7 @@ import { useViewers, viewerName } from "../../components/pickers";
 import { t, tn } from "../../i18n";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { useLocale } from "../../i18n/react";
+import { useAppOptional } from "../../app-context";
 import { api } from "../../lib/api";
 import type { CollectionSpec } from "../../lib/contract";
 import { useAsync } from "../../lib/hooks";
@@ -45,6 +46,7 @@ type DrawerState = { open: boolean; id?: string; n: number };
  * simulator, and the drawers that add, edit and import them.
  */
 export function Prerolls() {
+  const videoEncode = useAppOptional()?.boot.capabilities?.["video-encode"] !== false;
   const { locale } = useLocale();
   const [items, setItems] = useState<Preroll[] | null>(null);
   const [selection, setSelection] = useState<Selection>("priority");
@@ -206,14 +208,16 @@ export function Prerolls() {
           "Your own short videos, played before the feature: a welcome, a seasonal sting, a cinema intro.",
         )}
         actions={
-          <>
-            <Button type="button" variant="outline" size="sm" onClick={() => setImporting(true)}>
-              <Download size={14} aria-hidden /> {t("Import pre-roll paths")}
-            </Button>
-            <Button type="button" size="sm" onClick={() => open()}>
-              <Plus size={14} aria-hidden /> {t("Add pre-roll")}
-            </Button>
-          </>
+          videoEncode && (
+            <>
+              <Button type="button" variant="outline" size="sm" onClick={() => setImporting(true)}>
+                <Download size={14} aria-hidden /> {t("Import pre-roll paths")}
+              </Button>
+              <Button type="button" size="sm" onClick={() => open()}>
+                <Plus size={14} aria-hidden /> {t("Add pre-roll")}
+              </Button>
+            </>
+          )
         }
       >
         {loadError && !items ? (
@@ -224,13 +228,17 @@ export function Prerolls() {
           <EmptyState
             icon={<Clapperboard />}
             title={t("No pre-rolls yet")}
-            description={t(
-              "Add a short video and Ether plays it before movies or episodes you choose.",
-            )}
+            description={
+              videoEncode
+                ? t("Add a short video and Ether plays it before movies or episodes you choose.")
+                : undefined
+            }
             action={
-              <Button type="button" onClick={() => open()}>
-                <Plus size={14} aria-hidden /> {t("Add pre-roll")}
-              </Button>
+              videoEncode && (
+                <Button type="button" onClick={() => open()}>
+                  <Plus size={14} aria-hidden /> {t("Add pre-roll")}
+                </Button>
+              )
             }
             className="py-10"
           />

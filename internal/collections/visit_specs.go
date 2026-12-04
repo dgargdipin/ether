@@ -28,9 +28,10 @@ func init() {
 }
 
 // visitOwnedSpecs reads enabled candidates in indexed display order.
-func (s *Service) visitOwnedSpecs(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, visit func(*specRow) (bool, error)) (bool, error) {
+func (s *Service) visitCollectionSpecs(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, publishedOnly bool, visit func(*specRow) (bool, error)) (bool, error) {
+
 	var userID int64
-	if user != nil {
+	if user != nil && !publishedOnly {
 		userID = user.ID
 	}
 	var pivotBuiltin int

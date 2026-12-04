@@ -244,9 +244,18 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 		}
 		succeeded++
 		rels, skippedNoHash, skippedAmbiguous := convertWith(answer.Streams, req, look.packs, convertOptions{
-			origin: b.origin(), instance: b.instance, season: look.season, entryEpisode: look.entryEpisode, specialEpisode: look.specialEpisode,
+			lookupID: look.id, origin: b.origin(), instance: b.instance, season: look.season, entryEpisode: look.entryEpisode, specialEpisode: look.specialEpisode,
 			subtitleSealer: b.svc.sealer,
 		})
+		var movieLookup core.IDs
+		if look.kind == TypeMovie {
+			switch {
+			case strings.HasPrefix(look.id, "tt"):
+				movieLookup.IMDB = look.id
+			case strings.HasPrefix(look.id, "tmdb:"):
+				movieLookup.TMDB = req.IDs.TMDB
+			}
+		}
 		totalNoHash += skippedNoHash
 		totalAmbiguous += skippedAmbiguous
 		for _, rel := range rels {
@@ -254,6 +263,7 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 				continue
 			}
 			seen[rel.GUID] = true
+			rel.StremioMovieLookup = movieLookup
 			merged = append(merged, rel)
 			if len(merged) >= maxResults {
 				break
@@ -339,10 +349,14 @@ type stream struct {
 	// Ether is the optional per-stream block of an Ether source plugin
 	// (read by internal/plugins/adapters).
 	Ether json.RawMessage `json:"ether,omitempty"`
+	// ReleaseLabel is supplied by the Ether adapter when the stream has a
+	// separate video filename. It keeps the add-on's release identity.
+	ReleaseLabel string `json:"-"`
 }
 
 // behaviorHints is the part of a stream's behaviorHints Ether reads.
 type behaviorHints struct {
+	Cached       *bool  `json:"cached"`
 	Filename     string `json:"filename"`
 	VideoSize    int64  `json:"videoSize"`
 	BingeGroup   string `json:"bingeGroup"`
@@ -372,6 +386,7 @@ type convertOptions struct {
 	origin string
 	// instance identifies the configured addon in HTTP and NZB GUIDs.
 	instance string
+	lookupID string
 	season   int
 	// entryEpisode is the episode number inside the anime database entry
 	// the addon was asked for (0 for IMDb and TMDB lookups).
@@ -408,6 +423,11 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 	out = make([]core.Release, 0, min(len(streams), maxResults))
 	seen := make(map[string]bool, len(streams))
 	seenSkipped := make(map[string]bool, len(streams))
+	var episodeIMDb string
+	if id, _, episodic := strings.Cut(opts.lookupID, ":"); req.Type == core.TypeEpisode && req.Episode > 0 && !packs && episodic && strings.HasPrefix(id, "tt") {
+		episodeIMDb = imdbID(id)
+	}
+	aliases := append([]string{req.OriginalTitle, req.EnglishTitle}, req.AlternativeTitles...)
 	for i := range streams {
 		s := &streams[i]
 		text := s.Description
@@ -427,7 +447,23 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 			}
 			name = torrent
 		} else if name = pickName(req, file, torrent); name == "" {
-			continue
+			if episodeIMDb == "" || req.Season == 0 {
+				continue
+			}
+		}
+		if req.Type == core.TypeEpisode && req.Season > 0 && !req.Anime && !packs && req.Episode > 0 {
+			fileInfo := releaseparse.Parse(file)
+			if file != "" && !releaseparse.EpisodeNumberingUnknown(fileInfo) {
+				labelInfo := releaseparse.Parse(name)
+				if !releaseparse.EpisodeMatchesRequest(fileInfo, req) ||
+					releaseparse.SeriesTitleConflicts(fileInfo.Title, req.Title, nil, aliases) ||
+					releaseparse.SeriesTitleConflicts(labelInfo.Title, req.Title, nil, aliases) {
+					continue
+				}
+				if !releaseparse.EpisodeMatchesRequest(labelInfo, req) {
+					name = file
+				}
+			}
 		}
 		hash, idx, ambiguous := streamTorrent(s)
 		if idx >= 0 && s.FileIdx == nil {
@@ -485,7 +521,27 @@ func convertWith(streams []stream, req core.SearchRequest, packs bool, opts conv
 		}
 		rel.Info.Languages = streamLanguages(rel.Info.Languages, s.Name+"\n"+s.Title+"\n"+s.Description)
 		rel.Info = entryEpisodeIdentity(rel.Info, req, opts.entryEpisode)
-		rel.DebridCached, rel.DebridUncached = debridHints(s.Name)
+		if req.Type == core.TypeEpisode && req.Season > 0 && !req.Anime {
+			if releaseparse.SeriesTitleConflicts(rel.Info.Title, req.Title, nil, aliases) ||
+				(s.ReleaseLabel != "" && releaseparse.SeriesTitleConflicts(releaseparse.Parse(s.ReleaseLabel).Title, req.Title, nil, aliases)) {
+				continue
+			}
+			if !packs && req.Episode > 0 {
+				if !releaseparse.EpisodeNumberingUnknown(rel.Info) && !rel.Info.FullSeason && !releaseparse.EpisodeMatchesRequest(rel.Info, req) {
+					continue
+				}
+			}
+		}
+		rel.Name = cmp.Or(s.ReleaseLabel, rel.Name)
+		name = rel.Name
+		rel.StremioEpisodeIMDb = episodeIMDb
+		if rel.Name == "" {
+			rel.Name = req.Title
+			name = rel.Name
+		}
+		labels := s.Name + "\n" + s.Title + "\n" + s.Description
+		rel.DebridCached, rel.DebridUncached = debridHints(labels)
+		rel.StreamUncached = (s.BehaviorHints.Cached != nil && !*s.BehaviorHints.Cached) || uncachedLabel.MatchString(labels)
 		switch {
 		case hash != "":
 			rel.GUID = "btih:" + hash + guidSuffix(s, req, packs)
@@ -1024,8 +1080,9 @@ var hintKinds = map[string]string{
 	"OC": config.DebridOffcloud,
 }
 
-// debridHints reads the cached markers an addon configured with a debrid
-// key puts in a stream's name.
+var uncachedLabel = regexp.MustCompile(`(?i)(⏳|⬇|❌\s*not ready|\b(?:uncached|not cached)\b|\b(?:TR|TRN|Torrin|ND|NzbDAV|TorBox|AllDebrid|RealDebrid|Premiumize)\s+download\b)`)
+
+// debridHints reads provider-specific markers in an add-on’s formatted labels.
 func debridHints(text string) (cached, uncached []string) {
 	for _, idx := range hintRe.FindAllStringSubmatchIndex(text, -1) {
 		tag, marker := strings.ToUpper(text[idx[2]:idx[3]]), text[idx[4]:idx[5]]

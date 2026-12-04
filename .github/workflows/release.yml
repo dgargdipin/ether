@@ -6,6 +6,15 @@ name: Release
 # (Azure Artifact Signing via GitHub OIDC; signing failure fails the release)
 # -> signed update manifests + refreshed checksums -> publish.
 #
+# The versioned release page lists only what people download (installer,
+# DMG, deb, rpm, tarballs, portable zips, checksums.txt) under a generated
+# "Which file do I download?" table (scripts/release-page-notes.sh). Files
+# only Ether itself fetches live on the rolling "channels" pre-release: the
+# per-channel signed manifests, the bare update binaries
+# (ether-<version>-<os>-<arch>[.exe]), compatibility copies of the deb/rpm
+# packages, and the Blu-ray Java runtime archives (ether-bdj-<runtime>-*,
+# uploaded once per runtime version; see docs/bdj-runtime-release.md).
+#
 # Secrets used:
 #   ETHER_UPDATE_PRIVATE_KEY  base64 ed25519 (cmd/ether-release-sign keygen)
 #   ETHER_UPDATE_PUBLIC_KEY   base64 ed25519 public half (baked into builds)
@@ -64,7 +73,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -97,12 +106,45 @@ jobs:
             echo "::error::Write $notes with the major changes and upgrade notes before tagging."
             exit 1
           fi
+      # Ether downloads the optional Blu-ray Java runtime from the URLs baked
+      # into internal/disc/bdj/manifest.json. They must already be public on
+      # the channels release with the pinned bytes: a draft release's assets
+      # are not downloadable, and a missing runtime only shows up when an
+      # owner turns Java menus on.
+      - name: Require the embedded BD-J runtime downloads
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          base="https://github.com/$REPO/releases/download/channels/"
+          dir=$(mktemp -d)
+          jq -r '.artifacts | to_entries[] | "\(.key) \(.value.url) \(.value.sha256) \(.value.size)"' \
+            internal/disc/bdj/manifest.json > "$dir/list"
+          test -s "$dir/list"
+          while read -r platform url sha size; do
+            case "$url" in
+              "$base"ether-bdj-*.tar.gz) ;;
+              *)
+                echo "::error::BD-J $platform URL $url is not an ether-bdj-* asset on the channels release (scripts/generate-bdj-manifest.py)"
+                exit 1
+                ;;
+            esac
+            curl -fsSL --retry 3 --proto '=https' -o "$dir/bundle" "$url"
+            got_sha=$(sha256sum "$dir/bundle" | cut -d' ' -f1)
+            got_size=$(stat -c %s "$dir/bundle")
+            if [ "$got_sha" != "$sha" ] || [ "$got_size" != "$size" ]; then
+              echo "::error::BD-J $platform at $url is $got_size bytes, sha256 $got_sha; manifest pins $size bytes, sha256 $sha"
+              exit 1
+            fi
+            echo "verified BD-J $platform <- $url"
+          done < "$dir/list"
+          rm -rf "$dir"
       - id: ver
         run: |
           v="${GITHUB_REF_NAME#v}"
           echo "version=$v" >> "$GITHUB_OUTPUT"
           case "$v" in *-*) echo "channel=beta" >> "$GITHUB_OUTPUT" ;; *) echo "channel=stable" >> "$GITHUB_OUTPUT" ;; esac
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -154,7 +196,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -213,7 +255,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -459,7 +501,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -467,31 +509,32 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
-      - name: Stage bare binaries and refresh checksums
+      - name: Stage update files and refresh checksums
         env:
           VERSION: ${{ needs.goreleaser.outputs.version }}
         run: |
           set -euo pipefail
-          # Stage the bare binaries under unique names: the manifest's
+          # feed/ holds what only Ether downloads; it goes to the channels
+          # release, never the versioned release page. The manifest's
           # "binary" artifacts must resolve to exactly the bytes that were
-          # hashed (a bare executable), so they are attached to the release
-          # alongside the tarballs (see the attach step).
+          # hashed (a bare executable), and the version in each name keeps
+          # every release's binaries apart on the one channels release.
           mkdir -p feed
           b() { find artifacts/goreleaser-dist -path "*$1_$2*/$3" | head -n1; }
           stage() { # goos goarch srcname dstname
             src=$(b "$1" "$2" "$3")
             if [ -n "$src" ] && [ -f "$src" ]; then
-              cp "$src" "feed/$4"
-              echo "staged $4 <- $src"
+              cp "$src" "feed/ether-$VERSION-$4"
+              echo "staged ether-$VERSION-$4 <- $src"
             else
               echo "::error::no bare binary for $1/$2"
               exit 1
             fi
           }
-          stage linux amd64 ether ether-linux-amd64
-          stage linux arm64 ether ether-linux-arm64
+          stage linux amd64 ether linux-amd64
+          stage linux arm64 ether linux-arm64
           # goreleaser names the universal dir ether_darwin_all
-          stage darwin all ether ether-darwin-universal
+          stage darwin all ether darwin-universal
 
           # Windows bare binaries come from the windows job after Azure Artifact Signing,
           # never from the unsigned goreleaser-dist directories.
@@ -501,24 +544,38 @@ jobs:
               echo "::error::missing signed Windows binary: $src"
               exit 1
             fi
-            cp "$src" "feed/ether-windows-$arch.exe"
-            echo "staged ether-windows-$arch.exe <- $src (signed)"
+            cp "$src" "feed/ether-$VERSION-windows-$arch.exe"
+            echo "staged ether-$VERSION-windows-$arch.exe <- $src (signed)"
+          done
+
+          # Compatibility copies of the Linux packages. Updaters through at
+          # least v0.3.29 build a deb/rpm install's manual download link as
+          # <directory of the manifest's binary URL>/ether_<v>_linux_<arch>.<fmt>
+          # (internal/updater/manager.go manualDownload), and that directory
+          # is now the channels release. People download the originals from
+          # the versioned release page.
+          for arch in amd64 arm64; do
+            for fmt in deb rpm; do
+              src="artifacts/goreleaser-dist/ether_${VERSION}_linux_${arch}.${fmt}"
+              if [ ! -f "$src" ]; then
+                echo "::error::missing Linux package: $src"
+                exit 1
+              fi
+              cp "$src" feed/
+              echo "staged $(basename "$src") (updater link copy)"
+            done
           done
 
           # Re-derive checksums.txt so GoReleaser's Windows zip digests reflect
-          # the signed binaries and every attached installer / standalone binary
-          # has an entry matching the published bytes.
+          # the signed binaries and the installer and DMG have entries matching
+          # the published bytes. It covers the release page's files only; the
+          # signed manifest pins every update binary.
           grep -v '_windows_.*\.zip$' artifacts/goreleaser-dist/checksums.txt > checksums.raw
           for f in \
             "artifacts/windows-binaries/ether_${VERSION}_windows_amd64.zip" \
             "artifacts/windows-binaries/ether_${VERSION}_windows_arm64.zip" \
             "artifacts/macos-dmg/Ether-${VERSION}.dmg" \
-            "artifacts/windows-installer/EtherSetup-${VERSION}.exe" \
-            feed/ether-darwin-universal \
-            feed/ether-linux-amd64 \
-            feed/ether-linux-arm64 \
-            feed/ether-windows-amd64.exe \
-            feed/ether-windows-arm64.exe; do
+            "artifacts/windows-installer/EtherSetup-${VERSION}.exe"; do
             if [ ! -f "$f" ]; then
               echo "::error::missing release artifact for checksums.txt: $f"
               exit 1
@@ -529,6 +586,7 @@ jobs:
           LC_ALL=C sort -k2,2 -u checksums.raw > checksums.txt
           rm -f checksums.raw
           cat checksums.txt
+          ls -l feed
       - name: Build + sign channel manifest
         if: env.HAS_UPDATE_KEY == 'true'
         env:
@@ -540,6 +598,10 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -eu
+          # Bare binaries live on the channels release; the installers are
+          # the release page's own downloads. Every URL is absolute and
+          # signed, so updaters never derive a location from the tag.
+          feed="https://github.com/$REPO/releases/download/channels"
           base="https://github.com/$REPO/releases/download/v$VERSION"
           notes="https://github.com/$REPO/releases/tag/v$VERSION"
           args=()
@@ -551,11 +613,13 @@ jobs:
               exit 1
             fi
           }
-          add feed/ether-linux-amd64          linux   amd64     binary    "$base/ether-linux-amd64"
-          add feed/ether-linux-arm64          linux   arm64     binary    "$base/ether-linux-arm64"
-          add feed/ether-darwin-universal     darwin  universal binary    "$base/ether-darwin-universal"
-          add feed/ether-windows-amd64.exe    windows amd64     binary    "$base/ether-windows-amd64.exe"
-          add feed/ether-windows-arm64.exe    windows arm64     binary    "$base/ether-windows-arm64.exe"
+          for target in linux:amd64 linux:arm64 darwin:universal windows:amd64 windows:arm64; do
+            os=${target%%:*} arch=${target#*:}
+            ext=""
+            if [ "$os" = windows ]; then ext=.exe; fi
+            name="ether-$VERSION-$os-$arch$ext"
+            add "feed/$name" "$os" "$arch" binary "$feed/$name"
+          done
           add "artifacts/macos-dmg/Ether-$VERSION.dmg"              darwin  universal installer "$base/Ether-$VERSION.dmg"
           add "artifacts/windows-installer/EtherSetup-$VERSION.exe" windows amd64     installer "$base/EtherSetup-$VERSION.exe"
           # Staged rollout: automatic installs spread over 24h on stable,
@@ -601,18 +665,32 @@ jobs:
           if [ "$CHANNEL" = stable ]; then
             docker buildx imagetools create --tag "$image:latest" "$image:candidate-$commit"
           fi
-      - name: Attach manifest + publish release
+      - name: Upload update files, publish release, move the channel
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.goreleaser.outputs.version }}
           CHANNEL: ${{ needs.goreleaser.outputs.channel }}
         run: |
-          set -eu
+          set -euo pipefail
           notes="release-notes/v$VERSION.md"
           test -s "$notes"
-          gh release edit "v$VERSION" --notes-file "$notes"
-          gh release upload "v$VERSION" checksums.txt feed/ether-* --clobber
+          scripts/release-page-notes.sh "$VERSION" "$notes" > release-page.md
+
+          if ! gh release view channels >/dev/null 2>&1; then
+            gh release create channels --prerelease --latest=false \
+              --title "Update channels" \
+              --notes "Files Ether downloads by itself: signed update manifests, update binaries and the Blu-ray Java runtime. Not a release; do not delete. Downloads for people are on each version's release page."
+          fi
+          # Everything the manifest points at is public before the manifest
+          # moves (the last upload below).
+          gh release upload channels feed/* --clobber
+
+          gh release edit "v$VERSION" --notes-file release-page.md
+          gh release upload "v$VERSION" checksums.txt --clobber
           if [ -f "$CHANNEL.json" ]; then
+            # Compatibility copy: updaters before v0.2.4 read
+            # releases/latest/download/stable.json. The weekly
+            # refresh-update-feed workflow renews this copy too.
             gh release upload "v$VERSION" "$CHANNEL.json" "$CHANNEL.json.sig" --clobber
           else
             echo "::warning::ETHER_UPDATE_PRIVATE_KEY not set — publishing WITHOUT a signed update manifest. Tray update checks will find nothing."
@@ -623,16 +701,43 @@ jobs:
             gh release edit "v$VERSION" --draft=false --latest
           fi
           # Only once the release (and so every artifact URL in the
-          # manifest) is public: every channel's current manifest also lives
-          # on the rolling "channels" pre-release, the updater's default
-          # feed. releases/latest never points at a beta, so beta.json could
-          # not be found there. Older installs still read stable.json from
-          # releases/latest, which the upload above keeps serving.
+          # manifest) is public: every channel's current manifest lives on
+          # the rolling "channels" pre-release, the updater's default feed
+          # since v0.2.4. releases/latest never points at a beta, so
+          # beta.json could not be found there.
           if [ -f "$CHANNEL.json" ]; then
-            if ! gh release view channels >/dev/null 2>&1; then
-              gh release create channels --prerelease --latest=false \
-                --title "Update channels" \
-                --notes "Signed update manifests for each channel, read by Ether's updater. Not a release; do not delete."
-            fi
             gh release upload channels "$CHANNEL.json" "$CHANNEL.json.sig" --clobber
           fi
+      # Keeps the channels release under GitHub's per-release asset limit.
+      # Removes update binaries and package copies of all but the newest
+      # versions and the versions the channel manifests point at. Never touches manifests or ether-bdj-* runtimes: released
+      # builds download a runtime from the URL baked into them, forever.
+      - name: Prune old update files from the channels release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.goreleaser.outputs.version }}
+        run: |
+          set -euo pipefail
+          keep=8
+          gh release view channels --json assets --jq '.assets[].name' > channel-assets.txt
+          sed -nE \
+            -e 's/^ether-([0-9][0-9A-Za-z.-]*)-(linux|darwin|windows)-(amd64|arm64|universal)(\.exe)?$/\1 &/p' \
+            -e 's/^ether_([0-9][0-9A-Za-z.-]*)_linux_(amd64|arm64)\.(deb|rpm)$/\1 &/p' \
+            channel-assets.txt > versioned.txt
+          # Never prune a version a published channel manifest points at
+          # (a stable release stays live while betas pile up).
+          printf '%s\n' "$VERSION" > live.txt
+          for channel in stable beta; do
+            if grep -qx "$channel.json" channel-assets.txt; then
+              gh release download channels --pattern "$channel.json" --output - | jq -r '.version' >> live.txt
+            fi
+          done
+          cut -d' ' -f1 versioned.txt | sort -uV > versions.txt
+          head -n "-$keep" versions.txt | grep -vxFf live.txt > prune.txt || true
+          while read -r old; do
+            awk -v v="$old" '$1 == v { print $2 }' versioned.txt | while read -r name; do
+              echo "pruning $name"
+              gh release delete-asset channels "$name" --yes ||
+                echo "::warning::could not delete $name from the channels release"
+            done
+          done < prune.txt

@@ -30,6 +30,10 @@ type liveWindowFake struct {
 
 func (f *liveWindowFake) LiveGuideWindowAvailable() bool { return f.available }
 
+func (f *liveWindowFake) VisibleTo(_ context.Context, viewer *frontend.User) bool {
+	return viewer != nil && f.available
+}
+
 func (f *liveWindowFake) GuideWindowBatch(_ context.Context, _ *frontend.Viewer, q frontend.LiveGuideWindowQuery) (frontend.LiveGuideWindow, error) {
 	f.calls++
 	f.lastQuery = q

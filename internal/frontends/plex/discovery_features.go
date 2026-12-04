@@ -111,6 +111,9 @@ func (s *Server) discoveryHubsFor(ctx context.Context, pr *Request, limit int, s
 			out = append(out, hubSpec{Hub: h})
 		}
 	}
+	if !section && d.HomeAvailability != nil {
+		add(frontend.RowRecommendation, d.HomeAvailability)
+	}
 	if d.Watchlist != nil {
 		add(frontend.RowWatchlist, func(ctx context.Context, viewer *frontend.User, limit int) ([]frontend.Hub, error) {
 			return d.Watchlist.Hubs(ctx, viewer, limit, pr.Language)
@@ -146,7 +149,7 @@ func (s *Server) discoveryRemoveContinue(ctx context.Context, pr *Request, key f
 	return s.discovery().Personal.RemoveContinue(ctx, pr.User.ID, key)
 }
 
-func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, show *frontend.Title, m *model.Metadata, detail bool) {
+func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, show *frontend.Title, m *model.Metadata, allowTranslation bool) {
 	d := s.discovery()
 	if d == nil || t == nil || pr.User == nil || !s.titleAllowed(pr.User, t) {
 		return
@@ -159,7 +162,7 @@ func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, 
 		m.Tagline = localized.Tagline
 	}
 	if d.OverviewTranslate != nil && pr.Language != "" {
-		if summary, tagline, ok := d.OverviewTranslate(ctx, t, pr.Language, detail); ok {
+		if summary, tagline, ok := d.OverviewTranslate(ctx, t, pr.Language, allowTranslation); ok {
 			if summary != "" {
 				m.Summary = summary
 			}
@@ -362,7 +365,13 @@ func (s *Server) serveDiscoveryPoster(w http.ResponseWriter, r *http.Request, k 
 			}
 		}
 	} else {
-		data, ct, e = d.RenderArtwork(ctx, pr.User, t, kind, lang)
+		sourceWidth := photoSourceWidth(r, t.Type == frontend.TypeEpisode || kind == "backdrop")
+		if sourceWidth == 0 && height == 0 {
+			sourceWidth = unsizedImageWidth(r, "poster", 500)
+		} else if sourceWidth == 0 {
+			sourceWidth = min(height*2, 4000)
+		}
+		data, ct, e = d.RenderArtworkSized(ctx, pr.User, t, kind, lang, kitimages.PosterWidthBucket(sourceWidth))
 	}
 	if e != nil {
 		writeHTTPError(w, 404)

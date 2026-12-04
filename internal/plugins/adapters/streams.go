@@ -1120,6 +1120,17 @@ func (e *Engine) ListFiles(ctx context.Context, releaseID string, nzbData []byte
 	return nil, core.ErrNotAvailable
 }
 
+// ListFilesWith forwards NZB release file listing with an opt-in to skip the
+// content probe to the wrapped streaming engine.
+func (e *Engine) ListFilesWith(ctx context.Context, releaseID string, nzbData []byte, skipProbe bool) ([]core.ReleaseFile, core.ReleaseListStats, error) {
+	if lister, ok := e.inner.(interface {
+		ListFilesWith(context.Context, string, []byte, bool) ([]core.ReleaseFile, core.ReleaseListStats, error)
+	}); ok {
+		return lister.ListFilesWith(ctx, releaseID, nzbData, skipProbe)
+	}
+	return nil, core.ReleaseListStats{}, core.ErrNotAvailable
+}
+
 // ListArchiveMembers forwards bounded NZB archive member listing (RAR, 7z, ZIP)
 // to the wrapped streaming engine.
 func (e *Engine) ListArchiveMembers(ctx context.Context, nzbData []byte) (map[int][]core.ReleaseMember, error) {
@@ -1152,6 +1163,24 @@ func (e *Engine) CheckArticles(ctx context.Context, releaseID string, nzbData []
 		return checker.CheckArticles(ctx, releaseID, nzbData)
 	}
 	return core.UsenetCheckResult{}, core.ErrNotAvailable
+}
+
+// CheckFileArticles forwards a targeted article check to the streaming engine.
+func (e *Engine) CheckFileArticles(ctx context.Context, releaseID string, nzbData []byte, target *core.ReleaseTarget) (core.UsenetCheckResult, error) {
+	if checker, ok := e.inner.(interface {
+		CheckFileArticles(context.Context, string, []byte, *core.ReleaseTarget) (core.UsenetCheckResult, error)
+	}); ok {
+		return checker.CheckFileArticles(ctx, releaseID, nzbData, target)
+	}
+	return core.UsenetCheckResult{}, core.ErrNotAvailable
+}
+
+// OpenForProbe forwards an NZB metadata-only open to the streaming engine.
+func (e *Engine) OpenForProbe(ctx context.Context, releaseID string, data []byte) (core.MediaSource, error) {
+	if opener, ok := e.inner.(core.NZBProbeOpener); ok {
+		return opener.OpenForProbe(ctx, releaseID, data)
+	}
+	return nil, core.ErrNotAvailable
 }
 
 type localFileSource struct {

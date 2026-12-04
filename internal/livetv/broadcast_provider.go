@@ -563,7 +563,7 @@ func (p *providerBroadcastPlanner) open(ctx context.Context) (transcode.Decoder,
 			var err error
 			resID := "broadcast-" + c.ID + "-" + strconv.FormatUint(p.linkSeq.Add(1), 10)
 			link, err = p.s.linkSteadySourceWithState(ctx, c, src, resID, 0, direct, cached, nil)
-			if errors.Is(err, ErrProviderBusy) || errors.Is(err, ErrProviderPaced) {
+			if errors.Is(err, ErrProviderBusy) || errors.Is(err, ErrProviderPaced) || errors.Is(err, ErrProviderAccountInactive) {
 				busy[id] = true
 				// Reopening the stalled input can share its slot. Defer that
 				// reopen so another input can win, or free the slot and retry

@@ -67,18 +67,25 @@ func (s *Server) publishedKindSections(ctx context.Context) []Section {
 				}
 			}
 		}
+		var pluginSorts []string
+		for _, sort := range v.Sorts {
+			if !strings.HasPrefix(sort, "field:") {
+				pluginSorts = append(pluginSorts, sort)
+			}
+		}
 		out = append(out, Section{
-			ID:           id,
-			Type:         frontend.MediaType(base),
-			Title:        v.Name,
-			LibraryID:    frontend.LibraryID(id),
-			PluginID:     v.PluginID,
-			KindKey:      v.KindKey,
-			Subset:       v.Subset,
-			PluginSorts:  append([]string(nil), v.Sorts...),
-			PluginFacets: append([]frontend.ViewFacet(nil), v.Facets...),
-			ListLevels:   v.ListLevels,
-			TabKinds:     tabKinds,
+			ID:                 id,
+			Type:               frontend.MediaType(base),
+			Title:              v.Name,
+			LibraryID:          frontend.LibraryID(id),
+			GeneratedCatalogue: v.GeneratedCatalogue,
+			PluginID:           v.PluginID,
+			KindKey:            v.KindKey,
+			Subset:             v.Subset,
+			PluginSorts:        pluginSorts,
+			PluginFacets:       append([]frontend.ViewFacet(nil), v.Facets...),
+			ListLevels:         v.ListLevels,
+			TabKinds:           tabKinds,
 		})
 	}
 	return out

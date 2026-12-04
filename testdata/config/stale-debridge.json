@@ -1,0 +1,19 @@
+{
+  "plex": {
+    "claimed": true,
+    "token": "fixture-plex-owner",
+    "secureConnections": "legacy-mode"
+  },
+  "debrid": {
+    "providers": [
+      {
+        "id": "stale-debridge",
+        "name": "Old Debridge",
+        "kind": "debridge",
+        "apiKey": "fixture-debridge-key",
+        "enabled": true,
+        "priority": 0
+      }
+    ]
+  }
+}

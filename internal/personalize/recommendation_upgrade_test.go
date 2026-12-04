@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,11 +55,20 @@ func TestRecommendationHistoryUpgrade(t *testing.T) {
 	}
 	play("home.expired", 1, shown.AddDate(0, 0, -16).Add(time.Hour), 0)
 
-	upgrade := func(db *sql.DB) {
+	upgrade := func(db *sql.DB, wantProgress []int) {
 		t.Helper()
 		opts := Options{DB: db, Now: func() time.Time { return now }, Location: time.UTC, Retention: 14 * 24 * time.Hour}
-		if err := opts.UpgradeRecommendationHistory(ctx); err != nil {
+		var completed []int
+		progressCtx := store.WithWorkProgress(ctx, func(name string, done, total int) {
+			if name == "personalize/8" && total == 3 {
+				completed = append(completed, done)
+			}
+		})
+		if err := opts.UpgradeRecommendationHistory(progressCtx); err != nil {
 			t.Fatal(err)
+		}
+		if !slices.Equal(completed, wantProgress) {
+			t.Fatalf("history upgrade progress = %v, want %v", completed, wantProgress)
 		}
 	}
 	restore := func(db *sql.DB) *sql.DB {
@@ -94,11 +105,49 @@ func TestRecommendationHistoryUpgrade(t *testing.T) {
 	}
 
 	legacyRestore := restore(src)
-	upgrade(legacyRestore)
+	upgrade(legacyRestore, []int{0, 1, 2, 3})
 	verify(legacyRestore)
-	upgrade(legacyRestore)
+	upgrade(legacyRestore, nil)
 	verify(legacyRestore)
 	modernRestore := restore(legacyRestore)
-	upgrade(modernRestore)
+	upgrade(modernRestore, nil)
 	verify(modernRestore)
+}
+
+func TestRecommendationTitleHistorySeeksWithinDay(t *testing.T) {
+	t.Setenv(store.TestPostgresEnv, "")
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	// A busy day and repeated viewers are the distribution that caused
+	// SQLite to read and sort the remaining day for every 128-row page.
+	if _, err := db.ExecContext(ctx, `WITH RECURSIVE seq(n) AS (
+		VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<8192
+	) INSERT INTO personalize_item_impressions(user_id,day,item_key,hub_id,kind,first_at,last_at)
+	SELECT 1+n%20,20261127,n,'home.top10','top10',0,0 FROM seq;
+	ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+recommendationTitleHistorySQL,
+		20261127, 20261127, 10, 4096, "home.top10", recommendationHistoryBatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	description := strings.Join(plan, "\n")
+	if !strings.Contains(description, "personalize_item_impr_history ((day,user_id,item_key,hub_id)>") ||
+		strings.Contains(description, "TEMP B-TREE") {
+		t.Fatalf("expected an ordered seek on the full cursor, got:\n%s", description)
+	}
 }

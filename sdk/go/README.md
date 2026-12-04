@@ -61,7 +61,7 @@ Declare `CapEvents` with `Contributes.Events.Publish` to emit schema-validated c
 
 ## Debrid cache hints
 
-Declare `CapDebridCacheHints` and implement `Routes.DebridCacheHints` to answer `POST /ether/debrid/hints` with the listed torrents a debrid service holds (`DebridCacheHintsResponse.Cached`, info hash to provider kinds). Ether calls it only on a viewer's Play, under a 500 ms deadline; see `docs/plugin-debrid.md`.
+Declare `CapDebridCacheHints` and implement `Routes.DebridCacheHints` to answer `POST /ether/debrid/hints` with the listed torrents a debrid service holds (`DebridCacheHintsResponse.Cached`, info hash to provider kinds). Ether sends Play hints to it only on a viewer's Play, under a 500 ms deadline; see `docs/plugin-debrid.md`. Declare `CapDebridCacheHintsSearch` (on its own or as well) to get the same route when a title's search results are gathered, under a deadline of up to 2 s given in `X-Ether-Deadline`.
 
 ## WS8b interoperability test
 

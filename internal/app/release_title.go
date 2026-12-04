@@ -79,6 +79,10 @@ func (a *App) releaseTitleIDs(ctx context.Context, kind core.MediaType, title st
 // mis-tagged on a TV episode). Any conflict that maps to another title of the
 // same media type or cannot be verified returns TitleIDConflict.
 func (a *App) verifyTitleIDs(ctx context.Context, kind core.MediaType, reported, expected core.IDs) (resolver.TitleIDVerdict, error) {
+	return a.verifyTitleIDsWithTVmaze(ctx, kind, reported, expected, "https://api.tvmaze.com")
+}
+
+func (a *App) verifyTitleIDsWithTVmaze(ctx context.Context, kind core.MediaType, reported, expected core.IDs, tvmazeURL string) (resolver.TitleIDVerdict, error) {
 	if a.tmdb == nil || !a.tmdb.HasKey() {
 		// The verifier caches definitive verdicts. Unavailable metadata must
 		// leave the conflict unresolved so adding a key can retry it.
@@ -90,6 +94,7 @@ func (a *App) verifyTitleIDs(ctx context.Context, kind core.MediaType, reported,
 	// First refresh TMDB's live external IDs for the expected title so stale
 	// catalogue TVDB/IMDb mappings do not reject valid releases.
 	liveExpected := expected
+	var liveShowIMDb string
 	switch kind {
 	case core.TypeShow:
 		detail, err := a.tmdb.TVDetails(ctx, expected.TMDB)
@@ -100,6 +105,7 @@ func (a *App) verifyTitleIDs(ctx context.Context, kind core.MediaType, reported,
 		} else if detail != nil && detail.ID == expected.TMDB && detail.ExternalIDs != nil {
 			if detail.ExternalIDs.IMDBID != "" {
 				liveExpected.IMDB = detail.ExternalIDs.IMDBID
+				liveShowIMDb = canonicalIMDB(detail.ExternalIDs.IMDBID)
 			}
 			if detail.ExternalIDs.TVDBID > 0 {
 				liveExpected.TVDB = detail.ExternalIDs.TVDBID
@@ -205,13 +211,18 @@ func (a *App) verifyTitleIDs(ctx context.Context, kind core.MediaType, reported,
 		}
 	}
 
-	// Check conflicting TVDB ID via TMDB /find.
+	// Check conflicting TVDB ID via TMDB /find. When TMDB has no mapping,
+	// TVmaze can still identify a legacy TVDB ID through the live show's IMDb ID.
 	if reported.TVDB > 0 && reported.TVDB != liveExpected.TVDB {
 		found, err := a.tmdb.FindByExternalID(ctx, "tvdb_id", strconv.FormatInt(reported.TVDB, 10))
-		if err != nil {
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
 			return resolver.TitleIDConflict, err
 		}
 		v, wm, c := classifyFind(found)
+		var official tvdbAliasSource
+		if kind == core.TypeShow && !v && !wm && !c {
+			official = a.tvdbAliasSource()
+		}
 		switch {
 		case c:
 			return resolver.TitleIDConflict, nil
@@ -219,6 +230,12 @@ func (a *App) verifyTitleIDs(ctx context.Context, kind core.MediaType, reported,
 			verifiedAny = true
 		case wm:
 			wrongMediaAny = true
+		case kind == core.TypeShow && (liveShowIMDb != "" || official != nil) && !unverifiedConflict && !wrongMediaAny:
+			if err := a.tvmaze.verify(ctx, tvmazeURL, reported.TVDB, liveExpected.TMDB, liveShowIMDb, official); err != nil {
+				// The alias cache owns the shorter retry window for negative verdicts.
+				return resolver.TitleIDConflict, err
+			}
+			verifiedAny = true
 		default:
 			unverifiedConflict = true
 		}

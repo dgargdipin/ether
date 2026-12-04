@@ -903,3 +903,49 @@ func TestProfileDecisionNegotiatesAnotherAudioCodecForTrueHD(t *testing.T) {
 		t.Fatalf("decision %+v err=%v", d, err)
 	}
 }
+
+func TestSubtitleProfilesCoverProbedImageNames(t *testing.T) {
+	for _, tc := range []struct{ declared, probed string }{
+		{"pgssub", "pgs"},
+		{"PGSSUB", "pgs"},
+		{"pgs", "pgs"},
+		{"hdmv_pgs_subtitle", "pgs"},
+		{"dvdsub", "vobsub"},
+		{"dvd_subtitle", "vobsub"},
+		{"dvbsub", "dvbsub"},
+		{"dvb_subtitle", "dvbsub"},
+		{"PGSSUB, dvd_subtitle", "pgs"},
+		{"PGSSUB, dvd_subtitle", "vobsub"},
+	} {
+		caps := core.ClientCaps{Profiles: &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{{Format: tc.declared, Method: "Embed"}}}}
+		applySubtitleProfiles(&caps)
+		if !slices.Contains(caps.SubtitleCodecs, tc.probed) {
+			t.Errorf("Embed %q: subtitle codecs %v lack probed %q", tc.declared, caps.SubtitleCodecs, tc.probed)
+		}
+	}
+	caps := core.ClientCaps{Profiles: &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{{Format: "pgssub", Method: "Encode"}, {Format: "pgssub", Method: "External"}}}}
+	applySubtitleProfiles(&caps)
+	if slices.Contains(caps.SubtitleCodecs, "pgs") {
+		t.Fatalf("non-Embed PGS declarations must not count as native rendering: %v", caps.SubtitleCodecs)
+	}
+}
+
+func TestDeclaredEmbeddedPGSDirectPlaysWithoutBurn(t *testing.T) {
+	// Swiftfin's MPV player declares Embed pgssub and plays MKV directly;
+	// the probe names the track pgs. Selecting it must not force a burn-in
+	// video transcode.
+	info := core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080}, {Index: 1, Type: "audio", Codec: "ac3", Channels: 6}, {Index: 2, Type: "subtitle", Codec: "pgs"}}}
+	profiles := &core.ClientCapabilityProfiles{
+		DirectPlay:  []core.ClientDirectPlayProfile{{MediaType: "video", Containers: []string{"mkv"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"ac3", "aac"}}},
+		Transcoding: []core.ClientTranscodeProfile{{MediaType: "video", Delivery: "hls", Containers: []string{"mp4"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac", "ac3"}}},
+		Subtitles:   []core.ClientSubtitleProfile{{Format: "pgssub", Method: "Embed"}, {Format: "pgssub", Method: "Encode"}},
+	}
+	caps := core.ClientCaps{Profiles: profiles, Containers: []string{"mkv"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"ac3", "aac"}, Product: "Swiftfin tvOS"}
+	applySubtitleProfiles(&caps)
+	req := frontend.PlanRequest{Caps: caps, Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: 1, SubtitleStream: 2}}}
+	b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Transcoder: profileTranscoder{}}}
+	d, err := b.decideProfile(&core.PlaySession{Info: info}, req)
+	if err != nil || d.Kind != core.DecisionDirectPlay || d.BurnSubtitles {
+		t.Fatalf("declared embedded PGS: decision %+v err=%v", d, err)
+	}
+}

@@ -6,8 +6,10 @@ import (
 )
 
 func (s *Service) refreshTimelineGuide(ctx context.Context) error {
-	s.virtualGuide.buildMu.Lock()
-	defer s.virtualGuide.buildMu.Unlock()
+	if err := s.virtualGuide.build.acquire(ctx); err != nil {
+		return err
+	}
+	defer s.virtualGuide.build.release()
 	var epoch int64
 	if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&epoch); err != nil {
 		return err

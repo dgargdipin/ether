@@ -114,4 +114,7 @@ CREATE TABLE plexwatch_pms_held_item (
   checked_at INTEGER NOT NULL,
   PRIMARY KEY (server_id, pms_key)
 );`)
+	store.Register("plexwatch_pms", 5, `
+ALTER TABLE plexwatch_pms ADD COLUMN shares_uplink INTEGER NOT NULL DEFAULT 0;
+`)
 }

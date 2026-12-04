@@ -242,3 +242,281 @@ func TestLiveProviderActivityShapeAndMasking(t *testing.T) {
 		}
 	}
 }
+
+// The tune blames the account only when the provider reports every login
+// disabled or expired; a login whose playlist could not be fetched says
+// nothing about the account, so that case stays "busy".
+func TestProviderLoginInactiveOnlyWhenProviderSaysSo(t *testing.T) {
+	ctx := context.Background()
+	raw := "https://panel.example/live/first/secret/1.ts"
+	expired := time.Now().Add(-time.Hour)
+	cases := []struct {
+		name     string
+		src      Source
+		inactive bool
+	}{
+		{"all disabled or expired", Source{ID: "a", Auth: &SourceAuth{Type: "xtream", Server: "https://panel.example", Username: "first", Password: "secret"},
+			Account: &ProviderAccount{Status: "Disabled"},
+			Logins:  []ProviderLogin{{ID: "second", Username: "second", Password: "x", Account: &ProviderAccount{Status: "Active", ExpiresAt: &expired}}}}, true},
+		{"playlist unreachable", Source{ID: "b", Auth: &SourceAuth{Type: "xtream", Server: "https://panel.example", Username: "first", Password: "secret"},
+			Account: &ProviderAccount{Status: "Disabled"},
+			Logins:  []ProviderLogin{{ID: "second", Username: "second", Password: "x", Error: "could not fetch this login's playlist"}}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testService(t, Options{})
+			src := tc.src
+			s.setSourceEntry(src.ID, authEntry{pool: &src, at: time.Now()})
+			_, err := s.leaseLogin(ctx, src.ID, raw, http.Header{})
+			if got := errors.Is(err, ErrProviderAccountInactive); got != tc.inactive {
+				t.Fatalf("lease error %v: inactive=%v, want %v", err, got, tc.inactive)
+			}
+			if !tc.inactive && !errors.Is(err, ErrProviderBusy) {
+				t.Fatalf("lease error %v, want busy", err)
+			}
+			if code := Diagnose("tune", err).Code; tc.inactive && code != "provider_account_inactive" {
+				t.Fatalf("diagnosis %q", code)
+			}
+		})
+	}
+}
+
+// A real Xtream refresh must carry explicit panel-reported inactive statuses
+// through to the login pool without misclassifying them as fetch failures,
+// while still treating unreachable panel checks as "busy".
+func TestProviderLoginInactiveThroughXtreamRefresh(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name          string
+		primaryStatus string // empty => HTTP 500
+		secondStatus  string // empty => HTTP 500
+		wantInactive  bool
+		wantSecondErr bool
+	}{
+		{"all explicitly disabled", "Disabled", "Disabled", true, false},
+		{"primary disabled secondary expired", "Disabled", "Expired", true, false},
+		{"secondary unreachable stays busy", "Disabled", "", false, true},
+		{"primary unreachable stays busy", "", "Disabled", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			statuses := map[string]string{"first": "Active", "second": "Active"}
+			panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/xmltv.php" {
+					_, _ = w.Write([]byte(`<?xml version="1.0"?><tv></tv>`))
+					return
+				}
+				if r.URL.Path != "/player_api.php" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				q := r.URL.Query()
+				switch q.Get("action") {
+				case "get_live_categories":
+					_, _ = w.Write([]byte(`[{"category_id":"1","category_name":"News"}]`))
+				case "get_live_streams":
+					_, _ = w.Write([]byte(`[{"num":1,"name":"News One","stream_type":"live","stream_id":101,"category_id":"1"}]`))
+				case "":
+					mu.Lock()
+					st := statuses[q.Get("username")]
+					mu.Unlock()
+					if st == "" {
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					_, _ = fmt.Fprintf(w, `{"user_info":{"auth":1,"status":%q,"max_connections":"1","allowed_output_formats":["ts"]}}`, st)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer panel.Close()
+
+			s := testService(t, Options{HTTPClient: panel.Client()})
+			src := Source{
+				ID:   "xtream-pool",
+				Name: "Panel",
+				Auth: &SourceAuth{Type: "xtream", Server: panel.URL, Username: "first", Password: "secret"},
+				Logins: []ProviderLogin{
+					{ID: "second", Username: "second", Password: "other"},
+				},
+			}
+			if _, err := s.ImportSource(ctx, src); err != nil {
+				t.Fatalf("initial import: %v", err)
+			}
+
+			mu.Lock()
+			statuses["first"] = tc.primaryStatus
+			statuses["second"] = tc.secondStatus
+			mu.Unlock()
+
+			refreshed, err := s.RefreshSource(ctx, src.ID)
+			if err != nil {
+				t.Fatalf("refresh: %v", err)
+			}
+			if len(refreshed.Logins) != 1 {
+				t.Fatalf("refreshed logins: %+v", refreshed.Logins)
+			}
+			if gotErr := refreshed.Logins[0].Error != ""; gotErr != tc.wantSecondErr {
+				t.Fatalf("secondary login Error=%q, wantErr=%v", refreshed.Logins[0].Error, tc.wantSecondErr)
+			}
+			if tc.secondStatus != "" && (refreshed.Logins[0].Account == nil || refreshed.Logins[0].Account.Status != tc.secondStatus) {
+				t.Fatalf("secondary account after refresh: %+v, want status %q", refreshed.Logins[0].Account, tc.secondStatus)
+			}
+
+			raw := panel.URL + "/live/first/secret/101.ts"
+			_, err = s.leaseLogin(ctx, src.ID, raw, http.Header{})
+			if got := errors.Is(err, ErrProviderAccountInactive); got != tc.wantInactive {
+				t.Fatalf("lease error %v: inactive=%v, want %v", err, got, tc.wantInactive)
+			}
+			if !tc.wantInactive && !errors.Is(err, ErrProviderBusy) {
+				t.Fatalf("lease error %v, want busy", err)
+			}
+			if tc.wantInactive && Diagnose("tune", err).Code != "provider_account_inactive" {
+				t.Fatalf("diagnosis %q, want provider_account_inactive", Diagnose("tune", err).Code)
+			}
+		})
+	}
+}
+
+// Provider account refusal (ErrProviderAccountInactive) must not count against
+// an input's health or put it into cooldown in any playback mode.
+func TestProviderAccountInactiveLeavesSourceHealthAlone(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T, opts Options, chMod func(*Channel)) (*Service, Channel, StreamSource) {
+		t.Helper()
+		s := testService(t, opts)
+		src := Source{
+			ID:        "inactive-pool",
+			Name:      "Inactive Provider",
+			LoginPool: true,
+			Auth:      &SourceAuth{Type: "xtream", Server: "https://panel.example", Username: "first", Password: "secret"},
+			Account:   &ProviderAccount{Status: "Disabled"},
+			Logins:    []ProviderLogin{{ID: "second", Username: "second", Password: "x", Account: &ProviderAccount{Status: "Expired"}}},
+		}
+		b, err := s.encodeSource(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.o.DB.Exec(`INSERT INTO livetv_sources(id,data) VALUES(?,?)`, src.ID, b); err != nil {
+			t.Fatal(err)
+		}
+		input := StreamSource{ID: "in1", URL: "https://panel.example/live/first/secret/1.ts", Enabled: true}
+		ch := Channel{
+			ID:            "ch-inactive",
+			Name:          "News",
+			Number:        "1",
+			Kind:          "iptv",
+			SourceID:      src.ID,
+			Enabled:       true,
+			StreamSources: []StreamSource{input},
+		}
+		if chMod != nil {
+			chMod(&ch)
+		}
+		saved, err := s.SaveChannel(ctx, ch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, saved, saved.StreamSources[0]
+	}
+
+	assertUntouched := func(t *testing.T, s *Service, ch Channel, input StreamSource) {
+		t.Helper()
+		if st := s.sourceStatus(ch.ID, input); st.Failures != 0 || !st.RetryAfter.IsZero() || st.LastError != "" {
+			t.Fatalf("source health dirtied: %+v", st)
+		}
+		if sh, ok := s.sourceHistory(ch.ID, input); ok && (sh.Failures != 0 || sh.OpenFailures != 0 || !sh.RetryAfter.IsZero() || sh.LastError != "") {
+			t.Fatalf("source history dirtied: %+v", sh)
+		}
+	}
+
+	t.Run("direct tune", func(t *testing.T) {
+		s, ch, input := setup(t, Options{}, nil)
+		for attempt := 1; attempt <= 2; attempt++ {
+			_, err := s.Tune(ctx, &core.User{ID: 1}, ch.ID, core.ClientCaps{})
+			if !errors.Is(err, ErrProviderAccountInactive) {
+				t.Fatalf("attempt %d: got %v (code %q), want ErrProviderAccountInactive", attempt, err, Diagnose("tune", err).Code)
+			}
+			if code := Diagnose("tune", err).Code; code != "provider_account_inactive" {
+				t.Fatalf("attempt %d: diagnosis %q, want provider_account_inactive", attempt, code)
+			}
+			assertUntouched(t, s, ch, input)
+		}
+	})
+
+	t.Run("passthrough failover", func(t *testing.T) {
+		s, ch, input := setup(t, Options{}, nil)
+		p := &passthroughProducer{
+			s:   s,
+			c:   ch,
+			src: input,
+			log: s.logger(),
+			tl:  newOwnedTimeline(ch.ID, s.logger(), nil, 0, nil),
+		}
+		if p.failover(ctx) {
+			t.Fatal("failover unexpectedly succeeded on inactive account")
+		}
+		assertUntouched(t, s, ch, input)
+	})
+
+	t.Run("relay recover", func(t *testing.T) {
+		s, ch, input := setup(t, Options{}, nil)
+		ss := &session{
+			ctx:          s.serviceContext(),
+			info:         SessionInfo{Channel: ch},
+			inputSource:  input,
+			inputURL:     input.URL,
+			inputHeaders: http.Header{},
+		}
+		p := &relayProducer{s: s, log: s.logger()}
+		p.sess.Store(ss)
+		p.recover(ctx, "source failed")
+		assertUntouched(t, s, ch, input)
+	})
+
+	t.Run("broadcast admission", func(t *testing.T) {
+		s, ch, input := setup(t, Options{Transcoder: admissionTranscoder{}}, func(c *Channel) {
+			c.Stability = stabilityRockSolid
+			c.Screens = &ChannelScreens{NoSignal: "card"}
+		})
+		if !s.coldFallbackAllowed(ch) {
+			t.Fatal("test setup expected coldFallbackAllowed")
+		}
+		admitted, code, _, err := s.admitSteady(ctx, ch)
+		if admitted != nil || code != "" {
+			if admitted != nil && admitted.link != nil {
+				admitted.link.close(s)
+			}
+			t.Fatalf("expected account refusal instead of admission/slate: admitted=%v code=%q err=%v", admitted != nil, code, err)
+		}
+		if !errors.Is(err, ErrProviderAccountInactive) {
+			t.Fatalf("got %v (code %q), want ErrProviderAccountInactive", err, Diagnose("tune", err).Code)
+		}
+		assertUntouched(t, s, ch, input)
+	})
+
+	t.Run("broadcast planner", func(t *testing.T) {
+		s, ch, input := setup(t, Options{Transcoder: admissionTranscoder{}}, nil)
+		planner := &providerBroadcastPlanner{
+			s:       s,
+			channel: ch,
+			format:  steadyShapeFor(nil).format,
+			ladder:  newSteadyLadder(),
+		}
+		dec, rel, err := planner.open(ctx)
+		if dec != nil {
+			_ = dec.Close()
+		}
+		if rel != nil {
+			rel()
+		}
+		if !errors.Is(err, ErrProviderAccountInactive) {
+			t.Fatalf("planner open got %v, want ErrProviderAccountInactive", err)
+		}
+		if st := planner.ladder.state(input.ID); st.fails != 0 || !st.parked.IsZero() {
+			t.Fatalf("planner ladder penalized inactive account: %+v", st)
+		}
+		assertUntouched(t, s, ch, input)
+	})
+}

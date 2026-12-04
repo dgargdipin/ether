@@ -175,7 +175,12 @@ func webPreparing(w http.ResponseWriter) {
 
 // webFailed keeps the connection page (native apps still work) and adds one
 // line explaining the web client could not be downloaded.
-func webFailed(w http.ResponseWriter, r *http.Request, originFn originResolver, _ error) {
+func webFailed(w http.ResponseWriter, r *http.Request, originFn originResolver, err error) {
+	if errors.Is(err, webclient.ErrManagedMissing) {
+		w.Header().Set("X-Web-Client-Error", "missing-from-environment")
+		webPageWithNote(w, r, originFn, "The Jellyfin web client is missing from the read-only clients directory (ETHER_CLIENTS_DIR). Native Jellyfin apps still work.")
+		return
+	}
 	w.Header().Set("X-Web-Client-Error", "download-failed")
 	webPageWithNote(w, r, originFn, "The Jellyfin web client could not be downloaded. Native Jellyfin apps still work.")
 }

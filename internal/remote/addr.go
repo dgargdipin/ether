@@ -137,13 +137,8 @@ func filterAddrs(ifs []ifaceInfo, opts LANOptions) []InterfaceAddr {
 	return out
 }
 
-// IsCGNAT reports whether ip is in the 100.64.0.0/10 Shared Address Space
-// (RFC 6598, also used by Tailscale). plex.tv refuses device updates that
-// include a 100.64.0.0/10 connection URI.
-func IsCGNAT(ip net.IP) bool {
-	v4 := ip.To4()
-	return v4 != nil && v4[0] == 100 && v4[1]&0xC0 == 64
-}
+// IsCGNAT reports whether ip is in the Shared Address Space (RFC 6598).
+func IsCGNAT(ip net.IP) bool { return clientnet.IsCGNAT(ip) }
 
 // UsableLANIP reports whether ip can be published as a LAN connection.
 func UsableLANIP(ip net.IP) bool {

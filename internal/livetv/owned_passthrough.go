@@ -377,7 +377,9 @@ func (p *passthroughProducer) open(ctx context.Context, src StreamSource, raw st
 	if lease != nil {
 		target, upstreamHeaders = lease.raw, lease.headers
 	}
-	provider := providerForInput(entry, src, lease)
+	providerSrc := src
+	providerSrc.URL = target
+	provider := providerForInput(entry, providerSrc, lease)
 	if last := p.provider.current.Load(); last != nil && last.active.loginKey != provider.loginKey {
 		keep = false
 	}
@@ -392,6 +394,10 @@ func (p *passthroughProducer) open(ctx context.Context, src StreamSource, raw st
 	if lease != nil {
 		// The next resolution starts with the original stream coordinates.
 		p.raw, p.headers = raw, headers
+	} else if p.raw != target {
+		providerSrc = p.src
+		providerSrc.URL = p.raw
+		provider = providerForInput(entry, providerSrc, nil)
 	}
 	p.provider.set(provider)
 	return nil
@@ -475,9 +481,6 @@ func (p *passthroughProducer) openAttempt(ctx context.Context, src StreamSource,
 	}
 	p.ingest.seed, p.ingest.seedBase = seed, seedBase
 	p.src, p.raw, p.headers = src, raw, headers
-	if refreshed && p.direct != nil {
-		p.provider.set(providerForInput(authEntry{}, src, nil))
-	}
 	return nil
 }
 

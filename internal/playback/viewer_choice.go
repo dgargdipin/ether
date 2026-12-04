@@ -69,6 +69,12 @@ func (m *Manager) observeViewerVersionChoice(s *session, position time.Duration,
 	}
 	resumeAfter := time.Duration(m.config().Server.ResumeAfterSeconds) * time.Second
 	s.mu.Lock()
+	// Plex catalogue track restarts open the previous release exactly,
+	// including while the source binding is still being set.
+	if s.exact && s.caps.Protocol == "plex" && !s.ident.key.IsPluginKey() && s.binding != core.SourceBindingExplicit {
+		s.mu.Unlock()
+		return
+	}
 	if s.choiceRecorded || s.cur == nil || s.cur.res == nil || s.cur.res.Release.ID == "" {
 		s.mu.Unlock()
 		return

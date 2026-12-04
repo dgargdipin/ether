@@ -65,11 +65,14 @@ func (c *Catalog) RecentEpisodesMany(ctx context.Context, shows []core.RatingKey
 	sinceTS := since.Unix()
 	nowTS := c.now().Unix()
 	const batch = 200
+	// Artwork status asks about a page of shows. On SQLite, start with
+	// those shows rather than every recent episode in the catalogue.
+	titles := "catalog_titles" + c.indexedBy("catalog_titles_episode_aired")
 	for chunk := range store.Chunks(args, batch) {
 		qArgs := make([]any, 0, 2+len(chunk))
 		qArgs = append(qArgs, sinceTS, nowTS)
 		qArgs = append(qArgs, chunk...)
-		rows, err := c.db.QueryContext(ctx, `SELECT show_key,key,episode FROM catalog_titles WHERE type='episode' AND release_known=1 AND adult=0 AND released_ts BETWEEN ? AND ? AND show_key IN (`+placeholders(len(chunk))+`)`, qArgs...)
+		rows, err := c.db.QueryContext(ctx, `SELECT show_key,key,episode FROM `+titles+` WHERE type='episode' AND release_known=1 AND adult=0 AND released_ts BETWEEN ? AND ? AND show_key IN (`+placeholders(len(chunk))+`)`, qArgs...)
 		if err != nil {
 			return nil, err
 		}

@@ -6,6 +6,7 @@ package artwork
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -39,6 +40,11 @@ var (
 	ErrInvalidPath = errors.New("artwork: not a TMDB image path")
 	// ErrNotFound means the image does not exist upstream.
 	ErrNotFound = errors.New("artwork: image not found")
+	// ErrBusy means too many distinct images are already being fetched; the
+	// caller may retry shortly.
+	ErrBusy = errors.New("artwork: too many pending image fetches")
+
+	errClosed = errors.New("artwork: image store closed")
 )
 
 const (
@@ -48,6 +54,14 @@ const (
 	negInitialTTL   = 15 * time.Minute
 	negMaxTTL       = 6 * time.Hour
 	hostMaxBackoff  = 24 * time.Hour
+
+	// Immutable CDN fetches (e.g. image.tmdb.org) are bounded in concurrency so
+	// library-grid bursts do not trigger 429/503 storms, and use short transient
+	// backoff instead of 15-minute host blackouts when no Retry-After is sent.
+	maxImmutableFetches         = 16
+	maxImmutablePending         = 128 // distinct keys admitted (active + waiting for a slot)
+	immutableTransientNegTTL    = 15 * time.Second
+	immutableHostBackoffDefault = 5 * time.Second
 
 	maxNegEntries  = 16384
 	maxHostEntries = 4096
@@ -85,7 +99,8 @@ type ImagesOptions struct {
 	Dir string
 	// MemoryBytes bounds the in-memory LRU (default 64 MiB).
 	MemoryBytes int64
-	// DiskBytes bounds the disk cache (default 512 MiB).
+	// DiskBytes bounds the disk cache (default 512 MiB). Trimming runs in the
+	// background, so the cache may briefly exceed it.
 	DiskBytes int64
 	// HTTPClient fetches images (default: 20 s timeout).
 	HTTPClient *http.Client
@@ -96,6 +111,16 @@ type ImagesOptions struct {
 	// Now returns the current time (default time.Now).
 	Now    func() time.Time
 	Logger *slog.Logger
+
+	// evictHook, for tests, runs before each eviction removes its victim.
+	evictHook func(path string)
+	// scanHook, for tests, runs after reconcile's directory scan and before it
+	// indexes anything. chunkHook runs between its locked chunks.
+	scanHook func()
+	// removeHook, for tests, runs before each cache unlink; an error stands in
+	// for a failed unlink.
+	removeHook func(path string) error
+	chunkHook  func()
 }
 
 // Images is a caching TMDB and third-party image store. Concurrent requests
@@ -109,6 +134,8 @@ type Images struct {
 	items        *lru.Cache[string, *memImage]
 	negCache     *lru.Cache[string, *negEntry]
 	hostBackoff  *lru.Cache[string, *hostEntry]
+	hostSeq      uint64 // bumped on every recorded host pause
+	hostHealth   originHealth
 	revalidating map[string]bool
 	revalCond    *sync.Cond
 	closed       bool
@@ -117,12 +144,35 @@ type Images struct {
 
 	inflight flight.Group[string, *memImage]
 
+	immutableSlots  chan struct{}
 	posterSlots     chan struct{}
 	posterHosts     map[string]*posterHost
 	posterRefreshes int
-	diskMu          sync.Mutex
-	diskUsed        int64
-	diskKnown       bool
+	// diskMu guards the in-memory index of the disk cache (diskIdx, diskLRU,
+	// diskUsed) and every file replace or removal under o.Dir, so eviction
+	// and accounting never disagree with a concurrent write.
+	diskMu   sync.Mutex
+	diskIdx  map[string]*diskEntry
+	diskLRU  *list.List // *diskEntry, most recently used first
+	diskUsed int64
+
+	// bg tracks admitted immutable fetches and the disk trimmer so Close can
+	// wait for them. trimRunning/trimAgain are guarded by mu.
+	bg          sync.WaitGroup
+	trimRunning bool
+	trimAgain   bool
+}
+
+// diskEntry is one cached file. A rewrite installs a new entry, so an evictor
+// holding the old pointer can tell its victim was replaced.
+type diskEntry struct {
+	path string
+	size int64
+	elem *list.Element
+	// stuck marks a file whose removal failed. It is still on disk, so it
+	// stays in the index and the byte count; eviction skips it and a later
+	// removal or rewrite retries or replaces it.
+	stuck bool
 }
 
 type memImage struct {
@@ -147,6 +197,7 @@ type negEntry struct {
 type hostEntry struct {
 	until    time.Time
 	failures int
+	seq      uint64 // hostSeq when recorded; a later success must not clear it
 }
 
 type diskImageMeta struct {
@@ -183,21 +234,29 @@ func NewImages(o ImagesOptions) *Images {
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	im := &Images{
-		posterSlots:   make(chan struct{}, maxPosterFetches),
-		posterHosts:   make(map[string]*posterHost),
-		o:             o,
-		log:           o.Logger,
-		guardedClient: guard.Client(o.HTTPClient),
+		immutableSlots: make(chan struct{}, maxImmutableFetches),
+		posterSlots:    make(chan struct{}, maxPosterFetches),
+		posterHosts:    make(map[string]*posterHost),
+		o:              o,
+		log:            o.Logger,
+		guardedClient:  guard.Client(o.HTTPClient),
 		items: lru.New(lru.Options[string, *memImage]{MaxCost: o.MemoryBytes, Cost: func(_ string, img *memImage) int64 {
 			return int64(len(img.data))
 		}}),
 		negCache:     lru.New(lru.Options[string, *negEntry]{MaxEntries: maxNegEntries}),
 		hostBackoff:  lru.New(lru.Options[string, *hostEntry]{MaxEntries: maxHostEntries}),
 		revalidating: make(map[string]bool),
+		diskIdx:      make(map[string]*diskEntry),
+		diskLRU:      list.New(),
 		bgCtx:        bgCtx,
 		bgCancel:     bgCancel,
 	}
 	im.revalCond = sync.NewCond(&im.mu)
+	if o.Dir != "" {
+		// Learn what an earlier run left behind, and bring it within budget.
+		im.bg.Add(1)
+		go im.reconcileDisk()
+	}
 	return im
 }
 
@@ -220,7 +279,8 @@ func (im *Images) Wait() {
 	im.mu.Unlock()
 }
 
-// Close cancels background revalidations and waits for them to exit.
+// Close cancels background revalidations, admitted fetches and the disk
+// trimmer, and waits for them to exit.
 func (im *Images) Close() {
 	if im == nil {
 		return
@@ -230,7 +290,11 @@ func (im *Images) Close() {
 	im.mu.Unlock()
 	im.bgCancel()
 	im.Wait()
+	im.bg.Wait()
 }
+
+// waitBackground blocks until admitted fetches and the disk trimmer finish.
+func (im *Images) waitBackground() { im.bg.Wait() }
 
 // Get returns a TMDB image at the smallest size covering width w.
 // TMDB paths are immutable and are never revalidated once stored.
@@ -261,7 +325,7 @@ func (im *Images) InvalidateTMDB(paths []string) {
 			im.negCache.Remove(key)
 			im.mu.Unlock()
 			if im.o.Dir != "" {
-				_ = os.Remove(im.diskPath(key))
+				im.removeDisk(im.diskPath(key))
 			}
 		}
 	}
@@ -448,20 +512,41 @@ func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.
 		im.mu.Unlock()
 		return nil, "", err
 	}
+	if im.closed {
+		im.mu.Unlock()
+		return nil, "", errClosed
+	}
 	im.mu.Unlock()
 
-	img, err := im.inflight.Do(ctx, key, func(ctx context.Context) (*memImage, error) {
+	// A disk hit needs no download slot, even when the CDN queue is full.
+	if data, ct, ok := im.readDisk(key); ok {
 		im.mu.Lock()
+		im.addLocked(&memImage{key: key, data: data, ct: ct})
+		im.mu.Unlock()
+		return data, ct, nil
+	}
+
+	img, err := im.inflight.DoDetachedLimit(ctx, key, maxImmutablePending, func(ctx context.Context) (*memImage, error) {
+		im.mu.Lock()
+		if im.closed {
+			im.mu.Unlock()
+			return nil, errClosed
+		}
+		im.bg.Add(1) // under mu, so Close's Wait cannot miss it
 		if img, ok := im.items.Get(key); ok {
 			im.mu.Unlock()
+			im.bg.Done()
 			return img, nil
 		}
 		if err, ok := im.negErrorLocked(key, im.now()); ok {
 			im.mu.Unlock()
+			im.bg.Done()
 			return nil, err
 		}
 		im.mu.Unlock()
+		defer im.bg.Done()
 
+		// A previous flight may have filled the disk cache before we joined.
 		if data, ct, ok := im.readDisk(key); ok {
 			img := &memImage{key: key, data: data, ct: ct}
 			im.mu.Lock()
@@ -470,11 +555,26 @@ func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.
 			return img, nil
 		}
 
+		// The detached fetch outlives its callers but not the store.
 		fctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
+		defer context.AfterFunc(im.bgCtx, cancel)()
+		select {
+		case im.immutableSlots <- struct{}{}:
+			defer func() { <-im.immutableSlots }()
+		case <-fctx.Done():
+			return nil, fctx.Err()
+		}
+		if err := fctx.Err(); err != nil { // cancelled while a slot freed
+			return nil, err
+		}
 		res := im.fetchURL(fctx, client, rawURL, nil, false)
 		if res.err != nil {
-			if !res.hostPaused && ctx.Err() != context.Canceled {
+			if !res.hostPaused && !errors.Is(res.err, context.Canceled) && !errors.Is(res.err, context.DeadlineExceeded) {
+				if !res.permanent && !res.hasRetry {
+					res.hasRetry = true
+					res.retryAfter = im.now().Add(immutableTransientNegTTL)
+				}
 				im.recordNeg(key, res, im.now(), false)
 			}
 			return nil, res.err
@@ -487,6 +587,9 @@ func (im *Images) getImmutableURL(ctx context.Context, key string, client *http.
 		im.mu.Unlock()
 		return img, nil
 	})
+	if errors.Is(err, flight.ErrCapacity) {
+		return nil, "", ErrBusy
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -633,6 +736,7 @@ type fetchResult struct {
 func (im *Images) fetchURL(ctx context.Context, client *http.Client, rawURL string, old *memImage, withValidators bool) fetchResult {
 	host := urlHost(rawURL)
 	now := im.now()
+	startSeq := im.hostSeqNow()
 	if until, paused := im.hostPausedUntil(host, now); paused {
 		return fetchResult{
 			hostPaused: true,
@@ -650,14 +754,36 @@ func (im *Images) fetchURL(ctx context.Context, client *http.Client, rawURL stri
 	resp, err := client.Do(req)
 	now = im.now()
 	if err != nil {
+		// A redirect may fail at a different host. The outer URL error also
+		// includes the image URL, which should never enter health or logs.
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			if failedHost := urlHost(requestErr.URL); failedHost != "" && failedHost != host {
+				im.noteHost(ctx, host, fetchResult{status: http.StatusFound})
+				host = failedHost
+			}
+			im.noteHost(ctx, host, fetchResult{err: requestErr.Err})
+		} else {
+			im.noteHost(ctx, host, fetchResult{err: err})
+		}
 		return fetchResult{err: err}
 	}
 	defer resp.Body.Close()
+	im.noteHost(ctx, host, fetchResult{status: resp.StatusCode})
+	if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Host != req.URL.Host {
+		if finalHost := urlHost(resp.Request.URL.String()); finalHost != host {
+			im.noteHost(ctx, finalHost, fetchResult{status: resp.StatusCode})
+		}
+	}
 
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		retryUntil, hasRetry := parseRetryAfter(resp.Header, now, hostMaxBackoff)
+		if !withValidators && !hasRetry {
+			retryUntil = now.Add(immutableHostBackoffDefault)
+			hasRetry = true
+		}
 		until := im.recordHostBackoff(host, retryUntil, hasRetry, now)
 		if resp.Request != nil && resp.Request.URL != nil {
 			if finalHost := urlHost(resp.Request.URL.String()); finalHost != "" && finalHost != host {
@@ -672,7 +798,7 @@ func (im *Images) fetchURL(ctx context.Context, client *http.Client, rawURL stri
 		}
 	case resp.StatusCode == http.StatusNotModified && withValidators && old != nil:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		im.clearHostBackoff(host)
+		im.clearHostBackoff(host, startSeq)
 		etag, lastMod, cc, expires, _ := parseCacheHeaders(
 			resp.Header, http.StatusNotModified, old.etag, old.lastModified, old.cacheControl, now, thirdPartyURLPolicy,
 		)
@@ -705,7 +831,7 @@ func (im *Images) fetchURL(ctx context.Context, client *http.Client, rawURL stri
 	if len(data) == 0 || !strings.HasPrefix(ct, "image/") {
 		return fetchResult{status: http.StatusOK, permanent: true, err: fmt.Errorf("artwork: %s is not an image", rawURL)}
 	}
-	im.clearHostBackoff(host)
+	im.clearHostBackoff(host, startSeq)
 	res := fetchResult{status: http.StatusOK, data: data, ct: ct}
 	if withValidators {
 		res.etag, res.lastModified, res.cacheControl, res.expires, _ = parseCacheHeaders(
@@ -735,6 +861,12 @@ func (im *Images) backoffActiveLocked(key, host string, now time.Time) bool {
 }
 
 func (im *Images) recordNeg(key string, res fetchResult, now time.Time, revalOnly bool) {
+	// A URL may become allowed as soon as its owning source is identified.
+	// Keeping a public-only refusal here would hide that policy change for the
+	// normal 15 minute-to-6 hour transient backoff window.
+	if errors.Is(res.err, safefetch.ErrBlocked) {
+		return
+	}
 	im.mu.Lock()
 	defer im.mu.Unlock()
 	failures := 1
@@ -806,16 +938,28 @@ func (im *Images) recordHostBackoff(host string, retryUntil time.Time, hasRetry 
 	if prevUntil.After(until) {
 		until = prevUntil
 	}
-	im.hostBackoff.Add(host, &hostEntry{until: until, failures: failures})
+	im.hostSeq++
+	im.hostBackoff.Add(host, &hostEntry{until: until, failures: failures, seq: im.hostSeq})
 	return until
 }
 
-func (im *Images) clearHostBackoff(host string) {
+func (im *Images) hostSeqNow() uint64 {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	return im.hostSeq
+}
+
+// clearHostBackoff lifts a host pause after a success of a request that began
+// at startSeq. A pause recorded since (a 429 that landed while this request
+// was slow) is newer than the success and stays.
+func (im *Images) clearHostBackoff(host string, startSeq uint64) {
 	if host == "" {
 		return
 	}
 	im.mu.Lock()
-	im.hostBackoff.Remove(host)
+	if e, ok := im.hostBackoff.Peek(host); ok && e.seq <= startSeq {
+		im.hostBackoff.Remove(host)
+	}
 	im.mu.Unlock()
 }
 
@@ -866,18 +1010,21 @@ func (im *Images) readDiskRaw(key string) ([]byte, time.Time, bool) {
 		return nil, time.Time{}, false
 	}
 	p := im.diskPath(key)
-	fi, err := os.Stat(p)
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, time.Time{}, false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
 	if err != nil || fi.Size() == 0 {
 		return nil, time.Time{}, false
 	}
-	mod := fi.ModTime()
-	data, err := os.ReadFile(p)
+	data, err := io.ReadAll(f)
 	if err != nil || len(data) == 0 {
 		return nil, time.Time{}, false
 	}
-	now := im.now()
-	_ = os.Chtimes(p, now, now) // LRU by modification time
-	return data, mod, true
+	im.diskTouch(p, fi)
+	return data, fi.ModTime(), true
 }
 
 func (im *Images) readDisk(key string) ([]byte, string, bool) {
@@ -961,29 +1108,255 @@ func (im *Images) writeDisk(key string, data []byte) {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(p), filepath.Base(p)+".*.tmp")
+	if err != nil {
 		return
 	}
-	im.diskMu.Lock()
-	defer im.diskMu.Unlock()
-	var oldSize int64
-	if fi, err := os.Stat(p); err == nil {
-		oldSize = fi.Size()
+	tmp := f.Name()
+	_, werr := f.Write(data)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
 	}
-	if err := os.Rename(tmp, p); err != nil {
+	if werr != nil {
 		_ = os.Remove(tmp)
 		return
 	}
-	if !im.diskKnown {
-		im.diskUsed = dirSize(im.o.Dir)
-		im.diskKnown = true
-	} else {
-		im.diskUsed += int64(len(data)) - oldSize
+	_ = os.Chmod(tmp, 0o644)
+	im.diskMu.Lock()
+	if err := os.Rename(tmp, p); err != nil {
+		im.diskMu.Unlock()
+		_ = os.Remove(tmp)
+		return
 	}
-	if im.diskUsed > im.o.DiskBytes {
-		im.diskUsed = trimDir(im.o.Dir, im.o.DiskBytes*9/10)
+	im.diskPutLocked(p, int64(len(data)))
+	over := im.o.DiskBytes > 0 && im.diskUsed > im.o.DiskBytes
+	im.diskMu.Unlock()
+	if over {
+		im.scheduleTrim() // eviction never runs on the request path
 	}
+}
+
+// diskPutLocked records p as the newest file, replacing any earlier entry.
+func (im *Images) diskPutLocked(p string, size int64) {
+	if old, ok := im.diskIdx[p]; ok {
+		im.diskLRU.Remove(old.elem)
+		im.diskUsed -= old.size
+	}
+	e := &diskEntry{path: p, size: size}
+	e.elem = im.diskLRU.PushFront(e)
+	im.diskIdx[p] = e
+	im.diskUsed += size
+}
+
+func (im *Images) diskTouch(p string, read os.FileInfo) {
+	now := im.now()
+	im.diskMu.Lock()
+	defer im.diskMu.Unlock()
+
+	// Read the current identity under the same lock used for replacement,
+	// removal and reconciliation. A read of an old inode cannot touch a
+	// replacement or restore accounting for an already removed file.
+	current, err := os.Stat(p)
+	if err != nil || !os.SameFile(read, current) {
+		return
+	}
+	_ = os.Chtimes(p, now, now) // recency across restarts
+	if e, ok := im.diskIdx[p]; ok {
+		im.diskLRU.MoveToFront(e.elem)
+		return
+	}
+	// Startup may have scanned this file but not indexed it yet. Record this
+	// hit now so reconcile preserves its recency and counts its bytes once.
+	im.diskPutLocked(p, current.Size())
+}
+
+// removeDisk deletes a cached file and its accounting together.
+// A file that cannot be unlinked stays accounted for.
+func (im *Images) removeDisk(p string) {
+	im.diskMu.Lock()
+	defer im.diskMu.Unlock()
+	im.removeLocked(p)
+}
+
+// removeLocked unlinks p and drops its entry only if the file is gone (or was
+// already). On any other failure the entry stays, marked stuck, so the byte
+// count still matches what is on disk. It reports whether the file is gone.
+func (im *Images) removeLocked(p string) bool {
+	err := im.removeFile(p)
+	gone := err == nil || errors.Is(err, os.ErrNotExist)
+	e, ok := im.diskIdx[p]
+	if !ok {
+		return gone
+	}
+	if gone {
+		im.diskLRU.Remove(e.elem)
+		delete(im.diskIdx, p)
+		im.diskUsed -= e.size
+		return true
+	}
+	e.stuck = true
+	im.diskLRU.MoveToFront(e.elem) // out of the evictor's way
+	return false
+}
+
+func (im *Images) removeFile(p string) error {
+	if im.o.removeHook != nil {
+		if err := im.o.removeHook(p); err != nil {
+			return err
+		}
+	}
+	return os.Remove(p)
+}
+
+// reconcileDisk indexes the files an earlier run left in the cache directory
+// (oldest by modification time evicted first), then trims to budget. It walks
+// the directory once, off the request path. Files written since the store
+// opened are newer and keep their entries.
+func (im *Images) reconcileDisk() {
+	defer im.bg.Done()
+	type file struct {
+		path string
+		mod  time.Time
+	}
+	var files []file
+	opened := time.Now().Add(-time.Second) // tmp files newer than this are live writes
+	_ = filepath.WalkDir(im.o.Dir, func(p string, d os.DirEntry, err error) error {
+		if im.bgCtx.Err() != nil {
+			return im.bgCtx.Err()
+		}
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".tmp") {
+			if fi.ModTime().Before(opened) {
+				_ = os.Remove(p) // a write interrupted by an earlier run
+			}
+			return nil
+		}
+		files = append(files, file{p, fi.ModTime()})
+		return nil
+	})
+	if im.bgCtx.Err() != nil {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
+	if im.o.scanHook != nil {
+		im.o.scanHook()
+	}
+	// The scan is a snapshot: files may have been deleted or replaced since.
+	// Index in short chunks, and stat each file under the lock. Every delete
+	// and replace holds that lock, so a file seen here is the file that is on
+	// disk, at its current size, and one that is gone is skipped. A file
+	// already indexed was written or read since the scan and keeps its entry.
+	for start := 0; start < len(files); start += reconcileChunk {
+		if im.bgCtx.Err() != nil {
+			return
+		}
+		if start > 0 && im.o.chunkHook != nil {
+			im.o.chunkHook()
+		}
+		end := min(start+reconcileChunk, len(files))
+		im.diskMu.Lock()
+		for _, f := range files[start:end] {
+			if _, ok := im.diskIdx[f.path]; ok {
+				continue
+			}
+			fi, err := os.Stat(f.path)
+			if err != nil || fi.IsDir() {
+				continue
+			}
+			e := &diskEntry{path: f.path, size: fi.Size()}
+			e.elem = im.diskLRU.PushBack(e)
+			im.diskIdx[f.path] = e
+			im.diskUsed += e.size
+		}
+		im.diskMu.Unlock()
+	}
+	im.diskMu.Lock()
+	over := im.o.DiskBytes > 0 && im.diskUsed > im.o.DiskBytes
+	im.diskMu.Unlock()
+	if over {
+		im.scheduleTrim()
+	}
+}
+
+// reconcileChunk bounds how many files reconcile indexes per lock hold.
+const reconcileChunk = 128
+
+// scheduleTrim starts the single background evictor, or asks the running one
+// to go round again. It never blocks on eviction.
+func (im *Images) scheduleTrim() {
+	im.mu.Lock()
+	if im.closed {
+		im.mu.Unlock()
+		return
+	}
+	if im.trimRunning {
+		im.trimAgain = true
+		im.mu.Unlock()
+		return
+	}
+	im.trimRunning = true
+	im.bg.Add(1)
+	im.mu.Unlock()
+	go im.trimLoop()
+}
+
+func (im *Images) trimLoop() {
+	defer im.bg.Done()
+	for {
+		im.evictToTarget()
+		im.mu.Lock()
+		if !im.trimAgain || im.closed {
+			im.trimRunning = false
+			im.mu.Unlock()
+			return
+		}
+		im.trimAgain = false
+		im.mu.Unlock()
+	}
+}
+
+// evictToTarget removes least recently used files until the cache is at 90%
+// of its budget. It picks a victim under the lock, and removes it only if the
+// same entry is still the oldest when it takes the lock again, so a file that
+// was rewritten or read in between is never deleted.
+func (im *Images) evictToTarget() {
+	target := im.o.DiskBytes * 9 / 10
+	for im.bgCtx.Err() == nil {
+		im.diskMu.Lock()
+		victim := im.oldestEvictableLocked()
+		if im.diskUsed <= target || victim == nil {
+			im.diskMu.Unlock()
+			return
+		}
+		im.diskMu.Unlock()
+		if im.o.evictHook != nil {
+			im.o.evictHook(victim.path)
+		}
+		im.diskMu.Lock()
+		// A failed unlink leaves the entry, marked stuck, and the next pass
+		// moves on to the next oldest file.
+		if im.diskIdx[victim.path] == victim && !victim.stuck && im.oldestEvictableLocked() == victim {
+			im.removeLocked(victim.path)
+		}
+		im.diskMu.Unlock()
+	}
+}
+
+// oldestEvictableLocked is the least recently used entry whose removal has not
+// failed, or nil.
+func (im *Images) oldestEvictableLocked() *diskEntry {
+	for el := im.diskLRU.Back(); el != nil; el = el.Prev() {
+		if e := el.Value.(*diskEntry); !e.stuck {
+			return e
+		}
+	}
+	return nil
 }
 
 func dirSize(dir string) int64 {

@@ -70,6 +70,12 @@ type AvailableVersionHandleBatch interface {
 	IssueAvailable(context.Context, VersionScope, core.RatingKey, []string) (map[string]string, error)
 }
 
+// VersionOfferRecorder associates rendered release facts with the handles
+// issued to this device, so admission can honour the source and track menu.
+type VersionOfferRecorder interface {
+	RememberVersionOffer(VersionScope, string, core.ReleaseVariant)
+}
+
 // VersionHandlePreview authorizes version names for item-scoped detail.
 // Playback registers a selected name through ListedVersionHandles.
 type VersionHandlePreview interface {

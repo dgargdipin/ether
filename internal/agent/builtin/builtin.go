@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,7 +32,7 @@ type Deps struct {
 	Logs         LogService
 	Catalog      CatalogService
 	Collections  CollectionService
-	LiveTV       LiveTVService
+	LiveTV       LiveTVService // optional when disabled by operator policy
 	Sources      SourceService
 	Plugins      PluginService // optional (WS7)
 	Approvals    ApprovalReader
@@ -247,7 +248,7 @@ func All(d Deps) []tools.Tool {
 	for name, ok := range map[string]bool{
 		"Status": d.Status != nil, "Playback": d.Playback != nil, "Resolver": d.Resolver != nil,
 		"Logs": d.Logs != nil, "Catalog": d.Catalog != nil, "Collections": d.Collections != nil,
-		"LiveTV": d.LiveTV != nil, "Sources": d.Sources != nil, "Profiles": d.Profiles != nil,
+		"Sources": d.Sources != nil, "Profiles": d.Profiles != nil,
 		"Frontends": d.Frontends != nil, "Server": d.Server != nil, "OwnerUser": d.OwnerUser != nil,
 		"Routes": d.Routes != nil,
 	} {
@@ -264,6 +265,11 @@ func All(d Deps) []tools.Tool {
 	out = append(out, onairTools(d)...)
 	out = append(out, channelBuilderTools(d)...)
 	out = append(out, flowsTools(d)...)
+	if d.LiveTV == nil {
+		out = slices.DeleteFunc(out, func(t tools.Tool) bool {
+			return strings.HasPrefix(t.Name, "livetv_") || t.Name == "source_add_m3u" || t.Name == "look_draft"
+		})
+	}
 	return out
 }
 

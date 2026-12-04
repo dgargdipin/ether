@@ -58,6 +58,7 @@ func authEntryFromSource(src Source, now time.Time) authEntry {
 	e := authEntry{
 		name:          src.Name,
 		playlistHost:  providerHost(src.PlaylistURL),
+		origin:        sourceOrigin(src),
 		auth:          src.Auth,
 		at:            now,
 		perHour:       max(src.TunesPerHour, 0),

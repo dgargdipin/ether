@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 )
 
 const (
@@ -54,6 +55,11 @@ type searchFlight struct {
 	done    chan struct{}
 	results []core.Release
 	err     error
+	// incomplete records that the leader's request missed part of its
+	// answer (core.NoteSearchIncomplete), and private the private copies it
+	// saw (core.PrivateHashes); both set before done closes.
+	incomplete bool
+	private    []string
 }
 
 type searchSlot struct {
@@ -323,6 +329,11 @@ func (m *Manager) SearchWithOptions(ctx context.Context, req core.SearchRequest,
 	bgLimit := opts.BackgroundTimeout
 	if bgLimit <= 0 {
 		bgLimit = defaultHTTPTimeout
+		for _, s := range slots {
+			if !s.skipped && s.client != nil {
+				bgLimit = max(bgLimit, s.client.requestTimeout())
+			}
+		}
 	}
 
 	runCtx := ctx
@@ -342,14 +353,14 @@ func (m *Manager) SearchWithOptions(ctx context.Context, req core.SearchRequest,
 			parent, cancel = context.WithCancel(parent)
 			stop := context.AfterFunc(opts.ContinuationContext, cancel)
 			var timeoutCancel context.CancelFunc
-			runCtx, timeoutCancel = context.WithTimeout(withSearchCeiling(parent), bgLimit)
+			runCtx, timeoutCancel = context.WithTimeoutCause(parent, bgLimit, errSearchCeiling)
 			bgCancel = func() {
 				stop()
 				cancel()
 				timeoutCancel()
 			}
 		} else {
-			runCtx, bgCancel = context.WithTimeout(withSearchCeiling(parent), bgLimit)
+			runCtx, bgCancel = context.WithTimeoutCause(parent, bgLimit, errSearchCeiling)
 		}
 		if m.bgCancels == nil {
 			m.bgCancels = map[int]context.CancelFunc{}
@@ -539,7 +550,7 @@ waitLoop:
 		}
 		wg.Wait()
 		finishBG()
-		m.recordSlotsAfterWait(ctx, slots, parentTimedOut)
+		m.recordSlotsAfterWait(ctx, req, slots, parentTimedOut)
 		if !parentTimedOut {
 			merged, statuses, _, _ = snapshotSearchSlots(slots, searchStart, core.IndexerStatusTimedOut)
 		}
@@ -559,7 +570,7 @@ waitLoop:
 		stateMu.Unlock()
 		wg.Wait()
 		finishBG()
-		m.recordSlotsAfterWait(ctx, slots, false)
+		m.recordSlotsAfterWait(ctx, req, slots, false)
 		if len(merged) == 0 && searchErr != nil && !earlyCut && !timedOutWait {
 			return SearchResult{Indexers: statuses}, searchErr
 		}
@@ -596,6 +607,11 @@ waitLoop:
 		if opts.ContinueSearch != nil && len(result.Pending) > 0 {
 			opts.ContinueSearch(snapshot)
 		}
+		if m.log != nil {
+			if debuggate.Enabled(ctx, m.log) {
+				m.log.Debug("newznab manager search", append([]any{"active", active, "skipped", len(skipIDs), "results", len(result.Releases), "pending", len(result.Pending), "duration_ms", time.Since(searchStart).Milliseconds(), "early_return", earlyReturn}, safeRequestLogAttrs(req)...)...)
+			}
+		}
 		go func(rem int) {
 			defer func() {
 				m.bgMu.Lock()
@@ -604,7 +620,7 @@ waitLoop:
 				finishBG()
 			}()
 			wg.Wait()
-			m.recordSlotsAfterWait(runCtx, slots, false)
+			m.recordSlotsAfterWait(runCtx, req, slots, false)
 		}(reserved)
 		return result, nil
 	}
@@ -619,7 +635,12 @@ waitLoop:
 	}
 	wg.Wait()
 	finishBG()
-	m.recordSlotsAfterWait(ctx, slots, hitCeiling)
+	m.recordSlotsAfterWait(ctx, req, slots, hitCeiling)
+	if m.log != nil {
+		if debuggate.Enabled(ctx, m.log) {
+			m.log.Debug("newznab manager search", append([]any{"active", active, "skipped", len(skipIDs), "results", len(merged), "duration_ms", time.Since(searchStart).Milliseconds(), "early_return", earlyReturn, "ceiling_hit", hitCeiling}, safeRequestLogAttrs(req)...)...)
+		}
+	}
 	return SearchResult{Releases: merged, Indexers: statuses}, nil
 }
 
@@ -632,14 +653,24 @@ func (m *Manager) searchClientCoalescedWith(ctx context.Context, cl *Client, req
 	if req.Fresh {
 		key += "|fresh"
 	}
-	return m.flights.run(ctx, key, arrived, func() ([]core.Release, error) {
+	if cl.answersSeason(ctx) {
+		// Answered from this drawer's season lookup: Play and other drawers
+		// must not join it, wait for it or take its rows.
+		key += "|season:" + core.SeasonLookupFrom(ctx).ID()
+	}
+	return m.flights.run(ctx, key, arrived, func(ctx context.Context) ([]core.Release, error) {
 		return cl.SearchWith(ctx, req, arrived)
 	})
 }
 
 // Background may share a running Play request. Play starts independently of
-// work that may be paced or denied by a background allowance.
-func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core.Release), run func() ([]core.Release, error)) ([]core.Release, error) {
+// work that may be paced or denied by a background allowance. A follower
+// gets the leader's releases and its coverage: it counts as incomplete only
+// when the leader's request missed part of its answer. Its gather is marked
+// as missing part of the search either way, so the shared answer is asked
+// about only by the search that made the request. The private copies the
+// leader's request saw are noted for the follower too.
+func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core.Release), run func(context.Context) ([]core.Release, error)) ([]core.Release, error) {
 	fg := key + "|fg"
 	key = fg
 	if backgroundSearch(ctx) {
@@ -658,6 +689,11 @@ func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core
 				if errors.Is(f.err, context.Canceled) || errors.Is(f.err, context.DeadlineExceeded) {
 					continue
 				}
+				if f.incomplete {
+					core.NoteSearchIncomplete(ctx)
+				}
+				core.NotePrivateHashes(ctx, f.private)
+				core.SearchGatherFrom(ctx).MarkIncomplete()
 				out := slices.Clone(f.results)
 				if f.err == nil && arrived != nil && len(out) > 0 {
 					arrived(out)
@@ -674,14 +710,19 @@ func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core
 		g.active[key] = f
 		g.mu.Unlock()
 		return func() (res []core.Release, err error) {
+			rctx, coverage := core.WithSearchCoverage(ctx)
+			rctx, private := core.WithPrivateHashes(rctx)
 			defer func() {
-				f.results, f.err = slices.Clone(res), err
+				f.results, f.err, f.incomplete, f.private = slices.Clone(res), err, coverage.Incomplete(), private.Hashes()
+				if f.incomplete {
+					core.NoteSearchIncomplete(ctx)
+				}
 				g.mu.Lock()
 				delete(g.active, key)
 				close(f.done)
 				g.mu.Unlock()
 			}()
-			return run()
+			return run(rctx)
 		}()
 	}
 	return nil, ctx.Err()
@@ -760,7 +801,7 @@ func snapshotSearchSlots(slots []searchSlot, searchStart time.Time, unfinishedSt
 	return merged, statuses, pending, nil
 }
 
-func (m *Manager) recordSlotsAfterWait(ctx context.Context, slots []searchSlot, deadlineHit bool) {
+func (m *Manager) recordSlotsAfterWait(ctx context.Context, req core.SearchRequest, slots []searchSlot, deadlineHit bool) {
 	timings := make([]SearchTiming, 0, len(slots))
 	purpose := usagePurpose(ctx)
 	day := time.Now().UTC().Format("2006-01-02")
@@ -776,12 +817,8 @@ func (m *Manager) recordSlotsAfterWait(ctx context.Context, slots []searchSlot, 
 		timings = append(timings, SearchTiming{Indexer: s.name, Duration: s.duration, Err: e})
 		shareKey := s.name + "|" + purpose
 		if s.err != nil {
-			if errors.Is(s.err, errSpeculativeShare) {
-				if m.shouldLogSpeculativeShare(shareKey, day) {
-					m.log.Debug("indexer search failed", "indexer", s.name, "err", s.err)
-				}
-			} else {
-				m.log.Debug("indexer search failed", "indexer", s.name, "err", s.err)
+			if !errors.Is(s.err, errSpeculativeShare) || m.shouldLogSpeculativeShare(shareKey, day) {
+				m.logSearchFailure(ctx, s.client, req, s.err)
 			}
 		} else {
 			m.clearSpeculativeShareLog(shareKey)
@@ -828,7 +865,7 @@ func classifyIndexerError(err error) string {
 		return "timeout"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
-	case strings.Contains(err.Error(), "does not support category searches"):
+	case errors.Is(err, ErrCategoryUnsupported):
 		return "category_unsupported"
 	}
 	var ae *APIError

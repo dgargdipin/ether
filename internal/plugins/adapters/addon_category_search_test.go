@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/plugins"
@@ -131,4 +132,21 @@ func installCategorySource(t *testing.T, env *streamTestEnv, host string, handle
 		t.Fatal("install dropped the search declaration")
 	}
 	return rec
+}
+
+func TestCategorySearchReportsMissingPluginRecord(t *testing.T) {
+	env := newStreamTestEnv(t)
+	env.nzb.Reload([]config.Indexer{
+		{ID: "missing", Name: "Missing Plugin", Kind: config.IndexerKindAddon, Plugin: "community.example.missing", Enabled: true},
+	})
+	kr := adapters.NewKindResolver(adapters.KindResolverDeps{Manager: env.mgr, Indexer: env.sources, Sources: env.sources})
+	res, err := kr.ResolveSourcesWithResult(t.Context(), "community.example.music", core.SourceQuery{
+		Kind: "indexer_search", Query: "Air Moon Safari", Category: "3000",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Indexers) != 1 || res.Indexers[0].Status != core.IndexerStatusError || res.Indexers[0].Error != "search_failed" {
+		t.Fatalf("sources.resolve indexers = %+v, want error/search_failed", res.Indexers)
+	}
 }

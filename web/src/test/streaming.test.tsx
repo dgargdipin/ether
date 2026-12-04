@@ -11,10 +11,11 @@ import {
 } from "../pages/releases/History";
 import { calls, renderApp } from "./harness";
 
-// Load the lazy route before DOM assertions start their timeout.
+// Load lazy routes before DOM assertions start their timeout.
 beforeAll(async () => {
   await import("../pages/playback/Playback");
   await import("../pages/releases/Releases");
+  await import("../pages/sources/Sources");
 });
 
 const WAIT = { timeout: 4000 };
@@ -31,6 +32,35 @@ async function pick(scope: HTMLElement, label: string, ...options: string[]) {
 }
 
 describe("Sources", () => {
+  it("shows operator release-health defaults and saves only the switch the owner changes", async () => {
+    const { fake } = renderApp("/sources/usenet", { hostedHealth: true });
+    const lookup = await screen.findByRole(
+      "switch",
+      { name: "Look up releases before playback" },
+      WAIT,
+    );
+    const report = screen.getByRole("switch", { name: "Report confirmed outcomes to the hub" });
+    const events = screen.getByRole("switch", { name: "Publish release play outcomes to Flows" });
+    expect(lookup).toBeChecked();
+    expect(report).toBeChecked();
+    expect(events).not.toBeChecked();
+    expect(screen.getAllByText("Using your host’s default (On)")).toHaveLength(2);
+    expect(screen.getByText(/Using your host’s default \(Off\)/)).toBeInTheDocument();
+    fireEvent.click(lookup);
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => {
+      expect(calls(fake, "PUT", "/config/usenet")[0]?.body).toEqual({
+        releaseHealth: { lookup: false },
+      });
+      expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    }, WAIT);
+    expect(lookup).not.toBeChecked();
+    expect(report).toBeChecked();
+    expect(screen.getByText("Your host’s default is On")).toBeInTheDocument();
+    expect(screen.getByText("Using your host’s default (On)")).toBeInTheDocument();
+    expect(fake.state.config.usenet.releaseHealth).toEqual({ lookup: false });
+  });
+
   it("enables bounded repair without changing provider credentials", async () => {
     const { fake } = renderApp("/sources/usenet", {}, (server) => {
       server.state.config.usenet.loadMode = "balanced";
@@ -52,6 +82,65 @@ describe("Sources", () => {
     expect(fake.state.config.usenet.providers).toEqual(providers);
     expect(fake.state.config.usenet.loadMode).toBe("balanced");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it("saves streaming speed from a profile without touching providers", async () => {
+    const { fake } = renderApp("/sources/usenet");
+    const { providers } = fake.state.config.usenet;
+    expect(await screen.findByText("Standard (recommended)", {}, WAIT)).toBeInTheDocument();
+    expect(
+      screen.getByText("Suits most homes: up to about 300 Mbit/s and 20–50 connections."),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Configure speed" }));
+    await choose("Profile", "Fast connection");
+    // The numbers are fine-tuning, behind More options.
+    expect(screen.queryByLabelText("Articles per read")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "More options" }));
+    fireEvent.change(await screen.findByLabelText("Articles per read"), {
+      target: { value: "16" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save speed settings" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/usenet")).toHaveLength(1), WAIT);
+    const body = calls(fake, "PUT", "/config/usenet")[0]!.body as EtherConfig["usenet"];
+    // A value equal to the default is saved as 0 so it follows the default.
+    expect(body).toEqual({
+      readAheadParallel: 32,
+      readParallel: 0,
+      prefetchParallel: 16,
+      prefetchSharePercent: 50,
+    });
+    expect(fake.state.config.usenet.providers).toEqual(providers);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findByText("Custom", {}, WAIT)).toBeInTheDocument();
+    expect(
+      screen.getByText(/32 ahead · 16 per read · 16 for the buffer · 50%/),
+    ).toBeInTheDocument();
+  });
+
+  it("lets a speed number be typed digit by digit and clamps it on save", async () => {
+    const { fake } = renderApp("/sources/usenet");
+    expect(await screen.findByText("Standard (recommended)", {}, WAIT)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Configure speed" }));
+    fireEvent.click(await screen.findByRole("button", { name: "More options" }));
+    const share = await screen.findByLabelText("Background share");
+    // Typing 15: the first digit is below the 5% minimum but must stay.
+    fireEvent.change(share, { target: { value: "1" } });
+    expect(share).toHaveValue(1);
+    fireEvent.change(share, { target: { value: "15" } });
+    expect(share).toHaveValue(15);
+    const read = screen.getByLabelText("Articles per read");
+    fireEvent.change(read, { target: { value: "500" } });
+    // 0 keeps the default, as the guide says, rather than the minimum.
+    fireEvent.change(screen.getByLabelText("Buffer fill per stream"), { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save speed settings" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/usenet")).toHaveLength(1), WAIT);
+    const body = calls(fake, "PUT", "/config/usenet")[0]!.body as EtherConfig["usenet"];
+    expect(body).toEqual({
+      readAheadParallel: 0,
+      readParallel: 64,
+      prefetchParallel: 0,
+      prefetchSharePercent: 15,
+    });
   });
 
   it("discards unsaved provider edits when its drawer closes", async () => {
@@ -930,6 +1019,15 @@ describe("Release traces", () => {
     expect(decisionErrorSummary(joined)).toBe(
       "Background check skipped live-only sources · Search budget saved for playback",
     );
+    expect(decisionErrorSummary("speculative search skipped after a recent empty answer")).toBe(
+      "Skipped — recently checked and unavailable",
+    );
+    expect(decisionErrorSummary("speculative search paused after a budget refusal")).toBe(
+      "Search budget saved for playback",
+    );
+    expect(decisionErrorSummary("indexer daily budget exhausted")).toBe(
+      "Daily indexer search limit reached",
+    );
     expect(decisionErrorSummary("context canceled")).toBe("Cancelled before finishing");
     expect(decisionErrorSummary(`"All Her Fault — S01E05": not available yet`)).toBe(
       "No playable release available yet",
@@ -966,6 +1064,91 @@ describe("Release traces", () => {
 });
 
 describe("Playback", () => {
+  it("defaults disc menus on and disables Java menus when turned off", async () => {
+    const { fake } = renderApp("/playback/transcoding");
+    const global = await screen.findByRole("switch", { name: "Disc menus" }, WAIT);
+    const java = screen.getByRole("switch", { name: "Blu-ray Java menus" });
+    expect(global).toBeChecked();
+    expect(java).not.toBeDisabled();
+    fireEvent.click(global);
+    await waitFor(
+      () =>
+        expect(calls(fake, "POST", "/playback/disc-menus")[0]?.body).toEqual({
+          enabled: false,
+        }),
+      WAIT,
+    );
+    expect(global).not.toBeChecked();
+    expect(java).toBeDisabled();
+  });
+
+  it("shows Java menus disabled beneath a globally disabled switch", async () => {
+    renderApp("/playback/transcoding", { discMenus: "off" });
+    expect(await screen.findByRole("switch", { name: "Disc menus" }, WAIT)).not.toBeChecked();
+    expect(screen.getByRole("switch", { name: "Blu-ray Java menus" })).toBeDisabled();
+  });
+
+  it("locks disc menus off when operator policy disables them", async () => {
+    renderApp("/playback/transcoding", {
+      discMenus: "locked",
+      bootstrap: { capabilities: { "disc-menus": false } },
+    });
+    const global = await screen.findByRole("switch", { name: "Disc menus" }, WAIT);
+    expect(global).not.toBeChecked();
+    expect(global).toBeDisabled();
+    expect(screen.getByText("Disabled by operator policy")).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Blu-ray Java menus" })).toBeDisabled();
+  });
+
+  it.each([
+    ["off", false],
+    ["downloading", true],
+    ["installed", true],
+    ["failed", true],
+    ["host", true],
+    ["unavailable", false],
+  ] as const)("shows the Blu-ray Java %s state", async (bdjState, checked) => {
+    renderApp("/playback/transcoding", { bdjState });
+    const toggle = await screen.findByRole("switch", { name: "Blu-ray Java menus" }, WAIT);
+    expect(toggle).toHaveProperty("checked", checked);
+    expect(screen.getByRole("status")).not.toHaveTextContent(/^$/);
+    if (bdjState === "downloading")
+      expect(
+        screen.getByRole("progressbar", { name: "Blu-ray Java menu download progress" }),
+      ).toBeInTheDocument();
+    if (bdjState === "downloading") expect(toggle).not.toBeDisabled();
+    if (bdjState === "failed")
+      expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    if (bdjState === "installed")
+      expect(screen.getByRole("status")).toHaveTextContent("1.3.4-ether.1");
+    if (bdjState === "host" || bdjState === "unavailable") expect(toggle).toBeDisabled();
+  });
+
+  it("hides Blu-ray Java menus when operator policy disables them", async () => {
+    renderApp("/playback/transcoding", {
+      bootstrap: { capabilities: { "disc-menus.java": false } },
+    });
+    expect(await screen.findByRole("tab", { name: "Streams & transcoding" }, WAIT)).toBeVisible();
+    expect(screen.queryByRole("switch", { name: "Blu-ray Java menus" })).not.toBeInTheDocument();
+  });
+
+  it("keeps an installed runtime removable after the switch is turned off", async () => {
+    const { fake } = renderApp("/playback/transcoding", { bdjState: "installed" });
+    fireEvent.click(await screen.findByRole("switch", { name: "Blu-ray Java menus" }, WAIT));
+    await waitFor(
+      () =>
+        expect(calls(fake, "POST", "/playback/disc-menus/java")[0]?.body).toEqual({
+          enabled: false,
+        }),
+      WAIT,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Remove downloaded files" }, WAIT));
+    await waitFor(
+      () => expect(calls(fake, "DELETE", "/playback/disc-menus/java")).toHaveLength(1),
+      WAIT,
+    );
+  });
+
   it("edits cache policy from the cache page", async () => {
     const { fake } = renderApp("/cache");
     expect(await screen.findByRole("heading", { name: "Cache" }, WAIT)).toBeInTheDocument();
@@ -1018,6 +1201,7 @@ describe("Playback", () => {
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "More options: Converting for the app" }));
     expect(screen.getByLabelText("Simultaneous transcodes")).toBeInTheDocument();
+    expect(screen.getByLabelText("Release paused transcodes after")).toHaveValue(15);
     expect(screen.queryByLabelText("VA-API device")).not.toBeInTheDocument();
   });
 
@@ -1186,6 +1370,7 @@ describe("Playback", () => {
     const maxTranscodes = screen.getByLabelText("Simultaneous transcodes");
     expect(maxTranscodes).toBeDisabled();
     expect(maxTranscodes).toHaveValue(2);
+    expect(screen.getByLabelText("Release paused transcodes after")).toBeDisabled();
 
     fireEvent.click(screen.getByRole("button", { name: "More options: Sharper picture" }));
     expect(screen.getByRole("button", { name: "Enhancement quality" })).toBeDisabled();

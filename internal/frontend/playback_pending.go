@@ -48,7 +48,7 @@ func PlaybackPending(err error, languages ...string) (code, message string, seco
 	}
 	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
 	msg := playbackPendingText[locale]
-	if queued {
+	if queued || errors.Is(err, core.ErrDownloadWaiting) {
 		// Keep the provider's queue position ("queued at TorBox behind 3
 		// active downloads") so the viewer knows why it is waiting.
 		if detail := core.DownloadQueuedDetail(err); detail != "" {

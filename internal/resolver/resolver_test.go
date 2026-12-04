@@ -926,6 +926,8 @@ func TestRemote4KProfileDoesNotDemote2160pUnderDefault8MbpsCap(t *testing.T) {
 func TestConvertSurroundAudioDeviceRulePrefersSameTierAAC(t *testing.T) {
 	ctx := context.Background()
 	cfg := testCfg()
+	// Isolate the stereo rule's same-tier scoring from device-fit ranking.
+	cfg.Resolver.PreferDirectVersions = "off"
 	cfg.Quality.Default = "4K"
 	cfg.Quality.Profiles = []core.QualityProfile{{
 		Name:             "4K",

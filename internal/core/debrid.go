@@ -144,6 +144,14 @@ func (privateUncachedError) Unwrap() error { return ErrNotCached }
 // cached on any debrid provider and therefore was never added or queued.
 var ErrPrivateUncached error = privateUncachedError{}
 
+// ErrDebridAddPaced reports that Ether deferred an add before calling the provider.
+// It carries no information about whether the release is cached or accepted.
+var ErrDebridAddPaced = fmt.Errorf("debrid add deferred by Ether's account spacing: %w", ErrSourceUnavailable)
+
+// ErrDownloadWaiting reports that a known uncached release is waiting to be
+// submitted. A later Play retry can submit it when an add slot opens.
+var ErrDownloadWaiting = fmt.Errorf("waiting to submit an uncached download: %w", ErrPreparing)
+
 // ErrDownloadQueued reports that an uncached torrent was handed to a debrid
 // account to download (cached-only off): not playable yet, but it will be.
 var ErrDownloadQueued = fmt.Errorf("sent to the debrid service to download: %w", ErrNotCached)

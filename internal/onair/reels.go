@@ -19,6 +19,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/mediaproc"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
 func (s *Service) Reel(ctx context.Context, id string) (Reel, error) {
@@ -245,6 +246,9 @@ func (s *Service) UploadClip(ctx context.Context, reel, name string, r io.Reader
 	return s.uploadClip(ctx, reel, name, m.Source, m.Attribution, r)
 }
 func (s *Service) uploadClip(ctx context.Context, reel, name, source, attribution string, r io.Reader, importID ...string) (ReelClip, error) {
+	if err := s.o.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
+		return ReelClip{}, err
+	}
 	if _, e := s.Reel(ctx, reel); e != nil {
 		return ReelClip{}, e
 	}
@@ -372,6 +376,9 @@ func (s *Service) normalizeClipFile(ctx context.Context, r Reel, source, out str
 }
 
 func (s *Service) encodeNormalizedClip(ctx context.Context, r Reel, source, out string, duration time.Duration, hasAudio bool, progress func(float64)) (dur time.Duration, err error) {
+	if err := s.o.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
+		return 0, err
+	}
 	trimStart := time.Duration(0)
 	if r.TrimSilence && hasAudio {
 		var trimEnd time.Duration

@@ -19,7 +19,7 @@ import (
 // simply finding an output file.
 func TestResumeWarmHEVC(t *testing.T) {
 	e := newRealEnv(t, WithoutHWDetection(), WithBuffering(4*time.Second, 0, 16*time.Second))
-	e.gen(t, "resume.mkv", 40, "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-x265-params", "pools=1:frame-threads=1:keyint=48:min-keyint=48:scenecut=0:bframes=3", "-c:a", "ac3")
+	e.genAt(t, "320x180", "resume.mkv", 40, "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-x265-params", "pools=1:frame-threads=1:keyint=48:min-keyint=48:scenecut=0:bframes=3", "-c:a", "ac3")
 	info, err := e.m.Probe(t.Context(), e.url("resume.mkv"))
 	if err != nil {
 		t.Fatal(err)

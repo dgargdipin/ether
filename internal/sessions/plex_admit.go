@@ -25,6 +25,7 @@ func validPlexTranscodeID(id string) bool {
 }
 
 func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest, admit func(context.Context) (PlanAdmission, error)) (frontend.PlayPlan, error) {
+	requested := b.deps.Now()
 	if !validPlexTranscodeID(req.Intent.ClientSessionID) || req.Device.ID == "" || req.Item == 0 || req.Viewer == nil {
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
@@ -45,6 +46,8 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 	}
 	req.Viewer = confirmed
 	if !b.reservePlan(req.Viewer.ID) {
+		req.Caps.Protocol = req.Protocol
+		b.recordPlanLimit(req.Viewer, &core.Title{Key: req.Item}, req.Caps, requested)
 		return frontend.PlayPlan{}, core.ErrStreamLimit
 	}
 	defer b.releasePlanReservation(req.Viewer.ID)
@@ -91,7 +94,7 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 			limit = remote
 		}
 	}
-	budgetCapKbps := 0
+	budgetCapKbps := caps.UploadBudgetCapKbps
 	if caps.Remote && b.deps.RemoteUploadCap != nil {
 		existing := limit
 		if caps.MaxBitrateKbps > 0 && (existing == 0 || caps.MaxBitrateKbps < existing) {
@@ -101,8 +104,9 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 			existing = opts.MaxBitrateKbps
 		}
 		allowTC := req.Channel != "" || !b.videoOff(caps)
-		if capKbps, fromBudget := b.deps.RemoteUploadCap(ctx, ps.ID, caps.Remote, allowTC, existing, media.BitrateKbps); fromBudget && capKbps > 0 {
+		if capKbps, fromBudget := b.deps.RemoteUploadCap(ctx, ps.ID, caps, allowTC, existing, media.BitrateKbps); fromBudget && capKbps > 0 {
 			budgetCapKbps = capKbps
+			caps.UploadBudgetCapKbps = capKbps
 			if limit == 0 || capKbps < limit {
 				limit = capKbps
 			}
@@ -117,7 +121,8 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 		}
 	}
 	if budgetCapKbps > 0 && b.deps.RecordUploadCap != nil && ps.ID != "" {
-		constrained := media.BitrateKbps <= 0 || media.BitrateKbps > budgetCapKbps
+		constrained := caps.MaxBitrateKbps == budgetCapKbps && opts.MaxBitrateKbps == budgetCapKbps &&
+			(media.BitrateKbps <= 0 || media.BitrateKbps > budgetCapKbps)
 		b.deps.RecordUploadCap(ps.ID, budgetCapKbps, constrained)
 	}
 	protocol := admitted.Protocol

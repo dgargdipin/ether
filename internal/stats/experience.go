@@ -677,7 +677,7 @@ func (s *Service) PlayByID(ctx context.Context, id string) (map[string]any, erro
 	}
 	if len(exp) == 0 {
 		if isLive && live != nil {
-			return livePlayDetail(id, live, lv, hasViewing, now), nil
+			return s.livePlayDetail(id, live, lv, hasViewing, now), nil
 		}
 		return nil, nil
 	}
@@ -714,12 +714,12 @@ func (s *Service) PlayByID(ctx context.Context, id string) (map[string]any, erro
 	if p.IP != nil {
 		ipStr = *p.IP
 	}
-	out["networkReason"] = clientnet.LocalityReason(ipStr, exp[0].Remote)
+	out["networkReason"] = s.localityReason(ipStr, exp[0].Remote)
 	if p.WatchedMS > 0 {
 		out["avgBitrateKbps"] = float64(p.Bytes) * 8 / float64(p.WatchedMS)
 	}
 	if isLive && live != nil {
-		overlayLivePlay(out, live, lv, hasViewing, p.Bytes, p.Failovers, p.WatchedMS, now)
+		s.overlayLivePlay(out, live, lv, hasViewing, p.Bytes, p.Failovers, p.WatchedMS, now)
 	}
 	return out, nil
 }
@@ -735,7 +735,14 @@ func liveRelease(p *core.PlaySession) string {
 	return r
 }
 
-func livePlayDetail(id string, live *core.PlaySession, lv liveViewing, hasViewing bool, now time.Time) map[string]any {
+func (s *Service) localityReason(ip string, remote bool) string {
+	if s.opts.LocalityReason != nil {
+		return s.opts.LocalityReason(ip, remote)
+	}
+	return clientnet.LocalityReason(ip, remote)
+}
+
+func (s *Service) livePlayDetail(id string, live *core.PlaySession, lv liveViewing, hasViewing bool, now time.Time) map[string]any {
 	rel := liveRelease(live)
 	q := measure(live, rel)
 	if (live.Decision == core.DecisionRemux || live.Decision == core.DecisionTranscode) && q.reasonKind == "" {
@@ -806,7 +813,7 @@ func livePlayDetail(id string, live *core.PlaySession, lv liveViewing, hasViewin
 		"switches":       failovers,
 		"error":          "",
 		"ip":             ip,
-		"networkReason":  clientnet.LocalityReason(live.Client.ClientIP, live.Client.Remote),
+		"networkReason":  s.localityReason(live.Client.ClientIP, live.Client.Remote),
 		"measured":       measured,
 		"startMs":        startMS,
 		"ttffMs":         startMS,
@@ -847,7 +854,7 @@ func livePlayDetail(id string, live *core.PlaySession, lv liveViewing, hasViewin
 	return out
 }
 
-func overlayLivePlay(out map[string]any, live *core.PlaySession, lv liveViewing, hasViewing bool, dbBytes int64, dbFailovers int, watchedMS int64, now time.Time) {
+func (s *Service) overlayLivePlay(out map[string]any, live *core.PlaySession, lv liveViewing, hasViewing bool, dbBytes int64, dbFailovers int, watchedMS int64, now time.Time) {
 	out["chapterCount"] = live.ProbedChapterCount()
 	out["ended"] = int64(0)
 	out["updated"] = now.Unix()
@@ -910,7 +917,7 @@ func overlayLivePlay(out map[string]any, live *core.PlaySession, lv liveViewing,
 		out["ip"] = ipStr
 	}
 	out["remote"] = live.Client.Remote
-	out["networkReason"] = clientnet.LocalityReason(ipStr, live.Client.Remote)
+	out["networkReason"] = s.localityReason(ipStr, live.Client.Remote)
 	if device := cmp.Or(live.Client.DeviceName, live.Client.Device); device != "" {
 		out["device"] = device
 	}

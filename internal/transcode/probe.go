@@ -454,6 +454,12 @@ func mapStream(s ffprobeStream) (core.StreamInfo, bool) {
 		}
 		if si.Codec == "hevc" && len(extra) >= 13 && extra[0] == 1 {
 			si.CodecString = "hvc1." + hevcCodecs(extra)
+		} else if si.Codec == "hevc" {
+			// MPEG-TS (Blu-ray) extradata is Annex B: the copy's CODECS come
+			// from the SPS profile_tier_level, as an hvcC record would give.
+			if rec := hevcProbeConfig(nil, hevcParameterNALs(extra, 0)); len(rec) >= 13 && rec[0] == 1 {
+				si.CodecString = "hvc1." + hevcCodecs(rec)
+			}
 		}
 		si.InBandParameterSets = inBandParameterSets(si.Codec, extra)
 		if si.Codec == "hevc" {

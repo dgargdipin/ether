@@ -66,6 +66,9 @@ func (p *Playlists) List(ctx context.Context, uid int64) ([]core.Playlist, error
 	if err != nil {
 		return nil, err
 	}
+	if core.FavoritesPlaylistHidden(ctx) {
+		return slices.DeleteFunc(items, func(pl core.Playlist) bool { return pl.Key == fav.Key }), nil
+	}
 	for i := range items {
 		if items[i].Key == fav.Key {
 			projected, e := p.project(ctx, uid, &items[i])
@@ -98,6 +101,9 @@ func (p *Playlists) ListHeaders(ctx context.Context, uid int64) ([]core.Playlist
 	}
 	if err != nil {
 		return nil, err
+	}
+	if core.FavoritesPlaylistHidden(ctx) {
+		return slices.DeleteFunc(items, func(pl core.Playlist) bool { return pl.Key == fav.Key }), nil
 	}
 	for i := range items {
 		if items[i].Key == fav.Key {
@@ -137,6 +143,9 @@ func (p *Playlists) GetHeader(ctx context.Context, uid int64, key core.RatingKey
 		return nil, e
 	}
 	if e == nil && fav.Key == key {
+		if core.FavoritesPlaylistHidden(ctx) {
+			return nil, core.ErrNotFound
+		}
 		updated, err := p.Favorites.UpdatedAt(ctx, uid)
 		if err != nil {
 			return nil, err
@@ -179,6 +188,10 @@ func (p *Playlists) GetHeaders(ctx context.Context, uid int64, keys []core.Ratin
 		return nil, e
 	}
 	if e == nil {
+		if core.FavoritesPlaylistHidden(ctx) {
+			delete(out, fav.Key)
+			return out, nil
+		}
 		if pl, exists := out[fav.Key]; exists {
 			updated, err := p.Favorites.UpdatedAt(ctx, uid)
 			if err != nil {
@@ -369,6 +382,9 @@ func (p *Playlists) Get(ctx context.Context, uid int64, key core.RatingKey) (*co
 		return nil, e
 	}
 	if e == nil && fav.Key == key {
+		if core.FavoritesPlaylistHidden(ctx) {
+			return nil, core.ErrNotFound
+		}
 		return p.project(ctx, uid, pl)
 	}
 	return pl, nil

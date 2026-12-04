@@ -62,7 +62,7 @@ func TestLibraryCollageUsesChildPostersAndChangesWithThem(t *testing.T) {
 		t.Fatalf("jpeg bounds %v", decoded.Bounds())
 	}
 	after := fetches
-	again, err := source.LibraryCollage(ctx, viewer, core.Device{}, view, first)
+	again, err := source.LibraryCollage(ctx, &core.User{ID: 2}, core.Device{}, view, first)
 	if err != nil || again.Path != got.Path || fetches != after {
 		t.Fatalf("cache hit = %+v fetches %d->%d err %v", again, after, fetches, err)
 	}

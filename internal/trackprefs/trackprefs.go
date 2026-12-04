@@ -527,6 +527,12 @@ func pick(streams []core.StreamInfo, kind string, want []string, style string, f
 	return best
 }
 
+// DefaultAudio selects an audio stream position from the supplied language
+// order and title language, without fetching a viewer's saved track selection.
+func DefaultAudio(info core.MediaInfo, wanted []string, original string) int {
+	return pick(info.Streams, "audio", wanted, "", false, nil, original)
+}
+
 // Select returns positions in MediaInfo.Streams, never ffprobe indices.
 func (s *Service) Select(ctx context.Context, user int64, key core.RatingKey, info core.MediaInfo, original string) (Selection, error) {
 	out := Selection{-1, -1}

@@ -1,8 +1,14 @@
 package mediabrowser
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -10,11 +16,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
-	"net/http"
-	"sort"
-	"strconv"
-	"strings"
-	"time"
 )
 
 // liveTVViewNumber is the stable view id for the Live TV user view. It is not
@@ -24,8 +25,8 @@ import (
 // CollectionType livetv.
 const liveTVViewNumber int64 = 1 << 61
 
-func (i *instance) liveTVEnabled() bool {
-	return i != nil && i.host.LiveTV != nil && i.host.LiveTV.Enabled()
+func (i *instance) liveTVEnabled(ctx context.Context, viewer *frontend.Viewer) bool {
+	return i.host.LiveTV != nil && viewer != nil && i.host.LiveTV.VisibleTo(ctx, viewer)
 }
 
 func (i *instance) liveTVInfo(w http.ResponseWriter, r *http.Request) {
@@ -34,15 +35,21 @@ func (i *instance) liveTVInfo(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	enabled := i.liveTVEnabled()
+	enabled := i.liveTVEnabled(r.Context(), viewer)
+	enabledUsers := []string{}
 	tuners := []any{}
 	if enabled {
 		tuners = []any{"Ether"}
+		// Clients can match the signed-in user against this list. Keep the
+		// response scoped to that viewer's permissions and identity.
+		if id, err := ids.GUID(ids.User, viewer.ID); err == nil {
+			enabledUsers = append(enabledUsers, id)
+		}
 	}
 	// Jellyfin always returns a service list. Emby's disabled server omits it;
 	// an enabled tuner still uses the same service object so both clients can
 	// see that live TV is on.
-	body := map[string]any{"IsEnabled": enabled, "EnabledUsers": []any{}}
+	body := map[string]any{"IsEnabled": enabled, "EnabledUsers": enabledUsers}
 	if i.protocol == "jellyfin" || enabled {
 		body["Services"] = []any{map[string]any{"Name": "Ether", "Status": "Ok", "HasUpdateAvailable": false, "IsVisible": enabled, "Tuners": tuners}}
 	}
@@ -320,6 +327,16 @@ func (i *instance) writeLiveChannelItems(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	q := itemQuery(r)
+	if q.Favorite != nil {
+		filtered := make([]frontend.LiveChannel, 0, len(channels))
+		term := strings.ToLower(q.Filter.Query)
+		for _, channel := range channels {
+			if channel.Favorite == *q.Favorite && strings.Contains(strings.ToLower(channel.Name), term) {
+				filtered = append(filtered, channel)
+			}
+		}
+		channels = filtered
+	}
 	if q.Sort == frontend.SortTitle {
 		channels = append([]frontend.LiveChannel(nil), channels...)
 		sort.SliceStable(channels, func(a, b int) bool {

@@ -2042,6 +2042,9 @@ const ChannelListRow = memo(function ChannelListRow({
           <span className="flex items-center gap-2">
             <span className="truncate text-sm font-medium text-fg">{c.name}</span>
             {!c.enabled ? <Badge>{t("Off air")}</Badge> : null}
+            {c.enabled && c.health === "unavailable" ? (
+              <Badge variant="secondary">{t("Unavailable")}</Badge>
+            ) : null}
           </span>
           <span className="flex items-center gap-2 text-xs text-fg-muted">
             {archiveDays > 0 ? (

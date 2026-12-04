@@ -21,18 +21,19 @@ import (
 // gateway is never followed by a direct dial.
 func Dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	p := Current()
-	if !p.Enabled || !p.Usenet {
+	proxy, err := p.nntpProxy(addr)
+	if err != nil {
+		return nil, err
+	}
+	if proxy == nil {
 		var d net.Dialer
 		return d.DialContext(ctx, network, addr)
 	}
-	if p.Proxy == nil || p.Proxy.Hostname() == "" {
-		return nil, ErrNotConfigured
-	}
-	switch p.Proxy.Scheme {
+	switch proxy.Scheme {
 	case "socks5", "socks5h":
-		return dialSOCKS(ctx, p.Proxy, addr)
+		return dialSOCKS(ctx, proxy, addr)
 	case "http", "https":
-		return dialHTTPConnect(ctx, p.Proxy, addr)
+		return dialHTTPConnect(ctx, proxy, addr)
 	default:
 		return nil, ErrNotConfigured
 	}

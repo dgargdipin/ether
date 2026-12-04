@@ -144,7 +144,13 @@ func offerJellyfinStatic(source map[string]any, opts frontend.DecideOptions) {
 const msgVideoTranscodingOff = "This title needs a video transcode to play on this device, and video transcoding is turned off."
 
 func streamError(protocol frontend.Protocol, w http.ResponseWriter, err error, languages ...string) {
-	if frontend.WritePlaybackSourceProblem(w, err, languages...) {
+	if code, status, msg := frontend.PlaybackSourceProblem(err, languages...); msg != "" {
+		w.Header().Set("X-Ether-Media-Error", code)
+		w.Header().Set("Cache-Control", "no-store")
+		if protocol == "jellyfin" {
+			msg = frontend.PlaybackSourceProblemText(err, languages...)
+		}
+		http.Error(w, msg, status)
 		return
 	}
 	var bedtime *frontend.ErrBedtime
@@ -404,6 +410,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	if len(idsQuery) == 1 {
 		sourceID = idsQuery[0]
 	}
+	if sourceID != "" && key.Kind() == frontend.KindExtra {
+		if grant, ok := i.extraGrants.get(sourceID, key); ok && grant.credential == credential {
+			sourceID = wireID
+		}
+	}
 	version := versionFromItem
 	if sourceID != "" && !strings.EqualFold(sourceID, wireID) {
 		sameLiveChannel := false
@@ -448,7 +459,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			resolvedRelease = tag
 		}
 	}
-	if i.extraPlayback(w, r, v, key, playback) {
+	if i.extraPlayback(w, r, v, key, credential, playback) {
 		return
 	}
 	versionRequested := version != "" || detailSource != ""
@@ -562,6 +573,9 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	media := plan.Media
 	media.Estimated = media.Estimated || plan.Estimated
 	source := i.mediaSourceDTO(sourceID, media)
+	if versionRequested || autoSwitchedRelease != "" {
+		source["Name"] = plannedMediaSourceName(plan)
+	}
 	if channel != "" || plan.Decision.Kind == "transcode" {
 		// These streams are produced by Ether, even when their input is remote.
 		source["IsRemote"] = false
@@ -695,8 +709,10 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 					source = i.mediaSourceDTO(sourceID, media)
 					i.shapeLiveMediaSource(source, sourceID, channelName, session.ID, url, media, true)
 				} else if subtitleService := i.host.Sessions; subtitleService != nil {
-					streams := i.mediaStreams(plan.Media.Streams)
 					subAccess := frontend.SessionAccess{Viewer: v, Device: dev, Protocol: i.protocol}
+					frontend.AddStartupSubtitle(r.Context(), subtitleService, subAccess, session.ID, &plan)
+					media.Streams = plan.Media.Streams
+					streams := i.mediaStreams(media.Streams)
 					type subSlot struct {
 						dtoIndex  int
 						stream    frontend.StreamInfo
@@ -1245,14 +1261,21 @@ func chapterDTOs(known []frontend.Chapter) []any {
 	return chapters
 }
 func (i *instance) playbackRoutes() error {
+	if err := i.router.Handle("GET", "/Items/{id}/ThumbnailSet", http.HandlerFunc(i.thumbnailSet)); err != nil {
+		return err
+	}
 	if err := i.router.Handle("GET", "/Playback/BitrateTest", http.HandlerFunc(i.bitrateTest)); err != nil {
 		return err
 	}
 	for _, method := range []string{"GET", "HEAD"} {
-		if i.protocol == "jellyfin" {
-			if err := i.router.Handle(method, "/Videos/{id}/Trickplay/{width}/{name}", http.HandlerFunc(i.trickplayImage)); err != nil {
-				return err
-			}
+		if err := i.router.Handle(method, "/Items/{id}/Images/Thumbnail", http.HandlerFunc(i.thumbnailFrame)); err != nil {
+			return err
+		}
+		if err := i.router.Handle(method, "/Videos/{id}/index.bif", http.HandlerFunc(i.trickplayBIF)); err != nil {
+			return err
+		}
+		if err := i.router.Handle(method, "/Videos/{id}/Trickplay/{width}/{name}", http.HandlerFunc(i.trickplayImage)); err != nil {
+			return err
 		}
 		if err := i.router.Handle(method, "/Videos/{id}/CatchUp/{session}/{file}", http.HandlerFunc(i.catchUpStream)); err != nil {
 			return err
@@ -1474,6 +1497,17 @@ func (i *instance) timeline(w http.ResponseWriter, r *http.Request, stopped, sta
 			http.Error(w, "Bad Request", 400)
 			return
 		}
+		if body.MediaSourceId != "" {
+			sourceKey, err := ids.ParseRatingKeyGUID(body.MediaSourceId)
+			report.DefaultSource = err == nil && sourceKey == item
+			if !report.DefaultSource {
+				report.MediaSourceHandle = body.MediaSourceId
+			}
+		} else if body.ItemId != "" {
+			if sourceKey, err := ids.ParseRatingKeyGUID(body.ItemId); err != nil || sourceKey != item {
+				report.MediaSourceHandle = body.ItemId
+			}
+		}
 		progress, ok := i.host.Sessions.(frontend.ItemProgress)
 		if !ok {
 			http.Error(w, "Unavailable", 503)
@@ -1595,6 +1629,9 @@ func (i *instance) playbackInfoError(w http.ResponseWriter, v *frontend.Viewer, 
 	var bedtime *frontend.ErrBedtime
 	var reqLang *frontend.RequiredAudioLanguageError
 	if _, _, msg := frontend.PlaybackSourceProblem(err, languages...); msg != "" {
+		if i.protocol == "jellyfin" {
+			msg = frontend.PlaybackSourceProblemText(err, languages...)
+		}
 		body["Message"] = msg
 	} else if errors.As(err, &bedtime) {
 		body["Message"] = bedtime.Error()
@@ -1604,10 +1641,6 @@ func (i *instance) playbackInfoError(w http.ResponseWriter, v *frontend.Viewer, 
 		body["Message"] = reqLang.Error()
 	}
 	jsonReply(w, body)
-}
-
-func (i *instance) writeNoCompatibleStream(w http.ResponseWriter) {
-	jsonReply(w, map[string]any{"MediaSources": []any{}, "PlaySessionId": "", "ErrorCode": "NoCompatibleStream"})
 }
 
 func directFilePath(path string) bool {
@@ -1636,7 +1669,7 @@ func (i *instance) streamAlias(w http.ResponseWriter, r *http.Request) {
 		// A stream alias with no credential at all is answered from a
 		// session the viewer just opened from this peer (anonymousStreamKey
 		// is set by the middleware). Anything else stays 401.
-		if _, anonymous := r.Context().Value(anonymousStreamKey{}).(bool); anonymous && i.serveAnonymousStream(w, r, name) {
+		if _, anonymous := r.Context().Value(anonymousStreamKey{}).(bool); anonymous && (i.serveGrantedExtra(w, r, name) || i.serveAnonymousStream(w, r, name)) {
 			return
 		}
 		http.Error(w, "Unauthorized", 401)

@@ -98,7 +98,7 @@ func (s *Server) serveCardArtwork(w http.ResponseWriter, r *http.Request, key fr
 			continue
 		}
 		if _, height := photoDimensions(r); width <= 0 && height == 0 {
-			width = unsizedImageWidth(element, 500)
+			width = unsizedImageWidth(r, element, 500)
 		}
 		data, ct, err := art.Read(ctx, req, img, frontend.ArtworkTransform{Width: width})
 		if err != nil {

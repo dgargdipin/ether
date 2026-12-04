@@ -56,6 +56,9 @@ func TestDASHManifestDuringSwapInputIsRaceFree(t *testing.T) {
 // looked up or the new one, never a 500 for a file deleted in between.
 func TestDASHInitServedWhileReplaced(t *testing.T) {
 	fr := newFakeRunner()
+	// This test only serves init segments. Keep the fake encoder from
+	// writing media indefinitely while the reader and writer contend.
+	fr.dashEnd, fr.dashHold = 5*time.Second, true
 	m := newTestManager(t, fr, config.Transcode{})
 	s := startDASHSession(t, m, dashRequest(t, "init-replace", time.Hour))
 	r0 := httptest.NewRecorder()
@@ -64,11 +67,12 @@ func TestDASHInitServedWhileReplaced(t *testing.T) {
 		t.Fatalf("init: %d", r0.Code)
 	}
 	stop := make(chan struct{})
+	const attempts = 256
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for k := 0; ; k++ {
+		for k := range attempts {
 			select {
 			case <-stop:
 				return
@@ -87,7 +91,7 @@ func TestDASHInitServedWhileReplaced(t *testing.T) {
 			s.mu.Unlock()
 		}
 	}()
-	for i := 0; i < 2000; i++ {
+	for i := range attempts {
 		r := httptest.NewRecorder()
 		s.ServeInit(r, httptest.NewRequest(http.MethodGet, "/init", nil), 0)
 		if r.Code != 200 {

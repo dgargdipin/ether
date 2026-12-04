@@ -3,6 +3,7 @@ package resolver
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,53 @@ import (
 )
 
 const sourceOverrideMagnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Boundary.Bay.Complete&tr=https%3A%2F%2Ftracker.invalid%2Fsecret"
+
+func TestSourceOverrideUpgradeFromForkResolver12(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := store.Migrate(store.WithMigrationCeiling(ctx, map[string]int{"resolver": 11, sourceOverrideMigrations: 0}), db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE resolver_source_overrides (rating_key BIGINT PRIMARY KEY, override_json TEXT NOT NULL);
+INSERT INTO schema_migrations(component, version) VALUES ('resolver', 12);`); err != nil {
+		t.Fatal(err)
+	}
+	key := core.MovieKey(74)
+	payload, err := json.Marshal(sourceOverride{Key: key, Mode: onlySource, Release: core.Release{ID: "test-override"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO resolver_source_overrides(rating_key, override_json) VALUES (?,?)`, key, string(payload)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := store.Migrate(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stored string
+	if err := db.QueryRowContext(ctx, `SELECT override_json FROM resolver_source_overrides WHERE rating_key=?`, key).Scan(&stored); err != nil || stored != string(payload) {
+		t.Fatalf("saved override = %q, err = %v", stored, err)
+	}
+	svc := New(&fakeIndexer{}, fakeHealth{}, db, testCfg(), Options{})
+	defer svc.Close()
+	if overrides := svc.listSourceOverrides(); len(overrides) != 1 || overrides[0].Key != key {
+		t.Fatalf("expected the saved override, got %+v", overrides)
+	}
+	release := core.Release{ID: "test-pin"}
+	if _, err := svc.PinWithFallback(ctx, key, "Example", release, "", true); err != nil {
+		t.Fatal(err)
+	}
+	svc.loadPins(ctx)
+	if pin, ok := svc.PinFor(key); !ok || !pin.Fallback || pin.Release.ID != release.ID {
+		t.Fatalf("preferred pin did not round-trip: %+v", pin)
+	}
+}
 
 func TestSourceOverridePackAPIAndPersistence(t *testing.T) {
 	ctx := t.Context()

@@ -19,7 +19,8 @@ import (
 func TestOriginalPlaybackContract(t *testing.T) {
 	no := false
 	yes := true
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	starts := []frontend.StreamRequest{}
 	output := &outputFixture{rungs: []core.HLSRung{{ID: "base", Width: 1920, Height: 1080, Bandwidth: 8000000}}}
 	broker := frontendtest.Sessions{
@@ -82,7 +83,20 @@ func TestOriginalPlaybackContract(t *testing.T) {
 		t.Fatal("fallback evidence attached to wrong path", plan)
 	}
 	output.rungs[0].OutputCodecs = "avc1.640029,mp4a.40.2"
-	if !i.refreshOutput(ctx, "session", i.sessions["session"]) || paths[1]["qualities"].([]object)[0]["codecStatus"] != "verified" {
+	// Published sessions are owned by their UI lock. Refresh only a private
+	// snapshot, then install its evidence while holding that lock, just like the
+	// output watcher and command paths do. Repeated race-enabled runs of this
+	// test overlap the watcher with this refresh.
+	ps := i.sessions["session"]
+	ps.mu.Lock()
+	copy := ps.outputSnapshot()
+	ps.mu.Unlock()
+	changed := i.refreshOutput(ctx, "session", copy)
+	ps.mu.Lock()
+	ps.applyOutput(copy)
+	verified := paths[1]["qualities"].([]object)[0]["codecStatus"] == "verified"
+	ps.mu.Unlock()
+	if !changed || !verified {
 		t.Fatal("fallback codec evidence did not advance", plan)
 	}
 }

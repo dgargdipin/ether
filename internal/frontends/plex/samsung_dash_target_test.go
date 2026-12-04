@@ -94,6 +94,34 @@ func TestStreamingAudioTargetDoesNotRestrictDirectPlay(t *testing.T) {
 	}
 }
 
+func TestDASHAACChannelLimitAppliesToEncoding(t *testing.T) {
+	info := core.MediaInfo{Container: "mp4", Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "h264", Height: 1080},
+		{Index: 1, Type: "audio", Codec: "aac", Channels: 6},
+	}}
+	pr := &Request{Product: "Plex for Samsung", Platform: "Tizen", ProfileExtra: samsungReportedProfile}
+	caps := pr.ClientCaps(0)
+	caps.TranscodeAudioCodecs = []string{"aac"}
+	applyDASHAACChannelLimit(pr, &caps)
+	opts := core.DecideOptions{Protocol: core.ProtocolDASH, DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1}
+	if d := transcode.Decide(info, caps, opts, transcode.Policy{}); d.Kind != core.DecisionDirectPlay || !d.AudioCopy {
+		t.Fatalf("surround AAC direct play changed: %+v", d)
+	}
+	opts.DirectPlay = false
+	if d := transcode.Decide(info, caps, opts, transcode.Policy{}); !d.AudioCopy {
+		t.Fatalf("surround AAC stream copy changed: %+v", d)
+	}
+	info.Streams[1].Codec = "eac3"
+	if d := transcode.Decide(info, caps, opts, transcode.Policy{}); d.AudioCopy || d.AudioCodec != "aac" || d.AudioChannels != 2 {
+		t.Fatalf("missing stereo AAC default: %+v", d)
+	}
+	pr.ProfileExtra += "+add-limitation(scope=videoAudioCodec&scopeName=aac&context=streaming&protocol=dash&type=upperBound&name=audio.channels&value=6)"
+	applyDASHAACChannelLimit(pr, &caps)
+	if d := transcode.Decide(info, caps, opts, transcode.Policy{}); d.AudioCopy || d.AudioCodec != "aac" || d.AudioChannels != 6 {
+		t.Fatalf("declared AAC channel count was ignored: %+v", d)
+	}
+}
+
 // Actual muxing, served through the authenticated Plex routes, not a mocked
 // playlist: verify the MPD, initialization and first media segment agree.
 func TestSamsungDASHMediaEndToEnd(t *testing.T) {

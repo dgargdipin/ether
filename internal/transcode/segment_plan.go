@@ -77,6 +77,32 @@ func remuxOpenSegment(a adaptiveSettings, d core.Decision, v *core.StreamInfo) t
 	return a.RampDur
 }
 
+// shortCopyOpening reuses indexed GOP boundaries and leaves the steady
+// grid unchanged. Without enough verified cuts, keep the existing plan.
+func shortCopyOpening(points []core.KeyframePoint, opening []time.Duration, steady time.Duration, count int) []time.Duration {
+	short := steady / 4
+	cuts := append([]time.Duration(nil), opening...)
+	var last time.Duration
+	for _, d := range cuts {
+		last += d
+	}
+	normal := last + time.Duration(count-len(cuts))*steady
+	for _, point := range points {
+		if len(cuts) == count {
+			break
+		}
+		if point.Time < last+short {
+			continue
+		}
+		cuts = append(cuts, point.Time-last)
+		last = point.Time
+	}
+	if len(cuts) != count || last >= normal {
+		return opening
+	}
+	return cuts
+}
+
 func adaptiveFromConfig(c config.Transcode) adaptiveSettings {
 	a := adaptiveSettings{
 		FastStart:          c.FastStart,
@@ -262,6 +288,13 @@ func buildTimeline(span, steady time.Duration, o timelineOptions) *Timeline {
 // more likely an index that lists only some keyframes, or stops early,
 // than a GOP that long: the nominal boundary is kept and chunk regrouping
 // cuts at the source's real keyframe nearest after it.
+//
+// The bound counts DefaultSegmentDuration segments at least. A GOP is a
+// property of the source, not of the plan: a copy with transcoded audio
+// plans 2s segments (remuxOpenSegment), and three of those gave up on the
+// x264/x265 default 10.4s GOP (keyint 250 at 23.976 fps). Its mid-GOP
+// boundaries became empty fMP4 fragments whose decode time steps back
+// into the GOP the previous segment carried; AVPlayer stopped there.
 const snapDriftSegments = 3
 
 // snapBoundary moves a nominal boundary to the first indexed keyframe at
@@ -271,7 +304,7 @@ const snapDriftSegments = 3
 // makes. Past the last indexed keyframe the rest of the span is one
 // segment when it is short (the source's last GOP), nominal otherwise.
 func snapBoundary(kfs []time.Duration, next, steady, span time.Duration) time.Duration {
-	limit := snapDriftSegments * steady
+	limit := snapDriftSegments * max(steady, DefaultSegmentDuration)
 	i := sort.Search(len(kfs), func(i int) bool { return kfs[i] >= next })
 	if i >= len(kfs) {
 		if len(kfs) > 0 && span-kfs[len(kfs)-1] <= limit {
@@ -461,14 +494,7 @@ func fastStartDecision(d core.Decision, info core.MediaInfo, a adaptiveSettings)
 		h = d.MaxHeight
 	}
 	out.MaxHeight = h
-	audioKbps := 0
-	if au := findStream(info, d.AudioStream, "audio"); au != nil {
-		if d.AudioCopy {
-			audioKbps = copiedAudioKbps(au)
-		} else {
-			audioKbps = audioBitrateKbps(d.AudioCodec, outputChannels(d.AudioCodec, au))
-		}
-	}
+	audioKbps := decisionAudioKbps(info, d)
 	out.BitrateKbps = bitrateCeiling(h, codec) + audioKbps
 	// Never spend more bits on the ramp than the steady stream.
 	if info.BitrateKbps > 0 && info.BitrateKbps < out.BitrateKbps {

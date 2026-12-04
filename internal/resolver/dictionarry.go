@@ -811,10 +811,6 @@ func dictionarryPrefix(dbID, app string) string {
 	return "dictionarry-" + app + "-"
 }
 
-func dictionarryFormatIDs(app string, names []string) map[string]string {
-	return dictionarryFormatIDsForDB("", app, names)
-}
-
 func dictionarryFormatIDsForDB(dbID, app string, names []string) map[string]string {
 	counts := map[string]int{}
 	for _, name := range names {

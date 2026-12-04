@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/plexwatch"
 )
@@ -354,7 +355,7 @@ func (h *Handler) shareViewerPlexTarget(ctx context.Context, usernameOrEmail str
 	}
 	client, err := plextv.New(plextv.Options{
 		Identity:     plextv.ServerIdentity(cfg, ""),
-		HTTPClient:   &http.Client{Timeout: 15 * time.Second},
+		HTTPClient:   egress.Client(egress.CapPlexTV, 15*time.Second),
 		RetryBackoff: 200 * time.Millisecond,
 	})
 	if err != nil {

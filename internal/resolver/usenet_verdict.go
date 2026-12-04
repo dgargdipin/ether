@@ -242,6 +242,7 @@ func (c *UsenetVerdictCache) Lookup(now time.Time, releaseKey, nzbHash, contentI
 		if e := c.liveEntryLocked(now, c.byRelease[releaseKey]); e != nil {
 			c.attachAllLocked(e, releaseKey, nzbHash, contentID)
 			res := e.result
+			res.MissingFiles = slices.Clone(res.MissingFiles)
 			res.Cached = true
 			return res, true
 		}
@@ -250,6 +251,7 @@ func (c *UsenetVerdictCache) Lookup(now time.Time, releaseKey, nzbHash, contentI
 		if e := c.liveEntryLocked(now, c.byHash[nzbHash]); e != nil {
 			c.attachAllLocked(e, releaseKey, nzbHash, contentID)
 			res := e.result
+			res.MissingFiles = slices.Clone(res.MissingFiles)
 			res.Cached = true
 			return res, true
 		}
@@ -258,6 +260,7 @@ func (c *UsenetVerdictCache) Lookup(now time.Time, releaseKey, nzbHash, contentI
 		if e := c.liveEntryLocked(now, c.byContent[contentID]); e != nil {
 			c.attachAllLocked(e, releaseKey, nzbHash, contentID)
 			res := e.result
+			res.MissingFiles = slices.Clone(res.MissingFiles)
 			res.Cached = true
 			return res, true
 		}
@@ -293,6 +296,7 @@ func (c *UsenetVerdictCache) Store(now time.Time, releaseKey, nzbHash, contentID
 			c.attachHashLocked(existing, nzbHash)
 			c.attachContentIDLocked(existing, contentID)
 			out := existing.result
+			out.MissingFiles = slices.Clone(out.MissingFiles)
 			out.Cached = true
 			return out
 		}
@@ -313,6 +317,7 @@ func (c *UsenetVerdictCache) Store(now time.Time, releaseKey, nzbHash, contentID
 		storedAt:  now,
 		expiresAt: now.Add(ttl),
 	}
+	e.result.MissingFiles = slices.Clone(res.MissingFiles)
 	c.entries[e] = struct{}{}
 	c.attachReleaseKeyLocked(e, releaseKey)
 	c.attachHashLocked(e, nzbHash)

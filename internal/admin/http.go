@@ -139,9 +139,9 @@ var csvUploads = map[string]bool{
 // csrfOK guards mutating requests: state changes require the custom
 // X-Ether-Request header (which cross-site forms cannot set) and, when a
 // body is present, a JSON content type, or for file-upload endpoints a
-// permitted file content type from a same-origin page. Authentication itself
-// uses the X-Plex-Token header, never cookies, so there is no ambient
-// credential for a CSRF attack to ride on.
+// permitted file content type from a same-origin page. Owner authentication
+// uses explicit headers. The first-run setup cookie also relies on this
+// CSRF check and is limited to setup.
 func csrfOK(r *http.Request) bool {
 	if !isMutating(r) {
 		return true

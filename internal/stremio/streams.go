@@ -114,7 +114,7 @@ func linkIdentity(name string, size int64, link string, s *stream, req core.Sear
 	if u, err := url.Parse(link); err == nil {
 		host = strings.ToLower(u.Host)
 	}
-	cached, uncached := debridHints(s.Name)
+	cached, uncached := debridHints(s.Name + "\n" + s.Title + "\n" + s.Description)
 	h := sha1.Sum([]byte(strings.ToLower(name) + "|" + strconv.FormatInt(size, 10) + "|" + host + "|" +
 		strings.Join(cached, ",") + "|" + strings.Join(uncached, ",") + "|" + guidSuffix(s, req, false)))
 	return hex.EncodeToString(h[:10])

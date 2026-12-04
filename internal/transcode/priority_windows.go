@@ -9,3 +9,7 @@ import "golang.org/x/sys/windows"
 func lowerEncoderPriority() {
 	_ = windows.SetPriorityClass(windows.CurrentProcess(), windows.BELOW_NORMAL_PRIORITY_CLASS)
 }
+
+func lowerPreviewPriority() {
+	_ = windows.SetPriorityClass(windows.CurrentProcess(), windows.IDLE_PRIORITY_CLASS)
+}

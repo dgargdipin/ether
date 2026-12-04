@@ -179,7 +179,7 @@ func fetchXtream(ctx context.Context, s *Service, src *Source) (Fetched, error) 
 		if len(src.Logins) > 0 {
 			src.Account = acct
 			if src.Account == nil {
-				src.Account = &ProviderAccount{Status: "Disabled", CheckedAt: s.o.Now()}
+				src.Account = &ProviderAccount{Status: "Disabled", Inferred: true, CheckedAt: s.o.Now()}
 			}
 			return s.cachedPrimaryLineup(ctx, src, err)
 		}

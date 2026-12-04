@@ -32,11 +32,13 @@ admin/admin.go routes GET /api/me/favorite-episode-alert | read
 admin/admin.go routes GET /api/me/favorites-mirror | read
 admin/admin.go routes GET /api/me/identities | read
 admin/admin.go routes GET /api/metadata/sources | read
+admin/admin.go routes GET /api/outbound/connection | read
 admin/admin.go routes GET /api/plex/status | read
 admin/admin.go routes GET /api/poster-folders | read
 admin/admin.go routes GET /api/posters/status | read
 admin/admin.go routes GET /api/server/console-listener | read
 admin/admin.go routes GET /api/server/proxy-hint | read
+admin/admin.go routes GET /api/setup/presets/{id} | read
 admin/admin.go routes GET /api/setup/status | read
 admin/admin.go routes GET /api/status | read
 admin/admin.go routes GET /api/status/database/compact | read
@@ -100,7 +102,9 @@ admin/pages_api.go pageRoutes GET /api/collections/{id}/usage | read
 admin/pages_api.go pageRoutes GET /api/pages | read
 admin/pages_api.go pageRoutes GET /api/pages/{key} | read
 admin/pages_api.go pageRoutes GET /api/pages/{key}/sources | read
+admin/pages_api.go pageRoutes GET /api/pages/{key}/template | read
 admin/pages_api.go pageRoutes GET /api/row-sources/facets/{library}/{facet} | derived
+admin/pages_api.go pageRoutes POST /api/pages/{key}/rows/preview | derived
 admin/plexservers_api.go plexServerRoutes GET /api/plex-servers | read
 admin/plexservers_api.go plexServerRoutes GET /api/plex-servers/step-aside/explain | read
 admin/plexservers_api.go plexServerRoutes GET /api/plex-servers/{id}/accounts | read
@@ -138,6 +142,7 @@ app/admin.go buildAdmin GET /api/status/catalog-jobs -> a.catalog.JobsStatus | r
 app/adoption.go adoptionHandlers mount "adoption/backups" | mount
 app/adoption.go adoptionHandlers mount "adoption/migration" | mount
 app/agent.go agentHandlers mount "agent" | mount
+app/arr_integrations.go arrIntegrationsHandler GET /{$} | read
 app/build_integrations.go buildIntegrations * / | shell
 app/build_integrations.go buildIntegrations * /.well-known/oauth-authorization-server | protocol
 app/build_integrations.go buildIntegrations * /.well-known/oauth-protected-resource | protocol
@@ -170,6 +175,7 @@ app/extensions.go extensionHandlers mount "cache" | mount
 app/extensions.go extensionHandlers mount "calendar" | mount
 app/extensions.go extensionHandlers mount "cluster" | mount
 app/extensions.go extensionHandlers mount "experience" | mount
+app/extensions.go extensionHandlers mount "indexer-order" | mount
 app/extensions.go extensionHandlers mount "indexer-sites" | mount
 app/extensions.go extensionHandlers mount "indexer-usage" | mount
 app/extensions.go extensionHandlers mount "livetv" | mount
@@ -202,6 +208,7 @@ app/libraries_console.go handler GET /{id}/live/sessions/{session}/resource/{res
 app/libraries_console.go handler GET /{id}/live/thumb/{hash} | derived
 app/libraries_console.go handler GET /{id}/setup | read
 app/libraries_console.go handler GET /{id}/tabs | read
+app/libraries_console.go libraryHandlers mount "arr-integrations" | mount
 app/libraries_console.go libraryHandlers mount "libraries" | mount
 app/libraries_console.go libraryHandlers mount "plugins-setup" | mount
 app/libraries_console.go setupHandler GET /{$} | read
@@ -211,12 +218,17 @@ app/mcp.go mountMCP * /.well-known/oauth-authorization-server | protocol
 app/mcp.go mountMCP * /.well-known/oauth-protected-resource | protocol
 app/mcp.go mountMCP * /.well-known/oauth-protected-resource/ether/mcp | protocol
 app/mcp.go mountMCP * /ether/mcp | protocol
-app/mcp.go mountMCP * /ether/oauth/ | protocol
+app/mcp.go mountMCP * /ether/oauth/authorize | protocol
+app/mcp.go mountMCP * /ether/oauth/register | protocol
+app/mcp.go mountMCP * /ether/oauth/token | protocol
 app/playback_policy.go playbackPolicyHandler GET /policy | read
 app/playback_policy.go playbackPolicyHandler GET /prowlarr | read
+app/playback_policy.go playbackPolicyHandler GET /disc-menus/java | read
+app/playback_policy.go playbackPolicyHandler GET /disc-menus | read
 app/plugins.go mountPlugins pattern "GET " + remote.TunnelPath | protocol
 app/plugins.go mountPlugins pattern remote.HostPath | protocol
 app/plugins.go mountPlugins pattern remote.PairExchangePath | protocol
+app/plugins.go mountPlugins pattern remote.TunnelPath | protocol
 app/plugins.go pluginHandlers mount "plugin-tests" | mount
 app/plugins.go pluginHandlers mount "plugins" | mount
 app/plugins.go publicExtensionHandlers mount "addon-relay" | mount
@@ -276,6 +288,7 @@ livetv/handler.go ownerHandler GET /policies/{id} | read
 livetv/handler.go ownerHandler GET /search | read
 livetv/handler.go ownerHandler GET /sources | read
 livetv/handler.go ownerHandler GET /sources/progress/{id} | read
+livetv/handler.go ownerHandler GET /sources/{id}/playback-cdn-domains | read
 livetv/handler.go ownerHandler GET /usage | read
 livetv/preview.go previewRoutes GET /sessions/{session} | media
 livetv/preview.go previewRoutes GET /sessions/{session}/index.m3u8 | media

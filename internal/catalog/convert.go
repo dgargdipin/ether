@@ -199,7 +199,7 @@ func (c *Catalog) movieToTitle(ctx context.Context, m tmdb.Movie) core.Title {
 
 // earliestDatedRelease is the earliest calendar day among the given TMDB
 // release types. Type 1 is a premiere, 2 a limited theatrical release and 3
-// a theatrical release. Home-video types are not title years or date added.
+// a theatrical release and 4 a digital release.
 func earliestDatedRelease(dates *tmdb.ReleaseDates, kinds ...int) time.Time {
 	if dates == nil {
 		return time.Time{}
@@ -226,44 +226,40 @@ func earliestDatedRelease(dates *tmdb.ReleaseDates, kinds ...int) time.Time {
 const (
 	yearSourcePrimary  = "primary"
 	yearSourcePremiere = "premiere"
+	yearSourceDigital  = "digital"
 	yearSourceReleased = "released"
 	yearSourceNone     = "none"
 	yearSourceMissing  = "missing"
 )
 
-// applyMovieYear sets the title year from the primary release_date, then
-// the earliest premiere, then the date already chosen as date added. It
-// records that choice so a later summary cannot put the theatrical year
-// back, and so an upgrade does not fetch the movie again.
+// applyMovieYear uses the primary date, with a premiere or the theatrical
+// date as fallbacks. An earlier digital debut can predate a cinema release
+// by years, even when TMDB uses the cinema date as its primary date.
 func applyMovieYear(t *core.Title, primary time.Time, dates *tmdb.ReleaseDates) {
-	if !primary.IsZero() {
-		t.Year = primary.Year()
-		t.PrimaryReleased = primary
-		t.YearSource = yearSourcePrimary
+	t.PrimaryReleased = primary
+	date, source := primary, yearSourcePrimary
+	if date.IsZero() {
+		date, source = earliestDatedRelease(dates, 1), yearSourcePremiere
+	}
+	if date.IsZero() {
+		date, source = t.Released, yearSourceReleased
+	}
+	if digital := earliestDatedRelease(dates, 4); !digital.IsZero() &&
+		(date.IsZero() || (digital.Year() < date.Year() && (t.Released.IsZero() || digital.Before(t.Released)))) {
+		date, source = digital, yearSourceDigital
+	}
+	if date.IsZero() {
+		t.Year, t.YearSource = 0, yearSourceNone
 		return
 	}
-	t.PrimaryReleased = time.Time{}
-	if premiere := earliestDatedRelease(dates, 1); !premiere.IsZero() {
-		t.Year = premiere.Year()
-		t.YearSource = yearSourcePremiere
-		return
-	}
-	if !t.Released.IsZero() {
-		t.Year = t.Released.Year()
-		t.YearSource = yearSourceReleased
-		return
-	}
-	t.Year = 0
-	t.YearSource = yearSourceNone
+	t.Year, t.YearSource = date.Year(), source
 }
 
 func (c *Catalog) movieDetailsToTitle(ctx context.Context, d *tmdb.MovieDetails) core.Title {
 	t := c.movieToTitle(ctx, d.Movie)
 	c.applyTranslatedNames(&t, d.Translations, d.AlternativeTitles)
-	// Date added is the earliest theatrical date. The title year is the
-	// primary release_date, which is what TMDB, IMDb and Plex match on.
-	// A later regional theatrical date must not move that year. With no
-	// primary date, the earliest premiere supplies the year.
+	// Keep the theatrical date for date added, even when the title year
+	// comes from its earlier digital release.
 	if theatrical := earliestDatedRelease(d.ReleaseDates, 2, 3); !theatrical.IsZero() {
 		t.Released = theatrical
 	}

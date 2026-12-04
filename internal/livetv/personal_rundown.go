@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"time"
 
@@ -346,6 +347,22 @@ func (s *Service) personalProgrammesLimit(ctx context.Context, c Channel, u *cor
 	if u == nil || u.ID <= 0 || s.o.Picker == nil {
 		return out, nil
 	}
+	if guide, ok := ctx.Value(exportPersonalGuideKey{}).(exportPersonalGuide); ok && guide.viewerID == u.ID {
+		rows := guide.channels[c.ID]
+		first := sort.Search(len(rows), func(i int) bool { return rows[i].Start.After(from) })
+		if first > 0 {
+			first--
+		}
+		for _, p := range rows[first:] {
+			if !p.Start.Before(until) || (limit > 0 && len(out) >= limit) {
+				break
+			}
+			if p.End.After(from) {
+				out = append(out, p)
+			}
+		}
+		return out, nil
+	}
 	var cursorMS int64
 	var day string
 	err := s.o.DB.QueryRowContext(ctx, `SELECT day,cursor_ms FROM livetv_personal WHERE viewer_id=? AND channel_id=? ORDER BY built_at DESC LIMIT 1`, u.ID, c.ID).Scan(&day, &cursorMS)
@@ -355,19 +372,7 @@ func (s *Service) personalProgrammesLimit(ctx context.Context, c Channel, u *cor
 	if err != nil {
 		return nil, err
 	}
-	shift := time.Duration(0)
-	if c.Personal.PauseWhenAway {
-		now := s.o.Now()
-		k := personalKey{u.ID, c.ID}
-		s.personalMu.Lock()
-		if clock := s.personalClocks[k]; clock != nil && clock.active && now.Before(clock.welcomeUntil) {
-			// The programme begins after welcome, not at each planner refresh.
-			now = clock.welcomeUntil
-		}
-		s.personalMu.Unlock()
-		cursor := s.personalCursor(k, cursorMS, now)
-		shift = time.Duration(now.UnixMilli()-cursor) * time.Millisecond
-	}
+	shift := s.personalGuideShift(c, u, cursorMS)
 
 	// Seek the latest start at/before the requested window, then scan only
 	// overlapping/future rows. The primary key bounds work by returned output.
@@ -384,19 +389,13 @@ func (s *Service) personalProgrammesLimit(ctx context.Context, c Channel, u *cor
 	defer rows.Close()
 	for rows.Next() {
 		var b []byte
-		var record personalProgrammeRecord
 		if err = rows.Scan(&b); err != nil {
 			return nil, err
 		}
-		if err = json.Unmarshal(b, &record); err != nil {
+		p, err := decodePersonalProgramme(b, c.ID, u.ID, shift)
+		if err != nil {
 			return nil, err
 		}
-		p := record.Programme
-		p.readinessViewer = u.ID
-		p.policyTag = &broadcastPolicyTag{programme: p, title: record.Title, catalog: record.Catalog}
-		p.Start = p.Start.Add(shift)
-		p.End = p.End.Add(shift)
-		p.ID = fmt.Sprintf("%s-%d", c.ID, p.Start.UnixMilli())
 		out = append(out, p)
 	}
 	if err = rows.Err(); err != nil {
@@ -711,4 +710,36 @@ func (s *Service) personalCursor(k personalKey, cursor int64, now time.Time) int
 		}
 	}
 	return cursor
+}
+
+func (s *Service) personalGuideShift(c Channel, u *core.User, cursorMS int64) time.Duration {
+	shift := time.Duration(0)
+	if c.Personal.PauseWhenAway {
+		now := s.o.Now()
+		k := personalKey{u.ID, c.ID}
+		s.personalMu.Lock()
+		if clock := s.personalClocks[k]; clock != nil && clock.active && now.Before(clock.welcomeUntil) {
+			// The programme begins after welcome, not at each planner refresh.
+			now = clock.welcomeUntil
+		}
+		s.personalMu.Unlock()
+		cursor := s.personalCursor(k, cursorMS, now)
+		shift = time.Duration(now.UnixMilli()-cursor) * time.Millisecond
+	}
+
+	return shift
+}
+
+func decodePersonalProgramme(data []byte, channelID string, viewerID int64, shift time.Duration) (Programme, error) {
+	var record personalProgrammeRecord
+	if err := json.Unmarshal(data, &record); err != nil {
+		return Programme{}, err
+	}
+	p := record.Programme
+	p.readinessViewer = viewerID
+	p.policyTag = &broadcastPolicyTag{programme: p, title: record.Title, catalog: record.Catalog}
+	p.Start = p.Start.Add(shift)
+	p.End = p.End.Add(shift)
+	p.ID = fmt.Sprintf("%s-%d", channelID, p.Start.UnixMilli())
+	return p, nil
 }

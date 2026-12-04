@@ -54,6 +54,12 @@ func gpuPipeline(s runSpec, accel string, w, h int, toneMap, tenBit, burn bool) 
 		if !s.Features.hwaccels["qsv"] || !s.Features.hasFilter("vpp_qsv") {
 			return nil, nil, false
 		}
+		if v := s.Info.Video(); v != nil && v.Interlaced {
+			if !s.Accel.QSVDeinterlace {
+				return nil, nil, false
+			}
+			filters = append(filters, "deinterlace_qsv=mode=advanced")
+		}
 		if toneMap {
 			if tenBit || s.Accel.NoGPUTonemap || s.Features.qsvToneMap == nil {
 				return nil, nil, false
@@ -61,10 +67,31 @@ func gpuPipeline(s runSpec, accel string, w, h int, toneMap, tenBit, burn bool) 
 			if v := s.Info.Video(); v != nil && v.DolbyVision && v.DolbyVisionProfile == 5 {
 				return nil, nil, false
 			}
-			return qsvToneMapGraph(s.Features.qsvToneMap.method(s.Accel, s.Features, s.waitDecode), s.Accel.Device, w, h)
+			qsvInput, qsvFilters, qsvOK := qsvToneMapGraph(s.Features.qsvToneMap.method(s.Accel, s.Features, s.waitDecode), s.Accel.Device, w, h)
+			return qsvInput, append(filters, qsvFilters...), qsvOK
 		}
 		input = []string{"-hwaccel", "qsv", "-hwaccel_output_format", "qsv"}
-		filters = []string{fmt.Sprintf("vpp_qsv=w=%d:h=%d:format=%s", w, h, format)}
+		filters = append(filters, fmt.Sprintf("vpp_qsv=w=%d:h=%d:format=%s", w, h, format))
+	case AccelAMF:
+		v := s.Info.Video()
+		if v == nil || s.gpuDecodeRoute(v) != "d3d11va" || s.Accel.AMFScale == "" {
+			return nil, nil, false
+		}
+		if toneMap && (tenBit || s.Accel.AMFToneMap == "" || (v.DolbyVision && v.DolbyVisionProfile == 5)) {
+			return nil, nil, false
+		}
+		input = []string{"-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"}
+		if v.Interlaced {
+			deinterlace := amfDeinterlaceFilter(s.Accel.AMFDeinterlace)
+			if deinterlace == "" {
+				return nil, nil, false
+			}
+			filters = append(filters, deinterlace)
+		}
+		if toneMap {
+			filters = append(filters, "tonemap_d3d11=tonemap=hable:format=nv12:t=bt709:m=bt709:p=bt709:r=tv")
+		}
+		filters = append(filters, amfScaleFilter(s.Accel.AMFScale, w, h, format))
 	default:
 		return nil, nil, false
 	}

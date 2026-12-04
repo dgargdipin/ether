@@ -193,7 +193,7 @@ func (i *instance) probeRokuChapters(r *http.Request, viewer *frontend.Viewer, d
 		// A ranked variant can be requested directly without a configured
 		// edition. Supply that item's probed source to the version picker.
 		source := i.mediaSourceDTO(version, plan.Media)
-		source["Name"] = dto["Name"]
+		source["Name"] = plannedMediaSourceName(plan)
 		i.jellyfinMediaSourceDTO(source, plan.Media, false)
 		sources = []any{source}
 		i.completeDetailSources(r, dto, detail, sources)

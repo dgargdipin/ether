@@ -2,6 +2,7 @@ package newznab
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -681,5 +682,49 @@ func TestFoldDuplicateUnionsAnySourceMarker(t *testing.T) {
 	}
 	if len(winner.Fallbacks) != 1 || winner.Fallbacks[0].ID != "s" {
 		t.Fatalf("fallbacks = %+v", winner.Fallbacks)
+	}
+}
+
+type categoryTestBackend struct {
+	fakeBackend
+	capabilityErr error
+}
+
+func (b *categoryTestBackend) AnswersCategories(context.Context, []int) (bool, error) {
+	return false, b.capabilityErr
+}
+
+func TestSearchCategoryCapabilityStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		backendErr, capabilityErr error
+		want                      string
+	}{
+		{name: "unsupported", want: "category_unsupported"},
+		{name: "backend lookup", backendErr: errors.New("backend unavailable"), want: "search_failed"},
+		{name: "capability lookup", capabilityErr: errors.New("could not verify whether the source does not support category searches"), want: "search_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Indexer{ID: "addon", Name: "Addon", Kind: config.IndexerKindAddon, Enabled: true}
+			m := NewManager(nil, []config.Indexer{cfg}, Options{Backend: func(config.Indexer) (Backend, error) {
+				return &categoryTestBackend{capabilityErr: tc.capabilityErr}, tc.backendErr
+			}})
+			defer m.Close()
+			res, err := m.SearchWithOptions(t.Context(), core.SearchRequest{Title: "Album", Category: "3000"}, SearchOptions{})
+			wantErr := ErrCategoryUnsupported
+			if tc.backendErr != nil {
+				wantErr = tc.backendErr
+			}
+			if tc.capabilityErr != nil {
+				wantErr = tc.capabilityErr
+			}
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("search error = %v, want %v", err, wantErr)
+			}
+			st := statusByID(res.Indexers)[cfg.ID]
+			if st.Status != core.IndexerStatusError || st.Error != tc.want {
+				t.Fatalf("indexer status = %+v, want error/%s", st, tc.want)
+			}
+		})
 	}
 }

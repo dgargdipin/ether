@@ -33,7 +33,7 @@ const (
 //     CachedTTL and UncachedTTL (knownFor ignores them), only when the row
 //     records no torrent id on the account (reuse, removal and streaming
 //     leases key on that id) and holds no live add claim;
-//   - debrid_leases expired by more than leasePruneMargin.
+//   - debrid_leases and idle Real-Debrid add pacing rows past their retention margin.
 func (s *Service) Prune(ctx context.Context) (int64, error) {
 	if s == nil || s.db == nil {
 		return 0, nil
@@ -59,5 +59,12 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 	m, err := store.PruneBatched(ctx, s.db,
 		`DELETE FROM debrid_leases WHERE (provider_id, torrent_id, node_id) IN (SELECT provider_id, torrent_id, node_id FROM debrid_leases WHERE expires_at<? ORDER BY expires_at LIMIT ?)`,
 		now.Add(-leasePruneMargin).Unix())
-	return total + m, err
+	total += m
+	if err != nil {
+		return total, err
+	}
+	n, err = store.PruneBatched(ctx, s.db,
+		`DELETE FROM debrid_rd_add_pacing WHERE expires_at<? AND account IN (SELECT account FROM debrid_rd_add_pacing WHERE expires_at<? ORDER BY expires_at LIMIT ?)`,
+		now.Add(-pruneMargin).Unix(), now.Add(-pruneMargin).Unix())
+	return total + n, err
 }

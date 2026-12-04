@@ -74,6 +74,9 @@ func (m *mockPlexServers) SetStepAside(ctx context.Context, id int64, stepAside 
 	}
 	return plexwatch.PMSServer{ID: id, StepAside: stepAside}, nil
 }
+func (m *mockPlexServers) SetSharesUplink(ctx context.Context, id int64, shared bool) (plexwatch.PMSServer, error) {
+	return plexwatch.PMSServer{ID: id, SharesUplink: shared}, nil
+}
 func (m *mockPlexServers) Unmatched(ctx context.Context, id, userID int64, after string) ([]plexwatch.PMSUnmatched, error) {
 	return nil, nil
 }

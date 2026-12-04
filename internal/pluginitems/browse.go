@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -67,6 +68,7 @@ type BrowseQuery struct {
 	ReleaseFrom *int64
 	Cursor      string // opaque keyset cursor
 	Limit       int
+	seek        bool // keep the ordered item scan for an offset boundary
 }
 
 // BrowsePage is a keyset page of plugin items.
@@ -148,18 +150,18 @@ func normalizeSortField(sortName string) (col string, kind string, defaultDesc b
 }
 
 func parseBrowseSort(q BrowseQuery) (col, kind string, desc, defaultDesc bool) {
-	col, kind, defaultDesc = normalizeSortField(q.Sort)
-	desc = defaultDesc
-	if q.Desc {
-		desc = !defaultDesc
+	if key, direction, ok := plugins.ParseKindFieldSort(q.Sort); ok {
+		return "field:" + key, "field", direction == "desc" || (direction == "" && q.Desc), false
 	}
-	lower := strings.ToLower(strings.TrimSpace(q.Sort))
-	if strings.HasSuffix(lower, ":desc") {
-		col, kind, defaultDesc = normalizeSortField(strings.TrimSuffix(lower, ":desc"))
-		desc = true
-	} else if strings.HasSuffix(lower, ":asc") {
-		col, kind, defaultDesc = normalizeSortField(strings.TrimSuffix(lower, ":asc"))
-		desc = false
+	name := strings.ToLower(strings.TrimSpace(q.Sort))
+	hasAsc, hasDesc := strings.HasSuffix(name, ":asc"), strings.HasSuffix(name, ":desc")
+	if hasAsc || hasDesc {
+		name = name[:strings.LastIndexByte(name, ':')]
+	}
+	col, kind, defaultDesc = normalizeSortField(name)
+	desc = defaultDesc != q.Desc
+	if hasAsc || hasDesc {
+		desc = hasDesc
 	}
 	return col, kind, desc, defaultDesc
 }
@@ -173,6 +175,7 @@ type browseDriver struct {
 	cteArgs    []any
 	existsSQL  string // correlated EXISTS predicate on alias `i`, for last_viewed Phase 0 and legacy callers
 	existsArgs []any
+	estCount   int
 }
 
 type browseQueryPlan struct {
@@ -372,6 +375,7 @@ func (s *Service) buildBrowsePlan(
 					cteArgs:    cteArgs,
 					existsSQL:  exBuf.String(),
 					existsArgs: exArgs,
+					estCount:   dc.estCount,
 				}
 				driveFromFields = true
 			}
@@ -392,10 +396,34 @@ func (s *Service) buildBrowsePlan(
 		viewerID = core.CatalogViewerID(ctx)
 	}
 
+	seqSQL, seqArgs := q.TabPolicy.PluginRatingCandidateSeqs(viewerID)
+	if seqSQL == "" && !q.Hidden {
+		seqSQL, seqArgs = q.Policy.PluginRatingCandidateSeqs(viewerID)
+	}
+	if seqSQL != "" && q.seek {
+		if driver != nil {
+			filterWhere.WriteString(driver.existsSQL)
+			filterArgs = append(filterArgs, driver.existsArgs...)
+			driver = nil
+		}
+		filterWhere.WriteString(" AND EXISTS (SELECT 1 FROM (" + seqSQL + ") AS candidates WHERE candidates.seq = i.seq LIMIT 1 OFFSET 0)")
+		filterArgs = append(filterArgs, seqArgs...)
+	} else if seqSQL != "" {
+		if driver != nil {
+			filterWhere.WriteString(driver.existsSQL)
+			filterArgs = append(filterArgs, driver.existsArgs...)
+		}
+		// Probe the unique seq index once per viewer-state candidate.
+		driver = &browseDriver{
+			cteSQL:  "SELECT (SELECT p.item_ref FROM plugin_items p WHERE p.seq = candidates.seq) AS item_ref FROM (" + seqSQL + ") AS candidates",
+			cteArgs: seqArgs,
+		}
+	}
+
 	// Base filter predicate.
 	var bw strings.Builder
 	baseArgs := []any{int64(q.LibraryID)}
-	if driveFromFields && parentRef == "" && !isPG {
+	if driveFromFields && parentRef == "" && !isPG && kind != "field" && !q.seek {
 		bw.WriteString(`i.library_id + 0 = ?`)
 	} else {
 		bw.WriteString(`i.library_id = ?`)
@@ -406,7 +434,7 @@ func (s *Service) buildBrowsePlan(
 	// On a single-level library where every item already belongs to the requested
 	// level, omit the redundant level/parent_ref check so SQLite can scan the
 	// sort index as a covering index until EXISTS matches.
-	omitSingleLevel := tally.singleLevel && parentRef == "" && col != "sort_title"
+	omitSingleLevel := tally.singleLevel && parentRef == "" && col != "sort_title" && kind != "field"
 	sqliteSortIndexHint := driveFacetFromSort && col != "sort_title" && !isPG
 	if parentRef != "" {
 		bw.WriteString(` AND i.parent_ref = ?`)
@@ -535,6 +563,14 @@ func (s *Service) Browse(ctx context.Context, q BrowseQuery) (BrowsePage, error)
 	}
 
 	col, kind, desc, defaultDesc := parseBrowseSort(q)
+	var fieldSort indexedBrowseSort
+	if kind == "field" {
+		var err error
+		fieldSort, err = s.resolveIndexedBrowseSort(ctx, q.LibraryID, col)
+		if err != nil {
+			return BrowsePage{}, err
+		}
+	}
 
 	level := strings.TrimSpace(q.Level)
 	parentRef := strings.TrimSpace(string(q.ParentRef))
@@ -548,6 +584,10 @@ func (s *Service) Browse(ctx context.Context, q BrowseQuery) (BrowsePage, error)
 		parsedCursor, err = decodeBrowseCursor(q.Cursor)
 		if err != nil {
 			return BrowsePage{}, err
+		}
+		if kind == "field" && (parsedCursor.Sort != col || parsedCursor.Desc != desc ||
+			parsedCursor.Phase < 0 || parsedCursor.Phase > 1 || (parsedCursor.StartPhase && parsedCursor.Phase != 1)) {
+			return BrowsePage{}, fmt.Errorf("pluginitems: invalid cursor for sort %q", col)
 		}
 	}
 	hasFacets := hasActiveFacets(q.Facets) || hasActiveFacets(q.AllFacets) || hasActiveFacets(q.ExcludeFacets) || hasActiveAnyGroups(q.AnyGroups) || len(q.Empty) > 0 || hasActiveExcludeQuery(q.ExcludeQuery) || !q.Policy.Passive() || !q.TabPolicy.Passive() || q.Hidden || q.PersonID > 0 || len(q.Levels) > 0 || q.AnyLevel || q.Watched != nil || q.MaxContentRating != "" || len(q.ExcludeKeys) > 0 || q.ReleaseFrom != nil
@@ -569,6 +609,10 @@ func (s *Service) Browse(ctx context.Context, q BrowseQuery) (BrowsePage, error)
 		tally.totalExact = false
 	}
 
+	if kind == "field" {
+		// Field-led pages probe the item predicates per candidate.
+		tally.emptyMatchFirst = nil
+	}
 	plan, err := s.buildBrowsePlan(ctx, q, parentRef, level, col, kind, desc, defaultDesc, limit, tally)
 	if err != nil {
 		return BrowsePage{}, err
@@ -584,37 +628,20 @@ func (s *Service) Browse(ctx context.Context, q BrowseQuery) (BrowsePage, error)
 		return s.browseLastViewed(ctx, q, plan, hasFacets, parentRef, level, tally, desc, limit)
 	}
 
+	if kind == "field" {
+		return s.browseIndexedField(ctx, q, plan, tally, fieldSort, parsedCursor, hasFacets, parentRef, level, desc, limit)
+	}
+
 	pageWhere := plan.baseWhere
 	pageArgs := append([]any(nil), plan.baseArgs...)
 
 	if hasCursor {
-		cur := parsedCursor
-		var curVal any
-		switch kind {
-		case "str":
-			curVal = cur.StrVal
-		case "int":
-			curVal = cur.IntVal
-		case "float":
-			curVal = cur.FloatVal
-		}
-		if !desc {
-			// Range-friendly keyset predicate: i.<col> >= ? AND (i.<col> > ? OR i.item_ref > ?)
-			pageWhere += fmt.Sprintf(` AND (i.%s >= ? AND (i.%s > ? OR i.item_ref > ?))`, col, col)
-			pageArgs = append(pageArgs, curVal, curVal, cur.ItemRef)
-		} else {
-			// Range-friendly DESC predicate with ASC item_ref tie-breaker:
-			// i.<col> <= ? AND (i.<col> < ? OR i.item_ref > ?)
-			pageWhere += fmt.Sprintf(` AND (i.%s <= ? AND (i.%s < ? OR i.item_ref > ?))`, col, col)
-			pageArgs = append(pageArgs, curVal, curVal, cur.ItemRef)
-		}
+		where, args := browseKeysetWhere(col, kind, desc, parsedCursor)
+		pageWhere += where
+		pageArgs = append(pageArgs, args...)
 	}
 
-	dir := "ASC"
-	if desc {
-		dir = "DESC"
-	}
-	orderBy := fmt.Sprintf("i.%s %s, i.item_ref ASC", col, dir)
+	orderBy := browseOrderBy(col, desc)
 	isPG := store.DialectOf(s.db) == store.Postgres
 	querySQL, queryArgs := plan.pageSQLAndArgs(isPG, prefixedItemCols("i."), pageWhere, pageArgs, orderBy, limit+1)
 
@@ -627,25 +654,11 @@ func (s *Service) Browse(ctx context.Context, q BrowseQuery) (BrowsePage, error)
 	if len(items) > limit {
 		last := items[limit-1]
 		items = items[:limit]
-		cur := browseCursor{
-			Sort:    col,
-			Desc:    desc,
-			ItemRef: string(last.Ref),
-		}
-		switch col {
-		case "sort_title":
-			cur.StrVal = last.SortTitle
-		case "added_at":
-			cur.IntVal = last.AddedAt
-		case "released":
-			cur.IntVal = last.Released
-		case "year":
-			cur.IntVal = int64(last.Year)
-		case "idx":
-			cur.IntVal = int64(last.Index)
-		case "rating":
-			cur.FloatVal = last.Rating
-		}
+		cur := newBrowseCursor(col, desc, string(last.Ref), browseSortValue{
+			Str:   last.SortTitle,
+			Int:   browseIntSortValue(col, last),
+			Float: last.Rating,
+		})
 		nextCursor = encodeBrowseCursor(cur)
 	}
 
@@ -665,6 +678,80 @@ func (s *Service) Browse(ctx context.Context, q BrowseQuery) (BrowsePage, error)
 		TotalExact: totalExact,
 		NextCursor: nextCursor,
 	}, nil
+}
+
+// browseSortValue carries the value of the sort column of one row; only the
+// field the column's kind reads is used.
+type browseSortValue struct {
+	Str   string
+	Int   int64
+	Float float64
+}
+
+// browseIntSortValue returns the integer sort column col of an item.
+func browseIntSortValue(col string, it core.KindItem) int64 {
+	switch col {
+	case "added_at":
+		return it.AddedAt
+	case "released":
+		return it.Released
+	case "year":
+		return int64(it.Year)
+	case "idx":
+		return int64(it.Index)
+	}
+	return 0
+}
+
+// newBrowseCursor builds the keyset cursor that follows the row with item_ref
+// ref and sort value v. Browse and SkipBrowse both build cursors here so they
+// cannot disagree.
+func newBrowseCursor(col string, desc bool, ref string, v browseSortValue) browseCursor {
+	cur := browseCursor{Sort: col, Desc: desc, ItemRef: ref}
+	switch col {
+	case "sort_title":
+		cur.StrVal = v.Str
+	case "added_at", "released", "year", "idx":
+		cur.IntVal = v.Int
+	case "rating":
+		cur.FloatVal = v.Float
+	}
+	return cur
+}
+
+// browseKeysetWhere returns the keyset predicate (with a leading AND) that
+// keeps the rows after cur in a browse sorted by col, and its arguments. kind
+// is the value kind parseBrowseSort reports for col. The sort column leads in
+// a range-friendly form (i.<col> >= ? AND (i.<col> > ? OR i.item_ref > ?), with
+// <= and < for a descending sort) and item_ref breaks ties ascending. Browse
+// and SkipBrowse both build their predicate here so they cannot disagree.
+func browseKeysetWhere(col, kind string, desc bool, cur browseCursor) (string, []any) {
+	var curVal any
+	switch kind {
+	case "str":
+		curVal = cur.StrVal
+	case "int":
+		curVal = cur.IntVal
+	case "float":
+		curVal = cur.FloatVal
+	}
+	op := ">"
+	if desc {
+		op = "<"
+	}
+	return fmt.Sprintf(` AND (i.%s %s= ? AND (i.%s %s ? OR i.item_ref > ?))`, col, op, col, op),
+		[]any{curVal, curVal, cur.ItemRef}
+}
+
+// browseOrderBy is the ORDER BY of a keyset browse over col: the sort column
+// in its direction, then item_ref ascending. Shared with browseKeysetWhere's
+// callers so the scan order and the predicate cannot drift.
+func browseOrderBy(col string, desc bool) string {
+	dir := "ASC"
+	if desc {
+		dir = "DESC"
+	}
+	return fmt.Sprintf("i.%s %s, i.item_ref ASC", col, dir)
 }
 
 // largeFacetMinMatches is the minimum tallied match count before Browse drives
@@ -720,7 +807,7 @@ func isSingleValuedTextType(ftype string) bool {
 }
 
 func shouldDriveFacetFromSortIndex(tally browseTallyInfo, col, kind string, desc, defaultDesc bool, level string, levels []string, anyLevel bool, limit int) bool {
-	if tally.positiveTextField == "" || kind == "last_viewed" {
+	if tally.positiveTextField == "" || kind == "last_viewed" || kind == "field" {
 		return false
 	}
 	var m int64
@@ -1379,6 +1466,22 @@ func (s *Service) Facets(ctx context.Context, libraryID core.LibraryID, level, f
 		}
 	}
 	return page, nil
+}
+
+// HasFacetValue looks up one exact text value in the field tally.
+func (s *Service) HasFacetValue(ctx context.Context, libraryID core.LibraryID, level, field, value string) (bool, error) {
+	query := `SELECT EXISTS(SELECT 1 FROM plugin_item_field_tally
+		WHERE library_id=? AND level=? AND field=? AND v_text=? AND cnt>0)`
+	if store.DialectOf(s.db) == store.Postgres {
+		query = `SELECT EXISTS(SELECT 1 FROM plugin_item_field_tally
+			WHERE library_id=? AND level=? AND field=? AND v_text=? AND md5(v_text)=md5(?) AND cnt>0)`
+		var exists bool
+		err := s.db.QueryRowContext(ctx, query, libraryID, level, field, value, value).Scan(&exists)
+		return exists, err
+	}
+	var exists bool
+	err := s.db.QueryRowContext(ctx, query, libraryID, level, field, value).Scan(&exists)
+	return exists, err
 }
 
 // FacetBuckets returns discrete filter buckets for a declared or envelope facet

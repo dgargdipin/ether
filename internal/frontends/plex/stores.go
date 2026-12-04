@@ -80,6 +80,14 @@ type transcodeEntry struct {
 	failedAt time.Time
 }
 
+func (e *transcodeEntry) matchesSource(ps *frontend.PlaySession) bool {
+	release := ""
+	if ps.Resolution != nil {
+		release = ps.Resolution.Release.ID
+	}
+	return e.requested.sourceRelease == release && e.requested.sourceRevision == ps.OriginalRevision
+}
+
 // decisionFailureTTL bounds how long a failed decision answers the start
 // request that follows it; after that a start resolves afresh.
 const decisionFailureTTL = 15 * time.Second
@@ -90,8 +98,11 @@ const decisionFailureTTL = 15 * time.Second
 const stoppedTranscodeTTL = 2 * time.Minute
 
 type stoppedTranscode struct {
-	userID int64
-	at     time.Time
+	userID      int64
+	clientID    string
+	streamToken string
+	readToken   string
+	at          time.Time
 }
 
 type transcodeTable struct {
@@ -114,9 +125,13 @@ func (t *transcodeTable) put(e *transcodeEntry) {
 	b := e.binding()
 	t.table.Put(b)
 	e.streamToken = b.StreamToken
-	t.stoppedMu.Lock()
-	delete(t.stopped, e.id)
-	t.stoppedMu.Unlock()
+	// Keep retry credentials through the replacement decision/preparation.
+	// bindTranscodeStarted consumes them once the replacement is live.
+	if e.started {
+		t.stoppedMu.Lock()
+		delete(t.stopped, e.id)
+		t.stoppedMu.Unlock()
+	}
 }
 func (t *transcodeTable) claim(id string, userID int64, clientID string, now time.Time) bool {
 	return t.table.Claim(id, userID, clientID, now)
@@ -154,7 +169,7 @@ func (t *transcodeTable) takeFailure(id string, userID int64, key frontend.Ratin
 }
 func (t *transcodeTable) touch(id string, now time.Time) { t.table.Touch(id, now) }
 func (t *transcodeTable) remove(id string)               { t.table.Remove(id) }
-func (t *transcodeTable) retire(id string, now time.Time) {
+func (t *transcodeTable) retire(id, readToken string, now time.Time) {
 	if b, ok := t.table.Get(id); ok && b.UserID != 0 && id != "" {
 		t.stoppedMu.Lock()
 		if t.stopped == nil {
@@ -177,10 +192,40 @@ func (t *transcodeTable) retire(id string, now time.Time) {
 				delete(t.stopped, oldestKey)
 			}
 		}
-		t.stopped[id] = stoppedTranscode{userID: b.UserID, at: now}
+		t.stopped[id] = stoppedTranscode{
+			userID: b.UserID, clientID: b.ClientID,
+			streamToken: b.StreamToken, readToken: readToken, at: now,
+		}
 		t.stoppedMu.Unlock()
 	}
 	t.table.Remove(id)
+}
+
+// restoreRetryCredentials makes media URLs from the preceding attempt valid
+// again only after the same viewer and device have restarted the same session.
+// They remain revoked between stop and restart.
+func (t *transcodeTable) restoreRetryCredentials(e *transcodeEntry, now time.Time) string {
+	if e == nil || e.id == "" || e.userID == 0 {
+		return ""
+	}
+	t.stoppedMu.Lock()
+	st, ok := t.stopped[e.id]
+	if ok && (now.Sub(st.at) >= stoppedTranscodeTTL || st.userID != e.userID || st.clientID != e.clientID) {
+		ok = false
+	}
+	if ok {
+		delete(t.stopped, e.id)
+	}
+	t.stoppedMu.Unlock()
+	if !ok || st.streamToken == "" {
+		return ""
+	}
+	// Claim minted a fresh token while reserving the restarted ID. Replace it
+	// under the already-held playback-owner gate with the prior capability.
+	t.table.Remove(e.id)
+	e.streamToken = st.streamToken
+	t.table.Put(e.binding())
+	return st.readToken
 }
 func (t *transcodeTable) wasStoppedBy(id string, userID int64, now time.Time) bool {
 	if id == "" || userID == 0 {

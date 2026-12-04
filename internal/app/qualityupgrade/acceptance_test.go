@@ -957,7 +957,8 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 		wantStereo     bool
 	}{
 		{"owner-home-regular-movie-appletv", ownerPlexToken, appleTV, "127.0.0.1:42001", core.MovieKey(5001), 2160, 0, false},
-		{"owner-away-regular-movie-appletv", ownerPlexToken, appleTV, "198.51.100.10:42002", core.MovieKey(5001), 1080, 8000, false},
+		// Away 8 Mbps cap: automatic playback prefers the 3.5 Mbps 720p video-copy alternate over transcoding 9 Mbps 1080p.
+		{"owner-away-regular-movie-appletv", ownerPlexToken, appleTV, "198.51.100.10:42002", core.MovieKey(5001), 720, 8000, false},
 		{"owner-home-regular-tv-appletv", ownerPlexToken, appleTV, "127.0.0.1:42003", core.EpisodeKey(6001, 1, 1), 1080, 0, false},
 		{"owner-away-regular-tv-appletv", ownerPlexToken, appleTV, "198.51.100.10:42004", core.EpisodeKey(6001, 1, 1), 720, 8000, false},
 		{"owner-home-anime-movie-appletv", ownerPlexToken, appleTV, "127.0.0.1:42005", core.MovieKey(5002), 1080, 0, false},
@@ -965,11 +966,12 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 		{"owner-home-regular-movie-roku", ownerPlexToken, roku, "127.0.0.1:42007", core.MovieKey(5001), 720, 0, true},
 		{"owner-away-regular-movie-roku", ownerPlexToken, roku, "198.51.100.10:42008", core.MovieKey(5001), 720, 8000, true},
 		{"owner-home-regular-tv-roku", ownerPlexToken, roku, "127.0.0.1:42009", core.EpisodeKey(6001, 1, 1), 1080, 0, false},
-		{"tight-home-regular-movie-appletv", tightPlexToken, appleTV, "127.0.0.1:42010", core.MovieKey(5001), 1080, 4000, false},
+		// Tight 4 Mbps cap: automatic playback prefers the 3.5 Mbps 720p video-copy alternate over transcoding 9 Mbps 1080p.
+		{"tight-home-regular-movie-appletv", tightPlexToken, appleTV, "127.0.0.1:42010", core.MovieKey(5001), 720, 4000, false},
 		{"tight-away-regular-movie-roku", tightPlexToken, roku, "198.51.100.10:42011", core.MovieKey(5001), 720, 4000, true},
 		// Loose viewer's migrated 12 Mbps cap reaches resolver (which prefers clean 1080p over 2160p at <=12 Mbps) and transcoder.
 		{"loose-home-regular-movie-appletv", loosePlexToken, appleTV, "127.0.0.1:42012", core.MovieKey(5001), 1080, 12000, false},
-		{"loose-away-regular-movie-appletv", loosePlexToken, appleTV, "198.51.100.10:42013", core.MovieKey(5001), 1080, 8000, false},
+		{"loose-away-regular-movie-appletv", loosePlexToken, appleTV, "198.51.100.10:42013", core.MovieKey(5001), 720, 8000, false},
 	}
 	if idsOut.hasUHDOnly {
 		// When only a 2160p 22 Mbps release exists, loose at home opens 2160p under "Cinema" and enforces the migrated 12 Mbps cap.
@@ -1143,17 +1145,18 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 			wantOriginalChoice: true,
 			wantSwitchOriginal: true,
 		},
-		// Loose viewer home watching Anime Movie (1080p 9 Mbps <= migrated 12 Mbps cap) with 4 Mbps client preset:
-		// 9 Mbps fits within the migrated 12 Mbps household rule, so Original IS offered over the 4 Mbps client cap.
+		// Loose viewer home watching Anime Movie (1080p 9 Mbps <= migrated 12 Mbps cap) with 3 Mbps client preset
+		// (below the 3.5 Mbps 720p alternate too, so playback keeps 1080p and transcodes):
+		// 9 Mbps fits within the migrated 12 Mbps household rule, so Original IS offered over the 3 Mbps client cap.
 		{
-			name:               "loose-home-anime-9mbps-fits-12mbps-rule-offers-original-under-4mbps-preset",
+			name:               "loose-home-anime-9mbps-fits-12mbps-rule-offers-original-under-3mbps-preset",
 			uid:                idsOut.looseID,
 			remoteAddr:         "127.0.0.1:43003",
 			key:                core.MovieKey(5002),
-			clientMaxBitrate:   4_000_000,
+			clientMaxBitrate:   3_000_000,
 			platform:           "tvos",
 			wantSourceH:        1080,
-			wantPrimaryKbps:    4000,
+			wantPrimaryKbps:    3000,
 			wantPrimaryKind:    core.DecisionTranscode,
 			wantOriginalChoice: true,
 		},

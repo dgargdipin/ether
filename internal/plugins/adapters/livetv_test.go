@@ -224,6 +224,9 @@ func TestLiveTVChannelSourceImportGuideAndLazyStreamOpen(t *testing.T) {
 	if ch.StreamSources[1].URL != "plugin://"+rec.ID+"/open/scifi-backup" {
 		t.Fatalf("unexpected backup stream URL: %s", ch.StreamSources[1].URL)
 	}
+	if ch.StreamSources[0].AuthSourceID != src.ID || ch.StreamSources[1].AuthSourceID != src.ID {
+		t.Fatalf("expected all plugin stream sources to carry AuthSourceID=%q, got %+v", src.ID, ch.StreamSources)
+	}
 
 	// Verify EPG guide programmes were imported and matched to the channel.
 	owner := &core.User{ID: 1, IsOwner: true}

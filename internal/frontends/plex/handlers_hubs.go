@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"golang.org/x/text/unicode/norm"
@@ -1270,7 +1271,10 @@ func (s *Server) findHub(ctx context.Context, pr *Request, id string, sections [
 		}
 	}
 	if !singleKindSection {
-		for _, h := range s.discoveryHubsFor(ctx, pr, count, section != 0) {
+		// A Home availability shelf also opens from a pinned library block.
+		// Discover it again if the original emitted snapshot has expired.
+		libraryPage := section != 0 && native != "availability.movies" && native != "availability.episodes"
+		for _, h := range s.discoveryHubsFor(ctx, pr, count, libraryPage) {
 			if !matchHubID(h.ID, candidates) || !s.hubInSections(h.Hub, sections) {
 				continue
 			}
@@ -1853,6 +1857,11 @@ func (s *Server) searchPeople(ctx context.Context, pr *Request, query string, se
 		return personSearchScore(query, candidates[i].Name) > personSearchScore(query, candidates[j].Name)
 	})
 	walkBudget, partialBudget := limit+limit/2, min(max(limit/2, 3), 15)
+	if len(terms) == 1 && utf8.RuneCountInString(terms[0]) == 1 {
+		// One letter can match a large fraction of the people index. Walk
+		// a small head of partial names and keep exact names eligible.
+		partialBudget = min(partialBudget, 4)
+	}
 	if !inHub {
 		creditLimit = min(max(limit, 30), 60)
 		walkBudget = min(walkBudget, 60)
@@ -2450,7 +2459,11 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 		plugPeople := s.searchPluginPeople(peopleCtx, pr, query, sectionID, limit, true)
 		peopleDone <- mergePeopleSearchResults(catPeople, plugPeople, limit)
 	}()
-	pluginItems := s.searchPluginTitles(ctx, pr, query, sectionID, fetch)
+	pluginDone := make(chan []frontend.Title, 1)
+	pluginCtx := ctx
+	go func() {
+		pluginDone <- s.searchPluginTitles(pluginCtx, pr, query, sectionID, fetch)
+	}()
 	// Hub items render as list items (three cast members, directors,
 	// genres): the catalogue reads those facts for the titles a hub shows,
 	// not every credit, keyword and alternative title, and returns the rest
@@ -2459,6 +2472,7 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 	searchCtx, listDetails := s.hubSearchCandidates(frontend.WithSearchListFacts(ctx), pr.User)
 	result, err := s.searchExperience().Resolve(searchCtx, pr.User, query, s.searchTypes(pr.User, sectionID), fetch, true)
 	people := <-peopleDone
+	pluginItems := <-pluginDone
 	if err != nil {
 		s.writeSearchErr(w, r, err, emptyHubSearch())
 		return
@@ -2497,6 +2511,8 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 	// first, best match first, then the rest in searchHubDefs order.
 	mc := &model.MediaContainer{}
 	var tops []float64 // each hub's best score
+	var titlePages []hubRender
+	var titleHubIndices []int
 	for _, hd := range searchHubDefs {
 		top := 0.0
 		hubMediaType := frontend.MediaType(hd.typ)
@@ -2561,28 +2577,39 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 					relevant[items[i].Key.String()] = items[i].SearchScore > 0
 				}
 			}
-			mh := s.renderHub(ctx, pr, hubSpec{Hub: h, noPromoted: true}, hubCtx{searchIdentity: true})
-			mh.Context, mh.Key, mh.HubKey = "", "", ""
-			for i := range mh.Metadata {
-				score, ok := scores[mh.Metadata[i].RatingKey]
-				if !ok {
-					score = searchScore(i, len(mh.Metadata))
+			hubIndex := len(mc.Hub)
+			spec := hubSpec{Hub: h, noPromoted: true}
+			hc, vis := s.hubVisibility(spec, hubCtx{searchIdentity: true})
+			prepared := s.prepareHub(ctx, pr, spec, hc, vis)
+			paint := prepared.paint
+			prepared.paint = func(paintCtx context.Context) model.Hub {
+				mh := paint(paintCtx)
+				mh.Context, mh.Key, mh.HubKey = "", "", ""
+				for i := range mh.Metadata {
+					score, ok := scores[mh.Metadata[i].RatingKey]
+					if !ok {
+						score = searchScore(i, len(mh.Metadata))
+					}
+					if rt, ok := reasons[mh.Metadata[i].RatingKey]; ok {
+						mh.Metadata[i].Reason = rt.reason
+						mh.Metadata[i].ReasonID = rt.reasonID
+						mh.Metadata[i].ReasonTitle = rt.reasonTitle
+						score = searchReasonedScore
+					}
+					mh.Metadata[i].Score = strconv.FormatFloat(reportedScore(score), 'f', 5, 64)
+					if relevant[mh.Metadata[i].RatingKey] {
+						top = max(top, score)
+					}
 				}
-				if rt, ok := reasons[mh.Metadata[i].RatingKey]; ok {
-					mh.Metadata[i].Reason = rt.reason
-					mh.Metadata[i].ReasonID = rt.reasonID
-					mh.Metadata[i].ReasonTitle = rt.reasonTitle
-					score = searchReasonedScore
+				if hubHasAI && len(mh.Metadata) > 0 {
+					top = max(top, 1.9-float64(bestAIRank)*0.001)
 				}
-				mh.Metadata[i].Score = strconv.FormatFloat(reportedScore(score), 'f', 5, 64)
-				if relevant[mh.Metadata[i].RatingKey] {
-					top = max(top, score)
-				}
+				tops[hubIndex] = top
+				return mh
 			}
-			if hubHasAI && len(mh.Metadata) > 0 {
-				top = max(top, 1.9-float64(bestAIRank)*0.001)
-			}
-			mc.Hub = append(mc.Hub, mh)
+			titlePages = append(titlePages, prepared)
+			titleHubIndices = append(titleHubIndices, hubIndex)
+			mc.Hub = append(mc.Hub, model.Hub{})
 		case hd.id == "collection":
 			mh := model.Hub{
 				Title:         hd.title,
@@ -2650,6 +2677,10 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 			mc.Hub = append(mc.Hub, hd.emptyHub())
 		}
 		tops = append(tops, top)
+	}
+	// Read watch, artwork and playback facts once across the selected hubs.
+	for j, hub := range s.paintHubPages(ctx, pr, titlePages) {
+		mc.Hub[titleHubIndices[j]] = hub
 	}
 	orderSearchHubs(mc.Hub, tops)
 	s.appendLiveSearchHubs(r, mc, query, limit)

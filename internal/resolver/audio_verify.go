@@ -100,14 +100,6 @@ func audioAbsentPolicyReason(policy *releasepolicy.Policy, ctx releasepolicy.Con
 	return base
 }
 
-func audioAbsentProfileReason(profileReason string, profile core.QualityProfile) string {
-	lang := profileRequiredLanguage(profile)
-	if lang == "" {
-		return profileReason
-	}
-	return fmt.Sprintf("audio language absent: %s; needs declared %s or dual/multi audio", profileReason, lang)
-}
-
 const profileLanguageAbsentPrefix = "audio language absent: audio is not in the profile's language ("
 
 // traceHasRequiredProfileLanguageRejection reports whether any candidate in tr
@@ -153,6 +145,9 @@ func capUnverifiedAudioCandidates(
 		for _, rel := range results {
 			rel = withTarget(rel, sreq)
 			if !exclude[rel.ID] {
+				continue
+			}
+			if profileLanguageRejection(rel.Info, profile, title) != "" {
 				continue
 			}
 			pr := policy.Evaluate(rel, policyCtx)

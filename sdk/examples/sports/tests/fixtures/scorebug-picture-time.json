@@ -1,0 +1,37 @@
+[
+  {
+    "name": "picture precedes first timed play",
+    "pictureTime": "2026-11-24T20:00:00Z",
+    "plays": [
+      { "at": "2026-11-24T20:00:01Z", "clock": "5:46", "period": 3, "scores": ["66", "88"] }
+    ],
+    "expected": ["NYG", "vs", "PHI", "Scores hidden while behind live"]
+  },
+  {
+    "name": "selected play has a clock but no scores",
+    "pictureTime": "2026-11-24T20:00:00Z",
+    "plays": [
+      { "at": "2026-11-24T19:00:00Z", "scores": ["0", "0"] },
+      { "at": "2026-11-24T20:00:00Z", "clock": "5:46", "period": 3 }
+    ],
+    "expected": ["NYG", "vs", "PHI", "P3 · 5:46", "Scores hidden while behind live"]
+  },
+  {
+    "name": "selected play has scores but no clock or period",
+    "pictureTime": "2026-11-24T20:00:00Z",
+    "plays": [
+      { "at": "2026-11-24T19:00:00Z", "clock": "9:00", "period": 1 },
+      { "at": "2026-11-24T20:00:00Z", "scores": ["0", "0"] }
+    ],
+    "expected": ["NYG", "0", "–", "0", "PHI"]
+  },
+  {
+    "name": "selected play has only one score",
+    "pictureTime": "2026-11-24T20:00:00Z",
+    "plays": [
+      { "at": "2026-11-24T19:00:00Z", "scores": ["12", "14"] },
+      { "at": "2026-11-24T20:00:00Z", "clock": "5:46", "scores": ["15", ""] }
+    ],
+    "expected": ["NYG", "vs", "PHI", "5:46", "Scores hidden while behind live"]
+  }
+]

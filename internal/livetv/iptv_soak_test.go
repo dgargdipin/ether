@@ -521,6 +521,9 @@ func soakSegmentFrames(f transcode.RawFormat, segment time.Duration, live bool, 
 	steady := g
 	if live {
 		startup = append(startup, g, g+g/2)
+		if g >= 8 {
+			startup = []int64{0, g / 8, g / 4, 3 * g / 8, g / 2, g, g + g/2}
+		}
 		steady = 2 * g
 	}
 	if seq < int64(len(startup)) {

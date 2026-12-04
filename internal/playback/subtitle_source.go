@@ -9,10 +9,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// SubtitleSource is a lease of one exact playing generation. Its context is
+// SubtitleSource is a lease of one exact playback generation. Its context is
 // cancelled on source retirement or session teardown. Close must be called even
 // when no subtitle is obtained. This is not playback admission or authorization;
-// only the authenticated session broker should acquire it after playing telemetry.
+// the caller must authorize the playback session first.
 type SubtitleSource struct {
 	Context    context.Context
 	Session    *core.PlaySession
@@ -26,6 +26,21 @@ type SubtitleSource struct {
 
 // LeaseSubtitleSource never resolves, prepares, probes or reads source bytes.
 func (m *Manager) LeaseSubtitleSource(ctx context.Context, id, revision string) (*SubtitleSource, error) {
+	return m.leaseSubtitleSource(ctx, id, revision, "playing")
+}
+
+// LeaseStartingSubtitleSource also permits an opened source before the first
+// playing report. Only the foreground playback subtitle worker uses it.
+func (m *Manager) LeaseStartingSubtitleSource(ctx context.Context, id, revision string) (*SubtitleSource, error) {
+	return m.leaseSubtitleSource(ctx, id, revision, "")
+}
+
+// LeaseManualSubtitleSource also permits a paused viewer to add a subtitle.
+func (m *Manager) LeaseManualSubtitleSource(ctx context.Context, id, revision string) (*SubtitleSource, error) {
+	return m.leaseSubtitleSource(ctx, id, revision, "paused")
+}
+
+func (m *Manager) leaseSubtitleSource(ctx context.Context, id, revision, allowedState string) (*SubtitleSource, error) {
 	s := m.lookup(id)
 	if s == nil || revision == "" {
 		return nil, core.ErrSourceChanged
@@ -41,7 +56,7 @@ func (m *Manager) LeaseSubtitleSource(ctx context.Context, id, revision string) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g := s.cur
-	if s.closed || s.viewerState != "playing" || g == nil || !g.acquire() {
+	if s.closed || (s.viewerState != "playing" && s.viewerState != allowedState) || g == nil || !g.acquire() {
 		return nil, core.ErrSourceChanged
 	}
 	if err := ctx.Err(); err != nil {

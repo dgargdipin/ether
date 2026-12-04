@@ -264,6 +264,13 @@ func applyPending(dataDir string, now func() time.Time, ops fsOps) (*Report, err
 	if err := checkStaged(j.staged()); err != nil {
 		return fail(err.Error())
 	}
+	raw, err := os.ReadFile(filepath.Join(j.staged(), "config.json"))
+	if err != nil {
+		return fail(err.Error())
+	}
+	if err := validateDebridPolicy(raw); err != nil {
+		return fail(err.Error())
+	}
 	_, rep.Logical = statOK(filepath.Join(j.staged(), LogicalDumpFile))
 	name := "restore-" + rep.RestoredAt.Format("20060102T150405.000Z")
 	if err := os.MkdirAll(filepath.Join(dataDir, RollbackDir, name), 0o700); err != nil {

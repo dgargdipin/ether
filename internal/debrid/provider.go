@@ -51,7 +51,12 @@ var (
 	ErrBlockedHash = fmt.Errorf("debrid: the provider blocks this hash: %w", ErrBlocked)
 	ErrBlockedFile = fmt.Errorf("debrid: the provider blocks this file: %w", ErrBlocked)
 	ErrTransport   = errors.New("debrid: provider transport failure")
-	ErrPending     = fmt.Errorf("debrid: provider is still processing the torrent: %w", core.ErrSourceUnavailable)
+	// ErrTransient is a non-answer: the provider could not say whether a
+	// release is cached or servable right now (a degraded upstream, a
+	// transient aggregator state). The release is skipped for now and
+	// must never be remembered as not cached.
+	ErrTransient = fmt.Errorf("debrid: transient non-answer: %w", core.ErrSourceUnavailable)
+	ErrPending   = fmt.Errorf("debrid: provider is still processing the torrent: %w", core.ErrSourceUnavailable)
 	// ErrAddRefused is a temporary refusal to add a torrent. The release is
 	// skipped on that provider for now and repeated refusals pause adds.
 	// Permanent per-release rejections (including infringing_file) use
@@ -239,7 +244,8 @@ type Acquired struct {
 	TorrentID string
 	File      File
 	// Added reports whether this call added the torrent to the account.
-	Added bool
+	Added  bool
+	direct *DirectLink // when acquisition already obtained the signed URL
 }
 
 // Handle identifies a file for link generation.
@@ -254,6 +260,10 @@ type DirectLink struct {
 	URL     string
 	Size    int64
 	Expires time.Time
+	// refreshAt is a short link's own refresh point (shortLinkRefresh);
+	// zero keeps linkMargin before Expires.
+	refreshAt time.Time
+	noCache   bool // valid for the active source only
 }
 
 // Account is what the admin test reports.
@@ -261,6 +271,7 @@ type Account struct {
 	User    string
 	Premium bool
 	Expires time.Time
+	Warning string // degraded upstreams on an otherwise usable account
 }
 
 // Provider is one debrid service. Implementations must never wait for an
@@ -272,7 +283,11 @@ type Account struct {
 type Provider interface {
 	Kind() string
 	// CheckCached reports which hashes are cached; ErrUnsupported when the
-	// service has no bulk availability check.
+	// service has no bulk availability check. The result is tri-state per
+	// hash: present and true means cached, present and false means
+	// definitively not cached, and absent means unknown (the provider
+	// could not answer for that hash). Unknown must never be treated as
+	// not cached.
 	CheckCached(ctx context.Context, hashes []string) (map[string]bool, error)
 	// Find returns the id of a torrent with this hash already on the
 	// account ("" when none), so re-adds are avoided; ErrUnsupported when
@@ -299,6 +314,9 @@ type ProviderOptions struct {
 	// edge by it (TorBox user_ip). Empty leaves the provider to route by the
 	// requesting host.
 	UserIP string
+	// RealDebridAddSpacing overrides the configured production interval in
+	// focused provider tests. Zero follows config (whose zero means 20s).
+	RealDebridAddSpacing time.Duration
 }
 
 func (o ProviderOptions) withDefaults(base string) ProviderOptions {
@@ -321,26 +339,20 @@ func (o ProviderOptions) withDefaults(base string) ProviderOptions {
 	return o
 }
 
-// NewProvider builds the provider for a config entry.
+// NewProvider builds the provider for a config entry via the registry
+// (registry.go).
 func NewProvider(cfg config.DebridProvider, opts ProviderOptions) (Provider, error) {
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		return nil, fmt.Errorf("debrid provider %q has no API key: %w", displayName(cfg), ErrAuth)
 	}
-	switch cfg.Kind {
-	case config.DebridRealDebrid:
-		return newRealDebrid(cfg.APIKey, opts), nil
-	case config.DebridTorBox:
-		return newTorBox(cfg.APIKey, opts), nil
-	case config.DebridAllDebrid:
-		return newAllDebrid(cfg.APIKey, opts), nil
-	case config.DebridPremiumize:
-		return newPremiumize(cfg.APIKey, opts), nil
-	case config.DebridDebridLink:
-		return newDebridLink(cfg.APIKey, opts), nil
-	case config.DebridOffcloud:
-		return newOffcloud(cfg.APIKey, opts), nil
+	info, ok := LookupKind(cfg.Kind)
+	if !ok {
+		return nil, fmt.Errorf("debrid: unknown provider kind %q", cfg.Kind)
 	}
-	return nil, fmt.Errorf("debrid: unknown provider kind %q", cfg.Kind)
+	if !config.DebridKindAllowed(cfg.Kind) {
+		return nil, fmt.Errorf("debrid: provider kind %q is not allowed by operator policy", cfg.Kind)
+	}
+	return info.factory(cfg.WithEffectiveBaseURL(), opts)
 }
 
 // displayName names an account in logs and errors: the owner's name for it,
@@ -349,7 +361,7 @@ func displayName(cfg config.DebridProvider) string {
 	if cfg.Name != "" {
 		return cfg.Name
 	}
-	if label, ok := kindLabels[cfg.Kind]; ok {
+	if label, ok := kindLabel(cfg.Kind); ok {
 		return label
 	}
 	if cfg.Kind != "" {
@@ -358,30 +370,48 @@ func displayName(cfg config.DebridProvider) string {
 	return cfg.ID
 }
 
-var kindLabels = map[string]string{
-	config.DebridRealDebrid: "Real-Debrid",
-	config.DebridTorBox:     "TorBox",
-	config.DebridAllDebrid:  "AllDebrid",
-	config.DebridPremiumize: "Premiumize",
-	config.DebridDebridLink: "Debrid-Link",
-	config.DebridOffcloud:   "Offcloud",
+// kindLabel resolves a kind's display label from the registry
+// (lazily, since package vars initialise before init registers kinds).
+var kindLabels = sync.OnceValue(func() map[string]string {
+	m := map[string]string{}
+	for _, k := range KindInfos() {
+		m[k.Kind] = k.Label
+	}
+	return m
+})
+
+func kindLabel(kind string) (string, bool) {
+	label, ok := kindLabels()[kind]
+	return label, ok
 }
 
 // ---------------------------------------------------------------------------
 // HTTP plumbing shared by providers.
 
+var errAPIResponseTooLarge = errors.New("debrid: provider response exceeded its byte budget")
+
 // apiRequest is one provider API call.
 type apiRequest struct {
-	retryDelay *time.Duration
-	pace       *accountPacer
-	retry      bool
-	paced      bool
-	method     string
-	path       string
-	query      url.Values
-	form       url.Values // urlencoded body
-	body       io.Reader  // raw body (with contentType)
-	ctype      string
+	maxResponseBytes int64 // optional endpoint-specific response limit
+	retryDelay       *time.Duration
+	reply            *apiReply // when set, receives the response status and headers
+	pace             *accountPacer
+	retry            bool
+	paced            bool
+	method           string
+	path             string
+	query            url.Values
+	form             url.Values // urlencoded body
+	body             io.Reader  // raw body (with contentType)
+	ctype            string
+	hash             string // the add's info hash, for Real-Debrid decline tracking
+}
+
+// apiReply is the status and headers of a provider response.
+type apiReply struct {
+	size   int64
+	status int
+	header http.Header
 }
 
 type diagnosticKey struct{}
@@ -547,12 +577,25 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if r.retryDelay != nil {
 		*r.retryDelay, _ = retryafter.Parse(resp.Header.Get("Retry-After"), time.Now(), maxBackoff)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if r.reply != nil {
+		*r.reply = apiReply{status: resp.StatusCode, header: resp.Header}
+	}
+	limit := int64(32 << 20)
+	if r.maxResponseBytes > 0 {
+		limit = r.maxResponseBytes + 1
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
 		return resp.StatusCode, nil, fmt.Errorf("%w: %w", ErrTransport, sanitize(err))
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return resp.StatusCode, data, &rateLimitError{retryAfter: retryAfter(resp.Header.Get("Retry-After"))}
+	}
+	if r.maxResponseBytes > 0 && int64(len(data)) > r.maxResponseBytes {
+		return resp.StatusCode, nil, errAPIResponseTooLarge
+	}
+	if r.reply != nil {
+		r.reply.size = int64(len(data))
 	}
 	return resp.StatusCode, data, nil
 }

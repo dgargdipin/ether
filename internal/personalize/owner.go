@@ -169,12 +169,15 @@ func personalBadge(kind string) bool {
 
 // pageRowIdentity names a page row that isn't on the page, for the
 // "Not shown right now" list: its hub id, kind, title and source.
-func (e *Engine) pageRowIdentity(ctx context.Context, r *rule, user *core.User, hc core.HubContext, section core.MediaType, pl *pagePlan) (hubID, kind, title, source string) {
+func (e *Engine) pageRowIdentity(r *rule, user *core.User, hc core.HubContext, section core.MediaType, pl *pagePlan, spec *core.CollectionSpec) (hubID, kind, title, source string) {
 	// An audience-gated row can coexist with the default hub in a preview.
 	if r.Derived || r.Gate == "audience" {
 		hubID = sectionPrefix(section) + "." + r.Row
 		kind = planRowKind(r.row.Source)
-		title = r.Name
+		title = fillLibraryName(r.Name, r.libraryName)
+		if title == "" {
+			title = e.pickedSourceTitle(r, user, hc, pl, spec)
+		}
 		if title == "" {
 			title = e.sourceTitle(r.Source)
 		}
@@ -183,7 +186,7 @@ func (e *Engine) pageRowIdentity(ctx context.Context, r *rule, user *core.User, 
 	switch {
 	case strings.HasPrefix(r.Source, "plugin:"):
 		kind, hubID, source, title = r.Source, r.Source, core.RowSourceOwner, e.sourceTitle(r.Source)
-		if cr, ok := e.cachedOwnerCollection(user, hc, pl, r.Source); ok && cr.Hub.Title != "" {
+		if cr, ok := e.cachedOwnerCollection(user, hc, pl, core.PluginListRowID(r.Source, r.row.Source.Params)); ok && cr.Hub.Title != "" {
 			title = cr.Hub.Title
 		}
 		return hubID, kind, title, source
@@ -199,11 +202,8 @@ func (e *Engine) pageRowIdentity(ctx context.Context, r *rule, user *core.User, 
 			}
 			return hubID, kind, title, source
 		}
-		for _, sp := range e.collectionSpecs(ctx) {
-			if sp.ID == collID && sp.Name != "" {
-				title = sp.Name
-				break
-			}
+		if spec != nil && spec.Name != "" {
+			title = spec.Name
 		}
 		return hubID, kind, title, source
 	}
@@ -222,6 +222,39 @@ func (e *Engine) pageRowIdentity(ctx context.Context, r *rule, user *core.User, 
 		title = r.Name
 	}
 	return hubID, kind, title, source
+}
+
+// pickedSourceTitle names a collection or plugin list row by what was
+// picked, so a row built for the page isn't listed as "Collection"; ""
+// for other sources.
+func (e *Engine) pickedSourceTitle(r *rule, user *core.User, hc core.HubContext, pl *pagePlan, spec *core.CollectionSpec) string {
+	switch {
+	case strings.HasPrefix(r.Source, "plugin:"):
+		if cr, ok := e.cachedOwnerCollection(user, hc, pl, core.PluginListRowID(r.Source, r.row.Source.Params)); ok {
+			return cr.Hub.Title
+		}
+	case r.Source == SourceCollection:
+		collID := r.row.Source.Param("collection", "")
+		if cr, ok := e.cachedOwnerCollection(user, hc, pl, collID); ok && cr.Hub.Title != "" {
+			return cr.Hub.Title
+		}
+		if spec != nil {
+			return spec.Name
+		}
+	}
+	return ""
+}
+
+// collectionSpec reads just the descriptor behind a configured row.
+func (e *Engine) collectionSpec(ctx context.Context, id string) *core.CollectionSpec {
+	source, ok := e.opts.Collections.(interface {
+		GetSpec(context.Context, string) (*core.CollectionSpec, error)
+	})
+	if !ok || id == "" {
+		return nil
+	}
+	spec, _ := source.GetSpec(ctx, id)
+	return spec
 }
 
 func (e *Engine) collectionSpecs(ctx context.Context) []core.CollectionSpec {
@@ -263,8 +296,12 @@ func (e *Engine) appendAbsentPageRows(ctx context.Context, rows []core.HomeRow, 
 		if present[r.RowID] || r.Source == SourceSurface {
 			continue
 		}
-		hubID, kind, title, source := e.pageRowIdentity(ctx, r, user, hc, section, pl)
-		code, reason := e.absentReason(ctx, r, hubID, kind, user, hc, section, pl, emptied, getModel)
+		var spec *core.CollectionSpec
+		if r.Source == SourceCollection {
+			spec = e.collectionSpec(ctx, r.row.Source.Param("collection", ""))
+		}
+		hubID, kind, title, source := e.pageRowIdentity(r, user, hc, section, pl, spec)
+		code, reason := e.absentReason(ctx, r, hubID, kind, user, hc, section, pl, spec, emptied, getModel)
 		rows = append(rows, core.HomeRow{
 			HubID: hubID, RowID: r.RowID, Title: title, Kind: kind, Source: source,
 			Items: []core.Title{}, Hub: core.Hub{ID: hubID, Title: title},
@@ -275,21 +312,13 @@ func (e *Engine) appendAbsentPageRows(ctx context.Context, rows []core.HomeRow, 
 	return rows
 }
 
-func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string, user *core.User, hc core.HubContext, section core.MediaType, pl *pagePlan, emptied map[string]bool, getModel func() *userModel) (code, reason string) {
+func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string, user *core.User, hc core.HubContext, section core.MediaType, pl *pagePlan, spec *core.CollectionSpec, emptied map[string]bool, getModel func() *userModel) (code, reason string) {
 	if c, why := pol.hiddenReason(user.ID, hc); why != "" {
 		return c, why
 	}
 	surf := sectionName(section)
 	if collID := strings.TrimPrefix(kind, KindCollectionPrefix); collID != kind && collID != "" {
 		cr, hasCR := e.cachedOwnerCollection(user, hc, pl, collID)
-		var spec *core.CollectionSpec
-		for _, sp := range e.collectionSpecs(ctx) {
-			if sp.ID == collID {
-				spCopy := sp
-				spec = &spCopy
-				break
-			}
-		}
 		if spec != nil {
 			if !spec.Enabled {
 				return "collection_disabled", "Collection is disabled in Collection Studio"

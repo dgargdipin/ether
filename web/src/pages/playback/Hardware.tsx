@@ -21,6 +21,7 @@ export type Hardware = {
   ffmpeg?: unknown;
   error?: string;
   notice?: string;
+  noticeInformational?: boolean;
   playbackError?: string;
   filtersProbed?: boolean;
   videoEncoderLimit?: number;
@@ -334,9 +335,13 @@ export function HardwareStatus({ state }: { state?: AsyncState<Hardware | null> 
             <p className="text-sm text-fg-muted">{t("Optional filters were not read.")}</p>
           ) : null}
           {data.playbackError || data.notice ? (
-            <p role="alert" className="text-sm text-danger">
-              {data.playbackError || data.notice}
-            </p>
+            data.noticeInformational && !data.playbackError ? (
+              <p className="text-sm text-fg-muted">{data.notice}</p>
+            ) : (
+              <p role="alert" className="text-sm text-danger">
+                {data.playbackError || data.notice}
+              </p>
+            )
           ) : null}
           {data.enhancement && canUseRtxVideo(data) ? (
             <div

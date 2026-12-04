@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/onair/encode"
 	"github.com/braedonsaunders/ether/internal/onair/raster"
 	"github.com/braedonsaunders/ether/internal/onair/scene"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
 // ErrLiveBelowRealtime indicates that live scene rasterization could not sustain
@@ -232,6 +233,9 @@ func (m *MomentStream) Close() error {
 // LiveRenderAllowed reports whether live real-time rendering is permitted for r
 // based on measured render speed (>= 1.0x realtime required).
 func (s *Service) LiveRenderAllowed(r core.ClipRequest) (bool, float64, string) {
+	if err := s.o.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
+		return false, 0, err.Error()
+	}
 	if s != nil && s.o.Enabled != nil && !s.o.Enabled() {
 		return false, 0, "Live TV disabled"
 	}
@@ -530,6 +534,9 @@ func (s *Service) OpenMoment(
 		}
 	}
 
+	if err := s.o.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
+		return nil, err.Error(), err
+	}
 	stream, err := s.startLiveMomentStream(ctx, baseJob, overlayDoc, overlayBind, width, height, fpsNum, fpsDen, loop, saveMaster, mode, renderFn)
 	if err != nil {
 		return nil, err.Error(), err

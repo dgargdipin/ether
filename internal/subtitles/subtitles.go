@@ -1,14 +1,6 @@
-// Package subtitles fetches missing subtitle languages from OpenSubtitles
-// and serves them as external (sidecar) tracks.
-//
-// Flow: Sidecars is called with the tracks embedded in the chosen release;
-// for each of the user's preferred languages not already embedded it
-// searches OpenSubtitles, ranks candidates (trusted uploaders, download
-// count, release-name match — a moviehash match is impossible before the
-// file exists), downloads the best, normalises it to UTF-8 SRT + WebVTT and
-// caches both on disk. The returned core.StreamInfo carries an ExternalURL
-// of the form "ether-subtitle:<id>"; the Plex front end resolves it with
-// Open / OpenFormat.
+// Package subtitles searches providers, normalizes subtitle files and serves
+// cached external tracks. Preparation only reads the cache. The opt-in
+// playback worker and explicit viewer search handle provider lookups.
 package subtitles
 
 import (
@@ -1318,11 +1310,21 @@ func writeFileAtomic(path string, data []byte) error {
 	return atomicfile.Write(path, data, 0600)
 }
 
-func sidecarTitle(lang, release string) string {
-	if release != "" {
-		return fmt.Sprintf("%s (OpenSubtitles: %s)", strings.ToUpper(lang), release)
+func sidecarTitle(lang, release, provider string) string {
+	if provider == "" {
+		provider = "OpenSubtitles"
 	}
-	return strings.ToUpper(lang) + " (OpenSubtitles)"
+	if release != "" {
+		return fmt.Sprintf("%s (%s: %s)", strings.ToUpper(lang), provider, release)
+	}
+	return fmt.Sprintf("%s (%s)", strings.ToUpper(lang), provider)
+}
+
+func subtitleCacheRelease(release, hash string) string {
+	if hash != "" {
+		return release + " hash-" + hash
+	}
+	return release
 }
 
 // SidecarsForRelease is Sidecars with the chosen release's name, so a
@@ -1335,10 +1337,7 @@ func (s *Service) SidecarsForRelease(ctx context.Context, title *core.Title, use
 // SidecarsWithHash uses an already-computed cached-source hash for exact release matching.
 func (s *Service) SidecarsWithHash(ctx context.Context, title *core.Title, user *core.User, embedded []core.StreamInfo, releaseName, movieHash string, prefs ...Preferences) ([]core.StreamInfo, error) {
 	pref := firstPrefs(prefs)
-	cacheRelease := releaseName
-	if movieHash != "" {
-		cacheRelease += " hash-" + movieHash
-	}
+	cacheRelease := subtitleCacheRelease(releaseName, movieHash)
 	if title == nil {
 		return nil, fmt.Errorf("nil title")
 	}
@@ -1408,6 +1407,16 @@ func (s *Service) OpenFormat(id, format string) (io.ReadCloser, string, error) {
 // (or the default cached fit when source is empty). A different explicit
 // release without its own fit serves the original sidecar.
 func (s *Service) OpenFormatFrom(id, format, source string) (io.ReadCloser, string, error) {
+	return s.openFormatFrom(id, format, source, correctServeWait)
+}
+
+// OpenFormatAtStart applies any cached fit without waiting for an active
+// correction. A player can request the selected sidecar before showing video.
+func (s *Service) OpenFormatAtStart(id, format, source string) (io.ReadCloser, string, error) {
+	return s.openFormatFrom(id, format, source, 0)
+}
+
+func (s *Service) openFormatFrom(id, format, source string, wait time.Duration) (io.ReadCloser, string, error) {
 	id = strings.TrimPrefix(id, URLPrefix)
 	format = strings.ToLower(strings.TrimPrefix(format, "."))
 	if format != "srt" && format != "vtt" {
@@ -1460,11 +1469,14 @@ func (s *Service) OpenFormatFrom(id, format, source string) (io.ReadCloser, stri
 	if corr, appliedKey, ok := s.loadApplied(id, source); ok {
 		return serveApplied(corr, appliedKey)
 	}
+	if wait == 0 {
+		return serveStoredSubtitle(f, format)
+	}
 	waited := false
 	if source != "" {
-		waited = s.correctFlights.wait(id+"\x00"+source, correctServeWait)
+		waited = s.correctFlights.wait(id+"\x00"+source, wait)
 	} else {
-		waited = s.correctFlights.waitPrefix(id+"\x00", correctServeWait)
+		waited = s.correctFlights.waitPrefix(id+"\x00", wait)
 	}
 	if waited {
 		if corr, appliedKey, ok := s.loadApplied(id, source); ok {

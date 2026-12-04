@@ -105,6 +105,13 @@ func (s scorecardSessionWrapper) StartStream(ctx context.Context, a frontend.Ses
 	s.failure("start_stream", e)
 	return v, e
 }
+func (s scorecardSessionWrapper) PreferredSubtitleAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) (core.StreamInfo, bool) {
+	if reader, ok := s.embeddedScorecardSessions.(frontend.StartupSubtitleReader); ok {
+		return reader.PreferredSubtitleAtStart(ctx, a, id, revision)
+	}
+	return core.StreamInfo{}, false
+}
+
 func (s scorecardSessionWrapper) TrickplayOffer(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) (frontend.TrickplayOffer, bool) {
 	tiles, ok := s.embeddedScorecardSessions.(frontend.TrickplayTiles)
 	if !ok {
@@ -536,4 +543,23 @@ func (s scorecardSessionWrapper) LiveWindow(ctx context.Context, id string) (fro
 		return reader.LiveWindow(ctx, id)
 	}
 	return frontend.LiveWindow{}, core.ErrNotAvailable
+}
+
+func (s scorecardSessionWrapper) SourceTrickplay(ctx context.Context, ps *core.PlaySession, request bool, frame *time.Duration) bool {
+	provider, ok := s.embeddedScorecardSessions.(frontend.SourceTrickplay)
+	return ok && provider.SourceTrickplay(ctx, ps, request, frame)
+}
+
+func (s scorecardSessionWrapper) ItemTrickplayBIF(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) ([]byte, error) {
+	if provider, ok := s.embeddedScorecardSessions.(frontend.ItemTrickplayBIF); ok {
+		return provider.ItemTrickplayBIF(ctx, a, item)
+	}
+	return nil, core.ErrNotFound
+}
+
+func (s scorecardSessionWrapper) ItemTrickplayFrame(ctx context.Context, a frontend.SessionAccess, item core.RatingKey, at time.Duration) ([]byte, error) {
+	if provider, ok := s.embeddedScorecardSessions.(frontend.ItemTrickplayBIF); ok {
+		return provider.ItemTrickplayFrame(ctx, a, item, at)
+	}
+	return nil, core.ErrNotFound
 }

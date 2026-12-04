@@ -3,8 +3,12 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -66,22 +71,128 @@ func newRealEnv(t *testing.T, opts ...Option) *realEnv {
 func (e *realEnv) url(name string) string { return e.srv.URL + "/" + name }
 
 // gen makes a clip with ffmpeg; args go between the lavfi inputs and the
-// output file.
+// output file. A clip made only from the lavfi inputs is encoded once per
+// package run and copied into each test that asks for the same clip: the
+// x265 fixtures alone cost seconds apiece, and table tests regenerated them
+// per case.
 func (e *realEnv) gen(t *testing.T, name string, seconds int, args ...string) {
 	t.Helper()
+	e.genAt(t, "640x360", name, seconds, args...)
+}
+
+// genAt is gen with another picture size, for fixtures whose size is not
+// what the test is about and whose encode dominates it.
+func (e *realEnv) genAt(t *testing.T, size, name string, seconds int, args ...string) {
+	t.Helper()
 	full := []string{"-hide_banner", "-loglevel", "error", "-y",
-		"-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24",
+		"-f", "lavfi", "-i", "testsrc2=size=" + size + ":rate=24",
 		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"}
 	full = append(full, args...)
 	// Interleave strictly by timestamp: under load the default 10s
 	// max_interleave_delta lets one encoder fall behind and the fixture's
 	// packet layout (which seeks depend on) then varies between runs.
-	full = append(full, "-max_interleave_delta", "0", "-t", strconv.Itoa(seconds), filepath.Join(e.dir, name))
+	full = append(full, "-max_interleave_delta", "0", "-t", strconv.Itoa(seconds))
+	dst := filepath.Join(e.dir, name)
+	if !genCacheable(e, args) {
+		e.runGen(t, name, append(full, dst))
+		return
+	}
+	key := strings.Join(append([]string{e.ffmpeg, filepath.Ext(name)}, full...), "\x00")
+	c := genClips.clip(key)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.path == "" {
+		sum := sha256.Sum256([]byte(key))
+		path := filepath.Join(genClips.dir, hex.EncodeToString(sum[:8])+filepath.Ext(name))
+		tmp := filepath.Join(genClips.dir, "tmp-"+filepath.Base(path)) // same muxer: same extension
+		e.runGen(t, name, append(full, tmp))
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatalf("fixture cache: %v", err)
+		}
+		c.path = path
+	}
+	if err := copyFile(c.path, dst); err != nil {
+		t.Fatalf("fixture %s: %v", name, err)
+	}
+}
+
+func (e *realEnv) runGen(t *testing.T, name string, full []string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute) // bounded under load
 	defer cancel()
 	if out, err := mediaproc.CommandContext(ctx, 2*time.Minute, e.ffmpeg, full...).CombinedOutput(); err != nil {
 		t.Skipf("cannot generate %s (encoder missing?): %v: %s", name, err, out)
 	}
+}
+
+// genCacheable reports a clip made from the lavfi inputs alone. One that
+// reads another file, or names a path in the test's directory, is made
+// per test.
+func genCacheable(e *realEnv, args []string) bool {
+	for _, a := range args {
+		if a == "-i" || strings.Contains(a, e.dir) {
+			return false
+		}
+	}
+	return true
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// genClips is the package run's clip cache; TestMain makes and removes
+// its directory.
+var genClips genCache
+
+type genCache struct {
+	dir   string
+	mu    sync.Mutex
+	clips map[string]*genClip
+}
+
+type genClip struct {
+	mu   sync.Mutex
+	path string // empty until made; a failed attempt is retried
+}
+
+func (g *genCache) clip(key string) *genClip {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.clips == nil {
+		g.clips = map[string]*genClip{}
+	}
+	c := g.clips[key]
+	if c == nil {
+		c = &genClip{}
+		g.clips[key] = c
+	}
+	return c
+}
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "transcode-fixtures-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fixture cache:", err)
+		os.Exit(1)
+	}
+	genClips.dir = dir
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 type probedStream struct {
@@ -94,6 +205,7 @@ type probedStream struct {
 	ColorTransfer  string `json:"color_transfer"`
 	PixelFormat    string `json:"pix_fmt"`
 	ColorSpace     string `json:"color_space"`
+	Channels       int    `json:"channels"`
 }
 
 func (e *realEnv) probeFile(t *testing.T, path string) []probedStream {

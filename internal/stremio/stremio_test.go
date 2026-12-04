@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 const (
@@ -676,5 +677,39 @@ func TestPartialLookupFailureIsIncompleteNotCachedAndLogs(t *testing.T) {
 	mu.Unlock()
 	if gotHits != 2 {
 		t.Fatalf("expected 2 requests (1 ok + 1 429, none while paused), got %d", gotHits)
+	}
+}
+
+func TestIMDbEpisodeStreamIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, series, label, filename string
+		want                          bool
+	}{
+		{"regional punctuation", "The Office (US)", "The.Office.US.S01E01", "", true},
+		{"series year", "Doctor Who", "Doctor.Who.2005", "", true},
+		{"dotted initialism", "Marvel's Agents of S.H.I.E.L.D.", "Marvels.Agents.of.S.H.I.E.L.D", "", true},
+		{"year and macron", "Shōgun", "Shogun.2024", "", true},
+		{"subtitle initialism", "Law & Order: Special Victims Unit", "Law.and.Order.SVU", "", true},
+		{"empty label", "The Office (US)", "", "", true},
+		{"empty parsed series", "The Office (US)", "S01E01.1080p.WEB-DL", "", true},
+		{"unparseable series", "The Office (US)", "abc123def456.S01E01.1080p.WEB-DL", "", true},
+		{"different regional edition", "The Office (US)", "The.Office.UK.S01E01", "", false},
+		{"different subtitle", "Law & Order: Special Victims Unit", "Law.and.Order.Criminal.Intent.S01E01", "", false},
+		{"wrong episode", "The Office (US)", "The.Office.US.S01E02", "", false},
+		{"file episode overrides release label", "The Office (US)", "The.Office.US.S01E02", "S01E01.mkv", true},
+		{"wrong numbered file", "The Office (US)", "The.Office.US.S01E01", "The.Office.US.S01E02.mkv", false},
+		{"wrong series in numbered file", "The Office (US)", "The.Office.US.S01E01", "The.Office.UK.S01E01.mkv", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := core.SearchRequest{Type: core.TypeEpisode, IDs: core.IDs{IMDB: "tt1234567"}, Title: tc.series, Season: 1, Episode: 1}
+			result := Convert([]Stream{{Description: tc.label, URL: "https://addon.example/play",
+				BehaviorHints: StreamHints{Filename: tc.filename}}}, req, Lookup{Type: TypeSeries, ID: "tt1234567:1:1"}, ConvertOptions{})
+			if got := len(result.Releases) == 1; got != tc.want {
+				t.Fatalf("accepted %q with filename %q: %v, want %v (parsed: %+v)", tc.label, tc.filename, got, tc.want, releaseparse.Parse(tc.label))
+			}
+			if tc.want && result.Releases[0].StremioEpisodeIMDb != "tt1234567" {
+				t.Fatal("stream lost its IMDb lookup scope")
+			}
+		})
 	}
 }

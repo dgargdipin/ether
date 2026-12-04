@@ -46,7 +46,7 @@ func catchUpSortOf(raw string) frontend.CatchUpSort {
 const catchUpMetadataPrefix = "/library/metadata/"
 
 func (s *Server) viewerSections(r *http.Request) []Section {
-	sections := s.userSections(FromContext(r.Context()).User)
+	sections := s.browsableSections(FromContext(r.Context()))
 	if section, ok := s.catchUpSection(r); ok {
 		return append(append([]Section(nil), sections...), section)
 	}

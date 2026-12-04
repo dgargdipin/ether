@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -51,7 +52,7 @@ func (s *Service) historyStart(channelID string, src StreamSource) string {
 // historyDecision turns a copy decision into a re-encode when the source's
 // history says copy would fail; evidence is "" when it stays as it was.
 func (s *Service) historyDecision(ss *session, info core.MediaInfo, dec core.Decision) (core.Decision, string) {
-	if !dec.VideoCopy {
+	if !dec.VideoCopy || !s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode) {
 		return dec, ""
 	}
 	ev := s.historyStart(ss.info.Channel.ID, ss.inputSource)

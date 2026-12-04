@@ -45,6 +45,39 @@ func TestEmbyDirectURLNeverRequiresAccountCredential(t *testing.T) {
 	}
 }
 
+func TestEmbyDirectStreamURLIsAPathUnderTheMount(t *testing.T) {
+	// Emby clients prefix the server address and /emby to DirectStreamUrl.
+	for raw, want := range map[string]string{
+		"https://ether.example/emby/sessions/media/session/token/file": "/sessions/media/session/token/file",
+		"https://ether.example/sessions/media/session/token/file":      "/sessions/media/session/token/file",
+		"/emby/sessions/lazy/token_1/file":                             "/sessions/lazy/token_1/file",
+	} {
+		source := map[string]any{"Path": raw}
+		(&instance{}).embyMediaSourceDTO(source, "item", frontend.MediaInfo{})
+		if source["DirectStreamUrl"] != want {
+			t.Errorf("%s: DirectStreamUrl %v, want %s", raw, source["DirectStreamUrl"], want)
+		}
+		if source["Path"] != raw {
+			t.Errorf("%s: Path changed to %v", raw, source["Path"])
+		}
+	}
+}
+
+func TestEmbyTranscodingURLHasNoMountPrefix(t *testing.T) {
+	for raw, want := range map[string]string{
+		"/emby/sessions/media/s/g/master.m3u8":       "/sessions/media/s/g/master.m3u8",
+		"/emby/sessions/media/s/g/master.m3u8?a=b":   "/sessions/media/s/g/master.m3u8?a=b",
+		"/sessions/media/s/g/master.m3u8":            "/sessions/media/s/g/master.m3u8",
+		"https://other.example/live/stream.m3u8?x=1": "https://other.example/live/stream.m3u8?x=1",
+	} {
+		source := map[string]any{"TranscodingUrl": raw}
+		(&instance{}).embyMediaSourceDTO(source, "item", frontend.MediaInfo{})
+		if source["TranscodingUrl"] != want {
+			t.Errorf("%s: %v, want %s", raw, source["TranscodingUrl"], want)
+		}
+	}
+}
+
 func TestEmbySourceDefaultAudioUsesAuthoritativeDisposition(t *testing.T) {
 	yes, no := true, false
 	for _, tc := range []struct {
@@ -69,5 +102,25 @@ func TestEmbySourceDefaultAudioUsesAuthoritativeDisposition(t *testing.T) {
 				t.Fatalf("got %#v, want %d present=%v", got, tc.want, tc.present)
 			}
 		})
+	}
+}
+
+func TestEmbySubtitleDeliveryForEmbyClients(t *testing.T) {
+	source := map[string]any{"MediaStreams": []any{
+		map[string]any{"Type": "Video", "Index": 0},
+		map[string]any{"Type": "Subtitle", "Index": 2, "Codec": "pgs"},
+		map[string]any{"Type": "Subtitle", "Index": 3, "Codec": "subrip", "DeliveryMethod": "External", "DeliveryUrl": "/emby/sessions/media/s/g/subtitles/3.vtt"},
+		map[string]any{"Type": "Subtitle", "Index": 4, "Codec": "subrip", "DeliveryMethod": "Embed"},
+	}}
+	(&instance{}).embyMediaSourceDTO(source, "item", frontend.MediaInfo{})
+	streams := source["MediaStreams"].([]any)
+	if got := streams[1].(map[string]any)["DeliveryMethod"]; got != "Encode" {
+		t.Fatalf("image subtitle method %v, want Encode", got)
+	}
+	if got := streams[2].(map[string]any)["DeliveryUrl"]; got != "/sessions/media/s/g/subtitles/3.vtt" {
+		t.Fatalf("text subtitle url %v", got)
+	}
+	if got := streams[3].(map[string]any)["DeliveryMethod"]; got != "Embed" {
+		t.Fatalf("embedded subtitle method changed to %v", got)
 	}
 }

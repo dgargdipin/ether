@@ -6,7 +6,12 @@ import Studio from "./Studio";
 import { apiFetch, apiStream } from "../../lib/api";
 import { readAgentStream } from "./LiveStage";
 import { toast } from "@braedonsaunders/appkit-ui";
-vi.mock("../../lib/api", () => ({ apiFetch: vi.fn(), apiStream: vi.fn(), errorMessage: String }));
+vi.mock(import("../../lib/api"), async (original) => ({
+  ...(await original()),
+  apiFetch: vi.fn(),
+  apiStream: vi.fn(),
+  errorMessage: String,
+}));
 vi.mock("../../lib/extend", () => ({ invalidateRegistry: vi.fn() }));
 vi.mock("../../components/agent/agentApi", () => ({
   fetchAgentStatus: async () => ({ enabled: true }),

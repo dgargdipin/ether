@@ -137,7 +137,7 @@ func TestVelaBootstrapBoundedQueries(t *testing.T) {
 			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 				t.Fatal(err)
 			}
-			cards := len(body.Heroes)
+			cards := 0
 			for _, row := range body.Rows {
 				cards += len(row.Items)
 			}

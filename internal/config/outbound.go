@@ -2,8 +2,12 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/url"
+	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -21,8 +25,8 @@ type Outbound struct {
 	URL      string `json:"url"`
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
-	// Source routes default on. Metadata stays off until the owner opts in.
-	// Plex, updates, UPnP and remote access are never routed here.
+	// Source routes default on. Metadata and Plex account services stay off
+	// until the owner opts in. Updates, UPnP and remote access are never routed.
 	Indexers bool `json:"indexers"`
 	Stremio  bool `json:"stremio"`
 	// LiveTV is IPTV playlists, guides and channel streams (including
@@ -32,12 +36,153 @@ type Outbound struct {
 	Debrid   bool `json:"debrid"`
 	Usenet   bool `json:"usenet"`
 	Metadata bool `json:"metadata"`
+	// PlexTV is account and server-control traffic to plex.tv: sign-in,
+	// claim, publishing, resources, sharing, presence and certificates. It
+	// never includes requests served by Ether's Plex frontend or media streams.
+	PlexTV bool `json:"plextv"`
 	// Extras is trailers, extras and theme music (yt-dlp, ffmpeg and
 	// trailer fetches). Off by default, like Metadata.
 	Extras bool `json:"extras"`
 	// Bypass are extra hostnames that stay on the normal route.
 	// Loopback and literal private addresses always do.
-	Bypass []string `json:"bypass,omitempty"`
+	Bypass      []string       `json:"bypass,omitempty"`
+	Rules       []OutboundRule `json:"rules,omitempty"`
+	lockedRules []string
+}
+
+const (
+	OutboundProxyEnv       = "ETHER_OUTBOUND_PROXY"
+	OutboundProxyFileEnv   = "ETHER_OUTBOUND_PROXY_FILE"
+	OutboundProxyRoutesEnv = "ETHER_OUTBOUND_PROXY_ROUTES"
+)
+
+var outboundRouteFields = map[string]string{
+	"indexers": "indexers", "stremio": "stremio", "livetv": "liveTV",
+	"debrid": "debrid", "usenet": "usenet", "metadata": "metadata",
+	"extras": "extras", "plextv": "plextv",
+}
+
+// EnvOutboundLocks returns operator-owned outbound settings as config paths
+// and values. The proxy address may contain credentials here; they are split
+// before the effective config reaches the API. A routes value owns the whole
+// route set, so an omitted route is explicitly direct.
+func EnvOutboundLocks() (map[string]any, error) {
+	raw := strings.TrimSpace(os.Getenv(OutboundProxyEnv))
+	file := strings.TrimSpace(os.Getenv(OutboundProxyFileEnv))
+	source := OutboundProxyEnv
+	if raw == "" && file != "" {
+		source = OutboundProxyFileEnv
+		f, err := os.Open(file)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", OutboundProxyFileEnv, err)
+		}
+		defer f.Close()
+		b, err := io.ReadAll(io.LimitReader(f, maxEnvSecretFileBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", OutboundProxyFileEnv, err)
+		}
+		if len(b) > maxEnvSecretFileBytes {
+			return nil, fmt.Errorf("%s exceeds %d bytes", OutboundProxyFileEnv, maxEnvSecretFileBytes)
+		}
+		raw = strings.TrimSpace(string(b))
+		if raw == "" {
+			return nil, fmt.Errorf("%s is empty", OutboundProxyFileEnv)
+		}
+	}
+	var locks map[string]any
+	if raw != "" {
+		u, err := parseEnvProxyURL(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%s is not a valid outbound proxy address", source)
+		}
+		username, password := "", ""
+		if u.User != nil {
+			username = u.User.Username()
+			password, _ = u.User.Password()
+			u.User = nil
+		}
+		locks = map[string]any{
+			"outbound.enabled": true, "outbound.preset": "custom", "outbound.url": u.String(),
+			"outbound.username": username, "outbound.password": password,
+		}
+	}
+	if routes, set := os.LookupEnv(OutboundProxyRoutesEnv); set && strings.TrimSpace(routes) != "" {
+		selected := map[string]bool{}
+		for _, route := range strings.Split(routes, ",") {
+			route = strings.ToLower(strings.TrimSpace(route))
+			if route == "" {
+				continue
+			}
+			if _, ok := outboundRouteFields[route]; !ok {
+				valid := stringMapKeys(outboundRouteFields)
+				sort.Strings(valid)
+				return nil, fmt.Errorf("%s contains unknown route %q (valid: %s)", OutboundProxyRoutesEnv, route, strings.Join(valid, ", "))
+			}
+			selected[route] = true
+		}
+		if locks == nil {
+			locks = map[string]any{}
+		}
+		for route, field := range outboundRouteFields {
+			locks["outbound."+field] = selected[route]
+		}
+	}
+	rules, err := outboundEnvRules()
+	if err != nil {
+		return nil, err
+	}
+	for _, rule := range rules {
+		if locks == nil {
+			locks = map[string]any{}
+		}
+		locks[OutboundRuleLockPrefix+rule.Host] = rule.Proxy
+	}
+	return locks, nil
+}
+
+func outboundEnvSource(path string) string {
+	if strings.HasPrefix(path, OutboundRuleLockPrefix) {
+		if strings.TrimSpace(os.Getenv(OutboundProxyRulesEnv)) != "" {
+			return OutboundProxyRulesEnv
+		}
+		return OutboundProxyRulesFileEnv
+	}
+	switch path {
+	case "outbound.enabled", "outbound.preset", "outbound.url", "outbound.username", "outbound.password":
+		if strings.TrimSpace(os.Getenv(OutboundProxyEnv)) != "" {
+			return OutboundProxyEnv
+		}
+		return OutboundProxyFileEnv
+	default:
+		return OutboundProxyRoutesEnv
+	}
+}
+
+func stringMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func parseEnvProxyURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(raw), "/"))
+	if err != nil || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || (u.Path != "" && u.Path != "/") {
+		return nil, errOutboundURL
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5":
+	default:
+		return nil, errOutboundURL
+	}
+	port := u.Port()
+	n, nerr := strconv.Atoi(port)
+	if port == "" || nerr != nil || n < 1 || n > 65535 {
+		return nil, errOutboundURL
+	}
+	u.Path = ""
+	return u, nil
 }
 
 // OutboundProblem is one owner-fixable problem with an outbound proxy.
@@ -85,7 +230,7 @@ func (o Outbound) Problems() []OutboundProblem {
 			break
 		}
 	}
-	return out
+	return append(out, outboundRuleProblems(o.Rules)...)
 }
 
 // ProxyURL is the proxy Ether dials, with username and password attached

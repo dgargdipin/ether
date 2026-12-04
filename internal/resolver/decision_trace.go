@@ -1,14 +1,20 @@
 package resolver
 
 import (
+	"context"
+	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
 const (
-	chooserAuto   = "auto"
-	chooserViewer = "viewer"
+	chooserAuto              = "auto"
+	chooserViewer            = "viewer"
+	audioUnverifiedReadiness = "audio_unverified"
 	// decisionCandidateCap bounds the support-capture candidate list.
 	// The winner and ceiling rejections are kept ahead of the rest.
 	decisionCandidateCap = 24
@@ -135,36 +141,231 @@ func ceilingRejection(reason string) bool {
 }
 
 // logPlayDecision emits one structured decision record, without payload URLs.
-func (s *Service) logPlayDecision(tr Trace) {
+func (s *Service) logPlayDecision(ctx context.Context, tr *Trace) {
+	if !debuggate.Enabled(ctx, s.logger()) {
+		return
+	}
 	type readiness struct {
 		ID     string `json:"id"`
 		State  string `json:"readiness"`
 		Reason string `json:"reason,omitempty"`
 	}
 	candidates := make([]readiness, 0, len(tr.Candidates))
-	why := tr.Err
+	why := ""
+	if tr.Err != "" {
+		why = "failed"
+	}
+	var devicePreference string
+	videoEncodeRejected := false
 	for _, c := range tr.Candidates {
 		state := "not_checked"
 		switch {
-		case c.Healthy:
-			state = "ready"
 		case c.Rejected:
 			state = "rejected"
+		case c.AudioUnverified && (c.Healthy || c.ReleaseID == tr.Winner):
+			state = audioUnverifiedReadiness
+		case c.Healthy:
+			state = "ready"
 		case c.Attempted:
 			state = "checking"
 		}
-		candidates = append(candidates, readiness{c.ReleaseID, state, c.Reason})
+		reason := ""
+		if c.Reason != "" {
+			reason = rejectionBucket(c)
+		}
+		candidates = append(candidates, readiness{logredact.Fingerprint(c.ReleaseID), state, reason})
+		videoEncodeRejected = videoEncodeRejected || (c.Rejected && c.Reason == ReasonNeedsVideoTranscode)
 		if c.ReleaseID == tr.Winner {
-			why = c.Route
-			if why == "" {
-				why = c.Reason
+			devicePreference = c.DevicePreference
+			why = reason
+			if c.Route != "" {
+				why = "routing_preference"
+			}
+			if why == "" && c.AudioUnverified {
+				why = audioUnverifiedReadiness
 			}
 			if why == "" {
 				why = "highest ranked ready source"
 			}
 		}
 	}
-	s.log.Info("resolver: play decision", "key", tr.TitleKey, "considered", len(candidates), "candidates", candidates,
-		"chosen", tr.Winner, "why", why, "time_to_decision", tr.TotalDuration, "search_time", tr.SearchDuration,
-		"source_preparation_time", tr.SourcePreparationDuration, "failover", tr.Failover)
+	if devicePreference == "" && tr.Winner != "" && videoEncodeRejected {
+		devicePreference = "video-encode candidates were ineligible"
+	}
+	var chosen string
+	if tr.Winner != "" {
+		chosen = logredact.Fingerprint(tr.Winner)
+	}
+	s.logger().DebugContext(ctx, "resolver: play decision", "key", tr.TitleKey, "considered", len(candidates), "candidates", candidates, "chosen_ref", chosen, "why", why, "device_preference", devicePreference, "time_to_decision", tr.TotalDuration, "search_time", tr.SearchDuration, "source_preparation_time", tr.SourcePreparationDuration, "failover", tr.Failover)
+}
+
+// sourceSelectionDetail is scoped to the result of this request, including
+// concurrent plays by different viewers or devices.
+func sourceSelectionDetail(tr *Trace, req core.ResolveRequest, res *core.Resolution, choice string) string {
+	switch {
+	case choice != "":
+		return choice
+	case tr.Pinned != "" && tr.Pinned == res.Release.ID:
+		return "the owner's release override"
+	case !core.IsAutoVersionSelector(req.Prefer) && res.MatchesVersion(req.Prefer):
+		return "the version you picked"
+	case res.AutoSelectionReason == core.AutoConnectionEstimate:
+		return "the connection estimate favored this release"
+	case res.AutoSelectionReason == core.AutoSourceDelivery:
+		return "source delivery favored this release"
+	case res.ValidationFallback || tr.Unverified:
+		return "the preferred releases could not be verified in time"
+	}
+	if tr.Limits != nil && !tr.Limits.AllowHDR && !tr.Limits.AllowDolbyVision {
+		return "the active quality profile uses SDR"
+	}
+	if !req.Client.HDR10 && !req.Client.DolbyVision {
+		return "the device declared no HDR or Dolby Vision support"
+	}
+	var hdrEligible, hdrFailed bool
+	for _, c := range tr.Candidates {
+		if c.ReleaseID == res.Release.ID && c.rangeFit > 0 {
+			return "this release matched the device's HDR support and the active quality profile"
+		}
+		if c.rangeFit > 0 {
+			hdrEligible = true
+			hdrFailed = hdrFailed || c.Rejected
+		}
+	}
+	switch {
+	case hdrFailed:
+		return "a higher-range candidate failed validation"
+	case hdrEligible:
+		return "the active quality and delivery preferences ranked this source higher"
+	default:
+		return "Auto found no eligible HDR or Dolby Vision source"
+	}
+}
+
+func summarizeDiscovery(discovery []DiscoveryTrace) []string {
+	if len(discovery) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(discovery))
+	for _, d := range discovery {
+		label := d.Path
+		if d.Rescue {
+			label += "(rescue)"
+		}
+		out = append(out, fmt.Sprintf("%s:%d", label, d.Count))
+	}
+	return out
+}
+
+func rejectionBucket(c CandidateTrace) string {
+	r := strings.ToLower(c.Reason)
+	switch {
+	case strings.Contains(r, "marked bad"),
+		strings.Contains(r, "excluded"),
+		strings.Contains(r, "release rejected for this title"),
+		strings.Contains(r, "blocked term"),
+		strings.Contains(r, "blocked group"),
+		strings.Contains(r, "passworded"),
+		r == "sample":
+		return "blocklist"
+	case c.HealthChecked && !c.Healthy,
+		strings.Contains(r, "health"),
+		strings.Contains(r, "nzb fetch"),
+		strings.Contains(r, "not cached"),
+		strings.Contains(r, "missing"),
+		strings.Contains(r, "article"),
+		strings.Contains(r, "timeout"):
+		return "health"
+	case strings.Contains(r, "size"),
+		strings.Contains(r, "mb/min"),
+		strings.Contains(r, "bytes"),
+		strings.Contains(r, "too small"),
+		strings.Contains(r, "too large"):
+		return "size"
+	case strings.Contains(r, "resolution"),
+		strings.Contains(r, "transcode"),
+		strings.Contains(r, "not a video file"),
+		strings.Contains(r, "score"),
+		strings.Contains(r, "quality"),
+		strings.Contains(r, "cam"),
+		strings.Contains(r, "hdr"),
+		strings.Contains(r, "dolby"),
+		strings.Contains(r, "codec"),
+		strings.Contains(r, "bitrate"):
+		return "quality"
+	case strings.Contains(r, "language"),
+		strings.Contains(r, "audio"),
+		strings.Contains(r, "dub"):
+		return "language"
+	case strings.Contains(r, "title"),
+		strings.Contains(r, "year"),
+		strings.Contains(r, "season"),
+		strings.Contains(r, "episode"),
+		strings.Contains(r, "mismatch"),
+		strings.Contains(r, "imdb"),
+		strings.Contains(r, "tmdb"),
+		strings.Contains(r, "tvdb"),
+		strings.Contains(r, "identity"):
+		return "identity"
+	default:
+		return "other"
+	}
+}
+
+func summarizeRejections(candidates []CandidateTrace) (int, map[string]int) {
+	rejected := 0
+	var summary map[string]int
+	for _, c := range candidates {
+		if !c.Rejected {
+			continue
+		}
+		rejected++
+		if summary == nil {
+			summary = make(map[string]int)
+		}
+		summary[rejectionBucket(c)]++
+	}
+	return rejected, summary
+}
+
+func (s *Service) logResolveEnd(ctx context.Context, tr *Trace, resolved *core.Resolution, resolveErr error) {
+	log := s.logger()
+	if !debuggate.Enabled(ctx, log) {
+		return
+	}
+	rejected, summary := summarizeRejections(tr.Candidates)
+	attrs := []any{
+		"title_key", tr.TitleKey,
+		"speculative", tr.Speculative,
+		"failover", tr.Failover,
+		"candidates_total", len(tr.Candidates),
+		"candidates_rejected", rejected,
+		"search_ms", tr.SearchDuration.Milliseconds(),
+		"prep_ms", tr.SourcePreparationDuration.Milliseconds(),
+		"duration_ms", tr.TotalDuration.Milliseconds(),
+	}
+	if disc := summarizeDiscovery(tr.Discovery); len(disc) > 0 {
+		attrs = append(attrs, "discovery", disc)
+	}
+	if len(summary) > 0 {
+		attrs = append(attrs, "rejection_summary", summary)
+	}
+	if resolved != nil {
+		attrs = append(attrs, "chosen_ref", logredact.Fingerprint(resolved.Release.ID))
+		for _, c := range tr.Candidates {
+			if c.ReleaseID == resolved.Release.ID {
+				attrs = append(attrs, "chosen_score", c.Score)
+				break
+			}
+		}
+	}
+	if tr.Unverified {
+		attrs = append(attrs, "unverified", true)
+	}
+	if resolveErr != nil {
+		attrs = append(attrs, "outcome", logredact.ErrorKind(resolveErr))
+	} else if tr.Err != "" && resolved == nil {
+		attrs = append(attrs, "outcome", "failed")
+	}
+	log.Debug("resolver: resolve end", attrs...)
 }

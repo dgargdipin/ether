@@ -210,7 +210,7 @@ func parseRelease(name string) core.ReleaseInfo {
 	// already names a specific episode ("Show.S01.COMPLETE/Show.S01E02.mkv")
 	// is that episode, not a whole-season pack.
 	if len(info.Episodes) == 0 {
-		if idx := tokenIndex(spaced, "COMPLETE"); idx >= 0 && (idx > yearAt || len(info.Seasons) > 0 || namesPack(spaced[idx+len("COMPLETE"):])) {
+		if idx := tokenIndex(spaced, "COMPLETE"); idx >= 0 && ((idx > yearAt && DiscBackupFormat(stem) == "") || len(info.Seasons) > 0 || namesPack(spaced[idx+len("COMPLETE"):])) {
 			info.FullSeason = true
 		}
 	}

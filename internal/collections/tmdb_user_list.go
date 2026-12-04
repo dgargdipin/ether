@@ -59,9 +59,9 @@ func (tmdbUserListKind) Gather(g *Gather) {
 		if err != nil {
 			var he *tmdb.HTTPError
 			if errors.Is(err, core.ErrNotFound) || (errors.As(err, &he) && (he.StatusCode == http.StatusForbidden || he.StatusCode == http.StatusUnauthorized)) {
-				g.Warn("TMDB list not found or private; check the link and make the list public")
+				g.SourceError("TMDB list not found or private; check the link and make the list public")
 			} else {
-				g.Warn("TMDB list page %d could not be loaded: %v", page, err)
+				g.SourceError("TMDB list page %d could not be loaded: %v", page, err)
 			}
 			if page > 1 {
 				g.Res.err = &partialListError{msg: fmt.Sprintf("TMDB list is incomplete: page %d failed: %v", page, err)}
@@ -82,7 +82,11 @@ func (tmdbUserListKind) Gather(g *Gather) {
 			case "tv":
 				g.Res.keys = append(g.Res.keys, core.ShowKey(it.ID))
 			}
-			if len(g.Res.keys) == maxMembers {
+			limit := maxMembers
+			if g.Strict && g.Want > 0 {
+				limit = g.Want
+			}
+			if len(g.Res.keys) == limit {
 				return
 			}
 		}

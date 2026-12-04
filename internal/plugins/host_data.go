@@ -549,8 +549,15 @@ func (h *host) httpFetchToCacheResumable(
 		baseHeaders["Accept-Encoding"] = "identity"
 	}
 
-	openFetch := func(req FetchRequest) (*http.Response, error) {
-		return h.openFetchWithOptions(fetchCtx, req, fetchOptions{applyHostLimit: connections > 1})
+	openFetch := func(req FetchRequest) (*http.Response, context.CancelFunc, error) {
+		attemptCtx, cancel := context.WithCancel(fetchCtx)
+		resp, err := h.openFetchWithOptions(attemptCtx, req, fetchOptions{applyHostLimit: connections > 1})
+		if err != nil {
+			cancel()
+			return nil, nil, err
+		}
+		resp.Body = &releaseOnCloseReadCloser{ReadCloser: resp.Body, release: cancel}
+		return resp, cancel, nil
 	}
 	useParallel := connections > 1
 	if cached := partial.Size(); cached > 0 {
@@ -588,7 +595,7 @@ func (h *host) httpFetchToCacheResumable(
 			sentRange = true
 		}
 
-		resp, err := openFetch(attemptReq)
+		resp, cancelAttempt, err := openFetch(attemptReq)
 		if err != nil {
 			return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 		}
@@ -734,12 +741,12 @@ func (h *host) httpFetchToCacheResumable(
 
 		compressed := isCompressedResponse(resp)
 		newMeta := partialMetaFromResponse(resp.Header, expectedTotal, compressed)
-		if (useParallel || len(meta.RangeProgress) != 0) && !sentRange && canFetchCacheRanges(resp, newMeta) {
+		parts := cacheRangeParts(connections, expectedTotal)
+		if ((useParallel && parts > 1) || len(meta.RangeProgress) != 0) && !sentRange && canFetchCacheRanges(resp, newMeta) {
 			newMeta.RangeSource = fetchCacheRangeSource(resp)
 			if matchesFetchCacheRanges(meta, newMeta, resp.Header) {
-				_ = resp.Body.Close()
-				attemptReq.Headers = baseHeaders
-				result, transferred, err := h.fetchCacheRanges(fetchCtx, req, attemptReq, partial, newMeta, connections)
+				result, transferred, err := h.fetchCacheRanges(fetchCtx, req, attemptReq, partial, newMeta,
+					connections, parts, resp, cancelAttempt)
 				totalTransferred += transferred
 				if !errors.Is(err, errFetchCacheRangeFallback) {
 					return result, wrapFetchCacheError(fetchCtx, req.URL, err)

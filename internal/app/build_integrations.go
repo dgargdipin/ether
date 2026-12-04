@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -43,7 +44,7 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 			return false
 		},
 		FreeBytes: func() (int64, error) { return admin.DiskFree(a.cache.Directory()) },
-		Remember:  a.playback.Remember, Logger: a.log,
+		Remember:  a.playback.Remember, Logger: a.log.With("component", "managed-cache"),
 	})
 	if err != nil {
 		return fmt.Errorf("managed cache: %w", err)
@@ -76,7 +77,17 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 		if a.subtitles != nil {
 			a.subtitles.SetFFmpeg(a.transcoder.FFmpegPath())
 		}
-		a.trickplay = trickplay.New(transcode.NewThumbnails(transcode.ThumbOptions{FFmpeg: a.transcoder.FFmpegPath(), Logger: a.log}))
+		previews := transcode.NewThumbnails(transcode.ThumbOptions{
+			FFmpeg: a.transcoder.FFmpegPath(), Logger: a.log,
+			CacheDir: filepath.Join(a.opts.DataDir, "seek-previews-v1"),
+			OnDemand: true, Disabled: !cfg.Transcode.SeekPreviews,
+			WaitForPlayback: a.waitForPreviewCapacity,
+			PreviewInput:    a.previewInput,
+			Hardware:        a.transcoder.PreviewHardware,
+		})
+		a.transcoder.SetSeekPreviewTap(previews)
+		a.cfg.Subscribe(func(c config.Config) { previews.SetPreviewEnabled(c.Transcode.SeekPreviews) })
+		a.trickplay = trickplay.New(previews)
 		a.closers = append(a.closers, func() { _ = a.trickplay.Close() })
 	}
 	a.frontendClients = newFrontendClients(a.db, a.log.With("component", "frontend-clients"), nil)
@@ -107,11 +118,9 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	a.closers = append(a.closers, a.frontends.close)
 	a.cfg.Subscribe(a.frontends.reconcile)
 	consoleMux := http.NewServeMux()
-	consoleMux.Handle("/ether/", a.perf.wrap("console", lanOnly(a.buildAdmin(), a.cfg.TrustedProxyCIDRs, a.cfg.AllowRemoteConsole)))
+	consoleMux.Handle("/ether/", a.perf.wrap("console", a.buildAdmin()))
 	a.mountExtensibility(consoleMux)
-	consoleRedirect := lanOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/ether/", http.StatusFound)
-	}), a.cfg.TrustedProxyCIDRs, a.cfg.AllowRemoteConsole)
+	consoleRedirect := a.consoleRedirect()
 	consoleMux.Handle("/ether", consoleRedirect)
 	consoleMux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
@@ -178,14 +187,10 @@ func (a *App) consoleListenerStatus() admin.ConsoleListenerStatus {
 	}
 }
 
-// browserRootRedirect sends a person who types the server's address into a
+// browserRootRedirectWhen sends a person who types the server's address into a
 // browser to the console instead of Plex's 401. Only a bare GET or HEAD of
 // "/" that asks for HTML and carries nothing of Plex's (no X-Plex-* header,
 // no query) is redirected; every client request reaches Plex unchanged.
-func browserRootRedirect(next http.Handler) http.Handler {
-	return browserRootRedirectWhen(nil, next)
-}
-
 func browserRootRedirectWhen(allow func() bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if (allow == nil || allow()) && isBrowserRootRequest(r) {

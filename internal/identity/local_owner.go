@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // CreateOwner atomically creates the first local owner and their credential.
@@ -41,6 +43,39 @@ func (l *Local) CreateOwner(ctx context.Context, username, password string) (int
 	return id, nil
 }
 
+// ResetOwnerPassword installs a password on the existing active owner.
+// An omitted username uses the owner's existing local name, or "owner"
+// when there is no local identity yet.
+func (l *Local) ResetOwnerPassword(ctx context.Context, username, password string) (string, error) {
+	var id int64
+	err := l.db.QueryRowContext(ctx, `SELECT id FROM auth_users WHERE is_owner=1 AND active=1`).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errors.New("no active owner exists")
+	}
+	if err != nil {
+		return "", err
+	}
+	existing, err := l.LocalUsername(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if existing != "" {
+		if username != "" && username != existing {
+			return "", errors.New("the owner already has a local username; omit --username to keep it")
+		}
+		username = existing
+	} else if username == "" {
+		username = "owner"
+	}
+	if err := l.upsertPassword(ctx, id, username, password, true); err != nil {
+		if errors.Is(err, core.ErrUnauthorized) {
+			return "", errors.New("the owner or username changed, or the username is already in use")
+		}
+		return "", err
+	}
+	return username, nil
+}
+
 // OwnerCredential is the owner's local sign-in: what a failed start's
 // recovery page verifies against while the database cannot be used.
 type OwnerCredential struct {
@@ -72,4 +107,34 @@ func OwnerLocalCredential(ctx context.Context, q interface {
 func VerifyOwnerCredential(cred OwnerCredential, username, password string) bool {
 	nameOK := subtle.ConstantTimeCompare([]byte(cred.Username), []byte(username)) == 1
 	return verifyPassword(cred.Hash, password) && nameOK
+}
+
+// ReplaceOwnerCredential updates only the local identity proved by recovery.
+// A concurrent credential change invalidates the recovery authorization.
+func (l *Local) ReplaceOwnerCredential(ctx context.Context, old OwnerCredential, username, password string) error {
+	if username == "" {
+		username = old.Username
+	}
+	if !validUsername(username) {
+		return errors.New("identity: invalid username")
+	}
+	hash, err := hashPassword(password)
+	if err != nil {
+		return err
+	}
+	result, err := l.db.ExecContext(ctx, `UPDATE identity_links SET subject=?,display=?,password_hash=?
+		WHERE id=? AND viewer_id=? AND provider='local' AND subject=? AND password_hash=?
+		AND EXISTS(SELECT 1 FROM auth_users WHERE id=? AND is_owner=1 AND active=1)`,
+		username, username, hash, old.IdentityID, old.ViewerID, old.Username, old.Hash, old.ViewerID)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return core.ErrUnauthorized
+	}
+	return nil
 }

@@ -201,3 +201,40 @@ func TestSourceSelectionAndActivityDoNotBlockDuringFailover(t *testing.T) {
 		t.Fatalf("SourcePlaybackProgress after failover = %v, want nil", err)
 	}
 }
+
+// A viewer who pauses to pick a subtitle still gets it on the open source;
+// automatic work keeps to a source that is playing.
+func TestManualSubtitleLeaseAcceptsPausedPlayback(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute)}, []string{"A"})
+	ps := h.prepare(owner, movieKey, "viewer")
+	ctx := context.Background()
+	revision := core.SourceRevision(ps)
+	if _, err := h.m.LeaseManualSubtitleSource(ctx, ps.ID, revision); !errors.Is(err, core.ErrSourceChanged) {
+		t.Fatal("a prepared source took a manual lease", err)
+	}
+	if err := h.m.SourcePlaybackProgress(ctx, ps.ID, revision, ps.UserID, ps.ClientID, ps.Key, time.Second, "paused"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.m.LeaseSubtitleSource(ctx, ps.ID, revision); !errors.Is(err, core.ErrSourceChanged) {
+		t.Fatal("paused playback took an automatic lease", err)
+	}
+	lease, err := h.m.LeaseManualSubtitleSource(ctx, ps.ID, revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	attached, err := lease.Attach(ctx, core.StreamInfo{Type: "subtitle", Codec: "srt", Language: "en", External: true, ExternalURL: "ether-subtitle:paused"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, ok := h.m.Session(ps.ID)
+	if !ok {
+		t.Fatal("session missing")
+	}
+	for _, track := range live.Info.Streams {
+		if track.ExternalURL == "ether-subtitle:paused" && track.Index == attached.Index {
+			return
+		}
+	}
+	t.Fatal("the paused source does not list the subtitle", live.Info.Streams)
+}

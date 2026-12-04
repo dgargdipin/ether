@@ -50,6 +50,10 @@ func TestGuideSnapshotBulkMetadataMemory(t *testing.T) {
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	// The fixture inserts channels directly and has no service lifecycle worker.
+	if !s.Enabled() {
+		t.Fatal("fixture has no channels enabled")
+	}
 	runtime.GC()
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)

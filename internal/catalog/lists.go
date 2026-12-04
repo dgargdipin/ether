@@ -2,9 +2,9 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/store"
 	"slices"
 	"sort"
 	"strconv"
@@ -13,7 +13,10 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -25,8 +28,8 @@ func (c *Catalog) upsertSummaryBatch(ctx context.Context, titles []core.Title, b
 	if browsable {
 		return c.upsertMany(ctx, titles, upsertOpts{browsable: true, preserveDetailed: preserveDetailed})
 	}
-	// One transaction for the list, while retaining each title's threshold.
-	// A transaction per summary adds two network round trips per tile in HA.
+	// Retain each title's threshold. Keep a single transaction in HA to
+	// avoid extra network round trips per tile.
 	if len(titles) == 0 {
 		return nil
 	}
@@ -34,22 +37,35 @@ func (c *Catalog) upsertSummaryBatch(ctx context.Context, titles []core.Title, b
 	// Take row locks in key order, while the caller retains its display order.
 	titles = append([]core.Title(nil), titles...)
 	sort.SliceStable(titles, func(i, j int) bool { return titles[i].Key < titles[j].Key })
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	now := c.now().Unix()
-	for _, t := range titles {
-		if err := upsertOne(ctx, tx, t, upsertOpts{browsable: c.meetsThreshold(t), preserveDetailed: preserveDetailed, postgres: store.DialectOf(c.db) == store.Postgres}, now); err != nil {
-			return err
+	postgres := store.DialectOf(c.db) == store.Postgres
+	write := func(start, end int) (time.Duration, error) {
+		now := c.now().Unix()
+		items := make([]upsertItem, end-start)
+		for i, t := range titles[start:end] {
+			items[i] = upsertItem{t: t, o: upsertOpts{browsable: c.meetsThreshold(t), preserveDetailed: preserveDetailed, postgres: postgres}}
 		}
+		var budget time.Duration
+		if !postgres && len(items) > 1 {
+			budget = catalogWriteChunkBudget
+		}
+		held, err := c.runWriteChunk(ctx, budget, func(ctx context.Context, tx *sql.Tx) error {
+			for _, item := range items {
+				if err := upsertOne(ctx, tx, item.t, item.o, now); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err == nil {
+			c.writeGen.Add(1)
+		}
+		return held, err
 	}
-	if err := tx.Commit(); err != nil {
+	if postgres {
+		_, err := write(0, len(titles))
 		return err
 	}
-	c.writeGen.Add(1)
-	return nil
+	return c.writeSummaryChunks(ctx, len(titles), write)
 }
 
 func limitTitles(items []core.Title, limit int) []core.Title {
@@ -186,7 +202,8 @@ func (c *Catalog) SearchAll(ctx context.Context, query string, types []core.Medi
 	return c.searchWithOpts(ctx, query, types, limit, true)
 }
 
-func (c *Catalog) searchWithOpts(ctx context.Context, query string, types []core.MediaType, limit int, unfiltered bool) ([]core.Title, error) {
+func (c *Catalog) searchWithOpts(ctx context.Context, query string, types []core.MediaType, limit int, unfiltered bool) (items []core.Title, err error) {
+	defer core.MeasureSearch(ctx, "catalog")()
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return []core.Title{}, nil
@@ -194,13 +211,23 @@ func (c *Catalog) searchWithOpts(ctx context.Context, query string, types []core
 	if limit <= 0 {
 		limit = 20
 	}
+	if start := debuggate.Start(ctx, c.log); !start.IsZero() {
+		defer func() {
+			c.log.DebugContext(ctx, "catalog: search", "results", len(items), "types", len(types),
+				"limit", limit, "unfiltered", unfiltered, "took", time.Since(start), "outcome", logredact.ErrorKind(err))
+		}()
+	}
 	coldCtx := ctx
-	if core.ExplicitSearch(ctx) && !c.TMDBConfigured() {
+	if core.ColdSearch(ctx) && c.TMDBConfigured() {
+		// Share the allowance across provider search, an exact release
+		// check and any retry for a trailing year.
+		coldCtx = WithReadWaitBudget(core.WithoutLocalResponse(ctx), 75*time.Millisecond)
+	} else if core.ExplicitSearch(ctx) && !c.TMDBConfigured() {
 		// A query with a trailing year can take two passes. Both share
 		// the same provider allowance.
 		coldCtx = WithReadWaitBudget(ctx, coldSourceSearchWait)
 	}
-	items, err := c.searchTitlesOpts(ctx, coldCtx, query, types, limit, 0, unfiltered)
+	items, err = c.searchTitlesOpts(ctx, coldCtx, query, types, limit, 0, unfiltered)
 	if err != nil || len(items) > 0 {
 		return items, err
 	}
@@ -233,6 +260,10 @@ func searchTitleYear(query string) (string, int) {
 }
 
 func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, types []core.MediaType, limit, year int, unfiltered bool) ([]core.Title, error) {
+	providerCtx := ctx
+	if core.ColdSearch(ctx) && c.TMDBConfigured() {
+		providerCtx = coldCtx
+	}
 	// Track origins so visibility and final hydration retain the different
 	// local and remote semantics.
 	localKeys := make(map[core.RatingKey]bool)
@@ -254,8 +285,12 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	if !unfiltered {
 		windowFacts = c.policyFacts(c.visibilityFor(ctx))
 	}
+	sq := parseSearchQuery(query)
 	finish := func(items []core.Title) ([]core.Title, error) {
+		defer core.MeasureSearch(ctx, "catalog_finish")()
+		doneVisibility := core.MeasureSearch(ctx, "catalog_policy")
 		if !unfiltered {
+			c.checkExactSearchMovieHomeRelease(providerCtx, sq, items)
 			var remote []core.Title
 			for _, item := range items {
 				if !localKeys[item.Key] {
@@ -267,10 +302,10 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				remoteVisible[item.Key] = item
 			}
 			filtered := items[:0]
-			f := c.visibilityFor(ctx)
-			for _, item := range items {
+			mask := c.searchVisibilityMask(ctx, c.visibilityFor(ctx), items, localKeys)
+			for i, item := range items {
 				if localKeys[item.Key] {
-					if c.visibleFor(ctx, f, &item) {
+					if mask[i/64]&(1<<(i%64)) != 0 {
 						filtered = append(filtered, item)
 					}
 				} else if visible, ok := remoteVisible[item.Key]; ok {
@@ -279,6 +314,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			}
 			items = filtered
 		}
+		doneVisibility()
 		if year != 0 {
 			var matching []core.Title
 			for _, t := range items {
@@ -367,7 +403,10 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				at = append(at, i)
 			}
 		}
-		if err := c.ProjectEpisodeTitles(ctx, stored); err != nil {
+		doneProjection := core.MeasureSearch(ctx, "episode_order")
+		err := c.ProjectEpisodeTitles(ctx, stored)
+		doneProjection()
+		if err != nil {
 			return nil, err
 		}
 		for j, i := range at {
@@ -376,7 +415,11 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		// Posters last, on the final page: ranking never sees them. A long-
 		// tail hit whose poster is unknown is looked up under posterWait;
 		// one that misses it shows Ether's generated poster this time.
-		c.FillPosters(ctx, items, func(t *core.Title) bool { return !localKeys[t.Key] && c.tailPosterUnknown(ctx, t) }, posterWait)
+		wait := posterWait
+		if core.LocalResponse(ctx) || noReadWait(ctx) {
+			wait = 0
+		}
+		c.FillPosters(ctx, items, func(t *core.Title) bool { return !localKeys[t.Key] && c.tailPosterUnknown(ctx, t) }, wait)
 		return items, nil
 	}
 	wantMovie, wantTV, wantSeason, wantEpisode := true, true, false, false
@@ -397,7 +440,6 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	}
 	seen := map[core.RatingKey]bool{}
 	var out []core.Title
-	sq := parseSearchQuery(query)
 	add := func(ts []core.Title) {
 		for _, t := range ts {
 			if t.Adult || (!unfiltered && !t.IsReleased(c.now())) || t.Key == 0 || seen[t.Key] {
@@ -435,7 +477,9 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	}
 	deferredLocal = year == 0 && !wantSeason && !wantEpisode && (unfiltered || (c.visibilityFor(ctx).Passive() && c.config().ReleaseMode != config.ModeDigital))
 	if ix != nil && (wantMovie || wantTV) {
+		doneLexicon := core.MeasureSearch(ctx, "title_lexicon")
 		keys, scores := c.searchKeys(ix, sq, wantMovie, wantTV, max(limit*3, 30))
+		doneLexicon()
 		// The window is three pages: read its rows with only the facts the
 		// visibility rules and the release gate decide by (none when they
 		// decide by nothing). Only the page that survives is read in full,
@@ -474,7 +518,12 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			// Deferred, or for a candidate search, the literal match reads
 			// movies and shows as rows, as the title index's are read.
 			rows := deferredLocal || (cand != nil && !unfiltered)
-			local, err := c.searchLiteral(ctx, query, strings.Join(types, ","), year, limit*2, unfiltered, ix == nil, deferredLocal, cand != nil && !unfiltered)
+			var keys []core.RatingKey
+			bounded := false
+			if ix != nil && year == 0 {
+				keys, bounded = ix.childShort.candidates(query, wantSeason, wantEpisode)
+			}
+			local, err := c.searchLiteral(ctx, query, strings.Join(types, ","), year, limit*2, unfiltered, ix == nil, deferredLocal, cand != nil && !unfiltered, keys, bounded)
 			if err == nil && rows {
 				hydrateLocalLate = true
 				var movies []core.Title
@@ -514,7 +563,9 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	tailKeys := map[core.RatingKey]bool{}
 	tailAnswered := false
 	if wantMovie || wantTV {
+		doneTail := core.MeasureSearch(ctx, "tail_lexicon")
 		hits, scores := c.searchTail(sq, wantMovie, wantTV, max(limit*3, 30))
+		doneTail()
 		tail := make([]core.Title, 0, len(hits))
 		for _, e := range hits {
 			t := e.Title
@@ -526,7 +577,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		}
 		tailAnswered = tailAnswers(tail, scores)
 		if len(tail) > 0 {
-			if prefetch := c.posterPrefetch; prefetch != nil && !core.IsShortSearch(query) {
+			if prefetch := c.posterPrefetch; prefetch != nil && !core.IsShortSearch(query) && !core.SearchLocalOnly(ctx) {
 				prefetch(ctx, tail) // posters (L), overlapping the TMDB wait
 			}
 			out = mergeTailHits(out, tail, scores, limit)
@@ -549,7 +600,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	}
 	// A one- or two-letter prefix answers from the mirror's indexes only:
 	// asking TMDB on every keystroke is work the next one throws away.
-	if (!wantMovie && !wantTV) || core.IsShortSearch(query) {
+	if (!wantMovie && !wantTV) || core.IsShortSearch(query) || (core.SearchLocalOnly(ctx) && !core.WantsSearchOffers(ctx)) {
 		return localAnswer()
 	}
 	tmdbReady := c.TMDBConfigured()
@@ -611,6 +662,31 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		}
 		return remote, nil
 	}
+	if core.SearchLocalOnly(ctx) {
+		if tmdbReady {
+			core.CollectSearchOffer(ctx, core.SearchOffer{
+				ID: "metadata:tmdb", Kind: "metadata", Label: "More from TMDB",
+				Find: func(work context.Context) ([]core.Title, error) {
+					titles, err := fetchTMDB(work)
+					if err != nil {
+						return nil, err
+					}
+					c.rememberListSummaries(titles)
+					return c.FilterVisibility(work, titles), nil
+				},
+			})
+		}
+		for _, source := range sources {
+			core.CollectSearchOffer(ctx, core.SearchOffer{
+				ID: "metadata:" + string(source.ID()), Kind: "metadata", Label: "More from the catalogue",
+				Find: func(work context.Context) ([]core.Title, error) {
+					hits := c.searchSourceRows(work, []core.MetadataSource{source}, core.MetadataSearch{Title: query, Year: year, Language: language}, wantMovie, wantTV, 12)
+					return c.FilterVisibility(work, hits), work.Err()
+				},
+			})
+		}
+		return localAnswer()
+	}
 	fetch := func(ctx context.Context) (any, error) {
 		remote, err := fetchTMDB(ctx)
 		remote = append(remote, c.searchSourceRows(ctx, sources, core.MetadataSearch{Title: query, Year: year, Language: language}, wantMovie, wantTV, min(max(limit, 20), 100))...)
@@ -625,6 +701,8 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	}
 	wait := searchRemoteWait
 	switch {
+	case core.ColdSearch(ctx) && len(out) > 0:
+		wait = 0
 	case tailAnswered || slices.ContainsFunc(out, func(t core.Title) bool { return t.SearchScore >= searchConfident }) || (!noReadWait(ctx) && c.hasExactPersonMatch(ctx, sq)):
 		// The mirror holds the title or credited person the viewer typed:
 		// answer now. TMDB still runs, detached, and what it finds answers the
@@ -635,20 +713,20 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		// they are immediate.
 		wait = searchRemoteGrace
 	}
-	if !tmdbReady && core.ExplicitSearch(ctx) {
+	if noReadWait(providerCtx) || core.LocalResponse(providerCtx) {
+		wait = 0
+	} else if !tmdbReady && core.ExplicitSearch(ctx) {
 		wait = 0
 		if len(out) == 0 {
 			wait = coldSourceSearchWait
-			ctx = coldCtx
+			providerCtx = coldCtx
 		}
-	} else if noReadWait(ctx) {
-		wait = 0
 	}
 	// A detached search that finished answers the next one: its hits are
 	// summaries in memory, never stored, so the mirror cannot.
 	remote, ok := c.remoteSearches.get(searchKey, c.now())
 	if !ok {
-		got, err := c.hydrateValue(ctx, searchKey, wait, fetch)
+		got, err := c.hydrateValue(providerCtx, searchKey, wait, fetch)
 		if err != nil {
 			if len(sources) > 0 && errors.Is(err, errHydrating) && c.refreshing(searchKey) {
 				core.SearchPendingFrom(ctx).Mark()
@@ -730,7 +808,11 @@ func sortTitlesForSearch(items []core.Title) {
 // searchLiteral is the literal title match over types (a quoted SQL list):
 // the most popular titles whose name holds query. Without the title index
 // (walk) a dense movie and show term is read from the popularity index.
-func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, n int, unfiltered, walk, deferFacts, partial bool) ([]core.Title, error) {
+func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, n int, unfiltered, walk, deferFacts, partial bool, keys []core.RatingKey, bounded bool) ([]core.Title, error) {
+	defer core.MeasureSearch(ctx, "child_sql")()
+	if bounded && len(keys) == 0 {
+		return nil, nil
+	}
 	if walk && year == 0 {
 		if keys, ok, err := c.searchByPopularity(ctx, query, n, unfiltered); err == nil && ok {
 			if deferFacts {
@@ -740,6 +822,14 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 		}
 	}
 	match, args := c.titleMatch("", query)
+	if bounded {
+		match = "catalog_titles.key IN (" + placeholders(len(keys)) + ") AND " + match
+		keyArgs := make([]any, 0, len(keys)+len(args))
+		for _, key := range keys {
+			keyArgs = append(keyArgs, int64(key))
+		}
+		args = append(keyArgs, args...)
+	}
 	adult := ""
 	if unfiltered {
 		adult = "adult=0 AND "
@@ -747,7 +837,7 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 	// With the rank built, movies and shows order by its popularity
 	// snapshot, as the popularity walk does.
 	pop := "popularity"
-	if c.rankReady.Load() {
+	if walk && c.rankReady.Load() {
 		pop = "COALESCE((SELECT -r.rk FROM catalog_rank r WHERE r.key=catalog_titles.key), popularity)"
 	}
 	gateWhere := ""
@@ -766,6 +856,11 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 	}
 	if unfiltered {
 		return c.queryTitlesUnfiltered(ctx, q, args...)
+	}
+	if core.SearchSummaryFacts(ctx) && core.SearchCandidatesFrom(ctx) != nil {
+		// Card and hint searches need episode ancestry and policy facts,
+		// but do not render credits, trailers or alternative titles.
+		ctx = context.WithValue(ctx, listDisplayFactsKey{}, true)
 	}
 	return c.queryTitlesRows(ctx, false, partial, q, args...)
 }

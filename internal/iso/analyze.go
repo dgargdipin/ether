@@ -36,6 +36,7 @@ type Clip struct {
 
 // Analysis is what an ISO image holds.
 type Analysis struct {
+	Menus Menus
 	// Label is the volume identifier, which groups the discs of one title.
 	Label string
 	// Files is every non-empty file.
@@ -75,7 +76,9 @@ func Analyze(ctx context.Context, r io.ReaderAt, size int64, progress func(done,
 		}
 		out.Files = append(out.Files, fileOf(e))
 	}
-	mf := ResolveMainFeature(ctx, rs, entries, progress)
+	var ig bool
+	mf := resolveMainFeature(ctx, rs, entries, progress, &ig)
+	out.Menus = detectMenus(rs, out.Files, ig)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

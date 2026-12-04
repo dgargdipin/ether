@@ -17,6 +17,11 @@ func TestProtectedValuesFollowsSecretSemantics(t *testing.T) {
 		APIKey: "ix-key-seed", URL: "https://idx.example",
 		SecretSettings: map[string]string{"passkey": "passkey-seed"},
 	}}
+	cfg.Outbound.Rules = []OutboundRule{
+		{Host: "one.example", Proxy: "http://proxy-user:proxy-password@broker:8888"},
+		{Host: "two.example", Proxy: "http://warp:8888"},
+		{Host: "three.example", Proxy: OutboundDirect},
+	}
 	got := ProtectedValues(cfg)
 	has := func(seed string) bool {
 		for _, v := range got {
@@ -32,6 +37,7 @@ func TestProtectedValuesFollowsSecretSemantics(t *testing.T) {
 		{"posters url template", "https://img.example/{type}/{tmdb_id}?k=template-seed"},
 		{"plex token", "plex-token-seed"},
 		{"database url", "postgres://dbuser:dbpass-seed@db.example/ether"},
+		{"authenticated proxy rule", "http://proxy-user:proxy-password@broker:8888"},
 		{"opensubtitles username", "os-user-seed"},
 		{"opensubtitles password", "os-pass-seed"},
 		{"indexer api key", "ix-key-seed"},
@@ -42,7 +48,7 @@ func TestProtectedValuesFollowsSecretSemantics(t *testing.T) {
 			t.Errorf("protected field missing: %s", seed.field)
 		}
 	}
-	if has("LivingRoomName") || has("news.example") || has("https://idx.example") {
+	if has("LivingRoomName") || has("news.example") || has("https://idx.example") || has("http://warp:8888") || has(OutboundDirect) {
 		t.Fatal("a non-secret setting was collected")
 	}
 }

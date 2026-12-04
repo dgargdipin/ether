@@ -79,6 +79,25 @@ func TestManifestValidate(t *testing.T) {
 			m.Ether.Capabilities = []Capability{CapStreamSource}
 			m.Ether.Contributes.Source = &SourceMeta{Class: "smoke-signals"}
 		}, "ether.contributes.source.class"},
+		{"file coverage source", func(m *Manifest) {
+			m.Ether.Kind = KindSource
+			m.Ether.Capabilities = []Capability{CapStreamSource}
+			m.Ether.Permissions.Folders = "read"
+			m.Ether.Contributes.Source = &SourceMeta{Class: "direct", FileCoverage: true}
+		}, ""},
+		{"file coverage needs folder read", func(m *Manifest) {
+			m.Ether.Kind = KindSource
+			m.Ether.Capabilities = []Capability{CapStreamSource}
+			m.Ether.Contributes.Source = &SourceMeta{Class: "direct", FileCoverage: true}
+		}, "ether.contributes.source.fileCoverage"},
+		{"season source", func(m *Manifest) {
+			m.Ether.Kind = KindSource
+			m.Ether.Capabilities = []Capability{CapStreamSource}
+			m.Ether.Contributes.Source = &SourceMeta{Class: "indexer", Season: true}
+		}, ""},
+		{"season needs stream source", func(m *Manifest) {
+			m.Ether.Contributes.Source = &SourceMeta{Class: "indexer", Season: true}
+		}, "ether.contributes.source.season"},
 		{"livetv needs test", func(m *Manifest) {
 			m.Ether.Kind = KindLiveTVSource
 			m.Ether.Capabilities = []Capability{CapLiveTV}
@@ -428,5 +447,42 @@ func TestDebridCacheHintsCapability(t *testing.T) {
 	cur.Ether.Kind = KindSource
 	if added := PermissionDiff(cur, m); len(added) != 1 || added[0] != line {
 		t.Fatalf("permission diff %q", added)
+	}
+}
+
+// debrid_cache_hints_search fits source and integration plugins and is
+// valid on its own or beside debrid_cache_hints; the owner is told the
+// plugin sees the torrents searches find.
+func TestDebridCacheHintsSearchCapability(t *testing.T) {
+	const line = "Gets the torrents your searches find and says which are cached"
+	for kind, ok := range map[Kind]bool{KindSource: true, KindIntegration: true, KindExtension: false, KindContent: false} {
+		for _, caps := range [][]Capability{{"debrid_cache_hints_search"}, {"debrid_cache_hints", "debrid_cache_hints_search"}} {
+			m := baseManifest()
+			m.Ether.Kind = kind
+			if kind == KindIntegration {
+				m.Ether.Contributes.Integration = &IntegrationMeta{Category: "Downloads", Adds: []string{"Cache hints"}, Connect: "none"}
+			}
+			m.Ether.Capabilities = caps
+			if err := m.Validate(); (err == nil) != ok {
+				t.Fatalf("kind %s %v: err=%v, want allowed=%v", kind, caps, err, ok)
+			}
+		}
+	}
+	m := baseManifest()
+	m.Ether.Kind = KindSource
+	m.Ether.Capabilities = []Capability{"debrid_cache_hints_search"}
+	lines, _, _ := PermissionSheet(m)
+	if !strings.Contains(strings.Join(lines, "\n"), line) {
+		t.Fatalf("permission sheet %q", lines)
+	}
+	cur := baseManifest()
+	cur.Ether.Kind = KindSource
+	if added := PermissionDiff(cur, m); len(added) != 1 || added[0] != line {
+		t.Fatalf("permission diff %q", added)
+	}
+	// An update from the Play capability to the search one asks again.
+	cur.Ether.Capabilities = []Capability{"debrid_cache_hints"}
+	if added := PermissionDiff(cur, m); len(added) != 1 || added[0] != line {
+		t.Fatalf("permission diff from the Play capability %q", added)
 	}
 }

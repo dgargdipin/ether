@@ -56,8 +56,9 @@ func (c *Catalog) RunTail(ctx context.Context) {
 		c.setTailError(err)
 		return
 	}
-	c.loadNewestTail()
+	c.tail.loadOnce.Do(c.loadNewestTail)
 	for ctx.Err() == nil {
+		built := c.tmdbDemand()
 		if err := c.refreshTail(ctx); err != nil && ctx.Err() == nil {
 			c.log.Warn("catalog: long-tail index", "err", err)
 		}
@@ -66,8 +67,13 @@ func (c *Catalog) RunTail(ctx context.Context) {
 		if !c.TMDBConfigured() {
 			interval = time.Minute
 		}
-		if !schedule.Wait(ctx, c.now, interval) {
-			return
+		// A library added for a type that had none ends the wait: the
+		// index catches up now, not at the next hour.
+		due := schedule.New(c.now(), interval)
+		for due.Remaining(c.now()) > 0 && c.tmdbDemand() == built {
+			if !schedule.Wait(ctx, c.now, min(due.Remaining(c.now()), time.Minute)) {
+				return
+			}
 		}
 	}
 }
@@ -155,16 +161,20 @@ func (c *Catalog) reapTailFiles() {
 // refreshTail builds a new version when the export (or the names file)
 // is newer than the current index, and runs the monthly names walk.
 func (c *Catalog) refreshTail(ctx context.Context) error {
-	if !c.TMDBConfigured() {
+	demand := c.tmdbDemand()
+	if !c.TMDBConfigured() || !demand.any() {
 		return nil
 	}
-	day, err := c.tailExportDay(ctx)
+	day, err := c.tailExportDay(ctx, demand)
 	if err != nil {
 		c.setTailError(err)
 		return err
 	}
 	cur, release := c.acquireTail()
-	stale := cur == nil || cur.day.Before(day)
+	// A same-day change in which types have a library leaves the index
+	// the right age but the wrong content, so the types it was built from
+	// count as well as its day.
+	stale := cur == nil || cur.day.Before(day) || c.tailTypes(ctx) != demandTypes(demand)
 	release()
 	if stale {
 		if err := c.buildTail(ctx); err != nil {
@@ -175,9 +185,22 @@ func (c *Catalog) refreshTail(ctx context.Context) error {
 	if !c.canEnrichTail() {
 		return nil
 	}
-	walked, _ := time.Parse(time.RFC3339, c.getMeta(ctx, "tail_names_walked"))
-	if c.now().Sub(walked) >= tailNamesEvery {
-		if err := c.namesWalk(ctx, c.tail.dir); err != nil {
+	var due TMDBDemand
+	for _, tv := range []bool{false, true} {
+		if !demand.of(tv) {
+			continue
+		}
+		walked, _ := time.Parse(time.RFC3339, c.namesWalkedMeta(ctx, tv))
+		if c.now().Sub(walked) >= tailNamesEvery {
+			if tv {
+				due.Shows = true
+			} else {
+				due.Movies = true
+			}
+		}
+	}
+	if due.any() {
+		if err := c.namesWalk(ctx, c.tail.dir, due); err != nil {
 			return fmt.Errorf("names walk: %w", err)
 		}
 		return c.buildTail(ctx)
@@ -185,9 +208,55 @@ func (c *Catalog) refreshTail(ctx context.Context) error {
 	return nil
 }
 
-// tailExportDay is the day of the newest movie export available.
-func (c *Catalog) tailExportDay(ctx context.Context) (time.Time, error) {
-	info, err := c.exports.Each(ctx, tmdb.ExportMovies, func(tmdb.ExportRow) error { return errStopExport })
+// demandTypes names a demand as stored beside the tail index.
+func demandTypes(d TMDBDemand) string {
+	switch {
+	case d.Movies && d.Shows:
+		return "movie,show"
+	case d.Movies:
+		return "movie"
+	case d.Shows:
+		return "show"
+	}
+	return ""
+}
+
+// tailTypesKey records which types the current tail file was built from, as
+// "types@file": the file name ties the record to the file this node holds.
+const tailTypesKey = "tail_types"
+
+// tailTypes is the types the installed tail file was built from. A file
+// with no record was built before types were recorded, from both.
+func (c *Catalog) tailTypes(ctx context.Context) string {
+	c.tail.mu.Lock()
+	path := c.tail.path
+	c.tail.mu.Unlock()
+	if types, file, ok := strings.Cut(c.getMeta(ctx, tailTypesKey), "@"); ok && file == filepath.Base(path) {
+		return types
+	}
+	return "movie,show"
+}
+
+// namesWalkedKey is the meta key of one type's last names walk.
+func namesWalkedKey(tv bool) string { return "tail_names_walked_" + demandKey(tv) }
+
+// namesWalkedMeta is when one type's names were last walked. A type with
+// no walk of its own inherits the single shared stamp older versions kept.
+func (c *Catalog) namesWalkedMeta(ctx context.Context, tv bool) string {
+	if v := c.getMeta(ctx, namesWalkedKey(tv)); v != "" {
+		return v
+	}
+	return c.getMeta(ctx, "tail_names_walked")
+}
+
+// tailExportDay is the day of the newest export available for a type with
+// a library.
+func (c *Catalog) tailExportDay(ctx context.Context, demand TMDBDemand) (time.Time, error) {
+	kind := tmdb.ExportMovies
+	if !demand.Movies {
+		kind = tmdb.ExportTV
+	}
+	info, err := c.exports.Each(ctx, kind, func(tmdb.ExportRow) error { return errStopExport })
 	if err != nil && !errors.Is(err, errStopExport) {
 		return time.Time{}, err
 	}
@@ -225,7 +294,11 @@ func (c *Catalog) buildTail(ctx context.Context) error {
 	cfg := c.config()
 	b := &tailBuilder{}
 	var missing []core.RatingKey
+	demand := c.tmdbDemand()
 	for _, tv := range []bool{false, true} {
+		if !demand.of(tv) {
+			continue
+		}
 		for _, kind := range exportKinds(tv, cfg) {
 			info, err := c.exports.EachNamed(ctx, kind, func(row tmdb.ExportRow, name string) error {
 				b.add(tv, row, name)
@@ -237,7 +310,7 @@ func (c *Catalog) buildTail(ctx context.Context) error {
 				}
 				return err
 			}
-			if kind == tmdb.ExportMovies {
+			if b.day.IsZero() && (kind == tmdb.ExportMovies || kind == tmdb.ExportTV) {
 				b.day = info.Day
 			}
 		}
@@ -285,6 +358,9 @@ func (c *Catalog) buildTail(ctx context.Context) error {
 	c.tail.mu.Lock()
 	c.tail.builtAt, c.tail.lastErr, c.tail.path = c.now(), "", path
 	c.tail.mu.Unlock()
+	if err := c.setMeta(ctx, tailTypesKey, demandTypes(demand)+"@"+filepath.Base(path)); err != nil {
+		c.log.Warn("catalog: record long-tail index types", "err", err)
+	}
 	c.log.Info("catalog: long-tail index built", "day", mapped.day.Format("2006-01-02"), "titles", mapped.len(),
 		"bytes", mapped.bytes(), "names", names.len(), "took", time.Since(started).Round(time.Millisecond))
 	return nil

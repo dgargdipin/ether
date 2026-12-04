@@ -94,6 +94,16 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 placeholder: "https://home.example.com",
               },
               {
+                key: "homeNetworks",
+                label: { source: "Home networks" },
+                kind: "list",
+                help: {
+                  source:
+                    "Enter your home’s public IP address, exact subnet, or dynamic DNS name. After an address change, playback may count as away until DNS updates.",
+                },
+                placeholder: "203.0.113.10, 2001:db8:1::/56, home.example.com",
+              },
+              {
                 key: "trustedProxyCIDRs",
                 label: {
                   source: "Trusted reverse proxies",
@@ -911,6 +921,12 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                       source: "VA-API (Linux)",
                     },
                   },
+                  {
+                    value: "amf",
+                    label: {
+                      source: "AMF (AMD Windows)",
+                    },
+                  },
                 ],
               },
             ],
@@ -938,6 +954,23 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 kind: "number",
                 min: 0,
                 step: 1,
+              },
+              {
+                key: "pauseReleaseMinutes",
+                label: {
+                  source: "Release paused transcodes after",
+                },
+                help: {
+                  source:
+                    "Minutes before a paused video stream frees its encoder. The player can resume from the same place when an encoder is available. 0 uses 15 minutes.",
+                },
+                kind: "number",
+                min: 0,
+                max: 1440,
+                step: 1,
+                unit: {
+                  source: "min",
+                },
               },
               {
                 key: "throttleSeconds",
@@ -976,7 +1009,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "Total upload speed shared across all remote streams. 0 lets Ether measure it automatically from real remote streams.",
+                    "Total upload speed available to remote streams. Leave at 0 to disable the shared upload budget.",
                 },
                 kind: "number",
                 min: 0,
@@ -1311,7 +1344,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "When a viewer's subtitle setting asks for subtitles and none in their language is available, Ether downloads one once the video starts playing. Uses one OpenSubtitles download per title per viewer, so standard accounts may run out sooner.",
+                    "When the viewer's settings call for subtitles, Ether looks for each missing preferred language after playback starts. OpenSubtitles downloads count toward the daily quota.",
                 },
                 kind: "bool",
               },
@@ -1628,6 +1661,23 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 min: 0,
                 max: 16,
                 step: 1,
+              },
+              {
+                key: "realDebridAddSpacingSeconds",
+                label: {
+                  source: "Real-Debrid add spacing",
+                },
+                help: {
+                  source:
+                    "Minimum time between adds on each Real-Debrid account. Reads are unaffected. 0 = 20 seconds; at most 300 seconds.",
+                },
+                kind: "number",
+                min: 0,
+                max: 300,
+                step: 1,
+                unit: {
+                  source: "seconds",
+                },
               },
             ],
           },
@@ -2061,6 +2111,16 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                   source: "Generated on first run; never changes.",
                 },
                 kind: "readonly",
+              },
+              {
+                key: "homeNetworks",
+                label: { source: "Home networks" },
+                kind: "list",
+                help: {
+                  source:
+                    "Enter your home’s public IP address, exact subnet, or dynamic DNS name. After an address change, playback may count as away until DNS updates.",
+                },
+                placeholder: "203.0.113.10, 2001:db8:1::/56, home.example.com",
               },
               {
                 key: "trustedProxyCIDRs",

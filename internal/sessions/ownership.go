@@ -76,6 +76,13 @@ func (o *playbackOwners) staleFor(surface string, user int64, client string, key
 	e := o.entries[playbackOwnerKey{user: user, client: client, key: key, surface: surface}]
 	return e != nil && e.current != "" && e.current != id && slices.Contains(e.prior, id)
 }
+func (o *playbackOwners) isCurrent(surface string, user int64, client string, key core.RatingKey, id, playID string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	e := o.entries[playbackOwnerKey{user: user, client: client, key: key, surface: surface}]
+	return e != nil && e.current == id && e.playID == playID
+}
+
 func (o *playbackOwners) expire(now time.Time, ttl time.Duration) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

@@ -50,9 +50,9 @@ type threeLevelPluginShowFixture struct {
 	emby     frontend.Instance
 }
 
-func newThreeLevelPluginShowFixture(t *testing.T) *threeLevelPluginShowFixture {
+func newPluginLibraryCatalog(t *testing.T, hidden ...core.LibraryID) (*plugins.Manager, *pluginitems.Service, *adapters.KindCatalog, *state.State) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	dataDir := t.TempDir()
 	db := store.OpenTest(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -63,6 +63,11 @@ func newThreeLevelPluginShowFixture(t *testing.T) *threeLevelPluginShowFixture {
 	libs, err := libraries.New(ctx, db, libraries.Options{Logger: log})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, id := range hidden {
+		if err := libs.SetHidden(ctx, id, true); err != nil {
+			t.Fatal(err)
+		}
 	}
 	st := state.New(db, state.Options{Logger: log})
 
@@ -117,6 +122,14 @@ func newThreeLevelPluginShowFixture(t *testing.T) *threeLevelPluginShowFixture {
 		t.Fatal(err)
 	}
 
+	return mgr, items, kc, st
+}
+
+func newThreeLevelPluginShowFixture(t *testing.T) *threeLevelPluginShowFixture {
+	t.Helper()
+	ctx := t.Context()
+	mgr, items, kc, st := newPluginLibraryCatalog(t)
+
 	const (
 		pluginID = "community.test.sports"
 		kindKey  = "motorsport"
@@ -152,21 +165,7 @@ func newThreeLevelPluginShowFixture(t *testing.T) *threeLevelPluginShowFixture {
 			},
 		},
 	}
-	rawMan, err := json.Marshal(manifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	preview, err := mgr.PreviewInstall(ctx, plugins.Source{
-		Kind:     "studio",
-		Manifest: rawMan,
-		Files:    map[string][]byte{"dist/plugin.js": []byte("// test")},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mgr.Install(ctx, preview, plugins.InstallOptions{AcceptAddedPermissions: true}); err != nil {
-		t.Fatal(err)
-	}
+	installLibraryFixture(t, mgr, manifest)
 
 	// Upsert a 3-level hierarchy (Series -> Season indexed by year -> Episode)
 	// without setting ChildCount or LeafCount on any container item.
@@ -199,52 +198,8 @@ func newThreeLevelPluginShowFixture(t *testing.T) *threeLevelPluginShowFixture {
 		t.Fatal(err)
 	}
 
-	owner := &core.User{ID: 1, Username: "owner", IsOwner: true}
-	builtins := []experience.Library{
-		{ID: int(core.LibraryShows), Name: "TV Shows", Type: core.TypeShow, Virtual: true},
-	}
-	vis := experience.BindVisibility(nil, func(context.Context, core.RatingKey) (*core.Title, error) {
-		return nil, core.ErrNotFound
-	}, nil, nil, builtins)
+	exp, viewer, ident := newPluginLibraryExperience(t, st, kc, "jellyfin")
 
-	exp, err := experience.NewService(experience.ServiceDeps{
-		Active: func(_ context.Context, id int64) (*core.User, error) {
-			if id == owner.ID {
-				cp := *owner
-				return &cp, nil
-			}
-			return nil, core.ErrNotFound
-		},
-		Libraries:           builtins,
-		Visibility:          vis,
-		State:               st,
-		Rows:                &experience.RowsService{},
-		Protocol:            "jellyfin",
-		LibraryPresentation: mediabrowser.ProjectLibrary,
-		PluginLibraries:     kc,
-		Get:                 func(context.Context, *core.User, core.RatingKey) (*core.Title, error) { return nil, core.ErrNotFound },
-		CachedGet:           func(context.Context, core.RatingKey) (*core.Title, error) { return nil, core.ErrNotFound },
-		Children:            func(context.Context, *core.User, core.RatingKey) ([]core.Title, error) { return nil, nil },
-		Browse:              func(context.Context, core.BrowseQuery) (core.Page, error) { return core.Page{}, nil },
-		Search: experience.Search{
-			Catalog: func(context.Context, string, []core.MediaType, int) ([]core.Title, error) { return nil, nil },
-		},
-		IsFavorite:          func(context.Context, *core.User, core.RatingKey) (bool, error) { return false, nil },
-		IsFavoriteMany:      func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error) { return nil, nil },
-		IsNotInterested:     func(context.Context, *core.User, core.RatingKey) (bool, error) { return false, nil },
-		IsNotInterestedMany: func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error) { return nil, nil },
-		IsWatchlisted:       func(context.Context, *core.User, core.RatingKey) (bool, error) { return false, nil },
-		IsWatchlistedMany:   func(context.Context, int64, []core.RatingKey) (map[core.RatingKey]bool, error) { return nil, nil },
-		Enrich: func(_ context.Context, _ *core.User, _ frontend.ItemRequest, title *core.Title) (frontend.ItemDetail, error) {
-			return frontend.ItemDetail{Title: *title}, nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	viewer := &frontend.Viewer{ID: owner.ID, Username: owner.Username, IsOwner: true}
-	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
 	host := frontend.Host{Identity: ident, Experience: exp}
 	jf, err := (mediabrowser.Jellyfin{MachineID: "test-jf"}).Mount(ctx, host)
 	if err != nil {
@@ -349,6 +304,26 @@ func TestThreeLevelPluginShowsSeasonsEpisodesAndCounts(t *testing.T) {
 				}
 			}
 
+			// Swiftfin can use the season ID as both the path and query ID.
+			seasonPath := getJSON("/Shows/" + s26ID + "/Episodes?seasonId=" + s26ID)
+			seasonPathItems, _ := seasonPath["Items"].([]any)
+			if len(seasonPathItems) != len(items26) || seasonPath["TotalRecordCount"] != epsByID["TotalRecordCount"] {
+				t.Fatalf("season path differs from series path: %+v", seasonPath)
+			}
+			for idx, raw := range seasonPathItems {
+				if raw.(map[string]any)["Id"] != items26[idx].(map[string]any)["Id"] {
+					t.Fatalf("season path episode differs from series path: %+v", raw)
+				}
+			}
+			wrongSeasonPath := getJSON("/Shows/" + s25ID + "/Episodes?seasonId=" + s26ID)
+			if wrongSeasonPath["TotalRecordCount"] != float64(0) {
+				t.Fatalf("mismatched season path returned items: %+v", wrongSeasonPath)
+			}
+			showAsSeason := getJSON("/Shows/" + showID + "/Episodes?seasonId=" + showID)
+			if showAsSeason["TotalRecordCount"] != float64(0) {
+				t.Fatalf("series accepted as a season: %+v", showAsSeason)
+			}
+
 			// /Shows/{id}/Episodes?season=2025 resolves year-indexed season by number.
 			epsByYear := getJSON("/Shows/" + showID + "/Episodes?season=2025")
 			items25, _ := epsByYear["Items"].([]any)
@@ -379,4 +354,76 @@ func TestThreeLevelPluginShowsSeasonsEpisodesAndCounts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func installLibraryFixture(t *testing.T, mgr *plugins.Manager, manifest map[string]any) {
+	t.Helper()
+	ctx := t.Context()
+	rawMan, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := mgr.PreviewInstall(ctx, plugins.Source{
+		Kind:     "studio",
+		Manifest: rawMan,
+		Files:    map[string][]byte{"dist/plugin.js": []byte("// test")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Install(ctx, preview, plugins.InstallOptions{AcceptAddedPermissions: true}); err != nil {
+		t.Fatal(err)
+	}
+
+}
+
+func newPluginLibraryExperience(t *testing.T, st *state.State, kc *adapters.KindCatalog, protocol core.Protocol) (*experience.Service, *frontend.Viewer, frontendtest.Identity) {
+	t.Helper()
+	owner := &core.User{ID: 1, Username: "owner", IsOwner: true}
+	builtins := []experience.Library{
+		{ID: int(core.LibraryShows), Name: "TV Shows", Type: core.TypeShow, Virtual: true},
+	}
+	vis := experience.BindVisibility(nil, func(context.Context, core.RatingKey) (*core.Title, error) {
+		return nil, core.ErrNotFound
+	}, nil, nil, builtins)
+
+	exp, err := experience.NewService(experience.ServiceDeps{
+		Active: func(_ context.Context, id int64) (*core.User, error) {
+			if id == owner.ID {
+				cp := *owner
+				return &cp, nil
+			}
+			return nil, core.ErrNotFound
+		},
+		Libraries:           builtins,
+		Visibility:          vis,
+		State:               st,
+		Rows:                &experience.RowsService{},
+		Protocol:            protocol,
+		LibraryPresentation: mediabrowser.ProjectLibrary,
+		PluginLibraries:     kc,
+		Get:                 func(context.Context, *core.User, core.RatingKey) (*core.Title, error) { return nil, core.ErrNotFound },
+		CachedGet:           func(context.Context, core.RatingKey) (*core.Title, error) { return nil, core.ErrNotFound },
+		Children:            func(context.Context, *core.User, core.RatingKey) ([]core.Title, error) { return nil, nil },
+		Browse:              func(context.Context, core.BrowseQuery) (core.Page, error) { return core.Page{}, nil },
+		Search: experience.Search{
+			Catalog: func(context.Context, string, []core.MediaType, int) ([]core.Title, error) { return nil, nil },
+		},
+		IsFavorite:          func(context.Context, *core.User, core.RatingKey) (bool, error) { return false, nil },
+		IsFavoriteMany:      func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error) { return nil, nil },
+		IsNotInterested:     func(context.Context, *core.User, core.RatingKey) (bool, error) { return false, nil },
+		IsNotInterestedMany: func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error) { return nil, nil },
+		IsWatchlisted:       func(context.Context, *core.User, core.RatingKey) (bool, error) { return false, nil },
+		IsWatchlistedMany:   func(context.Context, int64, []core.RatingKey) (map[core.RatingKey]bool, error) { return nil, nil },
+		Enrich: func(_ context.Context, _ *core.User, _ frontend.ItemRequest, title *core.Title) (frontend.ItemDetail, error) {
+			return frontend.ItemDetail{Title: *title}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	viewer := &frontend.Viewer{ID: owner.ID, Username: owner.Username, IsOwner: true}
+	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
+	return exp, viewer, ident
 }

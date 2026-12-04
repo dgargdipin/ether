@@ -396,7 +396,7 @@ func TestMultiviewFourConcurrentColdBroadcastTilesAllPlay(t *testing.T) {
 					results[tile] = tileRes{err: err}
 					return
 				}
-				if err := awaitBroadcastCushion(t.Context(), lease, false); err != nil {
+				if err := awaitBroadcastCushion(t.Context(), lease, false, 1); err != nil {
 					results[tile] = tileRes{err: fmt.Errorf("awaitBroadcastCushion: %w", err)}
 					return
 				}
@@ -468,7 +468,7 @@ func TestMultiviewReplanKeepsLiveAnchorAndCushion(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := awaitBroadcastCushion(t.Context(), lease480, false); err != nil {
+		if err := awaitBroadcastCushion(t.Context(), lease480, false, 1); err != nil {
 			t.Fatalf("awaitBroadcastCushion 480p: %v", err)
 		}
 
@@ -494,7 +494,7 @@ func TestMultiviewReplanKeepsLiveAnchorAndCushion(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := awaitBroadcastCushion(handoverCtx, lease1080, false); err != nil {
+		if err := awaitBroadcastCushion(handoverCtx, lease1080, false, 1); err != nil {
 			t.Fatalf("awaitBroadcastCushion 1080p: %v", err)
 		}
 
@@ -540,7 +540,7 @@ func TestMultiviewReplanKeepsLiveAnchorAndCushion(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := awaitBroadcastCushion(handoverCtx, lease480Back, false); err != nil {
+		if err := awaitBroadcastCushion(handoverCtx, lease480Back, false, 1); err != nil {
 			t.Fatalf("awaitBroadcastCushion 480p return: %v", err)
 		}
 		idx480Back, err := lease480Back.output()
@@ -664,7 +664,7 @@ func TestAwaitBroadcastCushionFailsWhenNoSegmentPublished(t *testing.T) {
 		defer lease.close()
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		if err := awaitBroadcastCushion(ctx, lease, false); err == nil {
+		if err := awaitBroadcastCushion(ctx, lease, false, 1); err == nil {
 			t.Fatal("awaitBroadcastCushion returned nil even though no segment was ever published")
 		}
 	})

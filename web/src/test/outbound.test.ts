@@ -49,4 +49,27 @@ describe("outboundVerdict", () => {
       ),
     ).toBe("off");
   });
+
+  it("compares the Plex account egress when that route is reported", () => {
+    expect(
+      outboundVerdict(
+        check({
+          proxyEnabled: true,
+          sourceIp: "203.0.113.7",
+          plexTvIp: "198.51.100.20",
+          publishedIp: "203.0.113.7",
+        }),
+      ),
+    ).toBe("split");
+    expect(
+      outboundVerdict(
+        check({
+          proxyEnabled: true,
+          sourceIp: "203.0.113.7",
+          plexTvError: "proxy unavailable",
+          publishedIp: "203.0.113.7",
+        }),
+      ),
+    ).toBe("down");
+  });
 });

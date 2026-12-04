@@ -3,14 +3,20 @@ package adapters
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasehealth"
+	"github.com/braedonsaunders/ether/internal/resolver"
 )
 
 type blockingTestIndexer struct {
@@ -218,5 +224,41 @@ func TestResolveSourcesSpeculativeBudgetCooloffDoesNotBlockPlayback(t *testing.T
 	}
 	if searches != 2 {
 		t.Fatalf("playback search count = %d, want 2", searches)
+	}
+}
+
+func TestOpenPreparedReleaseConsultsReleaseHealthBeforePluginGrab(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var lookup struct{ Keys []string }
+		if err := json.NewDecoder(r.Body).Decode(&lookup); err != nil || len(lookup.Keys) == 0 {
+			t.Errorf("invalid release lookup: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"complete": true,
+			"results": map[string]any{
+				lookup.Keys[0]: map[string]any{"status": "dead", "at": nil},
+			},
+		})
+	}))
+	defer srv.Close()
+	rh := releasehealth.New(func() (config.EffectiveReleaseHealth, []config.UsenetProvider) {
+		return config.EffectiveReleaseHealth{ReleaseHealthDefaults: config.ReleaseHealthDefaults{Lookup: true}, HubURL: srv.URL}, []config.UsenetProvider{{Host: "news.example.net", Enabled: true}}
+	}, srv.Client(), nil)
+	defer rh.Close()
+	ix := &blockingTestIndexer{fetchFn: func(context.Context, core.Release) ([]byte, error) {
+		t.Fatal("plugin fetched an NZB for a blocked release")
+		return nil, nil
+	}}
+	rs := resolver.New(ix, nil, nil, config.Config{}, resolver.Options{ReleaseHealth: rh})
+	defer rs.Close()
+	r := NewKindResolver(KindResolverDeps{Indexer: ix, Engine: &blockingTestEngine{}, Resolver: rs})
+	_, err := r.openPreparedRelease(releasehealth.WithPlayback(t.Context()), core.Release{
+		ID: "book", Name: "Book", Protocol: core.ProtocolUsenet, Size: 10, PubDate: time.Now(),
+		NZBURL: "https://indexer.example/book",
+	})
+	if !errors.Is(err, releasehealth.ErrBlocked) {
+		t.Fatalf("release did not fail with the hub decision: %v", err)
 	}
 }

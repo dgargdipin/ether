@@ -64,6 +64,18 @@ func qsvProbeArgs(device, enc, mode string) []string {
 	return append(args, "-f", "null", "-")
 }
 
+func qsvDeinterlaceProbeArgs(device, enc string) []string {
+	args := []string{"-hide_banner", "-nostdin", "-loglevel", "error"}
+	if device != "" {
+		args = append(args, "-qsv_device", device)
+	}
+	return append(args,
+		"-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24,setfield=tff",
+		"-frames:v", "4", "-vf", "format=nv12,hwupload=extra_hw_frames=16,deinterlace_qsv=mode=advanced",
+		"-c:v", enc, "-preset", "veryfast", "-f", "null", "-",
+	)
+}
+
 func (d hwDetector) detectQSV(ctx context.Context, device string, f features) core.HWAccel {
 	hw := core.HWAccel{Name: AccelQSV, Device: device,
 		QSVQualityModes: map[string][]string{}, QSVBitrateModes: map[string][]string{}}
@@ -91,6 +103,16 @@ func (d hwDetector) detectQSV(ctx context.Context, device string, f features) co
 		}
 		hw.Encoders = append(hw.Encoders, enc)
 		d.log.Info("QSV rate control mode selected", "device", device, "encoder", enc, "qualityMode", modes[0], "bitrateMode", hw.QSVBitrateModes[enc][0])
+	}
+	if len(hw.Encoders) > 0 && f.hasFilter("deinterlace_qsv") {
+		if err := d.testRun(ctx, qsvDeinterlaceProbeArgs(device, hw.Encoders[0])); err == nil {
+			hw.QSVDeinterlace = true
+		} else {
+			d.log.Debug("QSV deinterlace probe failed", "device", device, "err", err)
+		}
+	}
+	if len(hw.Encoders) > 0 && f.overlayEOF["overlay_qsv"] && d.testRun(ctx, qsvOverlayProbeArgs(device)) == nil {
+		hw.BitmapOverlay = "overlay_qsv"
 	}
 	return hw
 }

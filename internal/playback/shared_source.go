@@ -6,6 +6,8 @@ import (
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/disc"
+	"github.com/braedonsaunders/ether/internal/iso"
 )
 
 // sharedHold is one Engine.Open shared by every session playing that payload.
@@ -36,6 +38,20 @@ func (s *sharedSource) ReleaseID() string                       { return s.inner
 func (s *sharedSource) Close() error {
 	s.once.Do(func() { s.err = s.m.releaseShared(s.key, s.hold) })
 	return s.err
+}
+
+func (s *sharedSource) DiscMenus() iso.Menus {
+	if src, ok := s.inner.(interface{ DiscMenus() iso.Menus }); ok {
+		return src.DiscMenus()
+	}
+	return iso.Menus{}
+}
+
+func (s *sharedSource) OpenDisc(ctx, lifetime context.Context) (core.DiscMedia, error) {
+	if src, ok := s.inner.(core.DiscMediaSource); ok {
+		return src.OpenDisc(ctx, lifetime)
+	}
+	return nil, disc.ErrUnsupported
 }
 
 func sharedInner(src core.MediaSource) core.MediaSource {

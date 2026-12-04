@@ -111,7 +111,7 @@ func checkAISearch(t *testing.T) {
 	}
 	for _, available := range []bool{false, true} {
 		source.available = available
-		features := i.capabilities()["features"].(object)
+		features := i.capabilitiesForLive(false)["features"].(object)
 		for _, name := range []string{"aiSearch", "descriptiveSearch"} {
 			if features[name].(object)["available"] != available {
 				t.Fatalf("%s availability", name)

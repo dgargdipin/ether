@@ -29,6 +29,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/onair"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/safefetch"
@@ -72,7 +73,7 @@ type Backends struct {
 
 	// PeekUsenetCheck returns a cached shared Usenet verdict by keyless NZB URL
 	// before admitting a background check against the plugin's daily allowance.
-	PeekUsenetCheck func(q core.SourceQuery) (core.SourceCandidate, bool)
+	PeekUsenetCheck func(pluginID string, q core.SourceQuery) (core.SourceCandidate, bool)
 	// AdmitBackgroundUsenetCheck admits one background usenet_check candidate
 	// check against the plugin's daily allowance in availability_budget.
 	AdmitBackgroundUsenetCheck func(ctx context.Context, pluginID string) (outCtx context.Context, refund func(), resetAt time.Time, err error)
@@ -99,6 +100,7 @@ type Backends struct {
 
 // Deps are the plugin host's explicit dependencies.
 type Deps struct {
+	OperatorPolicy    operatorpolicy.Policy
 	FFmpeg, FFprobe   string
 	DurableStorage    *blobcache.DurableStore
 	Busy              func() bool
@@ -172,6 +174,8 @@ type Manager struct {
 	feedLogs     sync.Map // feed key -> *faillog.Tracker
 	notifyLocks  sync.Map // plugin id -> *sync.Mutex
 
+	connectionEndpoint func(Record) string
+
 	settingsPrepareOnce sync.Once
 	settingsPrepareErr  error
 	settingsQuarantine  sync.Map // plugin ID -> settingsRetryState
@@ -233,6 +237,9 @@ type Manager struct {
 	jobs         sync.Map
 	jobsMu       sync.Mutex
 	runtimeEpoch map[string]uint64 // guarded by mu; rejects stale in-flight loads
+	// runtimeManifests holds the manifest each cached runtime was opened
+	// from (guarded by mu).
+	runtimeManifests map[string]Manifest
 	// shadow mirrors each plugin's shadow flag (guarded by mu) so the play
 	// path can skip shadow plugins without a database read.
 	shadow map[string]bool
@@ -566,6 +573,9 @@ func (m *Manager) runtimeFor(ctx context.Context, r Record) (Runtime, error) {
 }
 
 func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, uint64, error) {
+	if err := m.requireRuntimeAllowed(r.Manifest); err != nil {
+		return nil, 0, err
+	}
 	if m.settingsQuarantined(r.ID) {
 		return nil, 0, ErrDisabled
 	}
@@ -605,6 +615,10 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 		return existing, epoch, nil
 	}
 	m.runtimes[r.ID] = rt
+	if m.runtimeManifests == nil {
+		m.runtimeManifests = map[string]Manifest{}
+	}
+	m.runtimeManifests[r.ID] = r.Manifest
 	m.mu.Unlock()
 	m.deliverSettings(ctx, r.ID, rt)
 	return rt, epoch, nil
@@ -717,6 +731,7 @@ func (m *Manager) closeRuntime(id string) {
 	addon := m.runtimes[id+addonRuntimeSuffix]
 	delete(m.runtimes, id)
 	delete(m.runtimes, id+addonRuntimeSuffix)
+	delete(m.runtimeManifests, id)
 	m.mu.Unlock()
 	m.cancelActionJobs(id)
 	m.cancelRemoteHashes(id)
@@ -725,6 +740,33 @@ func (m *Manager) closeRuntime(id string) {
 			_ = r.Close()
 		}
 	}
+}
+
+// runtimeCacheHintEligible reports whether the runtime cached for id at
+// epoch was opened from a manifest eligible for the hint ask
+// (cacheHintEligible).
+func (m *Manager) runtimeCacheHintEligible(id string, epoch uint64, search bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	man, ok := m.runtimeManifests[id]
+	return ok && m.runtimeEpoch[id] == epoch && cacheHintEligible(man, search)
+}
+
+// cacheHintAsk reports whether req is a cache-hint ask the hints adapter
+// marked: a search-time one or a Play one.
+func cacheHintAsk(req Request) bool {
+	return req.CacheHintSearch || req.CacheHintPlay
+}
+
+// cacheHintEligible reports whether man may receive a cache-hint ask: a
+// search-time one needs debrid_cache_hints_search; a Play one needs
+// debrid_cache_hints and no debrid_cache_hints_search, so a plugin asked at
+// search time is never handed a Play ask's hashes.
+func cacheHintEligible(man Manifest, search bool) bool {
+	if search {
+		return man.HasCapability(CapDebridCacheHintsSearch)
+	}
+	return man.HasCapability(CapDebridCacheHints) && !man.HasCapability(CapDebridCacheHintsSearch)
 }
 
 func (m *Manager) closeRuntimeAtEpoch(id string, epoch uint64) bool {
@@ -741,6 +783,7 @@ func (m *Manager) closeRuntimeAtEpoch(id string, epoch uint64) bool {
 	addon := m.runtimes[id+addonRuntimeSuffix]
 	delete(m.runtimes, id)
 	delete(m.runtimes, id+addonRuntimeSuffix)
+	delete(m.runtimeManifests, id)
 	m.mu.Unlock()
 	m.cancelActionJobs(id)
 	m.cancelRemoteHashes(id)
@@ -795,6 +838,9 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	if !m.effectiveRecord(r).Enabled {
 		return Response{}, ErrDisabled
 	}
+	if cacheHintAsk(req) && !cacheHintEligible(r.Manifest, req.CacheHintSearch) {
+		return Response{}, ErrPermissionDenied
+	}
 	req.PluginID = pluginID
 	if req.Locale == "" {
 		for _, key := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
@@ -823,11 +869,35 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 			req.AISearch = true
 		}
 	}
+	if req.CacheHintSearch && wasm.OptionalCallPath(req.Path) {
+		// A search-time cache-hint ask gets the caller's remaining time,
+		// up to CacheHintSearchDeadline and the granted deadline, and is
+		// told so in X-Ether-Deadline.
+		deadline = wasm.CacheHintSearchDeadline
+		if grantedDeadline > 0 && grantedDeadline < deadline {
+			deadline = grantedDeadline
+		}
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < deadline {
+			deadline = max(time.Until(dl), time.Millisecond)
+		}
+	}
+	// Kind resolvers and Play cache hints may have a smaller caller budget
+	// than their route's normal slice. Keep scheduled route grants intact.
+	boundToCaller := isPendingResolverRoute(req.Path) || wasm.OptionalCallPath(req.Path)
+	if cd, ok := ctx.Deadline(); ok && boundToCaller && !req.CacheHintSearch {
+		if left := cd.Sub(start); left > 0 {
+			deadline = min(deadline, left)
+		}
+	}
 	req.Deadline = deadline
 	req.Headers = cloneHeaders(req.Headers)
 	vctx, releaseViewer := m.bindAdapterViewer(ctx, pluginID, &req, deadline)
 	defer releaseViewer()
-	req.Headers["X-Ether-Deadline"] = start.Add(deadline).UTC().Format(time.RFC3339)
+	advertised := start.Add(deadline)
+	if dl, ok := ctx.Deadline(); ok && boundToCaller && dl.Before(advertised) {
+		advertised = dl
+	}
+	req.Headers["X-Ether-Deadline"] = advertised.UTC().Format(DeadlineLayout(req))
 	if req.Locale != "" {
 		req.Headers["X-Ether-Locale"] = req.Locale
 	}
@@ -848,6 +918,12 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 		}
 		return Response{Failure: failure}, err
 	}
+	if cacheHintAsk(req) && !m.runtimeCacheHintEligible(pluginID, epoch, req.CacheHintSearch) {
+		// The runtime may have been opened from another version (a cached
+		// runtime is found by plugin id): it gets the hashes only if its own
+		// manifest is eligible for the ask too.
+		return Response{}, ErrPermissionDenied
+	}
 	// Hosted playback resolves bound waiting and execution separately inside
 	// wasm.Plugin.CallDetailed (up to deadline to acquire an instance, then a
 	// full deadline to execute once acquired), so give the outer call context
@@ -864,7 +940,7 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	resp, err := rt.Call(cctx, req)
 	ms := m.now().Sub(start).Milliseconds()
 	rec := CallRecord{Plugin: pluginID, Route: req.Path, Method: req.Method, Status: resp.Status, MS: ms}
-	private := req.Path == "/ether/notify" || req.Path == "/ether/configure" || strings.HasPrefix(req.Path, "/subtitles/")
+	private := req.Path == "/ether/source/file-coverage" || req.Path == "/ether/notify" || req.Path == "/ether/configure" || strings.HasPrefix(req.Path, "/subtitles/")
 	if !private {
 		rec.Request = redact(redactJSON(req.Body))
 		if len(rec.Request) > diagnosticBodyLimit {
@@ -1246,6 +1322,13 @@ func (m *Manager) SetSidecarState(f SidecarState) {
 	m.mu.Unlock()
 }
 
+// SetConnectionEndpoint installs the remote runtime's display origin lookup.
+func (m *Manager) SetConnectionEndpoint(f func(Record) string) {
+	m.mu.Lock()
+	m.connectionEndpoint = f
+	m.mu.Unlock()
+}
+
 // liveHealth overlays the live sidecar state on a stored health record: an
 // enabled plugin whose sidecar is not connected needs attention however its
 // last check went, so the console never calls it healthy.
@@ -1275,6 +1358,10 @@ func (m *Manager) PoolStats(pluginID string) (wasm.PoolStats, bool) {
 }
 
 func (m *Manager) liveHealth(r Record, h Health) Health {
+	if err := m.requireRuntimeAllowed(r.Manifest); err != nil {
+		h.Status, h.Reason, h.LastError = "disabled", "operator_policy", ""
+		return h
+	}
 	if m.settingsQuarantined(r.ID) {
 		h.Status, h.Reason, h.LastError = "error", settingsQuarantineReason, ""
 		return h
@@ -1440,6 +1527,9 @@ func (m *Manager) SetEnabled(ctx context.Context, id string, enabled bool) error
 		return err
 	}
 	if enabled {
+		if err := m.requireRuntimeAllowed(r.Manifest); err != nil {
+			return err
+		}
 		if cat := m.getCatalogue(); cat != nil {
 			if _, cerr := cat.Resolve(ctx, id, ""); errors.Is(cerr, ErrRevoked) {
 				return cerr

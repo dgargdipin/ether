@@ -4,6 +4,7 @@
 //	ether                         run (in the foreground, or under the OS service manager)
 //	ether --spike movie.mp4 ...   run the spike: serve local files as a library
 //	ether healthcheck [--data-dir DIR]
+//	ether owner reset [--data-dir DIR] [--username NAME]
 //	ether service install|uninstall|start|stop|restart|status [--data-dir DIR]
 //	ether cluster init|token|join ...  (see cluster.go)
 //	ether plugin new|check|test|pack|dev|publish ...  (see plugin.go)
@@ -51,6 +52,9 @@ func main() {
 	_ = fs.Parse(os.Args[1:])
 	if fs.Arg(0) == "healthcheck" {
 		os.Exit(runHealthcheck(fs.Args()[1:], *dataDir, os.Stdout, os.Stderr))
+	}
+	if fs.Arg(0) == "owner" {
+		os.Exit(runOwner(fs.Args()[1:], *dataDir, os.Stdout, os.Stderr))
 	}
 	if fs.Arg(0) == "cluster" {
 		os.Exit(runCluster(fs.Args()[1:], *dataDir, os.Stdout, os.Stderr))
@@ -117,14 +121,16 @@ func main() {
 	}
 }
 
-// logLevelFor resolves the log level: the flag, else the config file,
-// else info. The config is only read (config.Read): opening it would
-// create, re-seal and rewrite config.json before the app's update startup
-// check, which must run before anything a bad release could break.
+// logLevelFor resolves the log level: the flag, else ETHER_LOG_LEVEL, else
+// the config file, else info. The config is only read (config.Read): opening it
+// would create, re-seal and rewrite config.json before the app's update
+// startup check, which must run before anything a bad release could break.
 func logLevelFor(flagLevel, dataDir string) slog.Level {
 	level := slog.LevelInfo
 	if flagLevel != "" {
 		_ = level.UnmarshalText([]byte(strings.ToUpper(flagLevel)))
+	} else if envLevel := strings.TrimSpace(os.Getenv("ETHER_LOG_LEVEL")); envLevel != "" {
+		_ = level.UnmarshalText([]byte(strings.ToUpper(envLevel)))
 	} else if cfg, err := config.Read(dataDir); err == nil {
 		_ = level.UnmarshalText([]byte(strings.ToUpper(cfg.Server.LogLevel)))
 	}

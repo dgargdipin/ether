@@ -374,7 +374,7 @@ func profileTarget(rule devicePlaybackRule, pr *Request, protocol string) *devic
 				})
 			}
 			targets = append(targets, next)
-		case "add-transcode-target-codec", "append-transcode-target-codec":
+		case "add-transcode-target-codec", "append-transcode-target-codec", "add-transcode-target-audio-codec", "append-transcode-target-audio-codec":
 			matched := false
 			for i := range targets {
 				if targetMatches(targets[i], a) {
@@ -455,7 +455,24 @@ func (s *Server) applyDeviceProfile(pr *Request, t *frontend.Title, ps *frontend
 			return &profileDecisionError{direct: textDirectPlayDisable, code: 2003, message: "File is unplayable. DoVi (Profile 5) color space is not supported."}
 		}
 		if resolvedPlayerProfile(pr) != "Generic" {
+			// Profile-extra codec directives append to the named player's
+			// built-in target; they are not a complete replacement for it.
+			// Keep that merged output contract for MDE too. In particular,
+			// Plex for Roku advertises AV1 as an appended HLS target while
+			// Roku-7.x supplies the baseline H.264 target. Treating the raw
+			// append as the whole target makes an H.264 source transcode
+			// instead of being copied.
+			if target != nil && target.video != "" {
+				p.caps.TranscodeVideoCodecs = splitList(target.video)
+			}
 			applyExtraTranscodeTargetLimits(pr.ProfileExtra, p.protocol, target, ps.Info, p)
+			if strings.EqualFold(pr.Platform, "Roku") {
+				// MDE requests carry only profile deltas. The named Roku target is
+				// still the output contract for both progressive and HLS delivery:
+				// Roku-7.x HLS permits AAC/MP3, not E-AC-3. Leaving HLS unrestricted
+				// copied Atmos E-AC-3 into MPEG-TS that Roku fetched and then rejected.
+				applyMDEAudioTarget(extendDeviceProfile(rule, pr.ProfileExtra), target, p)
+			}
 			return nil
 		}
 	}
@@ -606,6 +623,51 @@ func (s *Server) selectLegacyDecoderAudio(pr *Request, p *playRequest, info fron
 			return
 		}
 	}
+}
+
+// applyMDEAudioTarget uses the Roku progressive stream's declared audio
+// targets while keeping the MDE video capability model.
+func applyMDEAudioTarget(rule devicePlaybackRule, target *deviceMediaRule, p *playRequest) {
+	if target == nil || target.audio == "" {
+		return
+	}
+	declared := splitList(target.audio)
+	for _, l := range rule.limits {
+		n, err := strconv.Atoi(l.value)
+		if l.scope != "audio" || err != nil || n < 0 || l.comparison != "UpperBound" {
+			continue
+		}
+		for _, codec := range strings.Split(l.codec, ",") {
+			codec = normalizeCodec(codec)
+			if codec != "*" && !slices.Contains(declared, codec) {
+				continue
+			}
+			if n == 0 && codec != "*" && l.field == "audio.channels" {
+				declared = slices.DeleteFunc(declared, func(c string) bool { return c == codec })
+				continue
+			}
+			if n > 0 {
+				limit := frontend.AudioLimit{Codec: codec, Name: l.field, Type: "upperBound", Value: n}
+				if !slices.Contains(p.caps.AudioLimits, limit) {
+					p.caps.AudioLimits = append(p.caps.AudioLimits, limit)
+				}
+			}
+		}
+	}
+	// The request's audioCodec parameter is itself an explicit output target.
+	if len(p.caps.TranscodeAudioCodecs) != 0 || len(declared) == 0 {
+		return
+	}
+	var kept []string
+	for _, codec := range p.caps.AudioCodecs {
+		if slices.Contains(declared, normalizeCodec(codec)) {
+			kept = append(kept, codec)
+		}
+	}
+	if len(kept) == 0 {
+		kept = declared
+	}
+	p.caps.TranscodeAudioCodecs = kept
 }
 
 func applyDeviceTargetLimits(rule devicePlaybackRule, target *deviceMediaRule, info frontend.MediaInfo, p *playRequest) {

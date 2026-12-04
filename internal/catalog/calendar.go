@@ -18,8 +18,9 @@ type ScheduleEntry struct {
 	// callers can mark a season finale.
 	SeasonEpisodes int
 	// ShowPoster is an episode's or season's series poster path.
-	ShowPoster string
-	Playable   bool
+	ShowPoster  string
+	Playable    bool
+	ReleaseKind string
 }
 
 // scheduleBatch bounds SQLite parameters per statement.
@@ -48,8 +49,8 @@ func (c *Catalog) ScheduledShows(ctx context.Context, shows []core.RatingKey, fr
 			return nil, err
 		}
 		args = append(args, from.Unix(), until.Unix(), orderDateBound(from), orderDateBound(until), limit)
-		got, err := c.scheduleRows(ctx, scope+`SELECT `+prefixedCols("t")+` FROM scoped_episodes e JOIN catalog_titles t ON t.key=e.key
- WHERE e.season>0 AND t.adult=0 AND ((e.uses_layout=0 AND e.air_ts<>0 AND e.air_ts>=? AND e.air_ts<?)
+		got, err := c.scheduleRows(ctx, scope+`SELECT `+prefixedCols("t")+scopedEpisodeTitles+`
+ WHERE t.key=e.key AND e.season>0 AND t.adult=0 AND ((e.uses_layout=0 AND e.air_ts<>0 AND e.air_ts>=? AND e.air_ts<?)
  OR (e.uses_layout=1 AND e.air_date<>'' AND e.air_date>=? AND e.air_date<?))
  ORDER BY e.air_ts,e.air_date,e.key LIMIT ?`, args...)
 

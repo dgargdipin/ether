@@ -24,6 +24,7 @@ type PreviewResult = frontend.TrailerPreviewResult
 type PreviewSource struct {
 	MIMEType, SourceGeneration string
 	Open                       func() (*os.File, error)
+	ActivePicture              func() *frontend.ActivePicture
 }
 
 var ErrPreviewPreparing = errors.New("preview preparing")
@@ -283,7 +284,7 @@ func (b *Broker) trailerSession(ctx context.Context, req PreviewRequest, purpose
 	delete(b.previewPreparations, viewer.ID)
 	lifetime, cancel := context.WithCancel(context.Background())
 	b.previews[id] = previewSession{lifetime: lifetime, cancel: cancel, public: frontend.Session{ID: id, MediaPath: grant.URL, Protocol: req.Protocol, ViewerID: viewer.ID, Device: req.Device, Item: req.Item, StartedAt: b.deps.Now(), PlayMethod: "DirectPlay", Purpose: purpose}, extra: req.Extra, grant: grant, token: token, key: req.IdempotencyKey, caps: req.Caps, source: source}
-	return PreviewResult{State: "ready", Grant: &grant}, nil
+	return PreviewResult{State: "ready", Grant: previewGrantWithPicture(grant, source, req.Protocol)}, nil
 }
 
 // previewGrantLocked reuses an authorized idempotent grant while its bytes
@@ -297,12 +298,19 @@ func (b *Broker) previewGrantLocked(viewer int64, req PreviewRequest, purpose st
 		file, err := s.source.Open()
 		if err == nil {
 			file.Close()
-			return &s.grant
+			return previewGrantWithPicture(s.grant, s.source, req.Protocol)
 		}
 		s.cancel()
 		delete(b.previews, s.public.ID)
 	}
 	return nil
+}
+
+func previewGrantWithPicture(grant frontend.TrailerPreviewGrant, source PreviewSource, protocol frontend.Protocol) *frontend.TrailerPreviewGrant {
+	if protocol == "vela" && grant.Purpose == "preview" && source.ActivePicture != nil {
+		grant.ActivePicture = source.ActivePicture()
+	}
+	return &grant
 }
 
 func (b *Broker) prunePreviewsLocked() {

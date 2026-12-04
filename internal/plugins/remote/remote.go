@@ -112,6 +112,9 @@ type Request struct {
 	// the client default) applies. The resulting absolute deadline is
 	// sent to the plugin as X-Ether-Deadline.
 	Timeout time.Duration
+	// DeadlineLayout is the time layout of the advertised deadline
+	// (plugins.DeadlineLayout); empty means whole seconds (time.RFC3339).
+	DeadlineLayout string
 }
 
 // Response is one buffered plugin reply.
@@ -280,6 +283,16 @@ func deadlineFor(ctx context.Context, req Request, def time.Duration) (context.C
 	return ctx, func() {}, dl
 }
 
+// formatDeadline writes the deadline advertised to the plugin in the
+// request's layout, whole seconds unless it names another.
+func formatDeadline(req Request, deadline time.Time) string {
+	layout := req.DeadlineLayout
+	if layout == "" {
+		layout = time.RFC3339
+	}
+	return deadline.UTC().Format(layout)
+}
+
 // etherHeaders returns the headers every plugin call carries: the
 // caller's own headers plus the X-Ether-* set, which always wins so a
 // caller cannot forge another plugin's credential or deadline.
@@ -290,7 +303,7 @@ func etherHeaders(req Request, requestID, locale, credential string, deadline ti
 	}
 	h[HeaderRequestID] = []string{requestID}
 	if !deadline.IsZero() {
-		h[HeaderDeadline] = []string{deadline.UTC().Format(time.RFC3339)}
+		h[HeaderDeadline] = []string{formatDeadline(req, deadline)}
 	} else {
 		delete(h, HeaderDeadline)
 	}

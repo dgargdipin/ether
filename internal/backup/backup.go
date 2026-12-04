@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/schedule"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
@@ -341,6 +342,31 @@ func validateConfig(b []byte) error {
 	}
 	return nil
 }
+
+// validateDebridPolicy reads kinds from either plain or sealed settings.
+func validateDebridPolicy(raw []byte) error {
+	policy, _, err := operatorpolicy.Load()
+	if err != nil || policy.DebridKinds() == nil {
+		return err
+	}
+	var imported struct {
+		Debrid struct {
+			Providers []struct {
+				Kind string `json:"kind"`
+			} `json:"providers"`
+		} `json:"debrid"`
+	}
+	if err := json.Unmarshal(raw, &imported); err != nil {
+		return err
+	}
+	for i, provider := range imported.Debrid.Providers {
+		if !policy.AllowsDebridKind(provider.Kind) {
+			return &config.DebridKindPolicyError{Index: i, Kind: provider.Kind}
+		}
+	}
+	return nil
+}
+
 func hashFile(path string) (string, error) {
 	f, e := os.Open(path)
 	if e != nil {
@@ -378,11 +404,6 @@ func (s *Service) Create(ctx context.Context) (Snapshot, error) {
 		Encrypted:   encrypted,
 	})
 	return snap, nil
-}
-
-func (s *Service) create(ctx context.Context, withMedia bool) (Snapshot, error) {
-	snap, _, _, err := s.createDetailed(ctx, withMedia)
-	return snap, err
 }
 
 func (s *Service) createDetailed(ctx context.Context, withMedia bool) (Snapshot, string, bool, error) {
@@ -914,6 +935,9 @@ func restore(ctx context.Context, r io.Reader, destination string, finish func()
 	if e = validateConfig(raw); e != nil {
 		return e
 	}
+	if e = validateDebridPolicy(raw); e != nil {
+		return e
+	}
 	hasKey := m.Version == 2
 	if strings.Contains(string(raw), sealedPrefix) {
 		if !hasKey {
@@ -1125,7 +1149,7 @@ func ImportPending(ctx context.Context, db *sql.DB, dataDir string) (bool, error
 	if e != nil {
 		return false, e
 	}
-	e = store.ImportLogical(ctx, db, f)
+	e = store.ImportLogical(store.WithBackupRestore(ctx), db, f)
 	f.Close()
 	if e != nil {
 		if errors.Is(e, store.ErrNotEmpty) {

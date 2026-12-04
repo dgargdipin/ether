@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/go-chi/chi/v5"
 	"golang.org/x/image/draw"
 	"golang.org/x/image/font"
@@ -630,6 +631,9 @@ func (s *Service) trimLibraryAsset(w http.ResponseWriter, r *http.Request) {
 	a, e := s.libraryAssetRow(r.Context(), chi.URLParam(r, "id"))
 	if e != nil {
 		result(w, nil, e)
+		return
+	}
+	if a.Kind == "video" && !s.o.OperatorPolicy.AdmitHTTP(w, operatorpolicy.VideoEncode) {
 		return
 	}
 	var p struct {

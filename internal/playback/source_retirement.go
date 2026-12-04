@@ -120,6 +120,11 @@ func (t *sourceOpenTicket) settle(err error) {
 }
 
 func (m *Manager) openSource(ctx context.Context, s *sourceLifetime, res *core.Resolution) (core.MediaSource, func(error), error) {
+	if m.deps.CheckResolution != nil {
+		if err := m.deps.CheckResolution(ctx, res); err != nil {
+			return nil, nil, err
+		}
+	}
 	ticket, err := m.reserveSourceOpen(s)
 	if err != nil {
 		return nil, nil, err

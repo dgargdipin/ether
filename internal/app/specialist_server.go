@@ -28,6 +28,7 @@ func (a *App) buildServerRole(ctx context.Context, _ config.Config) error {
 	}
 	// The quality migration may have rewritten the config: read it fresh.
 	cfg := a.cfg.Get()
+	a.applyOutbound(cfg)
 	a.libProfiles = newLibraryProfiles(a)
 	if err = a.buildCatalogue(ctx, cfg); err != nil {
 		return err
@@ -73,10 +74,8 @@ func (a *App) buildServerRole(ctx context.Context, _ config.Config) error {
 	a.closers = append(a.closers, a.frontends.close)
 	a.buildFlows()
 	consoleMux := http.NewServeMux()
-	consoleMux.Handle("/ether/", a.perf.wrap("console", lanOnly(a.buildAdmin(), a.cfg.TrustedProxyCIDRs, a.cfg.AllowRemoteConsole)))
-	consoleRedirect := lanOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/ether/", http.StatusFound)
-	}), a.cfg.TrustedProxyCIDRs, a.cfg.AllowRemoteConsole)
+	consoleMux.Handle("/ether/", a.perf.wrap("console", a.buildAdmin()))
+	consoleRedirect := a.consoleRedirect()
 	consoleMux.Handle("/ether", consoleRedirect)
 	consoleMux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {

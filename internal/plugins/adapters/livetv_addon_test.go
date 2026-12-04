@@ -126,7 +126,8 @@ func TestAddonChannelsImportRefreshAndXMLTVGuide(t *testing.T) {
 	}
 	in := c.StreamSources
 	if len(in) != 2 || in[0].ID != "stremio-"+legacyID(c.ID, "0") || in[1].ID != "stremio-"+legacyID(c.ID, "1") ||
-		in[0].Name != "HD" || in[1].Name != "SD" || in[1].URL != "https://stream.example/two" {
+		in[0].Name != "HD" || in[1].Name != "SD" || in[1].URL != "https://stream.example/two" ||
+		in[0].AuthSourceID != "s" || in[1].AuthSourceID != "s" {
 		t.Fatalf("inputs = %+v", in)
 	}
 	if len(in[0].Headers) != 1 || in[0].Headers["Referer"] != "https://stream.example/" {
@@ -505,6 +506,9 @@ func TestEventAddonImportGuideAndTune(t *testing.T) {
 	if info1.Programme == nil || info1.Programme.Item.Title != "Arsenal vs Chelsea" {
 		t.Fatalf("tune 1 programme = %+v", info1.Programme)
 	}
+	if info1.Provider == nil || info1.Provider.SourceName != "Sports Streams" {
+		t.Fatalf("tune 1 provider = %+v, want SourceName %q", info1.Provider, "Sports Streams")
+	}
 	hitsMu.Lock()
 	referer := sawReferer
 	hitsMu.Unlock()
@@ -527,6 +531,9 @@ func TestEventAddonImportGuideAndTune(t *testing.T) {
 	if info2.Programme == nil || info2.Programme.Item.Title != "Real Madrid vs Barcelona" {
 		t.Fatalf("tune 2 programme after event failover = %+v", info2.Programme)
 	}
+	if info2.Provider == nil || info2.Provider.SourceName != "Sports Streams" {
+		t.Fatalf("tune 2 provider = %+v, want SourceName %q", info2.Provider, "Sports Streams")
+	}
 	tv.Stop(ctx, info2.ID, owner)
 
 	// Tune 3: Live Now catalog plays its untimed live event.
@@ -536,6 +543,9 @@ func TestEventAddonImportGuideAndTune(t *testing.T) {
 	}
 	if info3.Programme == nil || info3.Programme.Item.Title != "Main Event Live" {
 		t.Fatalf("tune 3 programme = %+v", info3.Programme)
+	}
+	if info3.Provider == nil || info3.Provider.SourceName != "Sports Streams" {
+		t.Fatalf("tune 3 provider = %+v, want SourceName %q", info3.Provider, "Sports Streams")
 	}
 	tv.Stop(ctx, info3.ID, owner)
 

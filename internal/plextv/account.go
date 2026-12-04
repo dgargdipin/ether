@@ -259,6 +259,20 @@ func (c *Client) ExchangeClaim(ctx context.Context, claimToken string) (string, 
 	shape := fmt.Sprintf("status=%d xml=%t json=%t authenticationElement=%t authTokenField=%t authenticationTokenField=%t", resp.status,
 		bytes.HasPrefix(bytes.TrimSpace(resp.body), []byte("<")), bytes.HasPrefix(bytes.TrimSpace(resp.body), []byte("{")),
 		tokenElement.Match(resp.body), bytes.Contains(resp.body, []byte("authToken")), bytes.Contains(resp.body, []byte("authenticationToken")))
+	if m := tokenElement.FindSubmatch(resp.body); m != nil {
+		if root, err := parseXMLNode(resp.body); err == nil {
+			if user := root.find("user"); user != nil {
+				for _, field := range []string{"authToken", "authenticationToken"} {
+					for _, attr := range user.Attrs {
+						if attr.Name.Local == field {
+							shape += fmt.Sprintf(" %sMatchesElement=%t", field, attr.Value == string(m[1]))
+							break
+						}
+					}
+				}
+			}
+		}
+	}
 	if _, seen := c.diagnosticShapes.LoadOrStore(shape, true); !seen {
 		c.log.Info("claim exchange response shape", "shape", shape)
 	}

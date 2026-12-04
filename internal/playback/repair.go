@@ -25,6 +25,13 @@ var _ core.PlaybackTimeline = (*Manager)(nil)
 
 func (m *Manager) PlaybackProgress(userID int64, clientID string, key core.RatingKey, position time.Duration, state string) {
 	m.mu.Lock()
+	if state == "stopped" {
+		for k, f := range m.flights {
+			if k.id.userID == userID && k.id.key == key && k.id.clientID == clientID {
+				f.addonPlay.Cancel()
+			}
+		}
+	}
 	var sessions []*session
 	for _, s := range m.sessions {
 		if s.ident.userID == userID && s.ident.key == key && (s.ident.clientID == clientID || s.caps.ClientID == clientID || strings.HasSuffix(s.ident.clientID, ":"+string(s.caps.Protocol)+clientID)) {
@@ -33,6 +40,7 @@ func (m *Manager) PlaybackProgress(userID int64, clientID string, key core.Ratin
 	}
 	m.mu.Unlock()
 	now := m.now()
+	watching := viewingSession(sessions)
 	for _, s := range sessions {
 		s.mu.Lock()
 		prevState := s.viewerState
@@ -41,6 +49,7 @@ func (m *Manager) PlaybackProgress(userID int64, clientID string, key core.Ratin
 		prevProgressAt := s.lastProgressAt
 		stateChanged := s.viewerAt.IsZero() || s.viewerState != state
 		newPos := max(0, position)
+		s.viewing.observe(now, newPos, state, s == watching)
 		s.viewerPosition = newPos
 		s.viewerAt = now
 		s.lastProgressAt = now
@@ -54,8 +63,11 @@ func (m *Manager) PlaybackProgress(userID int64, clientID string, key core.Ratin
 		if state == "playing" || state == "paused" {
 			s.lastActive = now
 			s.stopAt = time.Time{}
-		} else if state == "stopped" && s.stopAt.IsZero() {
-			s.stopAt = now.Add(m.opts.StoppedGrace)
+		} else if state == "stopped" {
+			s.addonPlay.Cancel()
+			if s.stopAt.IsZero() {
+				s.stopAt = now.Add(m.opts.StoppedGrace)
+			}
 		}
 		var pausedRelease string
 		if state == "paused" && s.cur != nil {

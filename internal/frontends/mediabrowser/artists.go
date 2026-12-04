@@ -64,6 +64,7 @@ func (i *instance) artists(albumArtists bool) http.HandlerFunc {
 			searchTerm = strings.TrimSpace(terms[0])
 		}
 
+		favoriteOnly := favoritesRequested(r)
 		// Shape A: hierarchical library declaring a MusicArtist level.
 		artistQuery := frontend.ItemQuery{
 			UnservedTypes: []string{"musicartist"},
@@ -73,8 +74,16 @@ func (i *instance) artists(albumArtists bool) http.HandlerFunc {
 			Sort:          frontend.SortTitle,
 			Filter:        frontend.Filter{Query: searchTerm},
 		}
+		if favoriteOnly {
+			artistQuery.Favorite = &favoriteOnly
+		}
 		if page, err := i.host.Experience.LibraryItems(r.Context(), v, device(r), target.ID, artistQuery); err == nil && (len(page.Items) > 0 || page.Total > 0) {
 			i.page(w, r, v, page, offset)
+			return
+		}
+
+		if favoriteOnly {
+			jsonReply(w, i.queryResult([]any{}, 0, offset))
 			return
 		}
 

@@ -23,6 +23,18 @@ func LatestPlayedFilter(ctx context.Context) (played bool, ok bool) {
 	return played, ok
 }
 
+type latestTypesKey struct{}
+
+// WithLatestTypes supplies the MediaBrowser item types to select before paging.
+func WithLatestTypes(ctx context.Context, query ItemQuery) context.Context {
+	return context.WithValue(ctx, latestTypesKey{}, query)
+}
+
+func LatestTypes(ctx context.Context) ItemQuery {
+	query, _ := ctx.Value(latestTypesKey{}).(ItemQuery)
+	return query
+}
+
 // LatestItem carries date added. For a grouped series that is the latest
 // aired episode. Nil means unknown. It is not a catalogue insertion time.
 type LatestItem struct {

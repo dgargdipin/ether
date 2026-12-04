@@ -82,7 +82,7 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 	}
 	var pin pinnedVariants
 	if issuePlayID {
-		pin = s.playIDs.pinned(ik, ps != nil, now)
+		pin = s.playIDs.pinned(ik, ps != nil || s.trackRestarts.pending(ik, now), now)
 	}
 	selected := pin.selected
 	var (
@@ -154,6 +154,7 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 		}
 	}
 	out := make([]model.Media, 0, len(versions))
+	usedLabels := make(map[string]bool, len(versions))
 	caps := s.clientCapsForKey(pr, t.Key)
 	stored := selection{}
 	if streams {
@@ -222,6 +223,7 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 				*selectedChapterMedia = v.Info
 			}
 		}
+		reserveMediaTitle(&m, usedLabels)
 		out = append(out, m)
 	}
 	// A settings list is issued only by detail/queue. Hubs and batch lookups
@@ -244,7 +246,11 @@ func (p *playIdentities) issueConfiguredSlots(k playIdentityKey, vs []frontend.R
 	if e == nil {
 		return
 	}
+	if e.frozen && e.configured && e.resolved {
+		return
+	}
 	e.variants = cloneVariants(vs)
+	e.configured = true
 	e.resolved = true
 	e.at = now
 }

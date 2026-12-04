@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/egress"
 )
 
 // ErrToolsUnsupported reports that the configured provider or model cannot
@@ -155,6 +156,9 @@ func toolsRefusal(status int, body []byte) error {
 // or error event.
 func (c *Client) StreamTools(ctx context.Context, req ToolRequest) (<-chan Event, error) {
 	cfg := c.config()
+	if cfg.BuiltIn {
+		ctx = egress.WithOperatorCredential(ctx)
+	}
 	if ok, reason := c.ToolsSupported(); !ok {
 		if !cfg.Enabled || cfg.Model == "" {
 			return nil, fmt.Errorf("llm stream: %s", reason)

@@ -104,8 +104,19 @@ type DownloadLimitPolicy interface {
 }
 
 // OfflineDownloadBinding identifies bytes already admitted for an offline grant.
+// VersionID is the version the viewer asked for, empty for Auto. Day is the
+// UTC day of the usage row the receipt was charged on, set by the store and
+// empty for receipts admitted before it was recorded. PreviousRelease is the
+// release the receipt's one rebind replaced, set by the store and empty
+// until it rebinds. HandleIssued records that a grant before the rebind
+// answered an unpinned receipt with its release's own handle, not the Auto
+// slot's, so after the rebind it is about PreviousRelease. A grant sets it on
+// the binding it admits; the store keeps it, false on receipts stored before
+// it was recorded.
 type OfflineDownloadBinding struct {
-	Release, VersionID, ETag string
+	Release, VersionID, ETag, Day string
+	PreviousRelease               string
+	HandleIssued                  bool
 }
 
 // DownloadAccessPolicy exposes the optional AllowDownloads capability.
@@ -153,6 +164,10 @@ type PlaybackAccessPolicy interface {
 // playback reports a probed title's running time so the source can read ahead
 // of the viewer by time (minutes of media) rather than by bytes.
 type PlaybackDurationSetter interface{ SetPlaybackDuration(time.Duration) }
+
+// PlaybackRateSetter accepts the peak source bytes per second estimated from
+// media facts. Sources can use it to size playback read-ahead.
+type PlaybackRateSetter interface{ SetPlaybackRate(bytesPerSecond int64) }
 
 // PlaybackPosition exposes the optional RequestedPosition capability.
 type PlaybackPosition interface{ RequestedPosition() time.Duration }

@@ -1,12 +1,23 @@
 package app
 
-import "github.com/braedonsaunders/ether/internal/extend"
+import (
+	"slices"
+
+	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
+)
 
 // registerConsoleDescriptors registers built-in pages, navigation, commands
 // and integration cards (WS1d). The console derives the sidebar, ⌘K "Go to"
 // and actions, the sitemap and the Integrations cards from these.
 func (a *App) registerConsoleDescriptors(r *extend.Registry) error {
-	return r.Register(consoleDescriptors()...)
+	descriptors := consoleDescriptors()
+	if !a.cfg.OperatorPolicy().Allows(operatorpolicy.LiveTV) {
+		descriptors = slices.DeleteFunc(descriptors, func(d extend.Descriptor) bool {
+			return d.ID == "livetv" || d.ID == "ask.livetv.failing"
+		})
+	}
+	return r.Register(descriptors...)
 }
 
 // consoleDescriptors is the built-in console catalogue. Order, icons and

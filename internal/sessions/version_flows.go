@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -32,7 +33,7 @@ const versionFlowDBTimeout = 5 * time.Second
 // credentials, full releases or viewer-authorized metadata are persisted.
 type storedVersion struct {
 	ID      string         `json:"i"`
-	Label   string         `json:"l"`
+	Label   string         `json:"l2"`
 	Edition string         `json:"e,omitempty"`
 	Auto    bool           `json:"a,omitempty"`
 	Info    core.MediaInfo `json:"m"`
@@ -200,7 +201,17 @@ ON CONFLICT(user_id,client_id,title_key) DO UPDATE SET
 	}
 	out := make([]core.ReleaseVariant, len(rows))
 	for i, x := range rows {
-		out[i] = core.ReleaseVariant{ID: x.ID, Label: x.Label, Edition: x.Edition, Auto: x.Auto, Release: core.Release{ID: x.ID}, Info: x.Info}
+		release := core.Release{ID: x.ID, Info: core.ReleaseInfo{Edition: x.Edition}}
+		label := x.Label
+		if label == "" {
+			// Older snapshots stored release-group text under "l". Keep the
+			// issued identities and recover the label from the persisted facts.
+			label = releaseparse.VersionLabelFromMedia(release, x.Info)
+			if x.Auto {
+				label = "Auto · " + label
+			}
+		}
+		out[i] = core.ReleaseVariant{ID: x.ID, Label: label, Edition: x.Edition, Auto: x.Auto, Release: core.Release{ID: x.ID}, Info: x.Info}
 	}
 	return VersionSnapshot{Variants: out, Frozen: frozen != 0, Until: time.UnixMilli(expires)}, nil
 }

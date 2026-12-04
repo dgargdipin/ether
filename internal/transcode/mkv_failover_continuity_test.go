@@ -35,14 +35,15 @@ func TestIntegrationMatroskaFailoverKeepsOpenDecoder(t *testing.T) {
 		name               string
 		original, replaced []string
 		hw, wantCopy       bool
+		software           string // the case it repeats without a hardware encoder
 	}{
 		// Copy failover: same codec and range, different SPS/PPS.
-		{"hevc-copy", hdr10x265("ctu=64:open-gop=0"), hdr10x265("ctu=32:no-sao=1:bframes=0:cbqpoffs=3"), false, true},
-		{"h264-copy", x264(), x264("-bf", "0", "-profile:v", "baseline"), false, true},
+		{"hevc-copy", hdr10x265("ctu=64:open-gop=0"), hdr10x265("ctu=32:no-sao=1:bframes=0:cbqpoffs=3"), false, true, ""},
+		{"h264-copy", x264(), x264("-bf", "0", "-profile:v", "baseline"), false, true, ""},
 		// A replacement that cannot be copied is re-encoded to the stream's codec.
-		{"hevc-x265", hdr10x265("ctu=64:open-gop=0"), x264(), false, false},
-		{"hevc-hardware", hdr10x265("ctu=64:open-gop=0"), x264(), true, false},
-		{"h264-hardware", x264(), hdr10x265("ctu=32"), true, false},
+		{"hevc-x265", hdr10x265("ctu=64:open-gop=0"), x264(), false, false, ""},
+		{"hevc-hardware", hdr10x265("ctu=64:open-gop=0"), x264(), true, false, "hevc-x265"},
+		{"h264-hardware", x264(), hdr10x265("ctu=32"), true, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var opt []Option
@@ -50,8 +51,13 @@ func TestIntegrationMatroskaFailoverKeepsOpenDecoder(t *testing.T) {
 				opt = append(opt, WithoutHWDetection())
 			}
 			e := newRealEnv(t, opt...)
-			e.gen(t, "remux.mkv", 24, tc.original...)
-			e.gen(t, "web.mkv", 24, tc.replaced...)
+			if tc.software != "" && len(e.m.HWAccel().Encoders) == 0 {
+				// It would run in software and skip at the end.
+				t.Skipf("no hardware encoder; %s covers the software failover", tc.software)
+			}
+			// Small pictures: the x265 encodes dominated this test.
+			e.genAt(t, "320x180", "remux.mkv", 24, tc.original...)
+			e.genAt(t, "320x180", "web.mkv", 24, tc.replaced...)
 			ctx := context.Background()
 			info, err := e.m.Probe(ctx, e.url("remux.mkv"))
 			if err != nil {

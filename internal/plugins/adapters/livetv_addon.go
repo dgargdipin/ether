@@ -170,9 +170,9 @@ func (k *channelSourceKind) fetchAddonTV(
 			if !ok {
 				continue
 			}
-			ch.StreamSources = addonInputsOf(prior.StreamSources)
+			ch.StreamSources = addonInputsOf(src.ID, prior.StreamSources)
 		} else {
-			ch.StreamSources = addonStreamInputs(chID, streams[i])
+			ch.StreamSources = addonStreamInputs(src.ID, chID, streams[i])
 		}
 		if len(ch.StreamSources) > 0 {
 			ch.StreamURL = ch.StreamSources[0].URL
@@ -243,7 +243,7 @@ func needsExtra(c stremio.Catalog) bool {
 // addonStreamInputs turns a channel's streams into its inputs: HTTP(S)
 // URLs only, each once, at most livetv.MaxChannelInputs, with the request
 // headers each stream asks for.
-func addonStreamInputs(chID string, streams []stremio.Stream) []livetv.StreamSource {
+func addonStreamInputs(sourceID, chID string, streams []stremio.Stream) []livetv.StreamSource {
 	var out []livetv.StreamSource
 	seen := map[string]bool{}
 	for _, st := range streams {
@@ -256,22 +256,26 @@ func addonStreamInputs(chID string, streams []stremio.Stream) []livetv.StreamSou
 		}
 		seen[u] = true
 		out = append(out, livetv.StreamSource{
-			ID:       livetv.AddonInputID(chID, len(out)),
-			Name:     inputName(st),
-			URL:      u,
-			Enabled:  true,
-			Priority: len(out),
-			Headers:  livetv.CleanInputHeaders(st.BehaviorHints.ProxyHeaders.Request),
+			ID:           livetv.AddonInputID(chID, len(out)),
+			Name:         inputName(st),
+			URL:          u,
+			Enabled:      true,
+			Priority:     len(out),
+			AuthSourceID: sourceID,
+			Headers:      livetv.CleanInputHeaders(st.BehaviorHints.ProxyHeaders.Request),
 		})
 	}
 	return out
 }
 
 // addonInputsOf keeps the add-on's own inputs of a stored channel.
-func addonInputsOf(inputs []livetv.StreamSource) []livetv.StreamSource {
+func addonInputsOf(sourceID string, inputs []livetv.StreamSource) []livetv.StreamSource {
 	var out []livetv.StreamSource
 	for _, in := range inputs {
 		if strings.HasPrefix(in.ID, livetv.AddonInputPrefix) {
+			if in.AuthSourceID == "" {
+				in.AuthSourceID = sourceID
+			}
 			out = append(out, in)
 		}
 	}

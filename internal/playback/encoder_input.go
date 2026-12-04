@@ -27,6 +27,9 @@ type encoderInputScope struct {
 	pending                  int
 	done                     chan struct{}
 	callback                 func(error)
+	readCtx                  context.Context
+	cancelReads              context.CancelFunc
+	pauseDone                chan struct{}
 }
 
 func (*encoderInputScope) String() string   { return "encoder input lease" }
@@ -95,6 +98,7 @@ func (s *encoderInputScope) ClaimInput(callback func(error)) error {
 		return core.ErrNotAvailable
 	}
 	s.claimed, s.callback = true, callback
+	s.readCtx, s.cancelReads = context.WithCancel(context.Background())
 	return nil
 }
 func (s *encoderInputScope) InputDone() <-chan struct{} { return s.done }
@@ -145,17 +149,52 @@ func (s *encoderInputScope) HeadersForInput(input string) (map[string]string, er
 	}
 	return map[string]string{core.EncoderInputScopeHeader: s.id}, nil
 }
-func (s *encoderInputScope) begin(g *generation) (func(), bool) {
+func (s *encoderInputScope) begin(g *generation) (context.Context, func(), bool) {
 	s.mu.Lock()
-	if !s.claimed || s.sealed || !s.matches(g) || !s.sourceActive() {
+	if !s.claimed || s.sealed || s.pauseDone != nil || !s.matches(g) || !s.sourceActive() {
 		s.mu.Unlock()
-		return nil, false
+		return nil, nil, false
 	}
 	s.pending++
+	readCtx := s.readCtx
 	s.mu.Unlock()
 	var once sync.Once
-	return func() { once.Do(func() { s.mu.Lock(); s.pending--; s.mu.Unlock(); s.drain() }) }, true
+	return readCtx, func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.pending--
+			if s.pending == 0 && s.pauseDone != nil {
+				close(s.pauseDone)
+			}
+			s.mu.Unlock()
+			s.drain()
+		})
+	}, true
 }
+func (s *encoderInputScope) PauseInput() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pauseDone == nil {
+		s.pauseDone = make(chan struct{})
+		if s.cancelReads != nil {
+			s.cancelReads()
+		}
+		if s.pending == 0 {
+			close(s.pauseDone)
+		}
+	}
+	return s.pauseDone
+}
+
+func (s *encoderInputScope) ResumeInput() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pauseDone != nil && s.pending == 0 && !s.sealed {
+		s.pauseDone = nil
+		s.readCtx, s.cancelReads = context.WithCancel(context.Background())
+	}
+}
+
 func (s *encoderInputScope) SealInput() {
 	s.mu.Lock()
 	s.sealed = true

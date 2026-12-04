@@ -49,7 +49,8 @@ type Section struct {
 	UUID     string // stable; derived from the machine identifier when empty
 	Language string
 	// LibraryID is the stable integer identity in the libraries store.
-	LibraryID frontend.LibraryID
+	LibraryID          frontend.LibraryID
+	GeneratedCatalogue bool
 	// PluginID and KindKey are set for plugin-provided libraries (empty for
 	// built-in and filter libraries).
 	PluginID     string
@@ -156,6 +157,7 @@ type Server struct {
 	guidResolveMu    sync.Mutex
 	liveLogoKeyOnce  sync.Once
 	liveLogoKey      []byte
+	publishedLogos   publishedLiveLogoIndex
 	guidResolving    map[string]bool
 	home             *homeCache
 
@@ -196,6 +198,7 @@ type Server struct {
 	versionFlows      *versionFlowStore
 	variantWatch      variantWatches
 	plezyReasks       plezyReaskStore
+	queueProbeWaits   queueProbeWaits
 	downloads         frontend.DownloadQueueStore
 	queues            frontend.PlayQueues
 	sessions          *sessionActivities
@@ -207,6 +210,7 @@ type Server struct {
 	readCaps          *readCapabilityStore
 	deliveryGrants    *deliveryGrantStore
 	recentClients     recentPartClients
+	sourceEnded       sourceEnded
 	companion         *companionRelay
 	liveManifests     liveManifestRefetches
 	extraPlay         *extraPlayStore
@@ -994,9 +998,9 @@ func (s *Server) buildSections() []Section {
 	}
 	secs := s.d.Sections
 	if len(secs) == 0 {
-		secs = []Section{{ID: 1, Type: frontend.TypeMovie}}
+		secs = []Section{{ID: 1, Type: frontend.TypeMovie, GeneratedCatalogue: true}}
 		if !s.cfg().Spike.Enabled {
-			secs = append(secs, Section{ID: 2, Type: frontend.TypeShow})
+			secs = append(secs, Section{ID: 2, Type: frontend.TypeShow, GeneratedCatalogue: true})
 		}
 	}
 	out := make([]Section, len(secs))

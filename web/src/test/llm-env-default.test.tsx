@@ -1,0 +1,72 @@
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it } from "vitest";
+import { renderApp } from "./harness";
+
+afterEach(cleanup);
+
+it("shows Built in on Overview and Language model tab when using the environment default", async () => {
+  renderApp("/services/overview", { envBuiltInAI: true });
+
+  const toggle = await screen.findByRole("switch", { name: "Language model enabled" });
+  expect(toggle).toBeChecked();
+  expect(await screen.findByText("Built in")).toBeInTheDocument();
+
+  cleanup();
+  renderApp("/services/llm", { envBuiltInAI: true });
+
+  expect(
+    await screen.findByText(
+      "Using the built-in language model. Choose a provider to use your own.",
+    ),
+  ).toBeInTheDocument();
+  expect(screen.getAllByText("Built in").length).toBeGreaterThanOrEqual(2);
+  expect(screen.getByRole("switch", { name: "Language model account enabled" })).toBeChecked();
+  expect(screen.queryByLabelText("Endpoint URL")).toBeNull();
+  expect(screen.queryByLabelText("API key")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Model" })).toBeNull();
+  expect(screen.queryByText(/Configure a language model/i)).toBeNull();
+});
+
+it("clears Built in when the owner switches the language model off", async () => {
+  const { fake } = renderApp("/services/llm", { envBuiltInAI: true });
+
+  const toggle = await screen.findByRole("switch", { name: "Language model account enabled" });
+  expect(toggle).toBeChecked();
+  expect(
+    await screen.findByText(
+      "Using the built-in language model. Choose a provider to use your own.",
+    ),
+  ).toBeInTheDocument();
+
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(fake.state.config.llm.enabled).toBe(false));
+  expect(fake.state.config.llm.builtIn).toBeUndefined();
+  await waitFor(() =>
+    expect(
+      screen.queryByText("Using the built-in language model. Choose a provider to use your own."),
+    ).toBeNull(),
+  );
+  expect(screen.queryByText("Built in")).toBeNull();
+});
+
+it("switches from Built in to an owner-chosen provider and saves it", async () => {
+  const { fake } = renderApp("/services/llm", { envBuiltInAI: true });
+
+  const providerTrigger = await screen.findByRole("button", { name: "Provider" });
+  expect(providerTrigger).toHaveTextContent("Built in");
+  fireEvent.click(providerTrigger);
+  fireEvent.click(await screen.findByRole("option", { name: /Anthropic — Claude/ }));
+
+  const keyInput = await screen.findByLabelText("API key");
+  fireEvent.change(keyInput, { target: { value: "sk-ant-owner" } });
+  fireEvent.click(await screen.findByRole("button", { name: "Model" }));
+  fireEvent.click(await screen.findByRole("option", { name: /claude-opus-5-5/ }));
+
+  fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+
+  await waitFor(() => expect(fake.state.config.llm.provider).toBe("anthropic"));
+  expect(fake.state.config.llm.model).toBe("claude-opus-5-5");
+  expect(fake.state.config.llm.builtIn).toBeUndefined();
+  await waitFor(() => expect(screen.queryByText("Built in")).toBeNull());
+});

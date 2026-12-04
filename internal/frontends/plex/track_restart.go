@@ -158,6 +158,25 @@ func (t *trackRestarts) release(k playIdentityKey, selection, live string, now t
 	return e.release, true
 }
 
+func (t *trackRestarts) pending(k playIdentityKey, now time.Time) bool {
+	if t == nil || !k.valid() {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.m[k]
+	return e != nil && e.pinned && now.Sub(e.at) <= trackRestartWindow
+}
+
+func (s *Server) admittedSession(k playIdentityKey) (*frontend.PlaySession, bool) {
+	if pb := s.playback(); pb != nil {
+		if id := s.playIDs.admittedPlayID(k); id != "" {
+			return pb.Session(id)
+		}
+	}
+	return nil, false
+}
+
 // liveRelease is the release the playback session for this viewer, client
 // and title reads now (after any failover), or "".
 func (s *Server) liveRelease(userID int64, clientID string, key frontend.RatingKey) string {
@@ -165,7 +184,10 @@ func (s *Server) liveRelease(userID int64, clientID string, key frontend.RatingK
 	if pb == nil {
 		return ""
 	}
-	ps, ok := pb.SessionFor(userID, clientID, key)
+	ps, ok := s.admittedSession(playIdentityKey{userID: userID, clientID: clientID, key: key})
+	if !ok {
+		ps, ok = pb.SessionFor(userID, clientID, key)
+	}
 	if !ok || ps == nil || ps.PreparedOnly || ps.Resolution == nil {
 		return ""
 	}

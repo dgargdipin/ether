@@ -152,7 +152,18 @@ function scanRoot(
   }
 }
 
-function scan(ctx: PluginContext, roots = read<string[]>(ctx.ether.folders.roots())) {
+// An unconfigured install has no folder grants. Older conformance hosts did
+// not implement folders.roots at all, so treat that the same as an empty grant
+// set: a scheduled scan is still successful and simply clears stale state.
+function folderRoots(ctx: PluginContext): string[] {
+  try {
+    return read<string[]>(ctx.ether.folders.roots()) || [];
+  } catch {
+    return [];
+  }
+}
+
+function scan(ctx: PluginContext, roots = folderRoots(ctx)) {
   const byId: Record<string, Item[]> = {};
   const unmatched: Unmatched[] = [];
   const matched = new Set<string>();
@@ -180,6 +191,19 @@ export function createPlugin(host?: EtherHost) {
       job(_req, ctx) {
         scan(ctx);
         return { ok: true };
+      },
+      fileCoverage({ root, paths }, ctx) {
+        const matched = new Map<string, boolean>();
+        const covered = paths.filter((path) => {
+          const head = path.split("/", 1)[0];
+          let found = matched.get(head);
+          if (found === undefined) {
+            found = read<string | null>(ctx.ether.kv.get(matchedKey(root, head))) !== null;
+            matched.set(head, found);
+          }
+          return found;
+        });
+        return { covered };
       },
       stream(req, ctx) {
         const parts = req.id.match(/^tmdb:(\d+)(?::(\d+):(\d+))?$/);
@@ -281,7 +305,7 @@ export function createPlugin(host?: EtherHost) {
           read<string | null>(ctx.ether.kv.get("unmatched")),
           [],
         ) as Unmatched[];
-        const roots = read<string[]>(ctx.ether.folders.roots());
+        const roots = folderRoots(ctx);
         if (
           req.action !== "match" ||
           !input.root ||

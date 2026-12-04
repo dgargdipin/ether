@@ -205,6 +205,29 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 			}
 			row := original[indices[next]]
 			next++
+			if placement.Title != "" {
+				row.Title = placement.Title
+			}
+			// Preserve only entries already authorized in the source row. Layout
+			// may remove watched titles or trim a ranked selection.
+			if len(placement.Entries) != len(row.Entries) {
+				allowed := make(map[core.NeutralEntryRef]frontend.RowEntry, len(row.Entries))
+				for _, entry := range row.Entries {
+					allowed[core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry)}] = entry
+				}
+				entries := make([]frontend.RowEntry, 0, len(placement.Entries))
+				for _, entry := range placement.Entries {
+					key := core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry)}
+					if original, ok := allowed[key]; ok {
+						entries = append(entries, original)
+						delete(allowed, key)
+					}
+				}
+				if len(entries) == 0 {
+					continue
+				}
+				row.Entries = entries
+			}
 			row.Layout, row.Style, row.Rank = placement.Layout, placement.Style, placement.Rank
 			row.PreviewOnFocus = placement.PreviewOnFocus
 			row.RankedTop10 = placement.RankedTop10

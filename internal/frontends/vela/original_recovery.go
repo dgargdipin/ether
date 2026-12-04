@@ -63,6 +63,7 @@ func (i *instance) pollOriginalRecovery(ctx context.Context, v *frontend.Viewer,
 		active.autoReason = frontend.AutoSourceSelection
 	}
 	active.release, active.media = frontend.Release{ID: state.ReleaseID}, state.Media
+	active.releaseName = state.ReleaseName
 	versionPlan := object{}
 	cold := i.attachPlaybackVersions(ctx, v, device, item, caps, active, versionPlan)
 

@@ -22,7 +22,8 @@ type Command struct {
 	// Background runs the process below live outputs' scheduling priority
 	// (copy-only playback and background jobs): a real-time Live TV encoder
 	// must not miss its segment deadline because the host is busy.
-	Background bool
+	Background      bool
+	PreviewPriority bool
 }
 
 // Process is a started long-running command (an ffmpeg HLS run).
@@ -83,7 +84,9 @@ func (ExecRunner) Start(c Command) (Process, error) {
 	}
 	cmd := exec.Command(executable, append([]string{guardianArg, path}, c.Args...)...)
 	cmd.Env = append(os.Environ(), guardianEnv+"=1")
-	if c.Background {
+	if c.PreviewPriority {
+		cmd.Env = append(cmd.Env, guardianPriorityEnv+"=preview")
+	} else if c.Background {
 		cmd.Env = append(cmd.Env, guardianPriorityEnv+"=background")
 	}
 	cmd.Stdin = control

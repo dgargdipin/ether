@@ -168,7 +168,7 @@ func (m *Manager) prepareDamageAlternate(g *generation) {
 		if direct {
 			alternates = orderExactSizeFirst(alternates, g.res.Release)
 		}
-		res, err := m.nextResolution(ctx, s, tried, alternates)
+		res, err := m.nextResolutionTracking(ctx, s, &tried, nil, alternates, searchKnownAlternates)
 		if err != nil || ctx.Err() != nil {
 			return
 		}

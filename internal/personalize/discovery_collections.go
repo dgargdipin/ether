@@ -660,6 +660,14 @@ func (c *reviewCollections) CollectionCardPage(ctx context.Context, u *core.User
 	return source.CollectionCardPage(ctx, u, key, after, offset, limit)
 }
 
+func (c *reviewCollections) CollectionLayoutMembers(ctx context.Context, u *core.User, key core.RatingKey) (core.Collection, []core.CollectionCardMember, error) {
+	source, ok := c.base.(core.CollectionLayoutMembers)
+	if !ok {
+		return core.Collection{}, nil, core.ErrNotFound
+	}
+	return source.CollectionLayoutMembers(ctx, u, key)
+}
+
 // VisitCollectionMemberPages forwards catalogue membership without opening
 // review collections, which answer their own visibility from viewer history.
 func (c *reviewCollections) VisitCollectionMemberPages(ctx context.Context, u *core.User, keys []core.RatingKey, size int, visit func(map[core.RatingKey]core.Page) ([]core.RatingKey, error)) error {

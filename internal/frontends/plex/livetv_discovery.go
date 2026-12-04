@@ -44,7 +44,7 @@ type liveDiscoveryCache struct {
 // requests never expand the whole guide or sort the lineup.
 // At most eight viewers are retained, refreshed on demand after five minutes.
 func (s *Server) liveDiscoverySnapshot(ctx context.Context, viewer *frontend.User) *liveDiscoverySnapshot {
-	if !s.liveTVEnabled() || viewer == nil {
+	if !s.liveTVEnabled() || viewer == nil || !s.svc().liveTV.VisibleTo(ctx, viewer) {
 		return nil
 	}
 	id := int64(0)

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/logredact"
 	"io"
 	"math"
 	"net/http"
@@ -16,6 +15,9 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/retryafter"
 )
 
@@ -168,7 +170,7 @@ func (c *Client) Close() {
 	}
 }
 
-func (c *Client) buildURL(path string, q url.Values, cfg clientSettings) string {
+func (c *Client) buildURLs(path string, q url.Values, cfg clientSettings) (fullURL, sanitizedURL string) {
 	// Work on a copy: the caller's values may be reused (a coalesced
 	// waiter retries with them) and must never accumulate the api_key.
 	if q == nil {
@@ -182,14 +184,20 @@ func (c *Client) buildURL(path string, q url.Values, cfg clientSettings) string 
 	if lang := q.Get("language"); lang != "" {
 		q.Set("language", MetadataLanguage(lang))
 	}
+	q.Del("api_key")
+	base := c.opts.baseURL + path
+	sanitizedURL = base
+	if enc := q.Encode(); enc != "" {
+		sanitizedURL += "?" + enc
+	}
 	if !cfg.bearer && cfg.key != "" {
 		q.Set("api_key", cfg.key)
 	}
-	u := c.opts.baseURL + path
+	fullURL = base
 	if enc := q.Encode(); enc != "" {
-		u += "?" + enc
+		fullURL += "?" + enc
 	}
-	return u
+	return fullURL, sanitizedURL
 }
 
 // getJSON performs a cached, coalesced GET and decodes into out.
@@ -216,25 +224,29 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, er
 	if cfg.key == "" {
 		return nil, ErrNoKey
 	}
-	full := c.buildURL(path, q, cfg)
-	cacheKey := strconv.FormatUint(cfg.generation, 10) + ":" + full
+	full, sanitized := c.buildURLs(path, q, cfg)
+	cacheKey := strconv.FormatUint(cfg.generation, 10) + ":" + sanitized
 	// Cache hit (fresh).
 	c.mu.Lock()
 	if e, ok := c.cache.get(cacheKey); ok && time.Now().Before(e.expires) {
 		body := append([]byte(nil), e.body...)
 		c.mu.Unlock()
+		c.logCache(ctx, "tmdb: cache hit", path, false)
 		return body, nil
 	}
 	c.mu.Unlock()
+	digest := cacheDigest(sanitized)
 	// The request runs on the leading caller's context; if that caller gives
 	// up, a waiter retries with its own.
 	body, err := c.flights.Do(ctx, cacheKey, func(ctx context.Context) ([]byte, error) {
+		now := time.Now()
 		c.mu.Lock()
 		e, cached := c.cache.get(cacheKey)
 		epoch := c.cacheEpoch
-		if cached && time.Now().Before(e.expires) {
+		if cached && now.Before(e.expires) {
 			// Filled by a request that finished as this one started.
 			c.mu.Unlock()
+			c.logCache(ctx, "tmdb: cache hit", path, false)
 			return e.body, nil
 		}
 		// Keep the stale body with its ETag: the entry may be evicted while
@@ -247,21 +259,48 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, er
 		}
 		c.mu.Unlock()
 
-		body, newETag, notModified, err := c.doWithRetry(ctx, full, etag, cfg)
+		if !cached && c.disk != nil {
+			if de, ok := c.disk.get(digest); ok {
+				if now.Before(de.expires) {
+					c.mu.Lock()
+					if c.generation == cfg.generation && c.cacheEpoch == epoch {
+						c.cache.put(cacheKey, de, now)
+					}
+					c.mu.Unlock()
+					c.logCache(ctx, "tmdb: disk cache hit", path, false)
+					return de.body, nil
+				}
+				if de.etag != "" && now.Sub(de.expires) <= staleRetention {
+					etag, staleBody = de.etag, de.body
+				}
+			}
+		}
+
+		c.logCache(ctx, "tmdb: cache miss", path, etag != "")
+		body, newETag, notModified, err := c.doWithRetry(ctx, path, full, etag, cfg)
 		if err != nil {
 			return nil, err
 		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
+		now = time.Now()
 		if notModified {
 			body = staleBody
 		}
-		if c.generation == cfg.generation && c.cacheEpoch == epoch {
-			if notModified {
-				c.cache.put(cacheKey, cacheEntry{body: staleBody, etag: etag, expires: time.Now().Add(c.opts.cacheTTL)}, time.Now())
-			} else {
-				c.cache.put(cacheKey, cacheEntry{body: append([]byte(nil), body...), etag: newETag, expires: time.Now().Add(c.opts.cacheTTL)}, time.Now())
-			}
+		entry := cacheEntry{
+			body:    append([]byte(nil), body...),
+			etag:    newETag,
+			expires: now.Add(c.opts.cacheTTL),
+		}
+		if notModified {
+			entry.etag = etag
+		}
+		c.mu.Lock()
+		shouldStore := c.generation == cfg.generation && c.cacheEpoch == epoch
+		if shouldStore {
+			c.cache.put(cacheKey, entry, now)
+		}
+		c.mu.Unlock()
+		if shouldStore && c.disk != nil {
+			c.disk.put(digest, entry)
 		}
 		return body, nil
 	})
@@ -271,11 +310,40 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, er
 	return append([]byte(nil), body...), nil
 }
 
-func (c *Client) doWithRetry(ctx context.Context, full, etag string, cfg clientSettings) (body []byte, newETag string, notModified bool, err error) {
+// endpointGroup exposes a fixed endpoint category in place of a request URL
+// or provider-specific identifier embedded in the path.
+func endpointGroup(path string) string {
+	group, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	switch group {
+	case "movie", "tv", "person", "collection", "search", "discover", "find", "genre", "trending", "configuration", "watch":
+		return group
+	default:
+		return "other"
+	}
+}
+
+func (c *Client) logCache(ctx context.Context, message, path string, revalidating bool) {
+	if debuggate.Enabled(ctx, c.log) {
+		c.log.DebugContext(ctx, message, "endpoint", endpointGroup(path), "revalidating", revalidating)
+	}
+}
+
+func (c *Client) logAttempt(ctx context.Context, start time.Time, message, path string, attempt, status int, retryIn time.Duration, err error) {
+	if start.IsZero() {
+		return
+	}
+	c.log.DebugContext(ctx, message, "endpoint", endpointGroup(path), "attempt", attempt,
+		"status", status, "duration", time.Since(start), "retry_in", retryIn, "outcome", logredact.ErrorKind(err))
+}
+
+func (c *Client) doWithRetry(ctx context.Context, path, full, etag string, cfg clientSettings) (body []byte, newETag string, notModified bool, err error) {
 	if c.brk.open(time.Now()) {
+		if debuggate.Enabled(ctx, c.log) {
+			c.log.DebugContext(ctx, "tmdb: circuit open", "endpoint", endpointGroup(path))
+		}
 		return nil, "", false, ErrUnavailable
 	}
-	body, newETag, notModified, err = c.doAttempts(ctx, full, etag, cfg)
+	body, newETag, notModified, err = c.doAttempts(ctx, path, full, etag, cfg)
 	switch {
 	case err != nil && ctx.Err() != nil:
 		// The caller gave up; that says nothing about TMDB.
@@ -302,7 +370,10 @@ func retryableFailure(err error) bool {
 	return true
 }
 
-func (c *Client) doAttempts(ctx context.Context, full, etag string, cfg clientSettings) (body []byte, newETag string, notModified bool, err error) {
+func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg clientSettings) (body []byte, newETag string, notModified bool, err error) {
+	if cfg.operator {
+		ctx = egress.WithOperatorCredential(ctx)
+	}
 	var lastErr error
 	backoff := 500 * time.Millisecond
 	for attempt := 0; attempt <= c.opts.maxRetries; attempt++ {
@@ -321,9 +392,11 @@ func (c *Client) doAttempts(ctx context.Context, full, etag string, cfg clientSe
 		if etag != "" {
 			req.Header.Set("If-None-Match", etag)
 		}
+		start := debuggate.Start(ctx, c.log)
 		resp, err := c.opts.httpClient.Do(req)
 		if err != nil {
 			lastErr = redactURLError(err)
+			c.logAttempt(ctx, start, "tmdb: request failed", path, attempt+1, 0, 0, lastErr)
 			if ctx.Err() != nil {
 				return nil, "", false, ctx.Err()
 			}
@@ -335,18 +408,24 @@ func (c *Client) doAttempts(ctx context.Context, full, etag string, cfg clientSe
 			resp.Body.Close()
 			if rerr != nil {
 				lastErr = rerr
+				c.logAttempt(ctx, start, "tmdb: request read failed", path, attempt+1, resp.StatusCode, 0, rerr)
 			} else if resp.StatusCode == http.StatusNotModified {
+				c.logAttempt(ctx, start, "tmdb: request", path, attempt+1, resp.StatusCode, 0, nil)
 				return nil, etag, true, nil
 			} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				// Validate before caching: a gateway's malformed 200 response
 				// must not keep failing metadata reads for the entire cache TTL.
 				if len(b) > 32<<20 || !json.Valid(b) {
-					return nil, "", false, errors.New("tmdb: invalid or oversized JSON response")
+					err := errors.New("tmdb: invalid or oversized JSON response")
+					c.logAttempt(ctx, start, "tmdb: invalid response", path, attempt+1, resp.StatusCode, 0, err)
+					return nil, "", false, err
 				}
+				c.logAttempt(ctx, start, "tmdb: request", path, attempt+1, resp.StatusCode, 0, nil)
 				return b, resp.Header.Get("ETag"), false, nil
 			} else {
 				he := parseHTTPError(resp.StatusCode, b)
 				if resp.StatusCode == http.StatusNotFound {
+					c.logAttempt(ctx, start, "tmdb: request", path, attempt+1, resp.StatusCode, 0, he)
 					return nil, "", false, fmt.Errorf("%w: %v", core.ErrNotFound, he)
 				}
 				if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
@@ -356,14 +435,17 @@ func (c *Client) doAttempts(ctx context.Context, full, etag string, cfg clientSe
 						wait = ra
 					}
 					if attempt < c.opts.maxRetries && !c.brk.open(time.Now()) {
+						c.logAttempt(ctx, start, "tmdb: rate-limit backoff", path, attempt+1, resp.StatusCode, wait, he)
 						if err := sleepCtx(ctx, wait); err != nil {
 							return nil, "", false, err
 						}
 						backoff *= 2
 						continue
 					}
+					c.logAttempt(ctx, start, "tmdb: request", path, attempt+1, resp.StatusCode, 0, he)
 					return nil, "", false, he
 				}
+				c.logAttempt(ctx, start, "tmdb: request", path, attempt+1, resp.StatusCode, 0, he)
 				return nil, "", false, he
 			}
 		}
@@ -448,20 +530,30 @@ func (c *Client) getFreshJSON(ctx context.Context, path string, q url.Values, ou
 	if cfg.key == "" {
 		return ErrNoKey
 	}
-	full := c.buildURL(path, q, cfg)
-	body, etag, _, err := c.doWithRetry(ctx, full, "", cfg)
+	full, sanitized := c.buildURLs(path, q, cfg)
+	body, etag, _, err := c.doWithRetry(ctx, path, full, "", cfg)
 	if err != nil {
 		return err
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("tmdb: decode %s: %w", path, err)
 	}
+	now := time.Now()
+	entry := cacheEntry{
+		body:    append([]byte(nil), body...),
+		etag:    etag,
+		expires: now.Add(c.opts.cacheTTL),
+	}
 	c.mu.Lock()
-	if c.generation == cfg.generation {
+	shouldStore := c.generation == cfg.generation
+	if shouldStore {
 		c.cacheEpoch++
-		key := strconv.FormatUint(cfg.generation, 10) + ":" + full
-		c.cache.put(key, cacheEntry{body: append([]byte(nil), body...), etag: etag, expires: time.Now().Add(c.opts.cacheTTL)}, time.Now())
+		key := strconv.FormatUint(cfg.generation, 10) + ":" + sanitized
+		c.cache.put(key, entry, now)
 	}
 	c.mu.Unlock()
+	if shouldStore && c.disk != nil {
+		c.disk.put(cacheDigest(sanitized), entry)
+	}
 	return nil
 }

@@ -16,6 +16,7 @@ export function PosterProviders({ onSaved }: { onSaved: () => void }) {
         <h3 data-setting="poster-source">{t("Poster source")}</h3>
       </div>
       <SearchSelect
+        className="w-full"
         ariaLabel={t("Poster source")}
         options={[
           { value: "tmdb", label: "TMDB" },

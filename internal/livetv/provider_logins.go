@@ -120,11 +120,9 @@ func (s *Service) refreshLogins(ctx context.Context, src *Source, primary []Chan
 			a.Password = l.Password
 			acct, _, err := newXtreamAPI(s, &a).account(ctx, s.o.Now())
 			l.Account = acct
-			if err != nil {
+			if err != nil && l.Account == nil {
 				l.Error = "login unavailable"
-				if l.Account == nil {
-					l.Account = &ProviderAccount{Status: "Disabled", CheckedAt: s.o.Now()}
-				}
+				l.Account = &ProviderAccount{Status: "Disabled", Inferred: true, CheckedAt: s.o.Now()}
 			}
 			continue
 		}
@@ -133,13 +131,13 @@ func (s *Service) refreshLogins(ctx context.Context, src *Source, primary []Chan
 		text, err := s.readURLWith(ctx, l.PlaylistURL, maxPlaylistBytes, nil, "playlist")
 		if err != nil {
 			l.Error = "could not fetch this login's playlist"
-			l.Account = &ProviderAccount{Status: "Disabled", CheckedAt: s.o.Now()}
+			l.Account = &ProviderAccount{Status: "Disabled", Inferred: true, CheckedAt: s.o.Now()}
 			continue
 		}
 		cs, err := ParseM3U(strings.NewReader(text), src.ID)
 		if err != nil {
 			l.Error = "could not read this login's playlist"
-			l.Account = &ProviderAccount{Status: "Disabled", CheckedAt: s.o.Now()}
+			l.Account = &ProviderAccount{Status: "Disabled", Inferred: true, CheckedAt: s.o.Now()}
 			continue
 		}
 		mapped, err := matchLoginLineup(primary, cs)
@@ -262,17 +260,31 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 			delete(p.failed, key)
 		}
 	}
+	// inactive counts logins the provider itself reports disabled or
+	// expired; other counts every other login considered (cooling off,
+	// playlist unreachable, or tried). Only when every login is inactive is
+	// the account the reason, and the tune says so instead of "all
+	// connections in use". A playlist that could not be fetched says
+	// nothing about the account.
+	inactive, other := 0, 0
 	for index, candidate := range candidates {
 		if strings.HasPrefix(raw, "vod:") && candidate.ID != "primary" {
 			continue
 		}
 		if candidate.Error != "" || now.Before(p.failed[source+"\x00"+candidate.ID]) {
+			other++
 			continue
 		}
 		a := candidate.Account
 		if a != nil && ((a.Status != "" && !strings.EqualFold(a.Status, "active")) || (a.ExpiresAt != nil && !now.Before(*a.ExpiresAt))) {
+			if a.Inferred {
+				other++
+			} else {
+				inactive++
+			}
 			continue
 		}
+		other++
 		target := raw
 		h := headers.Clone()
 		if candidate.ID != "primary" {
@@ -364,6 +376,9 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 			return l, nil
 		}
 	}
+	if inactive > 0 && other == 0 {
+		return nil, ErrProviderAccountInactive
+	}
 	return nil, ErrProviderBusy
 }
 
@@ -450,8 +465,19 @@ func (s *Service) failedLogin(l *loginLease) {
 	// simultaneous owner edit or refresh on another node.
 	ctx, cancel := context.WithTimeout(s.serviceContext(), 2*time.Second)
 	defer cancel()
+	tx, err := s.o.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return
+	}
+	if err := s.lockSourceEdits(ctx, tx, []string{l.source}); err != nil {
+		return
+	}
 	var before []byte
-	if err := s.o.DB.QueryRowContext(ctx, `SELECT data FROM livetv_sources WHERE id=?`, l.source).Scan(&before); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT data FROM livetv_sources WHERE id=?`, l.source).Scan(&before); err != nil {
 		return
 	}
 	src, _, err := s.decodeSource(before)
@@ -463,6 +489,7 @@ func (s *Service) failedLogin(l *loginLease) {
 			src.Account = &ProviderAccount{}
 		}
 		src.Account.Status = "Disabled"
+		src.Account.Inferred = true
 	} else {
 		for i := range src.Logins {
 			if src.Logins[i].ID == l.accountID {
@@ -471,6 +498,7 @@ func (s *Service) failedLogin(l *loginLease) {
 					src.Logins[i].Account = &ProviderAccount{}
 				}
 				src.Logins[i].Account.Status = "Disabled"
+				src.Logins[i].Account.Inferred = true
 			}
 		}
 	}
@@ -478,7 +506,12 @@ func (s *Service) failedLogin(l *loginLease) {
 	if err != nil {
 		return
 	}
-	_, _ = s.o.DB.ExecContext(ctx, `UPDATE livetv_sources SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, after, l.source, string(before))
+	if _, err := tx.ExecContext(ctx, `UPDATE livetv_sources SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, after, l.source, string(before)); err != nil {
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		return
+	}
 	s.forgetSourceAuth(l.source)
 }
 

@@ -15,7 +15,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 )
 
 func notFound(w http.ResponseWriter) {
@@ -295,7 +294,7 @@ func (i *instance) views(w http.ResponseWriter, r *http.Request) {
 	}
 	if lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary); ok {
 		if visible, err := lib.CatchUpLibraryVisible(r.Context(), v); err == nil && visible {
-			items = append(items, map[string]any{"id": frontend.CatchUpLibraryID, "name": frontend.CatchUpPresentationFor(r.Header.Get("Accept-Language")).Library, "type": "series", "sort_order": len(items) + 1})
+			items = append(items, map[string]any{"id": catchUpLibraryWireID, "name": frontend.CatchUpPresentationFor(r.Header.Get("Accept-Language")).Library, "type": "series", "sort_order": len(items) + 1})
 		}
 	}
 	if !published {
@@ -368,14 +367,22 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	r = r.WithContext(frontend.WithRequestMemo(r.Context()))
-	if r.PathValue("library") == frontend.CatchUpLibraryID {
-		i.catchUpSections(w, r, v, credential)
+	layout := strings.HasSuffix(r.URL.Path, "/layout")
+	rowID := r.PathValue("id")
+	view := r.PathValue("library")
+	limit, include, err := sectionLimits(r, layout, view == "")
+	if err != nil {
+		problem(w, 422, "https://siloserver.org/docs/api/v2/problems/validation_failed", "Unprocessable Entity", err.Error())
 		return
 	}
-	var configGen uint64
+	if isCatchUpLibrary(view) {
+		i.catchUpSections(w, r, v, credential, layout, rowID, limit)
+		return
+	}
+	var configGen, layoutGen uint64
 	if i.host.PageFreshness != nil {
-		configGen = i.host.PageFreshness().Config
+		freshness := i.host.PageFreshness()
+		configGen, layoutGen = freshness.Config, freshness.Layout
 	}
 	var policyGen int64
 	if source, ok := i.host.Experience.(interface {
@@ -388,53 +395,55 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	cacheKey := siloSectionKey(v, configGen, policyGen, device(r), i.pathPrefix(r), r.URL.RequestURI())
-	if cached, ok := i.cachedSections(cacheKey); ok {
-		reply(w, 200, map[string]any{"sections": cached.sections})
-		i.recordDeliveredRows(v, cached.impressions)
+	placement, native, err := i.sectionPlacement(r, v, view)
+	if err != nil {
+		sectionReadError(w, err)
 		return
 	}
+	cacheKey := siloSectionKey(v, configGen, layoutGen, policyGen, device(r), i.pathPrefix(r), r.URL.RequestURI())
+	if !layout && rowID == "" {
+		if cached, ok := i.cachedSections(cacheKey); ok {
+			reply(w, 200, map[string]any{"sections": cached.sections})
+			i.recordDeliveredRows(v, cached.impressions)
+			return
+		}
+	}
 	gen := i.sectionsGeneration(v.ID)
-	placement := frontend.PlacementHome
-	view := r.PathValue("library")
-	if view != "" && view != nowAvailableLibraryID {
-		view, err = i.nativeID(r.Context(), "library", view)
-		if err != nil {
+	fetchLimit := 0
+	if !layout && rowID == "" {
+		fetchLimit = limit
+	}
+	rows, partial, err := i.sectionRows(r, v, placement, native, fetchLimit)
+	if err != nil {
+		i.logSectionError("rows", placement, native, "", err)
+		sectionReadError(w, err)
+		return
+	}
+	projected := projectSections(rows, native != "")
+	if rowID != "" {
+		projected = selectSection(projected, rowID)
+		if len(projected) == 0 {
 			notFound(w)
 			return
 		}
 	}
-	if view != "" && view != nowAvailableLibraryID {
-		placement = frontend.PlacementLibrary
+	var entries []any
+	if layout {
+		entries = make([]any, 0, len(projected))
+		for _, section := range projected {
+			entries = append(entries, section.metadata)
+		}
+		projected = projected[:min(include, len(projected))]
 	}
-	limit := 0
-	if text := r.URL.Query().Get("item_limit"); text != "" {
-		limit, err = paging.ParseLimit(text, 0, 100)
-		if err != nil {
-			http.Error(w, "Bad Request", 400)
-			return
+	for n := range projected {
+		section := &projected[n]
+		if limit > 0 && !section.collection {
+			section.trim(limit)
 		}
 	}
-	var rows []frontend.Row
-	var partial bool
-	if view == nowAvailableLibraryID {
-		rows, err = i.snapshotHome(r, v, limit)
-	} else if pluginRows, ok, e := i.pluginLibraryRows(r, v, placement, view, limit); ok {
-		rows, partial, err = pluginRows.Rows, pluginRows.ScanTruncated, e
-	} else {
-		rows, err = i.snapshotRows(r, frontend.RowRequest{Viewer: v, Device: device(r), Placement: placement, ViewID: view, Limit: limit})
-	}
-	if err != nil {
-		i.logSectionError("rows", placement, view, "", err)
-		http.Error(w, "Unavailable", 503)
-		return
-	}
-	if view == nowAvailableLibraryID {
-		rows = onlyNowAvailable(rows)
-	}
 	var pageTitles []frontend.Title
-	for _, row := range rows {
-		pageTitles = append(pageTitles, rowTitles(row)...)
+	for _, section := range projected {
+		pageTitles = append(pageTitles, rowTitles(section.row)...)
 	}
 	pageKeys := make([]frontend.RatingKey, 0, len(pageTitles))
 	seenKey := map[frontend.RatingKey]bool{}
@@ -444,33 +453,34 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 			pageKeys = append(pageKeys, title.Key)
 		}
 	}
-	if states, e := i.host.Experience.UserData(r.Context(), v, pageKeys); e != nil {
-		i.logSectionError("user-data", placement, view, "", e)
-	} else {
-		overlays, batched := i.editionOverlays(r, v, pageKeys)
-		artwork := i.sectionArtwork(r, v, credential, pageTitles)
-		r = r.WithContext(context.WithValue(r.Context(), sectionPrepKey{}, sectionPrep{states: states, artwork: artwork, overlays: overlays, batched: batched}))
-	}
-	sections := make([]any, 0, len(rows))
-	var impressions []frontend.NeutralImpression
-	seen := map[string]int{}
-	used := map[string]bool{}
-	for _, row := range rows {
-		// Plugin surface rows are drawn by Vela from the plugin's document;
-		// Silo has no documents and the rows carry no titles.
-		if row.Layout.Present.Surface != nil {
-			continue
+	if len(pageKeys) > 0 {
+		if states, e := i.host.Experience.UserData(r.Context(), v, pageKeys); e != nil {
+			i.logSectionError("user-data", placement, view, "", e)
+		} else {
+			overlays, batched := i.editionOverlays(r, v, pageKeys)
+			artwork := i.sectionArtwork(r, v, credential, pageTitles)
+			r = r.WithContext(context.WithValue(r.Context(), sectionPrepKey{}, sectionPrep{states: states, artwork: artwork, overlays: overlays, batched: batched}))
 		}
-		if len(row.Entries) > 0 && row.Entries[0].Kind == frontend.RowEntryCollection {
-			views, err := i.host.Experience.Views(r.Context(), v)
-			if err != nil {
-				i.logSectionError("collection views", placement, view, row.ID, frontend.ErrNotAvailable)
+	}
+	sections := make([]any, 0, len(projected))
+	var impressions []frontend.NeutralImpression
+	for _, projectedSection := range projected {
+		row := projectedSection.row
+		if projectedSection.collection {
+			views, e := i.host.Experience.Views(r.Context(), v)
+			if e != nil {
 				partial = true
 			} else if section := i.collectionSection(r, v, credential, row, views); section != nil {
+				for key, value := range projectedSection.metadata {
+					if key != "item_limit" {
+						section[key] = value
+					}
+				}
 				sections = append(sections, section)
 			}
 			continue
 		}
+
 		var items []any
 		var e error
 		if row.Purpose == frontend.RowLive {
@@ -489,48 +499,51 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 			}
 			// One row that cannot be built must not take the whole page
 			// down: the home still opens with the rows that did build.
-			i.logSectionError("row", placement, view, row.ID, e)
+			i.logSectionError("row", placement, native, row.ID, e)
 			partial = true
 			continue
 		}
-		kind := siloSectionType(row, strings.Contains(r.URL.Path, "/library/"))
-		id := row.ID
-		if id == "" {
-			id = "row"
+		section := make(map[string]any, len(projectedSection.metadata)+4)
+		for key, value := range projectedSection.metadata {
+			section[key] = value
 		}
-		base := id
-		for used[id] {
-			seen[base]++
-			id = base + ":" + strconv.Itoa(seen[base])
+		section["items"] = items
+		section["item_limit"] = len(items)
+		if layout || rowID != "" || !row.ScanTruncated && (!row.More || row.RankedTop10) {
+			section["total_count"] = max(len(items), projectedSection.count)
 		}
-		used[id] = true
-		// The app shows a library tab's featured sections only in its hero,
-		// so a library whose rows were all promoted rendered as "Movies is
-		// empty". Featured is a Home distinction.
-		featured := row.Promoted && placement != frontend.PlacementLibrary
-		// The row's Look: a Hero row is featured (drawn in the hero). Every
-		// other layout (Standard, Wide, Tiles, Track list) is a plain
-		// section; "" leaves the app's own choice.
-		switch row.Layout.Present.Layout {
-		case "":
-		case "hero":
-			featured = true
-		default:
-			featured = false
+		if limit > 0 && (layout || rowID != "") && projectedSection.more {
+			section["has_more"] = true
 		}
-		section := map[string]any{"id": id, "title": row.Title, "section_type": kind, "customized": false, "featured": featured, "is_custom": kind == "custom", "item_limit": len(items), "items": items}
-		if !row.ScanTruncated && (!row.More || row.RankedTop10) {
-			section["total_count"] = len(items)
-		}
+
 		if row.Purpose != frontend.RowLive && len(items) > 0 {
 			impressions = append(impressions, deliveredSection(row, placement, len(sections), len(items)))
 		}
 		sections = append(sections, section)
 	}
-	if !partial {
-		i.storeSections(cacheKey, v.ID, gen, sections, impressions)
+	switch {
+	case layout:
+		body := map[string]any{"sections": entries}
+		if view == "" {
+			body["included_sections"] = sections
+		}
+		reply(w, 200, body)
+	case rowID != "":
+		if len(sections) == 0 {
+			if partial {
+				http.Error(w, "Unavailable", 503)
+			} else {
+				notFound(w)
+			}
+			return
+		}
+		reply(w, 200, sections[0])
+	default:
+		if !partial {
+			i.storeSections(cacheKey, v.ID, gen, sections, impressions)
+		}
+		reply(w, 200, map[string]any{"sections": sections})
 	}
-	reply(w, 200, map[string]any{"sections": sections})
 	i.recordDeliveredRows(v, impressions)
 }
 
@@ -542,12 +555,12 @@ type siloSectionPage struct {
 	impressions []frontend.NeutralImpression
 }
 
-func siloSectionKey(v *frontend.Viewer, configGen uint64, policyGen int64, dev frontend.Device, prefix, uri string) string {
+func siloSectionKey(v *frontend.Viewer, configGen, layoutGen uint64, policyGen int64, dev frontend.Device, prefix, uri string) string {
 	id := int64(0)
 	if v != nil {
 		id = v.ID
 	}
-	return strconv.FormatInt(id, 10) + "\n" + strconv.FormatUint(configGen, 10) + "\n" + strconv.FormatInt(policyGen, 10) + "\n" + dev.ID + "\n" + prefix + "\n" + uri
+	return strconv.FormatInt(id, 10) + "\n" + strconv.FormatUint(configGen, 10) + "\n" + strconv.FormatUint(layoutGen, 10) + "\n" + strconv.FormatInt(policyGen, 10) + "\n" + dev.ID + "\n" + prefix + "\n" + uri
 }
 
 func (i *instance) cachedSections(key string) (siloSectionPage, bool) {
@@ -1345,13 +1358,13 @@ func (i *instance) homeCapabilities(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	reply(w, 200, map[string]any{"state": "available", "allowed": true, "section_item_limit_max": 100, "collection_rows": true})
+	reply(w, 200, map[string]any{"state": "available", "allowed": true, "section_item_limit_max": maxSectionItemLimit, "row_item_limit_max": maxSectionItemLimit, "include_items_max": maxLayoutIncludedSections, "collection_rows": true})
 }
 func (i *instance) browseRoutes() error {
 	for _, entry := range []struct {
 		path string
 		h    http.HandlerFunc
-	}{{"/api/v2/home/capabilities", i.homeCapabilities}, {"/api/v2/user/libraries", i.views}, {"/api/v2/home/sections", i.sections}, {"/api/v2/home/sections/{id}/items", i.homeSectionItems}, {"/api/v2/library/{library}/sections", i.sections}, {"/api/v2/recommendations/discover", i.discover}, {"/api/v2/recommendations/similar/{id}", i.similar}, {"/api/v2/watch/{id}", i.detail}, {"/api/v2/catalog/items/{id}/versions", i.detail}, {"/api/v2/catalog/items/{id}", i.detail}} {
+	}{{"/api/v2/home/capabilities", i.homeCapabilities}, {"/api/v2/user/libraries", i.views}, {"/api/v2/home/sections", i.sections}, {"/api/v2/home/layout", i.sections}, {"/api/v2/home/sections/{id}/items", i.sections}, {"/api/v2/library/{library}/sections", i.sections}, {"/api/v2/library/{library}/layout", i.sections}, {"/api/v2/library/{library}/sections/{id}/items", i.sections}, {"/api/v2/recommendations/discover", i.discover}, {"/api/v2/recommendations/similar/{id}", i.similar}, {"/api/v2/watch/{id}", i.detail}, {"/api/v2/catalog/items/{id}/versions", i.detail}, {"/api/v2/catalog/items/{id}", i.detail}} {
 		if err := i.router.Handle("GET", entry.path, entry.h); err != nil {
 			return err
 		}

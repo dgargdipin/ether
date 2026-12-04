@@ -336,6 +336,11 @@ func (s *Server) serveShelfGeneration(w http.ResponseWriter, r *http.Request) bo
 		return false
 	}
 	pr := FromContext(r.Context())
+	if monitoringOnlyClient(pr) && strings.HasPrefix(r.URL.Path, "/library/sections/") {
+		if _, ok := s.sectionParam(w, r); !ok {
+			return true
+		}
+	}
 	scope, _, valid := s.shelfScope(r.Context(), pr)
 	if !valid || g.scope != scope {
 		writeHTTPError(w, http.StatusNotFound)

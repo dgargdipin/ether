@@ -142,7 +142,8 @@ func (c *Client) CachedArtworkVariants(t *core.Title, language string) (*Images,
 	if cfg.key == "" {
 		return nil, false
 	}
-	key := strconv.FormatUint(cfg.generation, 10) + ":" + c.buildURL(p, q, cfg)
+	_, sanitized := c.buildURLs(p, q, cfg)
+	key := strconv.FormatUint(cfg.generation, 10) + ":" + sanitized
 	c.mu.Lock()
 	entry, ok := c.cache.get(key)
 	if ok && c.generation == cfg.generation && time.Now().Before(entry.expires) {

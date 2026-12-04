@@ -908,3 +908,86 @@ func TestWatchContinueWatchingRemovalAndHomeRevisionBump(t *testing.T) {
 		t.Fatalf("continueWatching: true: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestViewerFeatureOffersPreserveSavedItems(t *testing.T) {
+	h := newPlaylistHarness(t, true)
+	movie, _, _, _, _, _, _, _, _ := h.seedCatalog()
+	viewer := &core.User{ID: 1}
+	ctx := context.Background()
+	favoritesStore := h.playlists.(*favorites.Playlists).Favorites
+	subject := favorites.Subject{Kind: favorites.KindTitle, ID: movie.String()}
+	if _, err := favoritesStore.Set(ctx, viewer, subject, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := favoritesStore.SetMirror(ctx, viewer, true); err != nil {
+		t.Fatal(err)
+	}
+	normal, err := h.playlists.Create(ctx, viewer.ID, "Weekend", []core.RatingKey{movie})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror, err := h.rawBase.(core.MarkedPlaylists).MarkedPlaylist(ctx, viewer.ID, "favorites")
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := frontend.Settings{}
+	h.inst.host.Config = func() frontend.Settings { return settings }
+
+	checkOffers := func(playlists, favoritesList bool) {
+		t.Helper()
+		w, caps := h.do("tok-1", http.MethodGet, "/vela/v0/capabilities", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("capabilities: %d %s", w.Code, w.Body.String())
+		}
+		features := caps["features"].(map[string]any)
+		if features["playlists"].(map[string]any)["available"] != playlists ||
+			features["favoritesList"].(map[string]any)["available"] != favoritesList {
+			t.Fatalf("playlists=%v favoritesList=%v", features["playlists"], features["favoritesList"])
+		}
+	}
+	check := func(method, path, body string, want int) string {
+		t.Helper()
+		w, _ := h.do("tok-1", method, "/vela/v0"+path, body)
+		if w.Code != want {
+			t.Fatalf("%s %s = %d, want %d: %s", method, path, w.Code, want, w.Body.String())
+		}
+		return w.Body.String()
+	}
+
+	checkOffers(true, true)
+	settings["offerPlaylists"] = false
+	checkOffers(false, true)
+	check(http.MethodGet, "/playlists", "", http.StatusForbidden)
+	check(http.MethodPost, "/playlists/import", `{"idempotencyKey":"hidden-import"}`, http.StatusForbidden)
+
+	settings["offerPlaylists"] = true
+	settings["offerFavorites"] = false
+	checkOffers(true, false)
+	check(http.MethodGet, "/favorites/titles?role=movie", "", http.StatusForbidden)
+	watch := "/titles/" + ids.RatingKeyGUID(movie) + "/watch"
+	check(http.MethodPost, watch, `{"idempotencyKey":"hidden-heart","favorite":false}`, http.StatusForbidden)
+	how := check(http.MethodGet, "/playlists", "", http.StatusOK)
+	if !strings.Contains(how, ids.RatingKeyGUID(normal.Key)) || strings.Contains(how, ids.RatingKeyGUID(mirror.Key)) {
+		t.Fatalf("expected only the ordinary playlist: %s", how)
+	}
+	mirrorPath := "/playlists/" + ids.RatingKeyGUID(mirror.Key)
+	check(http.MethodGet, mirrorPath, "", http.StatusNotFound)
+	check(http.MethodDelete, mirrorPath, `{"idempotencyKey":"hidden-mirror"}`, http.StatusNotFound)
+	if saved, err := favoritesStore.Has(ctx, viewer, subject); !saved || err != nil {
+		t.Fatalf("saved favorite = %v, %v", saved, err)
+	}
+
+	settings["offerFavorites"] = true
+	checkOffers(true, true)
+	check(http.MethodGet, mirrorPath, "", http.StatusOK)
+	check(http.MethodGet, "/playlists/"+ids.RatingKeyGUID(normal.Key), "", http.StatusOK)
+
+	for _, key := range []string{"offerPlaylists", "offerFavorites", "offerCalendar"} {
+		if !(CapabilitiesChanged(nil, frontend.Settings{key: false})) || CapabilitiesChanged(nil, frontend.Settings{key: true}) {
+			t.Fatalf("effective %s changes should advance capabilities", key)
+		}
+		if err := (Frontend{}).ValidateSettings(frontend.Settings{key: "false"}); err == nil {
+			t.Fatalf("%s accepted a non-boolean", key)
+		}
+	}
+}

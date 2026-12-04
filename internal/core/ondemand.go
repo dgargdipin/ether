@@ -89,7 +89,7 @@ func WithOnDemandWarm(ctx context.Context, admit func(Release) bool) context.Con
 // download. A Usenet-importing add-on never marks its streams that way, so
 // such streams are never warmed or hedged.
 func OnDemandCached(r Release) bool {
-	return r.OpensOnDemand() && len(r.DebridCached) > 0 && len(r.DebridUncached) == 0
+	return r.OpensOnDemand() && len(r.DebridCached) > 0 && !r.AddonMarkedUncached()
 }
 
 // OnDemandAllowedAt reports whether ctx may open r, an on-demand stream link
@@ -133,4 +133,111 @@ func OnDemandWarmGranted(ctx context.Context, r Release) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.used && w.granted == r.ID
+}
+
+// OnDemandPlay owns add-on acquisition state across resolution, startup
+// fallback and recovery for one Play.
+type OnDemandPlay struct {
+	mu      sync.Mutex
+	seen    map[string]bool
+	active  context.CancelFunc
+	stopped bool
+	pending bool
+	opaque  bool
+}
+
+type onDemandPlayKey struct{}
+
+func WithOnDemandPlay(ctx context.Context, play *OnDemandPlay) context.Context {
+	return context.WithValue(ctx, onDemandPlayKey{}, play)
+}
+
+func OnDemandPlayFrom(ctx context.Context) *OnDemandPlay {
+	play, _ := ctx.Value(onDemandPlayKey{}).(*OnDemandPlay)
+	return play
+}
+
+// Cancel stops the current acquisition and closes admission for this Play.
+func (p *OnDemandPlay) Cancel() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopped = true
+	if p.active != nil {
+		p.active()
+	}
+}
+
+// BeginOnDemandOpen reserves the only acquisition slot and remembers identities
+// before issuing the GET. An opaque link may be the first acquisition, since
+// there is no way to rule out a duplicate submission behind a second link.
+func BeginOnDemandOpen(ctx context.Context, r Release) (context.Context, func(bool), error) {
+	if err := ctx.Err(); err != nil {
+		return ctx, nil, err
+	}
+	p := OnDemandPlayFrom(ctx)
+	if p == nil {
+		return ctx, func(bool) {}, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped || ctx.Err() != nil {
+		return ctx, nil, context.Canceled
+	}
+	if p.pending {
+		return ctx, nil, ErrPreparing
+	}
+	keys := make([]string, 0, 2)
+	for _, key := range []string{r.InfoHash, r.ContentID} {
+		if key != "" {
+			keys = append(keys, key)
+		}
+	}
+	if p.active != nil || p.opaque || (len(keys) == 0 && len(p.seen) > 0) {
+		return ctx, nil, ErrNotAvailable
+	}
+	for _, key := range keys {
+		if p.seen[key] {
+			return ctx, nil, ErrNotAvailable
+		}
+	}
+	if p.seen == nil {
+		p.seen = make(map[string]bool)
+	}
+	for _, key := range keys {
+		p.seen[key] = true
+	}
+	p.opaque = len(keys) == 0
+	work, cancel := context.WithCancel(ctx)
+	p.active = cancel
+	return work, func(pending bool) {
+		cancel()
+		p.mu.Lock()
+		p.pending = pending
+		p.active = nil
+		p.mu.Unlock()
+	}, nil
+}
+
+// AddonMarkedUncached includes explicit cache hints and provider labels
+// already carried by older release records.
+func (r Release) AddonMarkedUncached() bool {
+	return r.StreamUncached || len(r.DebridUncached) > 0
+}
+
+// SingleOnDemandAddon identifies a pool consisting entirely of one add-on's
+// playback links.
+func SingleOnDemandAddon(releases []Release) string {
+	if len(releases) == 0 || releases[0].IndexerID == "" {
+		return ""
+	}
+	id := releases[0].IndexerID
+	for _, r := range releases {
+		if !r.OpensOnDemand() || r.IndexerID != id {
+			return ""
+		}
+	}
+	return id
 }

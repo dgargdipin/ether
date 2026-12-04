@@ -31,7 +31,8 @@ import (
 // that construct App without pluginsRT.
 
 type librariesConsole struct {
-	app *App
+	app              *App
+	syncResponseWait time.Duration
 
 	once  sync.Once
 	items *pluginitems.Service
@@ -47,6 +48,7 @@ type librariesConsole struct {
 func (a *App) libraryHandlers(m map[string]http.Handler) {
 	c := &librariesConsole{app: a}
 	m["libraries"] = c.handler()
+	m["arr-integrations"] = c.arrIntegrationsHandler()
 	m["plugins-setup"] = c.setupHandler()
 }
 
@@ -205,6 +207,12 @@ func (c *librariesConsole) decorate(ctx context.Context, lib core.Library) libra
 				decl := rec.Decl
 				decl.Label = c.catalogueLabel(ctx, lib.PluginID, decl.Label, lib.Name)
 				decl.Library.Name = c.catalogueLabel(ctx, lib.PluginID, decl.Library.Name, lib.Name)
+				decl.Fields = slices.Clone(decl.Fields)
+				for i, field := range decl.Fields {
+					if slices.Contains(decl.Browse.Sorts, "field:"+field.Key) {
+						decl.Fields[i].Label = c.catalogueLabel(ctx, lib.PluginID, field.Label, field.Key)
+					}
+				}
 				dto.Kind = &decl
 				if tally, err := items.LibraryTally(ctx, lib.ID); err == nil {
 					stored := 0
@@ -287,7 +295,7 @@ func libraryScopeFilter(lib core.Library, req core.Filter) core.Filter {
 	f := req
 	f.LocalOnly = true
 	f.CatalogueSources = lib.Sources
-	if lib.Source == core.LibraryCatalog {
+	if lib.Source == core.LibraryCatalog && !lib.ArrBacked() {
 		f.ManualLibraryID = lib.ID
 	}
 	if lib.MediaType != "" {
@@ -497,29 +505,52 @@ func (c *librariesConsole) handler() http.Handler {
 				return
 			}
 		}
-		option := libraries.WithMetadataSource(source)
+		options := []libraries.CreateOption{libraries.WithMetadataSource(source)}
+		arr := slices.ContainsFunc(body.Sources, core.IsArrCatalogueSource)
+		if arr && body.CollectionID > 0 {
+			libError(w, 400, "Choose one library source")
+			return
+		}
+		if len(body.Sources) > 0 && body.CollectionID == 0 {
+			candidate := core.Library{MediaType: media, Source: core.LibraryCatalog}
+			if err := c.app.validateCatalogueSources(r.Context(), candidate, body.Sources); err != nil {
+				libError(w, 400, err.Error())
+				return
+			}
+			options = append(options, libraries.WithCatalogueSources(body.Sources))
+		}
 		var lib core.Library
 		var err error
-		if body.CollectionID > 0 {
-			lib, err = c.app.libraries.CreateCollection(r.Context(), body.Name, body.CollectionID, body.MediaType, present, option)
+		var restore core.MediaType
+		if body.CollectionID == 0 && len(body.Rules) == 0 && strings.TrimSpace(body.Name) != "" &&
+			body.CardShape == nil && body.Present == nil && body.Tabs == nil && body.MetadataSource == nil &&
+			(body.VisibilityDefault == "" || body.VisibilityDefault == "show") {
+			restore, err = c.builtinToRestore(r.Context(), body.Sources)
+			if err != nil {
+				libError(w, http.StatusInternalServerError, "Could not check for a deleted library")
+				return
+			}
+		}
+		if restore != "" {
+			// The owner is adding back a built-in Movies or TV Shows
+			// library they deleted: the original returns and its
+			// tombstone is cleared, not a second copy.
+			lib, err = c.app.libraries.RestoreBuiltin(r.Context(), restore)
+			if err == nil {
+				// Its rules apply to browsing again.
+				if err = c.app.refreshLibraryPolicies(r.Context()); err != nil {
+					libError(w, http.StatusInternalServerError, "Could not save visibility rules")
+					return
+				}
+			}
+		} else if body.CollectionID > 0 {
+			lib, err = c.app.libraries.CreateCollection(r.Context(), body.Name, body.CollectionID, body.MediaType, present, options...)
 		} else {
-			lib, err = c.app.libraries.Create(r.Context(), body.Name, body.MediaType, body.Rules, body.VisibilityDefault, present, option)
+			lib, err = c.app.libraries.Create(r.Context(), body.Name, body.MediaType, body.Rules, body.VisibilityDefault, present, options...)
 		}
 		if err != nil {
 			libError(w, libErrStatus(err), "Could not create the library")
 			return
-		}
-		if len(body.Sources) > 0 && lib.Source != core.LibraryCollection {
-			if err = c.app.validateCatalogueSources(r.Context(), lib, body.Sources); err != nil {
-				_ = c.app.libraries.Delete(r.Context(), lib.ID)
-				libError(w, 400, err.Error())
-				return
-			}
-			if err = c.app.libraries.SetSources(r.Context(), lib.ID, body.Sources); err != nil {
-				libError(w, 500, "Could not save sources")
-				return
-			}
-			lib, _ = c.app.libraries.Get(r.Context(), lib.ID)
 		}
 		if body.CardShape != nil {
 			if err = c.app.libraries.SetCardShape(r.Context(), lib.ID, *body.CardShape); err != nil {
@@ -536,6 +567,9 @@ func (c *librariesConsole) handler() http.Handler {
 				return
 			}
 			lib, _ = c.app.libraries.Get(r.Context(), lib.ID)
+		}
+		if slices.ContainsFunc(lib.Sources, scheduledCatalogueSource) {
+			c.app.wakeCatalogueSync()
 		}
 		c.app.publishLibrarySections()
 		libJSON(w, http.StatusCreated, c.decorate(r.Context(), lib))
@@ -585,6 +619,10 @@ func (c *librariesConsole) handler() http.Handler {
 			}
 		}
 		if body.Sources != nil {
+			if slices.ContainsFunc(lib.Sources, core.IsArrCatalogueSource) || slices.ContainsFunc(*body.Sources, core.IsArrCatalogueSource) {
+				libError(w, 400, "This library keeps its original integration source")
+				return
+			}
 			if err := c.app.validateCatalogueSources(ctx, lib, *body.Sources); err != nil {
 				libError(w, 400, err.Error())
 				return
@@ -592,6 +630,9 @@ func (c *librariesConsole) handler() http.Handler {
 			if err := svc.SetSources(ctx, lib.ID, *body.Sources); err != nil {
 				libError(w, 500, "Could not save sources")
 				return
+			}
+			if slices.ContainsFunc(*body.Sources, scheduledCatalogueSource) {
+				c.app.wakeCatalogueSync()
 			}
 		}
 		if body.Name != nil {
@@ -1334,14 +1375,31 @@ func (c *librariesConsole) handleSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if lib.Source != core.LibraryPlugin {
+		if lib.ArrBacked() {
+			c.app.requestArrSync(w, r, lib.Sources[0])
+			return
+		}
 		if len(lib.Sources) > 0 && c.app.catalog != nil {
+			var immediate []string
 			for _, id := range lib.Sources {
+				if scheduledCatalogueSource(id) {
+					if err := c.app.queueCatalogueSync(r.Context(), id); err != nil {
+						libError(w, 500, "Could not schedule a refresh")
+						return
+					}
+					continue
+				}
+				immediate = append(immediate, id)
 				if _, err := c.app.db.ExecContext(r.Context(), `UPDATE libraries_catalogue_state SET refreshed=0 WHERE source_id=?`, id); err != nil {
 					libError(w, 500, "Could not refresh source")
 					return
 				}
 			}
-			if err := c.app.catalog.BrowseSourceLibrary(withForceCatalogueSync(r.Context()), lib.Sources); err != nil {
+			if len(immediate) == 0 {
+				libJSON(w, http.StatusAccepted, map[string]bool{"running": true})
+				return
+			}
+			if err := c.app.catalog.BrowseSourceLibrary(withForceCatalogueSync(r.Context()), immediate); err != nil {
 				libError(w, 502, err.Error())
 				return
 			}
@@ -1395,7 +1453,11 @@ func (c *librariesConsole) handleSync(w http.ResponseWriter, r *http.Request) {
 	// Wait briefly so fast syncs (and immediate delete-guard aborts) return
 	// their final outcome directly while long syncs return 202 Accepted and
 	// report live progress via sync state and plugin Activity jobs.
-	timer := time.NewTimer(250 * time.Millisecond)
+	wait := c.syncResponseWait
+	if wait == 0 {
+		wait = 250 * time.Millisecond
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case run := <-done:
@@ -1880,4 +1942,26 @@ func resolveSchemaText(v any, resolve func(string) string) any {
 	default:
 		return v
 	}
+}
+
+// builtinToRestore identifies a deleted built-in for a plain, single-source
+// create request. Customized requests follow the regular create path.
+func (c *librariesConsole) builtinToRestore(ctx context.Context, sources []string) (core.MediaType, error) {
+	if len(sources) != 1 {
+		return "", nil
+	}
+
+	var mt core.MediaType
+	switch sources[0] {
+	case libraries.TMDBMoviesSource:
+		mt = core.TypeMovie
+	case libraries.TMDBShowsSource:
+		mt = core.TypeShow
+	default:
+		return "", nil
+	}
+	if _, deleted, err := c.app.libraries.DeletedBuiltin(ctx, mt); err != nil || !deleted {
+		return "", err
+	}
+	return mt, nil
 }

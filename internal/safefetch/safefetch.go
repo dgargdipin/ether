@@ -89,6 +89,18 @@ import (
 // scheme, or a host that resolves to a non-public address.
 var ErrBlocked = errors.New("safefetch: blocked non-public destination")
 
+// BlockedAddressError identifies an address refused by destination policy.
+type BlockedAddressError struct {
+	Host string
+	Addr netip.Addr
+}
+
+func (e *BlockedAddressError) Error() string {
+	return fmt.Sprintf("%s: %s resolves to %s", ErrBlocked, e.Host, e.Addr)
+}
+
+func (e *BlockedAddressError) Unwrap() error { return ErrBlocked }
+
 // ErrUnsupportedTransport reports a base transport the guard cannot
 // enforce its policy on: anything that is not a clonable
 // *http.Transport. Guarded clients return it instead of fetching
@@ -266,12 +278,12 @@ func (g *Guard) resolveValidatedIPs(ctx context.Context, host string, trusted, a
 	for _, ip := range ips {
 		if !trusted {
 			if !IsPublicIP(ip) {
-				return nil, fmt.Errorf("%w: %s resolves to %s", ErrBlocked, host, ip)
+				return nil, &BlockedAddressError{Host: host, Addr: ip}
 			}
 			continue
 		}
 		if !allowedTrustedIP(ip, host, allowLoopback) {
-			return nil, fmt.Errorf("%w: %s resolves to %s", ErrBlocked, host, ip)
+			return nil, &BlockedAddressError{Host: host, Addr: ip}
 		}
 	}
 	return ips, nil

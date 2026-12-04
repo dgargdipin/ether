@@ -174,21 +174,34 @@ func TestLocalOwnerAndPortalIsolation(t *testing.T) {
 	}
 }
 
-func TestBootstrapPlexSignInRequiresConfiguredClaim(t *testing.T) {
-	for _, claimed := range []bool{false, true} {
-		cfg := newStore(t, func(c *config.Config) { c.Plex.Claimed = claimed })
-		h := admin.NewHandler(admin.Deps{Config: cfg, SignIn: &fakeSignIn{}})
-		var boot struct {
-			SignInMethods []string `json:"signInMethods"`
-		}
-		decode(t, serve(h, req("GET", "/ether/api/bootstrap", "")), &boot)
-		if claimed {
-			if len(boot.SignInMethods) != 1 || boot.SignInMethods[0] != "plex" {
-				t.Fatalf("claimed server lost Plex sign-in: %v", boot.SignInMethods)
+func TestBootstrapPlexSignInAfterUnclaim(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		claimed, linked, owner bool
+		viewer                 bool
+	}{
+		{name: "fresh", claimed: false},
+		{name: "claimed", claimed: true, linked: true, owner: true, viewer: true},
+		{name: "unclaimed Plex owner", linked: true, owner: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newStore(t, func(c *config.Config) {
+				c.SetupComplete = tc.linked
+				c.Plex.Claimed = tc.claimed
+			})
+			h := admin.NewHandler(admin.Deps{Config: cfg, SignIn: &fakeSignIn{}, PlexOwnerConfigured: func() bool { return tc.linked }})
+			var boot struct {
+				SignInMethods       []string `json:"signInMethods"`
+				ViewerSignInMethods []string `json:"viewerSignInMethods"`
+				AuthRequired        bool     `json:"authRequired"`
 			}
-		} else if len(boot.SignInMethods) != 0 {
-			t.Fatalf("unclaimed server advertises Plex sign-in: %v", boot.SignInMethods)
-		}
+			decode(t, serve(h, req("GET", "/ether/api/bootstrap", "")), &boot)
+			if (len(boot.SignInMethods) == 1 && boot.SignInMethods[0] == "plex") != tc.owner ||
+				(len(boot.ViewerSignInMethods) == 1 && boot.ViewerSignInMethods[0] == "plex") != tc.viewer ||
+				boot.AuthRequired != tc.linked {
+				t.Fatalf("unexpected bootstrap: %+v", boot)
+			}
+		})
 	}
 }
 

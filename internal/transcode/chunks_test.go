@@ -78,6 +78,29 @@ func TestTimelineSnapsToDistantKeyframes(t *testing.T) {
 	}
 }
 
+// A copy with transcoded audio plans 2s segments. The default 10.4s GOP
+// (keyint 250 at 23.976 fps) is not a sparse index: every boundary must
+// still sit on a keyframe. Three 2s segments of drift gave up on it, and
+// the two mid-GOP boundaries were served as empty fragments that AVPlayer
+// stopped on (Attack on Titan, opus->E-AC3: 220 carried 10.4s, 221-222
+// empty, playback froze two seconds after a resume).
+func TestTimelineShortSegmentsSnapToTheDefaultGOP(t *testing.T) {
+	gop := 10427 * time.Millisecond
+	tl := buildTimeline(2*time.Minute, 2*time.Second, timelineOptions{
+		steadyMode: ModeCopy, snap: true, keyframes: everyKeyframe(2*time.Minute, gop)})
+	for n := 1; n < tl.Total(); n++ {
+		if st := tl.Start(n); st%gop != 0 {
+			t.Fatalf("boundary %d at %v is inside a GOP: %v", n, st, boundaries(tl))
+		}
+	}
+	// A gap far longer than any GOP is still a sparse index.
+	gap := []core.KeyframePoint{{Time: 0}, {Time: 2 * time.Second}, {Time: 40 * time.Second}, {Time: 42 * time.Second}}
+	tl = buildTimeline(time.Minute, 2*time.Second, timelineOptions{steadyMode: ModeCopy, snap: true, keyframes: gap})
+	if got := tl.Start(2); got != 4*time.Second {
+		t.Errorf("40s index gap: boundary 2 at %v, want nominal 4s: %v", got, boundaries(tl))
+	}
+}
+
 func TestTSChunkStart(t *testing.T) {
 	dir := t.TempDir()
 	pat := make([]byte, 188) // PAT: unit start, not a PES

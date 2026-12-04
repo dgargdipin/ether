@@ -36,15 +36,17 @@ func (i *instance) addNamedFacets(r *http.Request, viewer *frontend.Viewer, deta
 		}
 		var compact map[string]int32
 		if i.protocol == "emby" {
+			// Genres and studios share one Emby number space
+			// (embyNamedFacetKind), keyed "kind:id".
 			refs := make([]string, 0, len(authorized))
 			for _, name := range names {
 				if id := authorized[name]; id != "" {
-					refs = append(refs, id)
+					refs = append(refs, group.kind+":"+name)
 				}
 			}
 			compact = make(map[string]int32, len(refs))
 			for start := 0; start < len(refs); start += 250 {
-				allocated, err := i.host.IDs.CompactBatch(r.Context(), "emby", "facet-"+group.kind, refs[start:min(start+250, len(refs))])
+				allocated, err := i.host.IDs.CompactBatch(r.Context(), "emby", embyNamedFacetKind, refs[start:min(start+250, len(refs))])
 				if err != nil {
 					continue
 				}
@@ -61,7 +63,7 @@ func (i *instance) addNamedFacets(r *http.Request, viewer *frontend.Viewer, deta
 			}
 			var wireID any = id
 			if compact != nil {
-				n := compact[id]
+				n := compact[group.kind+":"+name]
 				if n <= 0 {
 					continue
 				}

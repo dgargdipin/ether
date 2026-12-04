@@ -318,8 +318,7 @@ func (s *QualitySyncer) apply(c *config.Config, name string, saved core.ProfileI
 	}
 	next := plan.Profile
 	next.Name = cur.Name
-	// Rules, plugin steps, Ether's own format scores and size policy are
-	// the owner's tuning, not part of the guide's definition.
+	// Keep owner tuning for rules, plugin steps, format scores, size and audio policy.
 	next.ReleaseRules = cur.ReleaseRules
 	next.PluginScores = cur.PluginScores
 	next.FallbackBelowMin = cur.FallbackBelowMin
@@ -327,6 +326,7 @@ func (s *QualitySyncer) apply(c *config.Config, name string, saved core.ProfileI
 	next.MaxSizeMBPerMin = cur.MaxSizeMBPerMin
 	next.EpisodeMinSizeMBPerMin = cur.EpisodeMinSizeMBPerMin
 	next.EpisodeMaxSizeMBPerMin = cur.EpisodeMaxSizeMBPerMin
+	next.Language = cur.Language
 	next.AudioLanguageMode = cur.AudioLanguageMode
 	next.AllowCam = cur.AllowCam
 	next.CustomFormatScores = maps.Clone(plan.Profile.CustomFormatScores)

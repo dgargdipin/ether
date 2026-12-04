@@ -81,6 +81,30 @@ func TestQSVProbeCachesCodecsIndependently(t *testing.T) {
 	}
 }
 
+func TestQSVDeinterlaceRequiresExecutionProbe(t *testing.T) {
+	f := features{encoders: map[string]bool{"h264_qsv": true}, filters: map[string]bool{"deinterlace_qsv": true}}
+	fr := newFakeRunner()
+	fr.runFunc = func(_ context.Context, cmd Command) error {
+		if strings.Contains(argValue(cmd.Args, "-vf"), "deinterlace_qsv") {
+			return nil
+		}
+		return errUnhandled
+	}
+	hw := detector(fr, "windows").detectQSV(context.Background(), "", f)
+	if !hw.QSVDeinterlace {
+		t.Fatal("successful QSV deinterlace graph was not admitted")
+	}
+	fr.runFunc = func(_ context.Context, cmd Command) error {
+		if strings.Contains(argValue(cmd.Args, "-vf"), "deinterlace_qsv") {
+			return errors.New("unsupported filter/device pair")
+		}
+		return errUnhandled
+	}
+	if hw := detector(fr, "windows").detectQSV(context.Background(), "", f); hw.QSVDeinterlace {
+		t.Fatal("failed QSV deinterlace graph was admitted")
+	}
+}
+
 func TestSessionQSVRuntimeRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name, first, next string

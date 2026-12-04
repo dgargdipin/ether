@@ -1,3 +1,4 @@
+import { useAppOptional } from "../../app-context";
 import { RuntimeLimitsEditor } from "./RuntimeLimitsEditor";
 import {
   Badge,
@@ -33,7 +34,7 @@ import { CatalogueTab } from "./CatalogueTab";
 import { DirectoryBrowser } from "./DirectoryBrowser";
 import { InstallDrawer } from "./InstallDrawer";
 import { InstalledPluginDrawer } from "./InstalledPluginDrawer";
-import { healthHeadline } from "./drawer/health";
+import { healthHeadline, operatorPolicyReason } from "./drawer/health";
 import { kindIcon, isAddon, kindLabel, type PluginSummary } from "./types";
 
 type TabKey = "installed" | "marketplace" | "settings";
@@ -41,6 +42,9 @@ type TabKey = "installed" | "marketplace" | "settings";
 /** Installed plugins, the marketplace and imports, on the real plugin API. */
 export default function Plugins() {
   const navigate = useNavigate();
+  const capabilities = useAppOptional()?.boot.capabilities;
+  const marketplace = capabilities?.["plugins.marketplace"] !== false;
+  const pluginCode = capabilities?.["plugins.code"] !== false;
   const { locale } = useLocale();
   const [plugins, setPlugins] = useState<PluginSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -99,10 +103,10 @@ export default function Plugins() {
         label: t("Installed"),
         count: plugins.length > 0 ? plugins.length : undefined,
       },
-      { key: "marketplace", label: t("Marketplace") },
-      { key: "settings", label: t("Settings") },
+      ...(marketplace ? [{ key: "marketplace" as const, label: t("Marketplace") }] : []),
+      ...(pluginCode ? [{ key: "settings" as const, label: t("Settings") }] : []),
     ],
-    [plugins.length, locale],
+    [plugins.length, locale, marketplace, pluginCode],
   );
   const active = useRouteTab(tabs, "installed");
 
@@ -150,8 +154,8 @@ export default function Plugins() {
               setInstallMode("file");
               setInstallUrl("");
             }}
-            onCode={() => navigate("/plugins/studio?view=code")}
-            onAI={() => navigate("/plugins/studio")}
+            onCode={pluginCode ? () => navigate("/plugins/studio?view=code") : undefined}
+            onAI={pluginCode ? () => navigate("/plugins/studio") : undefined}
           />
         </>
       }
@@ -170,16 +174,20 @@ export default function Plugins() {
               )}
               action={
                 <div className="flex flex-wrap justify-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => navigate("/plugins/marketplace")}
-                  >
-                    {t("Open the marketplace")}
-                  </Button>
-                  <Link to="/plugins/studio" className={buttonVariants({ size: "sm" })}>
-                    <Sparkles size={14} /> {t("Build a plugin")}
-                  </Link>
+                  {marketplace && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => navigate("/plugins/marketplace")}
+                    >
+                      {t("Open the marketplace")}
+                    </Button>
+                  )}
+                  {pluginCode && (
+                    <Link to="/plugins/studio" className={buttonVariants({ size: "sm" })}>
+                      <Sparkles size={14} /> {t("Build a plugin")}
+                    </Link>
+                  )}
                 </div>
               }
             />
@@ -258,8 +266,8 @@ function AddPluginMenu({
   onBrowse: () => void;
   onLink: () => void;
   onUpload: () => void;
-  onCode: () => void;
-  onAI: () => void;
+  onCode?: () => void;
+  onAI?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const item = (icon: ReactNode, title: string, hint: string, fn: () => void) => (
@@ -297,18 +305,20 @@ function AddPluginMenu({
       }
     >
       <div role="menu" aria-label={t("Add a plugin")}>
-        {item(
-          <Sparkles size={16} />,
-          t("Describe it"),
-          t("Say what you want; Ether builds and tests it"),
-          onAI,
-        )}
-        {item(
-          <Code2 size={16} />,
-          t("Write the code"),
-          t("Studio's editor with a live preview"),
-          onCode,
-        )}
+        {onAI &&
+          item(
+            <Sparkles size={16} />,
+            t("Describe it"),
+            t("Say what you want; Ether builds and tests it"),
+            onAI,
+          )}
+        {onCode &&
+          item(
+            <Code2 size={16} />,
+            t("Write the code"),
+            t("Studio's editor with a live preview"),
+            onCode,
+          )}
         {item(
           <Upload size={16} />,
           t("Upload a file"),
@@ -344,6 +354,7 @@ function PluginCard({
   onToggle: (on: boolean) => void;
 }) {
   const health = healthHeadline(plugin);
+  const blocked = plugin.healthReason === operatorPolicyReason;
   return (
     // The whole card opens the drawer; its own controls (the title button
     // for keyboards, Configure, the switch) keep their own actions.
@@ -381,7 +392,7 @@ function PluginCard({
           <h3 className="truncate font-semibold text-fg">{plugin.name}</h3>
           <div className="flex flex-wrap items-center gap-1.5">
             {!plugin.enabled ? (
-              <Badge variant="secondary">{t("Off")}</Badge>
+              <Badge variant="secondary">{health.word}</Badge>
             ) : plugin.shadow ? (
               <Badge variant="info">
                 <Eye size={12} aria-hidden /> {t("Trying out")}
@@ -409,7 +420,7 @@ function PluginCard({
         <Switch
           aria-label={t("Enable {name}", { name: plugin.name })}
           checked={plugin.enabled}
-          disabled={busy}
+          disabled={busy || blocked}
           onChange={(e) => onToggle(e.currentTarget.checked)}
         />
       </div>

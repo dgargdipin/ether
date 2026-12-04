@@ -131,11 +131,7 @@ func NewURLClient(opts URLOptions) (*URLClient, error) {
 	if transport == nil {
 		tr := egress.Transport(egress.CapPlugins)
 		tr.Proxy = func(r *http.Request) (*url.URL, error) {
-			policy := egress.Current()
-			if !policy.Enabled {
-				return nil, nil
-			}
-			return policy.SnapshotClient(egress.CapPlugins, 0).Transport.(*http.Transport).Proxy(r)
+			return egress.Current().ExplicitProxy(egress.CapPlugins, r)
 		}
 		transport = tr
 	}

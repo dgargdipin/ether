@@ -17,7 +17,8 @@ import (
 // media. An idle rung must start on that request, or neither side proceeds.
 func TestDASHLazyRepresentationStartsOnInit(t *testing.T) {
 	fr := newFakeRunner()
-	m := newTestManager(t, fr, config.Transcode{ABRLadder: true}, WithSegmentTimeout(500*time.Millisecond), withRungDwell(10*time.Second))
+	fr.dashEnd, fr.dashHold = 5*time.Second, true
+	m := newTestManager(t, fr, config.Transcode{ABRLadder: true}, WithSegmentTimeout(5*time.Second), withRungDwell(10*time.Second))
 	// Encode primary. This manager config leaves abrLadderUnderCopy false, so a copy primary would not advertise soft rungs.
 	s := startDASHSession(t, m, ladderEncodeDASHRequest(t, "init-first", 10*time.Minute))
 	if fr.startCount() != 0 {

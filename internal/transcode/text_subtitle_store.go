@@ -235,7 +235,14 @@ func (s *Session) textSubtitleDir(index int) string {
 	if s.textSubtitleSource == "" || track == nil || s.m == nil {
 		return ""
 	}
-	key := sha256.Sum256([]byte(fmt.Sprintf("v1\x00%s\x00%d\x00%d\x00%d\x00%s", s.textSubtitleSource, s.info.Size, s.info.Duration, index, track.Codec)))
+	// ASS windows stored before drawings were dropped hold vector path
+	// commands as cue text; ASS and SSA tracks read from v2 so they are
+	// collected again. Other codecs keep their windows.
+	version := "v1"
+	if assCodec(track.Codec) {
+		version = "v2"
+	}
+	key := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%s", version, s.textSubtitleSource, s.info.Size, s.info.Duration, index, track.Codec)))
 	return filepath.Join(s.m.tempDir, "subtitle-cues", hex.EncodeToString(key[:]))
 }
 

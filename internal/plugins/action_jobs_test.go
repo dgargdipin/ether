@@ -7,10 +7,14 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/config"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/config"
 )
 
 func TestHostedJobInvariants(t *testing.T) {
@@ -229,4 +233,64 @@ func TestHostedJobInvariants(t *testing.T) {
 			t.Fatalf("unstructured JSON err = %v", err)
 		}
 	})
+}
+
+func TestPluginJobLabelsAndRetention(t *testing.T) {
+	env := newTestEnv(t)
+	rec := env.installHello(t, "1.0.0")
+	finish := func(body, suffix string) {
+		t.Helper()
+		j, err := env.m.startResolverJob(rec.ID, json.RawMessage(body), nil, suffix)
+		if err != nil || j == nil {
+			t.Fatalf("start %s: job=%v err=%v", body, j, err)
+		}
+		select {
+		case <-j.done:
+		case <-time.After(30 * time.Second):
+			j.cancel()
+			t.Fatalf("job did not finish: %s", body)
+		}
+		if s := j.snapshot(); s.State != "done" {
+			t.Fatalf("job did not succeed: %+v", s)
+		}
+	}
+	for _, path := range []string{"/ether/job/sync", "/ether/job/prepare"} {
+		env.fake.routes[path] = func(Request) (Response, error) {
+			return Response{Status: http.StatusOK, Body: json.RawMessage(`{"done":true}`)}, nil
+		}
+	}
+
+	finish(`{"job":"sync","label":"$t:summary"}`, "")
+	for i := range 16 {
+		finish(`{"job":"/ether/job/prepare","label":"Prepare playback"}`, fmt.Sprintf("|item-%d", i))
+	}
+
+	r := httptest.NewRequest(http.MethodGet, "/"+rec.ID+"/jobs?locale=fr-CA", nil)
+	w := httptest.NewRecorder()
+	env.m.Handler().ServeHTTP(w, r)
+	var jobs []ActionJobStatus
+	if err := json.Unmarshal(w.Body.Bytes(), &jobs); w.Code != http.StatusOK || err != nil {
+		t.Fatalf("list jobs: status=%d body=%s err=%v", w.Code, w.Body, err)
+	}
+	if len(jobs) != 16 {
+		t.Fatalf("got %d jobs, want 16", len(jobs))
+	}
+	var syncKept, prepareLabeled bool
+	for _, j := range jobs {
+		switch j.Path {
+		case "/ether/job/sync":
+			syncKept = true
+			if j.Label != "Salue le foyer" {
+				t.Errorf("sync label = %q, want French translation", j.Label)
+			}
+		case "/ether/job/prepare":
+			prepareLabeled = prepareLabeled || j.Label == "Prepare playback"
+		}
+	}
+	if !prepareLabeled {
+		t.Error("prepare snapshots are missing the literal label")
+	}
+	if !syncKept {
+		t.Error("resolver churn evicted the only sync snapshot")
+	}
 }

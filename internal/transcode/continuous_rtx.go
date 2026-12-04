@@ -251,8 +251,11 @@ func continuousTeeArgs(r EncoderRequest, base string, startSeq, tsOffsetTick int
 
 	hlsOpts := fmt.Sprintf("hls_time=%s", ds)
 	if startSeq < int64(len(startup)) {
-		initial := strconv.FormatFloat(duration/4, 'f', 6, 64)
-		hlsOpts += ":hls_init_time=" + initial
+		initial := duration / 4
+		if r.LiveSource && g >= 8 {
+			initial = continuousFrameTime(f, startup[1]).Seconds()
+		}
+		hlsOpts += ":hls_init_time=" + strconv.FormatFloat(initial, 'f', 6, 64)
 	}
 	if startSeq > 0 {
 		hlsOpts += fmt.Sprintf(":start_number=%d", startSeq)

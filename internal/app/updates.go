@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/service"
 	"github.com/braedonsaunders/ether/internal/updater"
 	"github.com/braedonsaunders/ether/release-notes"
@@ -41,7 +42,7 @@ func (a *App) confirmUpdateStartup() error {
 	res, err := updater.ConfirmStartup(updater.StartupOptions{
 		Dir:            a.updatesDir(),
 		CurrentVersion: a.opts.Version,
-		Logger:         a.log,
+		Logger:         a.log.With("component", "updater"),
 	})
 	if err != nil {
 		a.log.Warn("update startup check", "err", err)
@@ -57,6 +58,9 @@ func (a *App) confirmUpdateStartup() error {
 // client cannot be built and checks stay disabled, but the manager still
 // confirms a pending self-update.
 func (a *App) initUpdates() {
+	if !a.cfg.OperatorPolicy().Allows(operatorpolicy.Updates) {
+		return
+	}
 	if a.updates == nil {
 		a.updates = &updateState{}
 	}
@@ -315,6 +319,9 @@ func (a *App) updatesHandler() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	mux.HandleFunc("POST /check", func(w http.ResponseWriter, r *http.Request) {
+		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.Updates) {
+			return
+		}
 		if a.updates == nil || a.updates.mgr == nil {
 			writeError(w, http.StatusServiceUnavailable, "updates_disabled", updater.ErrUpdatesDisabled.Error())
 			return
@@ -337,6 +344,9 @@ func (a *App) updatesHandler() http.Handler {
 		writeJSON(w, http.StatusOK, a.updates.mgr.Status())
 	})
 	mux.HandleFunc("POST /apply", func(w http.ResponseWriter, r *http.Request) {
+		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.Updates) {
+			return
+		}
 		var body struct {
 			Force bool `json:"force"`
 		}

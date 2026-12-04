@@ -52,6 +52,7 @@ func restoreChannelEpoch(ctx context.Context, tx *sql.Tx) (func(context.Context,
 
 type channelSnapshot struct {
 	mu         sync.Mutex
+	load       snapshotLoadGate
 	generation int64
 	list       []Channel // sorted by number; never mutated once published
 	archived   []Channel
@@ -82,39 +83,9 @@ func (s *Service) channelSnapshot(ctx context.Context) ([]Channel, *channelSnaps
 		return nil, nil, err
 	}
 	c := &s.chanSnap
-	c.mu.Lock()
-	var list []Channel
-	if c.list != nil && c.generation == gen {
-		list = c.list
-		c.mu.Unlock()
-	} else {
-		// The epoch is read before the rows: a write in between leaves an older
-		// generation on a newer list, which the next request rebuilds.
-		loaded, err := channels(ctx, s.o.DB)
-		if err != nil {
-			c.mu.Unlock()
-			return nil, nil, err
-		}
-		c.generation, c.list = gen, loaded
-		c.byID = make(map[string]int, len(loaded))
-		c.bySource = map[string][]int{}
-		c.archived = nil
-		c.archiveIDs = make(map[uint64]string)
-		for i, ch := range loaded {
-			if ch.ArchiveDays() > 0 && ch.Kind == "iptv" {
-				c.archived = append(c.archived, ch)
-				key := frontend.CatchUpChannelKey(ch.ID)
-				if _, collision := c.archiveIDs[key]; collision {
-					c.archiveIDs[key] = ""
-				} else {
-					c.archiveIDs[key] = ch.ID
-				}
-			}
-			c.byID[ch.ID] = i
-			c.bySource[ch.SourceID] = append(c.bySource[ch.SourceID], i)
-		}
-		list = loaded
-		c.mu.Unlock()
+	list, err := c.read(ctx, s.o.DB, gen)
+	if err != nil {
+		return nil, nil, err
 	}
 	if prevGroupIdx == nil || gen != prevGroupRev {
 		idx, err := s.loadOwnerGroupIndex(ctx, gen, rawGroups)
@@ -124,6 +95,57 @@ func (s *Service) channelSnapshot(ctx context.Context) ([]Channel, *channelSnaps
 		s.setOwnerGroupCacheState(gen, idx)
 	}
 	return list, c, nil
+}
+
+func (c *channelSnapshot) atGeneration(gen int64) []Channel {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.generation == gen {
+		return c.list
+	}
+	return nil
+}
+
+func (c *channelSnapshot) read(ctx context.Context, db queryer, gen int64) ([]Channel, error) {
+	if list := c.atGeneration(gen); list != nil {
+		return list, nil
+	}
+	if err := c.load.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer c.load.release()
+	if list := c.atGeneration(gen); list != nil {
+		return list, nil
+	}
+	// Load outside the state lock so other readers and invalidation can
+	// proceed while the database is busy. The epoch precedes the row read.
+	loaded, err := channels(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]int, len(loaded))
+	bySource := map[string][]int{}
+	var archived []Channel
+	archiveIDs := make(map[uint64]string)
+	for i, ch := range loaded {
+		if ch.ArchiveDays() > 0 && ch.Kind == "iptv" {
+			archived = append(archived, ch)
+			key := frontend.CatchUpChannelKey(ch.ID)
+			if _, collision := archiveIDs[key]; collision {
+				archiveIDs[key] = ""
+			} else {
+				archiveIDs[key] = ch.ID
+			}
+		}
+		byID[ch.ID] = i
+		bySource[ch.SourceID] = append(bySource[ch.SourceID], i)
+	}
+	c.mu.Lock()
+	c.generation, c.list = gen, loaded
+	c.byID, c.bySource = byID, bySource
+	c.archived, c.archiveIDs = archived, archiveIDs
+	c.mu.Unlock()
+	return loaded, nil
 }
 
 // numberKey orders channel numbers naturally: 2 < 10, 4.1 < 4.2 < 5.

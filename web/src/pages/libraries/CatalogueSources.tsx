@@ -1,4 +1,5 @@
-import { Film, ListFilter, Tv, Plug, Link2 } from "lucide-react";
+import { Film, ListFilter, Tv, Plug, Link2, Layers, ListVideo } from "lucide-react";
+import { textOf } from "../../lib/extend";
 import type { CatalogueSource, Library } from "./api";
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -63,7 +64,16 @@ export function AddCatalogueSource({
   );
 }
 export function SourceIcon({ source, size = 18 }: { source: CatalogueSource; size?: number }) {
-  const Icon = source.group === "plugin" ? Plug : source.mediaTypes[0] === "show" ? Tv : Film;
+  const Icon =
+    source.group === "collection"
+      ? Layers
+      : source.group === "list"
+        ? ListVideo
+        : source.group === "plugin"
+          ? Plug
+          : source.mediaTypes[0] === "show"
+            ? Tv
+            : Film;
   return (
     <PluginIcon
       src={source.logo}
@@ -100,6 +110,8 @@ export function sourceOwner(source: CatalogueSource) {
 }
 
 export function sourceName(source: CatalogueSource) {
+  if (source.descriptor) return textOf(source.descriptor.label);
+  if (source.group === "collection") return t("From a collection");
   if (source.id === "manual") return t("Manual titles");
   if (source.group !== "stremio") return source.name;
   return source.mediaTypes[0] === "show"
@@ -108,7 +120,7 @@ export function sourceName(source: CatalogueSource) {
 }
 export function sourceLabel(source: CatalogueSource) {
   const name = sourceName(source);
-  return source.group === "builtin"
+  return source.group === "builtin" || source.group === "arr"
     ? name
     : source.group === "plugin" && source.owner.toLowerCase().includes(name.toLowerCase())
       ? source.owner
@@ -175,6 +187,13 @@ export function catalogueCountLabel(source: SyncCounts): string {
 
 /** Says a sync was cut off at its limit and where to raise it; empty otherwise. */
 export function catalogueCapNote(source: SyncCounts & { id?: string }): string {
+  if (source.id?.startsWith("list:")) {
+    return catalogueCapped(source)
+      ? t("Only the first {limit} titles in this list sync.", {
+          limit: formatCount(source.limit ?? 0),
+        })
+      : "";
+  }
   if (source.id === "tvdb") {
     return catalogueCapped(source)
       ? t("TheTVDB lists the first {limit} shows.", { limit: formatCount(source.limit ?? 0) })

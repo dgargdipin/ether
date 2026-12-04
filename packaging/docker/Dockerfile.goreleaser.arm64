@@ -1,7 +1,19 @@
+# syntax=docker/dockerfile:1
 # GoReleaser image: packages the already-built ether binary (build context
 # root has the target binary as ./ether plus staged ffmpeg from
 # scripts/fetch-ffmpeg.sh). Used by the `dockers:` section of
 # .goreleaser.yaml. For from-source builds use the repo-root Dockerfile.
+FROM eclipse-temurin:17-jdk-noble@sha256:8d221db369c64062a041ae21724057fcd59ddfecb74acf0d15302521816412cb AS bdj
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential curl python3 pkg-config xz-utils bzip2 \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY LICENSE /src/LICENSE
+COPY tools/bdj-sidecar/ /src/tools/bdj-sidecar/
+RUN BDJ_SCRATCH=/tmp /src/tools/bdj-sidecar/build.sh /out \
+ && mkdir -p /bundle \
+ && tar -xzf /out/ether-bdj-linux-arm64.tar.gz -C /bundle
+
 FROM debian:trixie-slim
 
 # Hardware transcoding userspace, loaded by the bundled ffmpeg at runtime:
@@ -14,7 +26,8 @@ FROM debian:trixie-slim
 # existing 0700 /config volume. Keep in sync with the repo-root Dockerfile.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates tzdata fontconfig fonts-dejavu-core libva2 libva-drm2 mesa-va-drivers ocl-icd-libopencl1 \
+      ca-certificates tzdata fontconfig fonts-dejavu-core libx11-6 libxext6 libxi6 libxrender1 libxtst6 \
+      libva2 libva-drm2 mesa-va-drivers ocl-icd-libopencl1 \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 999 ether \
  && useradd --system --uid 999 --gid ether --home-dir /config --shell /usr/sbin/nologin ether \
@@ -22,6 +35,7 @@ RUN apt-get update \
  && chown -R ether:ether /config /cache
 
 COPY ether /usr/lib/ether/ether
+COPY --from=bdj /bundle/ /usr/lib/ether/bdj/
 COPY dist/ffmpeg/linux-arm64/ffmpeg dist/ffmpeg/linux-arm64/ffprobe /usr/lib/ether/
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/ether/
 COPY packaging/docker/entrypoint.sh /usr/lib/ether/entrypoint
@@ -30,7 +44,7 @@ RUN /usr/lib/ether/ether -h \
  && /usr/lib/ether/ffmpeg -version \
  && /usr/lib/ether/ffprobe -version
 
-ENV ETHER_DATA_DIR=/config XDG_CACHE_HOME=/cache
+ENV ETHER_DATA_DIR=/config XDG_CACHE_HOME=/cache ETHER_BDJ_BUNDLE=/usr/lib/ether/bdj
 EXPOSE 32400/tcp 8098/tcp 8099/tcp 32410-32414/udp
 VOLUME ["/config", "/cache"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10m --retries=3 \

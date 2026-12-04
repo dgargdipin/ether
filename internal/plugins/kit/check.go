@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
+	"github.com/braedonsaunders/ether/internal/stremio"
 	"github.com/braedonsaunders/ether/internal/viewspec"
 	"github.com/srwiley/oksvg"
 	"github.com/srwiley/rasterx"
@@ -1029,6 +1030,9 @@ type routeFixture struct {
 	headers  map[string]string
 	body     json.RawMessage
 	validate func(resp wasm.Response) string
+	// search runs the fixture as a search-time cache-hint ask with this
+	// deadline (wasm.Request.CacheHintSearch).
+	search time.Duration
 }
 
 func checkRoutes(ctx context.Context, rep *Report, man plugins.Manifest, plug *wasm.Plugin, stringsByLocale map[string]map[string]string, host *recordingHost) {
@@ -1041,6 +1045,7 @@ func checkRoutes(ctx context.Context, rep *Report, man plugins.Manifest, plug *w
 		man.HasCapability(plugins.CapStreamSource) ||
 		man.HasCapability(plugins.CapDebridProvider) ||
 		man.HasCapability(plugins.CapDebridCacheHints) ||
+		man.HasCapability(plugins.CapDebridCacheHintsSearch) ||
 		man.HasCapability(plugins.CapLiveTV) ||
 		man.HasCapability(plugins.CapSubtitles) ||
 		man.HasCapability(plugins.CapMarkers) ||
@@ -1144,6 +1149,26 @@ func checkRoutes(ctx context.Context, rep *Report, man plugins.Manifest, plug *w
 				return ""
 			},
 		})
+		if man.AnswersSeason() {
+			// The season lookup as Ether asks it: the season's first episode
+			// by the id the plugin's stream route takes, the season hint and
+			// no episode hint.
+			sm := man.Stremio()
+			if !sm.HasResource(stremio.ResourceStream) {
+				// A source plugin without a stream resource is asked as one
+				// that inherits the manifest's types and prefixes.
+				sm.Resources = append(append(stremio.Resources(nil), sm.Resources...), stremio.Resource{Name: stremio.ResourceStream, Short: true})
+				if len(sm.Types) == 0 {
+					sm.Types = []string{stremio.TypeMovie, stremio.TypeSeries}
+				}
+			}
+			req := core.SearchRequest{Type: core.TypeEpisode, Season: 1, IDs: core.IDs{IMDB: "tt0012349", TMDB: 12349, TVDB: 12349}}
+			if look, ok := stremio.LookupStreams(ctx, sm, req, nil, nil); ok {
+				season := fixtures[len(fixtures)-1]
+				season.path, season.query = look.Route(), map[string][]string{"season": {"1"}, "imdbId": {"tt0012349"}, "tmdbId": {"12349"}}
+				fixtures = append(fixtures, season)
+			}
+		}
 	}
 
 	// List sources.
@@ -1254,10 +1279,16 @@ func checkRoutes(ctx context.Context, rep *Report, man plugins.Manifest, plug *w
 	}
 
 	// Debrid cache hints.
-	if man.HasCapability(plugins.CapDebridCacheHints) {
+	if man.HasCapability(plugins.CapDebridCacheHints) || man.HasCapability(plugins.CapDebridCacheHintsSearch) {
+		var search time.Duration
+		if man.HasCapability(plugins.CapDebridCacheHintsSearch) {
+			// Asked at search time, with that deadline instead of Play's.
+			search = min(wasm.CacheHintSearchDeadline, plugins.RuntimeLimitsFor(man).Deadline)
+		}
 		fixtures = append(fixtures, routeFixture{
 			method: "POST",
 			path:   "/ether/debrid/hints",
+			search: search,
 			body:   json.RawMessage(`{"candidates":[{"infoHash":"0123456789abcdef0123456789abcdef01234567","private":false,"providerKinds":["realdebrid"]}]}`),
 			validate: func(resp wasm.Response) string {
 				var doc struct {
@@ -1512,12 +1543,22 @@ func runRouteFixture(ctx context.Context, rep *Report, plug *wasm.Plugin, fx rou
 	before := host.deferred
 	host.mu.Unlock()
 	deadline := plugins.DeadlineFor(fx.path)
+	if fx.search > 0 {
+		deadline = fx.search
+	}
 	cctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
+	advertised := time.Now().Add(deadline).UTC().Format(time.RFC3339)
+	if fx.search > 0 {
+		// As in production: the search-time ask is told its context
+		// deadline in the search layout, with milliseconds.
+		dl, _ := cctx.Deadline()
+		advertised = dl.UTC().Format(plugins.DeadlineLayout(plugins.Request{Path: fx.path, CacheHintSearch: true}))
+	}
 	headers := map[string]string{
 		"X-Ether-Request-Id": "kit-check",
 		"X-Ether-Locale":     "en",
-		"X-Ether-Deadline":   time.Now().Add(deadline).UTC().Format(time.RFC3339),
+		"X-Ether-Deadline":   advertised,
 	}
 	for k, v := range fx.headers {
 		headers[k] = v
@@ -1529,6 +1570,9 @@ func runRouteFixture(ctx context.Context, rep *Report, plug *wasm.Plugin, fx rou
 		Query:   fx.query,
 		Headers: headers,
 		Body:    fx.body,
+		// Zero outside the search mode: the route's own deadline.
+		Deadline:        fx.search,
+		CacheHintSearch: fx.search > 0,
 	})
 	dur := time.Since(t0)
 	rt := RouteTiming{

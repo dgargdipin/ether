@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
@@ -218,13 +219,44 @@ func (c *Catalog) HomeReleases(ctx context.Context, keys []core.RatingKey) (map[
 	return out, nil
 }
 
+// A recent exact search hit may have only TMDB's cinema date. Check one
+// such movie before applying the digital release gate, using the same
+// detail refresh as an item open and only on searches that can wait.
+func (c *Catalog) checkExactSearchMovieHomeRelease(ctx context.Context, q searchQuery, items []core.Title) {
+	if c.config().ReleaseMode != config.ModeDigital || !core.ExplicitSearch(ctx) || noReadWait(ctx) || !c.TMDBConfigured() || q.join == "" {
+		return
+	}
+	for i := range items {
+		t := &items[i]
+		if t.Key.Kind() != core.KindMovie || t.Key.Allocated() || t.ManualType != "" || c.homeVisible(t) ||
+			strings.Join(searchWords(t.Title), "") != q.join {
+			continue
+		}
+		if err := c.hydrateHomeRelease(ctx, items[i:i+1]); err != nil || t.HomeReleaseChecked || c.homeVisible(t) {
+			return
+		}
+		id := t.Key.TMDB()
+		key := movieRefreshKey(id)
+		if !c.refreshMissed(key) && c.hydrate(ctx, key, searchRemoteWait, func(ctx context.Context) error {
+			return c.fetchMovieDetails(ctx, id)
+		}) == nil {
+			if st, err := c.loadByKey(ctx, t.Key); err == nil {
+				score := t.SearchScore
+				*t = st.t
+				t.SearchScore = score
+			}
+		}
+		return
+	}
+}
+
 // BackfillHomeReleases fetches at most limit details, never from a browse.
 // Missing and future dates are revisited daily; failures also cool down for a
 // day so an unavailable title cannot starve the remaining catalogue.
 // Recently reached dates are rechecked daily; settled dates are revisited
 // after 90 days to pick up later corrections.
 func (c *Catalog) BackfillHomeReleases(ctx context.Context, limit int) (int, error) {
-	if !c.TMDBConfigured() || limit <= 0 {
+	if !c.TMDBConfigured() || limit <= 0 || !c.demanded(false) {
 		return 0, nil
 	}
 	now := c.now().Unix()

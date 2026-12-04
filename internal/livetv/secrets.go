@@ -220,7 +220,10 @@ func (s *Service) MigrateSecrets(ctx context.Context) (int, error) {
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-	batch := store.NewUpgradeBatch(s.o.DB)
+	// A rolling upgrade can seal sources while another node deletes one.
+	// Take the writer lock before a batch holds both source rows and the
+	// viewer policy epoch through the source update triggers.
+	batch := store.NewLockedUpgradeBatch(s.o.DB, channelWriterLockKey)
 	defer batch.Close()
 	n, failed := 0, 0
 	var firstErr error

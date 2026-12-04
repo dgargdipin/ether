@@ -127,6 +127,11 @@ type Request struct {
 	// deadline up to the AI search bound (still capped by the plugin's
 	// granted deadline). Host-side only.
 	AISearch bool `json:"-"`
+	// CacheHintSearch marks a search-time /ether/debrid/hints ask: Deadline
+	// may extend Play's route deadline up to the plugin's granted deadline,
+	// the unit budget follows it, and the call is refused as busy rather
+	// than wait for a lane or an instance. Host-side only.
+	CacheHintSearch bool `json:"-"`
 }
 
 // Response is the plugin's answer. Body is the raw JSON the plugin produced
@@ -946,16 +951,22 @@ func (p *pool) runMakeFn(ctx context.Context) (in instance, err error) {
 }
 
 func (p *pool) get(ctx context.Context) (instance, error) {
-	in, _, err := p.getInternal(ctx, "", false, false)
+	in, _, err := p.getInternal(ctx, "", false, false, false)
 	return in, err
 }
 
 func (p *pool) getForRoute(ctx context.Context, route string) (instance, uint64, error) {
-	return p.getInternal(ctx, route, true, false)
+	return p.getInternal(ctx, route, true, false, false)
 }
 
 func (p *pool) getForRoutePriority(ctx context.Context, route string, priority bool) (instance, uint64, error) {
-	return p.getInternal(ctx, route, true, priority)
+	return p.getInternal(ctx, route, true, priority, false)
+}
+
+// getForRouteNow lends an idle instance or builds one, and is refused as
+// busy instead of joining the queue.
+func (p *pool) getForRouteNow(ctx context.Context, route string) (instance, uint64, error) {
+	return p.getInternal(ctx, route, true, false, true)
 }
 
 func (p *pool) removeWaiterLocked(target *poolWaiter) bool {
@@ -996,7 +1007,7 @@ func (p *pool) hasWaitersLocked() bool {
 	return len(p.prioWaiters) > 0 || len(p.normWaiters) > 0
 }
 
-func (p *pool) getInternal(ctx context.Context, route string, track, priority bool) (instance, uint64, error) {
+func (p *pool) getInternal(ctx context.Context, route string, track, priority, noWait bool) (instance, uint64, error) {
 	p.mu.Lock()
 	if p.done {
 		p.mu.Unlock()
@@ -1039,6 +1050,10 @@ func (p *pool) getInternal(ctx context.Context, route string, track, priority bo
 		leaseID := p.acquireLeaseLocked(route, track)
 		p.mu.Unlock()
 		return in, leaseID, nil
+	}
+	if noWait {
+		p.mu.Unlock()
+		return nil, 0, &Error{Status: StatusTimeout, Message: ErrPoolBusy.Error(), Err: ErrPoolBusy}
 	}
 	w := &poolWaiter{ch: make(chan instance, 1), priority: priority}
 	if priority {
@@ -1364,9 +1379,18 @@ func (p *Plugin) Call(ctx context.Context, req Request) (Response, error) {
 	return resp, err
 }
 
-func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, route string) *Error {
+func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, route string, noWait bool) *Error {
 	if lane == nil {
 		return nil
+	}
+	if noWait {
+		select {
+		case lane <- struct{}{}:
+			return nil
+		default:
+			p.recordPoolExhaustion(route)
+			return &Error{Status: StatusTimeout, Message: ErrPoolBusy.Error(), Err: ErrPoolBusy}
+		}
 	}
 	select {
 	case lane <- struct{}{}:
@@ -1401,8 +1425,9 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 		return Response{}, out, &Error{Status: StatusError, Message: err.Error(), Err: ErrRequestEncode}
 	}
 	lim := limitsForRequest(p.lim, req.Path)
+	hintSearch := req.CacheHintSearch && OptionalCallPath(req.Path)
 	if req.Deadline > 0 {
-		if req.Deadline < lim.Deadline || (req.AISearch && req.Deadline <= p.lim.Deadline) {
+		if req.Deadline < lim.Deadline || ((req.AISearch || hintSearch) && req.Deadline <= p.lim.Deadline) {
 			lim.Deadline = req.Deadline
 			if ViewerRequestPath(req.Path) {
 				lim.UnitBudget = min(p.lim.UnitBudget, UnitsForDeadline(lim.Deadline))
@@ -1481,21 +1506,21 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 		// with LIFO defer release guarantees putLease returns the instance before
 		// freeing lane slots and prevents deadlocks.
 		if BackgroundPoolPath(req.Path) && p.jobSlots != nil {
-			if laneErr := p.acquireLane(callCtx, p.jobSlots, req.Path); laneErr != nil {
+			if laneErr := p.acquireLane(callCtx, p.jobSlots, req.Path, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
 			defer func() { <-p.jobSlots }()
 		}
 		if p.nonResolveSlots != nil {
-			if laneErr := p.acquireLane(callCtx, p.nonResolveSlots, req.Path); laneErr != nil {
+			if laneErr := p.acquireLane(callCtx, p.nonResolveSlots, req.Path, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
 			defer func() { <-p.nonResolveSlots }()
 		}
 		if p.sharedWorkSlots != nil && (BackgroundPoolPath(req.Path) || FrontendAdapterPath(req.Path)) {
-			if laneErr := p.acquireLane(callCtx, p.sharedWorkSlots, req.Path); laneErr != nil {
+			if laneErr := p.acquireLane(callCtx, p.sharedWorkSlots, req.Path, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
@@ -1514,7 +1539,11 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 			logger:         p.eng.logger,
 			pluginID:       p.id,
 		}
-		in, leaseID, err = p.svc.getForRoutePriority(callCtx, req.Path, false)
+		if hintSearch {
+			in, leaseID, err = p.svc.getForRouteNow(callCtx, req.Path)
+		} else {
+			in, leaseID, err = p.svc.getForRoutePriority(callCtx, req.Path, false)
+		}
 		if err != nil {
 			if errors.Is(err, ErrPoolBusy) {
 				p.recordPoolExhaustion(req.Path)

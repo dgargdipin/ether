@@ -1,8 +1,9 @@
+import { useAppOptional } from "../../app-context";
 import { Input, SearchSelect, SettingsSection } from "@braedonsaunders/appkit-ui";
 import { MoreOptions } from "../../components/ConfigSection";
 import type { ReactNode } from "react";
 import { ErrorPanel } from "../../components/feedback";
-import { SecretInput } from "../../components/fields";
+import { SchemaField } from "./SchemaForm";
 import { t } from "../../i18n";
 import {
   findProvider,
@@ -42,9 +43,13 @@ export function LanguageModelSettings({
   errors: Record<string, string>;
   footer?: ReactNode;
 }) {
+  const keyLocked = Boolean(useAppOptional()?.boot.environmentLocks?.["llm.apiKey"]);
   const { providers, error } = useLLMProviders();
   if (error) return <ErrorPanel error={error} />;
-  const provider = findProvider(providers, value.provider);
+  const usingBuiltIn = Boolean(
+    value.builtIn && !value.provider && !value.baseUrl && !value.apiKey && !value.model,
+  );
+  const provider = usingBuiltIn ? undefined : findProvider(providers, value.provider);
   const set = (patch: Partial<LLMConfig>) => onChange({ ...value, ...patch });
   return (
     <>
@@ -58,15 +63,35 @@ export function LanguageModelSettings({
         >
           <SettingsRow
             title={t("Provider")}
-            description={<FieldError error={errors["llm.provider"]} />}
+            description={
+              <>
+                {usingBuiltIn ? (
+                  <span>
+                    {t("Using the built-in language model. Choose a provider to use your own.")}
+                  </span>
+                ) : null}
+                <FieldError error={errors["llm.provider"]} />
+              </>
+            }
             control={
               <div className="sm:w-72">
                 <SearchSelect
                   value={value.provider}
-                  onChange={(id) => onChange(withProvider(value, saved, id))}
+                  onChange={(id) => {
+                    const next = withProvider(value, saved, id);
+                    if (keyLocked) next.apiKey = value.apiKey;
+                    delete next.builtIn;
+                    onChange(next);
+                  }}
                   options={providerOptions(providers)}
                   ariaLabel={t("Provider")}
-                  placeholder={providers ? t("Choose a provider") : t("Loading…")}
+                  placeholder={
+                    usingBuiltIn
+                      ? t("Built in")
+                      : providers
+                        ? t("Choose a provider")
+                        : t("Loading…")
+                  }
                   searchable
                   searchPlaceholder={t("Search…")}
                   noMatchesLabel={t("No matches")}
@@ -76,6 +101,24 @@ export function LanguageModelSettings({
               </div>
             }
           />
+          {provider || keyLocked ? (
+            <SchemaField
+              def={{
+                key: "apiKey",
+                label: t("API key"),
+                kind: "secret",
+                help:
+                  provider && !provider.needsKey
+                    ? t("Not needed for most local servers.")
+                    : undefined,
+                placeholder: provider?.keyHint,
+              }}
+              value={value.apiKey}
+              path="llm.apiKey"
+              error={errors["llm.apiKey"]}
+              onChange={(key) => set({ apiKey: String(key) })}
+            />
+          ) : null}
           {provider ? (
             <>
               {provider.local ? (
@@ -102,25 +145,6 @@ export function LanguageModelSettings({
                   />
                 </SettingsRow>
               ) : null}
-              <SettingsRow
-                stacked
-                title={<label htmlFor="llm-api-key">{t("API key")}</label>}
-                description={
-                  <>
-                    {provider.needsKey ? null : t("Not needed for most local servers.")}
-                    <FieldError error={errors["llm.apiKey"]} />
-                  </>
-                }
-              >
-                <SecretInput
-                  id="llm-api-key"
-                  ariaLabel={t("API key")}
-                  value={value.apiKey}
-                  onChange={(apiKey) => set({ apiKey })}
-                  placeholder={provider.keyHint}
-                  invalid={Boolean(errors["llm.apiKey"])}
-                />
-              </SettingsRow>
               <SettingsRow
                 stacked
                 title={<label htmlFor="llm-model">{t("Model")}</label>}
@@ -185,19 +209,19 @@ export function LanguageModelSettings({
                 spellCheck={false}
               />
             </SettingsRow>
-            <SettingsRow
-              stacked
-              title={<label htmlFor="speech-api-key">{t("Speech-to-text API key")}</label>}
-              description={t("Leave empty when the server does not ask for one.")}
-            >
-              <SecretInput
-                id="speech-api-key"
-                ariaLabel={t("Speech-to-text API key")}
-                value={value.speechApiKey ?? ""}
-                onChange={(speechApiKey) => set({ speechApiKey })}
-                placeholder=""
-              />
-            </SettingsRow>
+            <SchemaField
+              def={{
+                key: "speechApiKey",
+                label: t("Speech-to-text API key"),
+                kind: "secret",
+                help: t("Leave empty when the server does not ask for one."),
+                placeholder: "",
+              }}
+              value={value.speechApiKey}
+              path="llm.speechApiKey"
+              error={errors["llm.speechApiKey"]}
+              onChange={(key) => set({ speechApiKey: String(key) })}
+            />
           </MoreOptions>
         </SettingsSection>
       </div>

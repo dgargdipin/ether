@@ -8,10 +8,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/plexguid"
-	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/transcode"
 	"github.com/braedonsaunders/ether/internal/uploadbudget"
 )
@@ -38,34 +36,23 @@ func (a *App) buildUploadBudget() {
 				return nil, err
 			}
 			out := make([]uploadbudget.ServerTarget, 0, len(servers))
+			selfID := ""
+			if a.cfg != nil {
+				selfID = a.cfg.Read().Server.MachineIdentifier
+			}
 			for _, srv := range servers {
+				if srv.MachineID == selfID {
+					continue
+				}
 				out = append(out, uploadbudget.ServerTarget{
-					MachineID: srv.MachineID,
-					Name:      srv.Name,
-					BaseURLs:  []string{srv.BaseURL},
-					Token:     srv.Token,
-					Source:    "linked_pms",
+					MachineID:    srv.MachineID,
+					Name:         srv.Name,
+					BaseURL:      srv.BaseURL,
+					Token:        srv.Token,
+					SharesUplink: srv.SharesUplink,
 				})
 			}
 			return out, nil
-		},
-		AccountResources: func(ctx context.Context) ([]plextv.Resource, string, string, error) {
-			if a.cfg == nil || a.plextv == nil {
-				return nil, "", "", nil
-			}
-			cfg := a.cfg.Read()
-			if !cfg.Plex.Claimed || cfg.Plex.Token == "" {
-				return nil, "", "", nil
-			}
-			resources, err := a.plextv.Resources(ctx, cfg.Plex.Token)
-			if err != nil {
-				return nil, "", "", err
-			}
-			pubIP := ""
-			if a.registrar != nil {
-				pubIP = a.registrar.Status().PublicAddress
-			}
-			return resources, cfg.Server.MachineIdentifier, pubIP, nil
 		},
 	})
 
@@ -154,7 +141,7 @@ func (a *App) observeTranscodeRemoteDelivery(ev transcode.RemoteDeliveryEvent) {
 			return // LAN stream: never feed WAN upload capacity estimator.
 		}
 		sessionID = matched.ID
-		if matched.Experience != nil && matched.Experience.BufferEvents > 0 {
+		if !matched.Client.NoPlaybackTelemetry && matched.Experience != nil && matched.Experience.BufferEvents > 0 {
 			starved = a.uploadBudget.NoteBufferEvents(sessionID, matched.Experience.BufferEvents)
 		}
 	} else {
@@ -163,7 +150,7 @@ func (a *App) observeTranscodeRemoteDelivery(ev transcode.RemoteDeliveryEvent) {
 			return
 		}
 		ip, err := netip.ParseAddr(host)
-		if err != nil || clientnet.LAN(ip) {
+		if err != nil || a.playbackLAN(ip) {
 			return
 		}
 	}
@@ -194,11 +181,11 @@ func (a *App) observeDirectRemoteDelivery(ev playback.RemoteDeliveryEvent) {
 	})
 }
 
-func (a *App) remoteUploadCap(ctx context.Context, sessionID string, remote bool, allowTranscoding bool, existingCapKbps int, demandKbps int) (int, bool) {
+func (a *App) remoteUploadCap(ctx context.Context, sessionID string, caps core.ClientCaps, allowTranscoding bool, existingCapKbps int, demandKbps int) (int, bool) {
 	if a == nil || a.uploadBudget == nil {
 		return existingCapKbps, false
 	}
-	return a.uploadBudget.RemoteCapForNewStream(ctx, sessionID, remote, allowTranscoding, existingCapKbps, demandKbps)
+	return a.uploadBudget.RemoteCapForNewStream(ctx, sessionID, caps, allowTranscoding, existingCapKbps, demandKbps)
 }
 
 func (a *App) recordUploadCap(sessionID string, capKbps int, fromBudget bool) {
@@ -241,6 +228,9 @@ func (a *App) sessionBudgetCapInfo(p *core.PlaySession) (capKbps int, source str
 			}
 		}
 	}
+	if capKbps := p.Client.UploadBudgetCapKbps; capKbps > 0 && isBudgetCapEffective(p, capKbps) {
+		return capKbps, uploadbudget.CapSourceUploadBudget
+	}
 	return 0, ""
 }
 
@@ -256,4 +246,10 @@ func isBudgetCapEffective(p *core.PlaySession, capKbps int) bool {
 	}
 	src := sourceBitrateKbps(p.Info)
 	return src > 0 && int(src) > capKbps
+}
+
+func (a *App) invalidateUploadLinks() {
+	if a != nil && a.uploadBudget != nil {
+		a.uploadBudget.InvalidateLinkedPMS()
+	}
 }

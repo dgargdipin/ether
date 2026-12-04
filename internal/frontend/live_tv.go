@@ -39,6 +39,7 @@ type LiveChannelSelection interface {
 
 type LiveChannelRevision struct {
 	Policy, Lineup int64
+	Hidden         bool
 }
 
 // LiveChannel contains public metadata, never provider URLs or credentials.
@@ -162,6 +163,7 @@ type LiveTVItem struct {
 
 // LiveTVChannel is the frontend boundary representation of a Live TV channel.
 type LiveTVChannel struct {
+	Health        string
 	ID            string
 	Number        string
 	Name          string
@@ -251,6 +253,12 @@ type LiveTV interface {
 	NoteClientActivity()
 	AuthenticateMediaGrant(r *http.Request, active func(context.Context, int64) *User) (*User, bool)
 	LogoKey() []byte
+}
+
+// LiveTVLogoContext optionally binds a channel or guide logo fetch to the
+// exact configured source origin that supplied that URL.
+type LiveTVLogoContext interface {
+	ChannelLogoContext(context.Context, LiveTVChannel, string, bool) context.Context
 }
 
 var (

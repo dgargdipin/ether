@@ -119,6 +119,9 @@ func TestMediaRechecksCurrentPolicyAndScopedDevice(t *testing.T) {
 	bad = access
 	bad.Owner = true
 	check("GET", direct, bad, 404)
+	if lookupCalls != lookupAfterOpen {
+		t.Fatalf("media operations used network-capable lookup %d times", lookupCalls-lookupAfterOpen)
+	}
 	// Publication deletion denies new plans while current media still checks safety.
 	pendingReq := req
 	pendingReq.Device.ID = "pending"

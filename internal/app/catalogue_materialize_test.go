@@ -1,8 +1,13 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -253,4 +259,101 @@ func TestCatalogueMaterializationIsolatesFailingSourceAndPersistsError(t *testin
 	if topCount != 1 || nextUpErr != "" {
 		t.Fatalf("expected recovered Next Up state count=1 err='', got count=%d err=%q", topCount, nextUpErr)
 	}
+}
+
+func TestLibraryListSourceCreationAndRefresh(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	cat, err := catalog.New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := core.MovieKey(101)
+	for _, key := range []core.RatingKey{selected, core.MovieKey(102)} {
+		title := core.Title{Key: key, Type: core.TypeMovie, Title: key.String(), Released: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)}
+		if err := cat.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cols, err := collections.New(db, cat, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	libs, err := libraries.New(ctx, db, libraries.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{db: db, cfg: cfg, catalog: cat, collections: cols, libraries: libs}
+	a.wireCatalogueSources()
+	t.Cleanup(a.Close)
+	handler := (&librariesConsole{app: a}).handler()
+	call := func(method, path string, body any, status int) []byte {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(method, path, bytes.NewReader(raw)))
+		if w.Code != status {
+			t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body)
+		}
+		return w.Body.Bytes()
+	}
+	list := func(path string) map[string]catalogueSource {
+		t.Helper()
+		var wire struct{ Sources []catalogueSource }
+		if err := json.Unmarshal(call("GET", path, nil, 200), &wire); err != nil {
+			t.Fatal(err)
+		}
+		result := map[string]catalogueSource{}
+		for _, source := range wire.Sources {
+			result[source.ID] = source
+		}
+		return result
+	}
+	offered := list("/catalogue-sources?picker=true")
+	for _, id := range []string{"tmdb-movies", "tmdb-tv", "tvdb", "manual", "collection", "titles", "traktList", "tmdbDiscover"} {
+		if _, ok := offered[id]; !ok {
+			t.Errorf("missing source %q", id)
+		}
+	}
+	bad := `list:movie:{"kind":"tmdbNetwork","id":49}`
+	call("POST", "/", map[string]any{"name": "Wrong media", "mediaType": "movie", "sources": []string{bad}}, 400)
+	source := fmt.Sprintf(`list:movie:{"kind":"titles","keys":[%q]}`, selected.String())
+	var lib core.Library
+	body := call("POST", "/", map[string]any{"name": "Handpicked", "mediaType": "movie", "sources": []string{source}}, 201)
+	if err := json.Unmarshal(body, &lib); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(lib.Sources, []string{source}) {
+		t.Fatalf("saved sources = %v", lib.Sources)
+	}
+	checkTitles := func(ids []string, want ...core.RatingKey) {
+		t.Helper()
+		page, err := cat.Browse(ctx, core.BrowseQuery{Filter: core.Filter{Type: core.TypeMovie, CatalogueSources: ids, LocalOnly: true}, Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keys []core.RatingKey
+		for _, title := range page.Items {
+			keys = append(keys, title.Key)
+		}
+		if !slices.Equal(keys, want) {
+			t.Fatalf("catalogue membership = %v, want %v", keys, want)
+		}
+	}
+	checkTitles(lib.Sources)
+	a.refreshDueCatalogueSources(ctx)
+	checkTitles(lib.Sources, selected)
+	saved := list("/catalogue-sources")[source]
+	if saved.Parameters == nil || saved.Parameters.Kind != "titles" || saved.ItemCount == nil || *saved.ItemCount != 1 {
+		t.Fatalf("saved source registry entry = %#v", saved)
+	}
+	call("POST", fmt.Sprintf("/%d/sync", lib.ID), nil, 202)
+	checkTitles(lib.Sources, selected)
 }

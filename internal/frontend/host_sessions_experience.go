@@ -161,7 +161,7 @@ func (v Visibility) RowTitle(ctx context.Context, viewer *core.User, title *core
 func (v Visibility) Available(ctx context.Context, viewer *core.User, titles []core.Title) []core.Title {
 	if policy, ok := v.Policy.(interface {
 		DiscoveryAllowed(*core.User, *core.Title) bool
-	}); ok && !core.ExplicitSearch(ctx) {
+	}); ok && !core.DiscoveryRulesWaived(ctx) {
 		out := make([]core.Title, 0, len(titles))
 		for _, title := range titles {
 			if policy.DiscoveryAllowed(viewer, &title) {
@@ -294,10 +294,14 @@ func ViewerRestricted(policy AccessPolicy, u *core.User) bool {
 // Watching, watched badges, ratings), playlists, watchlist, favorites and
 // "not interested" exclusions. Policy is the shared viewer-policy epoch:
 // it also moves on catalogue and guide changes, so only restricted viewers
-// treat it as a hard input.
+// treat it as a hard input. Listing is Viewer without playhead-only watch
+// writes: it moves whenever Viewer moves for any other reason, so equal
+// Listings with different Viewers mean only resume positions changed.
+// Empty means the source does not separate the two.
 type HomeRevision struct {
-	Viewer string
-	Policy int64
+	Viewer  string
+	Listing string
+	Policy  int64
 }
 
 // ApplyMetadataDisplay applies a cached Plex metadata overlay's display
@@ -981,7 +985,7 @@ type PlayQueues interface {
 	Len() int
 	FollowingPlayable(userID int64, key core.RatingKey, playable func(core.RatingKey) bool) core.RatingKey
 	TimelineQueue(user int64, client string, key core.RatingKey, raw string, present bool) core.RatingKey
-	ActiveQueueRole(userID int64, clientID string, key core.RatingKey, maxAge time.Duration) (role int, previous core.RatingKey)
+	ActiveQueueRole(userID int64, clientID string, key core.RatingKey, maxAge time.Duration) (role int, previous core.RatingKey, itemID int64)
 }
 
 // VersionFlows stores version-picker flow snapshots.

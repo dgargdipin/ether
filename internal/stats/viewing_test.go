@@ -241,3 +241,33 @@ func TestAttemptStormKeepsViewingAndDeviceHistory(t *testing.T) {
 		t.Fatalf("history after prune = %+v, err %v", history, err)
 	}
 }
+
+func TestStreamRefusalAppearsInActivityTimeline(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now()
+	svc := New(db, Options{Now: func() time.Time { return now }})
+	defer svc.Close(ctx)
+
+	elapsed := int64(10)
+	reason := "server is at its limit of 2 streams"
+	svc.ObservePlayback(playback.Event{Kind: "refusal", At: now, Error: reason, Session: &core.PlaySession{
+		ID: "refused-source", UserID: 7, Key: core.MovieKey(1), ClientID: "tv", StartedAt: now.Add(-10 * time.Millisecond), LastActive: now,
+		Experience: &core.PlayExperience{Requested: true, StartTime: -1, StartFailure: reason, AttemptMS: &elapsed},
+	}})
+	if err := svc.FlushTimeline(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := svc.History(ctx, now.Add(-time.Minute), now.Add(time.Minute), 7, 10)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("Activity rows=%+v, err=%v", rows, err)
+	}
+	timeline, err := svc.PlayTimeline(ctx, rows[0].ID)
+	if err != nil || !timeline.Failed || len(timeline.Entries) != 1 || timeline.Entries[0].Message != "Refused: "+reason {
+		t.Fatalf("Activity timeline=%+v, err=%v", timeline, err)
+	}
+}

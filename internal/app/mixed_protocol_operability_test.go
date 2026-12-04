@@ -118,7 +118,7 @@ func (t *operabilityTranscoder) Probe(context.Context, string) (*core.MediaInfo,
 }
 func (t *operabilityTranscoder) Decide(info core.MediaInfo, _ core.ClientCaps, opts core.DecideOptions) core.Decision {
 	if !opts.DirectPlay && !opts.DirectStream {
-		return core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264", AudioCodec: "aac", Container: "mpegts"}
+		return core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264", AudioCodec: "aac", Container: "mpegts", BitrateKbps: 4000}
 	}
 	container := info.Container
 	if container == "" {
@@ -140,9 +140,13 @@ func (t *operabilityTranscoder) StartHLS(_ context.Context, req core.HLSRequest)
 		id = "hls"
 	}
 	s := &operabilityHLS{id: id, lease: req.InputLease}
-	t.live[id] = s
+	if req.Protocol == core.ProtocolHTTP {
+		t.live[id] = &operabilityHTTP{operabilityHLS: s}
+	} else {
+		t.live[id] = s
+	}
 	t.start++
-	return s, nil
+	return t.live[id], nil
 }
 func (t *operabilityTranscoder) Session(id string) (core.HLSSession, bool) {
 	t.mu.Lock()
@@ -157,7 +161,11 @@ func (t *operabilityTranscoder) Stop(id string) {
 	t.mu.Unlock()
 	// A real encoder seals its input lease on stop. Leaving the lease held
 	// blocks source retirement, so the owner session list never clears.
-	if h, ok := s.(*operabilityHLS); ok && h.lease != nil {
+	h, _ := s.(*operabilityHLS)
+	if progressive, ok := s.(*operabilityHTTP); ok {
+		h = progressive.operabilityHLS
+	}
+	if h != nil && h.lease != nil {
 		h.lease.SealInput()
 	}
 }
@@ -186,6 +194,24 @@ func (s *operabilityHLS) SwapInput(context.Context, string, core.MediaInfo, time
 }
 func (s *operabilityHLS) LastAccess() time.Time { return time.Now() }
 func (s *operabilityHLS) Close() error          { return nil }
+
+// The fixture writes to the viewer only. Its source never receives an
+// encoder input read and it has no encoder-side activity timestamp.
+type operabilityHTTP struct{ *operabilityHLS }
+
+func (*operabilityHTTP) LastAccess() time.Time { return time.Time{} }
+
+const operabilityOutputBytes = 1 << 20
+
+func (*operabilityHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Range") != "" {
+		http.Error(w, "unsupported range", http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(make([]byte, operabilityOutputBytes))
+	}
+}
 
 func TestMixedProtocolOperability(t *testing.T) {
 	ctx := context.Background()
@@ -764,6 +790,87 @@ func TestMixedProtocolOperability(t *testing.T) {
 			if strings.Contains(string(body), id) {
 				t.Fatalf("session %s remains %s", id, body)
 			}
+		}
+	})
+
+	t.Run("progressive-delivery-activity", func(t *testing.T) {
+		for _, protocol := range []frontend.Protocol{"stremio", "xtream", "silo"} {
+			t.Run(string(protocol), func(t *testing.T) {
+				broker := a.frontends.broker
+				device := core.Device{ID: "progressive-" + string(protocol), Product: string(protocol)}
+				plan, err := broker.Plan(core.WithPlaybackDelivery(ctx), frontend.PlanRequest{
+					Viewer: owner, Device: device, Protocol: protocol, Item: title.Key,
+					Caps:   core.ClientCaps{Product: device.Product},
+					Intent: frontend.PlayIntent{Options: core.DecideOptions{Protocol: core.ProtocolHTTP}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				session, err := broker.Open(ctx, frontend.OpenRequest{Viewer: owner, Device: device, Protocol: protocol, PlanID: plan.ID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				access := frontend.SessionAccess{Viewer: owner, Device: device, Protocol: protocol}
+				t.Cleanup(func() { _ = broker.Stop(ctx, access, session.ID) })
+				path, err := broker.StartStream(ctx, access, session.ID, frontend.StreamRequest{Format: frontend.StreamHTTP})
+				if err != nil {
+					t.Fatal(err)
+				}
+				playID := broker.PlayIDFor(session.ID)
+				serve := func(method, byteRange string) *httptest.ResponseRecorder {
+					r := httptest.NewRequest(method, path, nil)
+					if byteRange != "" {
+						r.Header.Set("Range", byteRange)
+					}
+					w := httptest.NewRecorder()
+					broker.ServeMediaFor(protocol, w, r)
+					return w
+				}
+				if w := serve(http.MethodHead, ""); w.Code != http.StatusOK || w.Body.Len() != 0 {
+					t.Fatalf("HEAD returned %d with %d bytes", w.Code, w.Body.Len())
+				}
+				if w := serve(http.MethodGet, "bytes=4-"); w.Code != http.StatusRequestedRangeNotSatisfiable {
+					t.Fatalf("invalid range returned %d", w.Code)
+				}
+				view := ownerPlayback{Playback: a.playback, app: a}
+				if _, ok := view.Session(playID); ok {
+					t.Fatal("probe appeared in Activity")
+				}
+				if w := serve(http.MethodGet, ""); w.Code != http.StatusOK || w.Body.Len() != operabilityOutputBytes {
+					t.Fatalf("media returned %d with %d bytes", w.Code, w.Body.Len())
+				}
+				play, ok := view.Session(playID)
+				if !ok || play.Username != owner.Username || play.TitleName == "" || play.Client.Product != device.Product ||
+					play.Client.Protocol != protocol || play.BytesServed != operabilityOutputBytes || play.ViewOffset != nil {
+					t.Fatalf("Activity session = %+v", play)
+				}
+				if ownerSessionDetails(play).BitrateKbps <= 0 {
+					t.Fatal("Activity missing bitrate")
+				}
+				a.stats.Sample(ctx)
+				until := time.Now().Add(time.Minute)
+				since := until.Add(-30 * 24 * time.Hour)
+				for _, viewer := range []int64{0, owner.ID} {
+					history, err := a.stats.History(ctx, since, until, viewer, 100)
+					if err != nil {
+						t.Fatal(err)
+					}
+					found := false
+					for _, row := range history {
+						if row.ID == playID {
+							found = row.UserID == owner.ID && row.Key == int64(title.Key) && row.Title == play.TitleName &&
+								row.Bytes == operabilityOutputBytes && row.WatchedMS == 0 && !row.Completed
+						}
+					}
+					if !found {
+						t.Fatalf("history missing delivery for viewer filter %d: %+v", viewer, history)
+					}
+				}
+				summary, err := a.stats.Summary(ctx, since, until, owner.ID)
+				if err != nil || summary.Plays == 0 || summary.Bytes < operabilityOutputBytes {
+					t.Fatalf("30-day summary = %+v, %v", summary, err)
+				}
+			})
 		}
 	})
 

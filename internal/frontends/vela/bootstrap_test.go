@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -33,6 +35,12 @@ type idleBootstrapExperience struct {
 	revisionReads int
 	churn         int
 	revisionErr   error
+	// playhead moves Viewer on every read, as a playing device's progress
+	// writes do; listing (or, with listingChurn, a moving value) is Listing.
+	playhead     bool
+	playheadSeq  int
+	listing      string
+	listingChurn bool
 }
 
 func (f *idleBootstrapExperience) HomeRevision(ctx context.Context, _ *frontend.Viewer) (frontend.HomeRevision, bool, error) {
@@ -45,7 +53,15 @@ func (f *idleBootstrapExperience) HomeRevision(ctx context.Context, _ *frontend.
 		epoch += int64(f.churn)
 		f.churn--
 	}
-	return frontend.HomeRevision{Viewer: "idle", Policy: epoch}, true, err
+	viewer, listing := "idle", f.listing
+	if f.playhead {
+		f.playheadSeq++
+		viewer = fmt.Sprint("idle.", f.playheadSeq)
+	}
+	if f.listingChurn {
+		listing = viewer
+	}
+	return frontend.HomeRevision{Viewer: viewer, Listing: listing, Policy: epoch}, true, err
 }
 func (f *idleBootstrapExperience) ResolveRowView(ctx context.Context, q frontend.RowViewPageRequest) (frontend.RowViewPage, error) {
 	if q.Offset > 0 && f.staleBackfill {
@@ -177,7 +193,7 @@ func TestVelaBootstrapRevalidatesCachedRowIDs(t *testing.T) {
 	now = now.Add(15 * time.Minute)
 	rejected(id)
 	id, tag = home(tag, id)
-	if _, err := views.ListRowViews(ctx, frontend.RowViewRequest{Viewer: &core.User{ID: 1}, Device: core.Device{ID: "device"}, Protocol: "vela", Placement: frontend.PlacementHome, Refresh: true}); err != nil {
+	if _, err := views.ListRowViews(ctx, frontend.RowViewRequest{Viewer: &core.User{ID: 1}, Device: core.Device{ID: "device", Client: "Vela", Product: "Vela"}, Protocol: "vela", Placement: frontend.PlacementHome, Refresh: true}); err != nil {
 		t.Fatal(err)
 	}
 	rejected(id)
@@ -283,11 +299,11 @@ func TestVelaIdleBootstrap(t *testing.T) {
 	if err = db.QueryRow(`SELECT COUNT(*) FROM experience_receipts`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 49 {
-		t.Fatalf("idle receipt count=%d, want 21 before stale backfill + 28 on rebuilt visit", count)
+	if count != 21 {
+		t.Fatalf("idle receipt count=%d, want 21 for the three visits", count)
 	}
-	if builds != 3 {
-		t.Fatalf("manifest builds=%d want seed, stale replacement, backfill replacement", builds)
+	if builds != 2 {
+		t.Fatalf("manifest builds=%d want seed and policy-invalidated replacements", builds)
 	}
 	// A durable policy change must invalidate even an otherwise live wire body.
 	valid = false
@@ -323,6 +339,36 @@ func TestVelaIdleBootstrap(t *testing.T) {
 		}
 	}
 	source.churn = 0
+
+	// Playback on another device moves the viewer's playhead during every
+	// assembly. With an unchanged Listing the fresh payload is served but not
+	// cached; a moving Listing, or a source without one, is still retried.
+	for _, tc := range []struct {
+		name, listing string
+		churn         bool
+		want          int
+	}{
+		{"playhead only", "listed", false, 200},
+		{"listing moves", "", true, 409},
+		{"no listing", "", false, 409},
+	} {
+		inst.bootstraps = nil
+		source.playhead, source.listing, source.listingChurn = true, tc.listing, tc.churn
+		out := httptest.NewRecorder()
+		mounted.Handler().ServeHTTP(out, req)
+		if out.Code != tc.want {
+			t.Fatalf("%s: %d %s", tc.name, out.Code, out.Body)
+		}
+		inst.bootstrapMu.Lock()
+		for _, entry := range inst.bootstraps {
+			if entry.payload != nil {
+				inst.bootstrapMu.Unlock()
+				t.Fatalf("%s: cached a payload assembled across a revision change", tc.name)
+			}
+		}
+		inst.bootstrapMu.Unlock()
+	}
+	source.playhead, source.listing, source.listingChurn = false, "", false
 
 	// Unexpected failures must give the owner one useful, sanitized WARN.
 	valid = true
@@ -403,6 +449,14 @@ func TestVelaBootstrapMapsTransientNotAvailableTo503Retryable(t *testing.T) {
 
 type bootstrapCardHeaders struct{ core.Collections }
 
+func (bootstrapCardHeaders) LayoutRow(context.Context, *core.User, core.HubContext, string) (*core.CollectionRow, error) {
+	return nil, nil
+}
+
+func (bootstrapCardHeaders) FindCollectionCardKeys(context.Context, string, int) ([]core.RatingKey, error) {
+	return []core.RatingKey{core.SmartKey(1), core.SmartKey(2)}, nil
+}
+
 func (bootstrapCardHeaders) CollectionCardHeaders(_ context.Context, _ *core.User, keys []core.RatingKey) (map[core.RatingKey]*core.Collection, error) {
 	out := make(map[core.RatingKey]*core.Collection, len(keys))
 	for _, key := range keys {
@@ -417,6 +471,14 @@ func (bootstrapCardHeaders) CollectionCardPage(_ context.Context, _ *core.User, 
 	return members[start:min(start+limit, len(members))], "revision", nil
 }
 
+func (bootstrapCardHeaders) CollectionLayoutMembers(_ context.Context, _ *core.User, key core.RatingKey) (core.Collection, []core.CollectionCardMember, error) {
+	members := []core.CollectionCardMember{{Key: core.MovieKey(1), CatalogAddedAt: time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)}, {Key: core.ShowKey(1), CatalogAddedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}}
+	if key == core.SmartKey(1) {
+		members = members[:1]
+	}
+	return core.Collection{Key: key, Title: "Services"}, members, nil
+}
+
 type bootstrapCardExperience struct {
 	frontendtest.Experience
 	service *experience.Service
@@ -424,6 +486,10 @@ type bootstrapCardExperience struct {
 
 func (s bootstrapCardExperience) OpenCollectionCard(ctx context.Context, viewer *frontend.Viewer, key frontend.RatingKey, after int64, offset, limit int) (frontend.CollectionCardPage, error) {
 	return s.service.OpenCollectionCard(ctx, viewer, key, after, offset, limit)
+}
+
+func (s bootstrapCardExperience) OpenCollectionLayout(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey, rowID string) (frontend.CollectionLayout, error) {
+	return s.service.OpenCollectionLayout(ctx, viewer, device, key, rowID)
 }
 
 type bootstrapCardImages struct {
@@ -455,13 +521,65 @@ func (s bootstrapCardImages) SignPage(ctx context.Context, q frontend.ImagePageR
 	return out, nil
 }
 
+type bootstrapCardCatalog struct {
+	core.Catalog
+	now time.Time
+}
+
+func (c bootstrapCardCatalog) CachedGetMany(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	return map[core.RatingKey]core.Title{
+		core.MovieKey(1): {Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Movie", Released: c.now.AddDate(0, 0, -2)},
+		core.ShowKey(1):  {Key: core.ShowKey(1), Type: core.TypeShow, Title: "Show", Released: c.now.AddDate(0, 0, -1)},
+	}, nil
+}
+
 func TestBootstrapCollectionCardsThroughArtworkPolicy(t *testing.T) {
 	db := store.OpenTest(t)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	cat, err := catalog.New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previewCatalog := bootstrapCardCatalog{Catalog: cat, now: now}
+	engine, err := personalize.New(personalize.Options{DB: db, Catalog: previewCatalog, Collections: bootstrapCardHeaders{}, Now: func() time.Time { return now }, Location: time.UTC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(engine.Close)
+	page, _ := engine.Page(t.Context(), core.PageHome)
+	layout := &core.CollectionPageLayout{Rows: []core.CollectionPageRow{
+		{Source: core.RowSource{Kind: "collection-recent", Params: map[string]string{"days": "4"}}},
+		{Name: "Popular movies", Source: core.RowSource{Kind: "collection-popular", Params: map[string]string{"media": "movie"}}},
+		{Name: "Popular series", Source: core.RowSource{Kind: "collection-popular", Params: map[string]string{"media": "show"}}},
+		{Name: "Added to Ether", Source: core.RowSource{Kind: "collection-recent", Params: map[string]string{"date": "added", "days": "4"}}},
+	}}
+	row := core.Row{ID: "rsvclogos", Source: core.RowSource{Kind: personalize.SourceCollectionCards, Params: map[string]string{"match": "Services"}},
+		Placement: core.RowPlacement{Mode: core.PlacementShow}, CollectionPage: layout}
+	grid, other := row, row
+	grid.ID, grid.CollectionPage = "rgridpage", nil
+	other.ID, other.CollectionPage = "rotherrow", &core.CollectionPageLayout{Rows: []core.CollectionPageRow{layout.Rows[2]}}
+	page.Rows = []core.Row{row, grid, other}
+	if _, err = engine.SavePage(t.Context(), page); err != nil {
+		t.Fatal(err)
+	}
+
+	preview, err := engine.PreviewPageRow(t.Context(), nil, core.PageHome, core.RowPreviewRequest{
+		Row: row, At: now, Device: "tv", CollectionPage: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page := preview.CollectionPage; page == nil || page.Name != "Services" || len(page.Rows) != 4 ||
+		len(page.Rows[0].Items) != 1 || page.Rows[0].Items[0].Key != core.MovieKey(1) ||
+		len(page.Rows[2].Items) != 0 || len(page.Rows[3].Items) != 0 {
+		t.Fatalf("expected a populated preview of the first collection, including empty rows: %+v", page)
+	}
+
 	get := func(context.Context, *core.User, core.RatingKey) (*core.Title, error) {
 		return nil, core.ErrNotFound
 	}
 	service, err := experience.NewService(experience.ServiceDeps{
-		Protocol: "vela", Active: func(context.Context, int64) (*core.User, error) { return &core.User{ID: 1}, nil },
+		CollectionLayout: engine, Protocol: "vela", Active: func(context.Context, int64) (*core.User, error) { return &core.User{ID: 1}, nil },
 		Get: get, Children: func(context.Context, *core.User, core.RatingKey) ([]core.Title, error) { return nil, nil },
 		State: state.New(db, state.Options{}), Rows: &experience.RowsService{},
 		Search: experience.Search{Catalog: func(context.Context, string, []core.MediaType, int) ([]core.Title, error) { return nil, nil }},
@@ -469,13 +587,8 @@ func TestBootstrapCollectionCardsThroughArtworkPolicy(t *testing.T) {
 			GetTitle:   func(context.Context, core.RatingKey) (*core.Title, error) { return nil, core.ErrNotFound },
 			SectionFor: func(core.MediaType) (int, bool) { return 1, true },
 		},
-		CachedGetMany: func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error) {
-			return map[core.RatingKey]core.Title{
-				core.MovieKey(1): {Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Movie"},
-				core.ShowKey(1):  {Key: core.ShowKey(1), Type: core.TypeShow, Title: "Show"},
-			}, nil
-		},
-		Collections: personalize.NewDiscovery(db, nil, nil, nil).ReviewCollections(bootstrapCardHeaders{}),
+		CachedGetMany: previewCatalog.CachedGetMany,
+		Collections:   personalize.NewDiscovery(db, nil, nil, nil).ReviewCollections(bootstrapCardHeaders{}),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -548,5 +661,86 @@ func TestBootstrapCollectionCardsThroughArtworkPolicy(t *testing.T) {
 	getPage(path+"&cursor="+opened.NextCursor, &opened)
 	if opened.Continuation != "exhausted" || len(opened.Items) != 1 || opened.Items[0].ID != ids.RatingKeyGUID(core.ShowKey(1)) {
 		t.Fatal("collection did not continue to its show")
+	}
+	var designed struct {
+		Collection struct{ ID string }
+		Rows       []struct {
+			ID, Name, Continuation string
+			Items                  []struct{ ID string }
+		}
+		SeeAll struct{ Href string }
+	}
+	pagePath := "collections/" + target + "/page"
+	for _, query := range []string{"", "?row=missing", "?row=home.rgridpage"} {
+		req := httptest.NewRequest(http.MethodGet, "/vela/v0/"+pagePath+query, nil)
+		req.Header.Set("Authorization", "Bearer token")
+		req.Header.Set("X-Vela-Device-Id", "device")
+		rec := httptest.NewRecorder()
+		mounted.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("page with query %q returned %d, want 404", query, rec.Code)
+		}
+	}
+	getPage(pagePath+"?row=home.rsvclogos", &designed)
+	if designed.Collection.ID != target || designed.SeeAll.Href != "/vela/v0/collections/"+target || len(designed.Rows) != 4 {
+		t.Fatalf("collection page header or rows = %+v", designed)
+	}
+	if designed.Rows[0].Name == "" || designed.Rows[0].Continuation != "exhausted" {
+		t.Fatalf("collection page rows must use the Home row shape: %+v", designed.Rows[0])
+	}
+	movies, shows := ids.RatingKeyGUID(core.MovieKey(1)), ids.RatingKeyGUID(core.ShowKey(1))
+	recent := designed.Rows[0].Items
+	addedItems := designed.Rows[3].Items
+	if len(recent) != 2 || recent[0].ID != shows || recent[1].ID != movies || len(addedItems) != 1 || addedItems[0].ID != shows {
+		t.Fatalf("release row = %v, added row = %v", recent, addedItems)
+	}
+	getPage("collections/"+wire.Rows[0].Items[0].TargetID+"/page?row=home.rsvclogos", &designed)
+	if len(designed.Rows) != 2 || len(designed.Rows[0].Items) != 1 || designed.Rows[0].Items[0].ID != movies {
+		t.Fatalf("the same layout must draw only from the selected collection: %+v", designed.Rows)
+	}
+
+	getPage(pagePath+"?row=home.rotherrow", &designed)
+	if len(designed.Rows) != 1 || designed.Rows[0].Name != "Popular series" || len(designed.Rows[0].Items) != 1 || designed.Rows[0].Items[0].ID != shows {
+		t.Fatalf("the same collection must follow the originating row's layout: %+v", designed.Rows)
+	}
+
+}
+
+func TestVelaBootstrapPublishesPlaylistCards(t *testing.T) {
+	ctx := t.Context()
+	pl := frontend.Playlist{Key: core.PlaylistKey(23), Title: "Favorites"}
+	mounted, err := (Frontend{ReplayKey: make([]byte, 32)}).Mount(ctx, frontend.Host{
+		Identity: identityFake{}, Sessions: frontendtest.Sessions{},
+		Experience: frontendtest.Experience{RowsFunc: func(_ context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
+			if req.HomeFallbackOnly {
+				return nil, nil
+			}
+			return []frontend.Row{{
+				ID: "playlists", Title: "Recent Playlists", Purpose: "playlist",
+				Entries: []frontend.RowEntry{{Kind: frontend.RowEntryPlaylist, Playlist: &pl, Handle: "playlist-receipt"}},
+			}}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mounted.Close(context.Background()) })
+	req := httptest.NewRequest(http.MethodGet, "/vela/v0/bootstrap", nil)
+	req.Header.Set("Authorization", "Bearer token")
+	req.Header.Set("X-Vela-Device-Id", "device")
+	w := httptest.NewRecorder()
+	mounted.Handler().ServeHTTP(w, req)
+	var body struct {
+		Rows []struct {
+			Name  string
+			Items []struct{ Kind, Name, ID, TargetID, ReceiptToken string }
+		}
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil || len(body.Rows) != 1 || len(body.Rows[0].Items) != 1 {
+		t.Fatalf("bootstrap: %d %s", w.Code, w.Body.String())
+	}
+	row, item := body.Rows[0], body.Rows[0].Items[0]
+	if row.Name != "Recent Playlists" || item.Kind != "playlist" || item.Name != pl.Title || item.ID != ids.RatingKeyGUID(pl.Key) || item.TargetID != item.ID || item.ReceiptToken != "playlist-receipt" {
+		t.Fatalf("row=%q card=%+v", row.Name, item)
 	}
 }

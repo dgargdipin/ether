@@ -24,13 +24,17 @@ type GuideCommitSelection struct {
 	ExpectedGuideID       string `json:"expectedGuideId"`
 	ProposalKey           string `json:"proposalKey,omitempty"`
 }
-type guideUndoEntry struct{ ChannelID, BeforeSource, BeforeGuide, AfterSource, AfterGuide string }
+type guideUndoEntry struct {
+	ChannelID, BeforeSource, BeforeGuide, AfterSource, AfterGuide string
+	ExpectedName                                                  string
+}
 
 func (s *Service) commitGuideReview(ctx context.Context, req GuideMatchRequest) (GuideMatchResult, error) {
 	res := GuideMatchResult{Changes: []GuideMatchChange{}}
 	if !req.Reviewed || req.DryRun {
 		return res, fmt.Errorf("explicit owner review required")
 	}
+	previewNames := map[string]string{}
 	if req.AI == "commit" {
 		if len(req.Selections) == 0 || len(req.Selections) > 10000 {
 			return res, fmt.Errorf("select between 1 and 10000 mappings")
@@ -52,6 +56,7 @@ func (s *Service) commitGuideReview(ctx context.Context, req GuideMatchRequest) 
 			byID := map[string]GuideMatchChange{}
 			for _, v := range preview.Changes {
 				byID[v.ChannelID] = v
+				previewNames[v.ChannelID] = v.ChannelName
 			}
 			for _, v := range req.Selections {
 				if v.ProposalKey == "" {
@@ -69,6 +74,9 @@ func (s *Service) commitGuideReview(ctx context.Context, req GuideMatchRequest) 
 		return res, e
 	}
 	defer tx.Rollback()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return res, err
+	}
 	var entries []guideUndoEntry
 	if req.AI == "undo" {
 		var raw []byte
@@ -97,7 +105,18 @@ func (s *Service) commitGuideReview(ctx context.Context, req GuideMatchRequest) 
 			if exists == 0 {
 				return res, fmt.Errorf("guide channel no longer exists")
 			}
-			entries = append(entries, guideUndoEntry{ChannelID: v.ChannelID, BeforeSource: v.ExpectedGuideSourceID, BeforeGuide: v.ExpectedGuideID, AfterSource: v.GuideSourceID, AfterGuide: v.GuideID})
+			expectedName := ""
+			if req.AI == "commit" && v.ProposalKey != "" {
+				expectedName = previewNames[v.ChannelID]
+			}
+			entries = append(entries, guideUndoEntry{
+				ChannelID:    v.ChannelID,
+				BeforeSource: v.ExpectedGuideSourceID,
+				BeforeGuide:  v.ExpectedGuideID,
+				AfterSource:  v.GuideSourceID,
+				AfterGuide:   v.GuideID,
+				ExpectedName: expectedName,
+			})
 		}
 	}
 	for i, v := range entries {
@@ -122,7 +141,7 @@ func (s *Service) commitGuideReview(ctx context.Context, req GuideMatchRequest) 
 		if expectedSource == "" && beforeGuide != "" {
 			expectedSource = c.SourceID
 		}
-		if c.Kind != "iptv" || c.GuideID != beforeGuide || currentSource != expectedSource {
+		if c.Kind != "iptv" || c.GuideID != beforeGuide || currentSource != expectedSource || (req.AI == "commit" && v.ExpectedName != "" && c.Name != v.ExpectedName) {
 			return res, fmt.Errorf("channel mapping changed; review again")
 		}
 		c.GuideID = afterGuide

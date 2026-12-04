@@ -498,29 +498,27 @@ func TestOwnedRelayTuneReadyAndPlaylistTiming(t *testing.T) {
 		})
 	})
 
-	t.Run("muxed passthrough best-effort start keeps 700ms cap", func(t *testing.T) {
+	t.Run("muxed passthrough tune waits for a playable playlist", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			origin := time.Now()
-			s := &Service{o: Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			tl := newOwnedTimeline("pt", slog.New(slog.NewTextHandler(io.Discard, nil)), time.Now, 0, nil)
-			tl.expectStart(2, 2*time.Second)
-			go tl.run(ctx)
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
+			s := &Service{o: Options{Logger: log}}
+			tl := newOwnedTimeline("pt", log, time.Now, 0, nil)
+			tl.expectStart(1, 2*time.Second)
 			ss := &session{
-				info:          SessionInfo{ID: "passthrough", UserID: 1},
-				caps:          core.ClientCaps{BestEffortLiveStart: true},
-				ctx:           ctx,
-				startDeadline: origin.Add(8 * time.Second),
-				owned:         &ownedLease{tl: tl}, // relay == nil
+				caps:  core.ClientCaps{BestEffortLiveStart: true},
+				owned: &ownedLease{tl: tl},
 			}
-
-			if err := s.awaitOwnedStart(ctx, ss); err != nil {
-				t.Fatalf("passthrough best-effort returned err=%v", err)
+			done := make(chan error, 1)
+			go func() { done <- s.awaitOwnedStart(t.Context(), ss) }()
+			synctest.Wait()
+			select {
+			case err := <-done:
+				t.Fatalf("tune returned before the playlist was playable: %v", err)
+			default:
 			}
-			if elapsed := time.Since(origin); elapsed != 700*time.Millisecond {
-				t.Fatalf("passthrough best-effort waited %v, want 700ms", elapsed)
+			tl.ingest(&ownedSegment{dur: 2 * time.Second})
+			if err := <-done; err != nil {
+				t.Fatal(err)
 			}
 		})
 	})

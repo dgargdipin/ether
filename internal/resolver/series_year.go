@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -73,7 +75,9 @@ func (s *Service) prepareSeriesYears(ctx context.Context, t *core.Title, sreq co
 		}
 		cancel()
 		if err != nil {
-			s.log.Debug("series year lookup failed; keeping the year check", "show", t.ShowKey, "year", y, "err", err)
+			if debuggate.Enabled(ctx, s.log) {
+				s.log.Debug("series year lookup failed; keeping the year check", "show", t.ShowKey, "year", y, "outcome", logredact.ErrorKind(err))
+			}
 			continue
 		}
 		s.years.mu.Lock()

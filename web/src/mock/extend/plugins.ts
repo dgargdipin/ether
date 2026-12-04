@@ -95,6 +95,16 @@ interface CatalogueFixture {
   manifest: Record<string, unknown>;
 }
 
+export interface MockSourcePlugin {
+  id: string;
+  name: string;
+  enabled: boolean;
+  streamsOn: boolean;
+  rolesOff: string[];
+  source?: { class?: string; abilities?: string[]; limits?: Record<string, number> };
+  version: string;
+}
+
 interface Fixture {
   detail: PluginDetail;
   settings: Record<string, unknown>;
@@ -304,6 +314,88 @@ function addonDetail(
       eventDrops: 0,
       restarts: 0,
     },
+  };
+}
+
+/** An installed stream_source plugin, shown on Sources › Indexers. */
+function sourcePluginFixture(spec: {
+  id: string;
+  name: string;
+  version: string;
+  summary: string;
+  source: { class: string; abilities: string[]; limits?: Record<string, number> };
+  hosts: string[];
+  calls: number;
+  p50Ms: number;
+}): Fixture {
+  const manifest = {
+    id: spec.id,
+    version: spec.version,
+    name: spec.name,
+    ether: {
+      protocol: 1,
+      kind: "source",
+      summary: spec.summary,
+      capabilities: ["stream_source"],
+      runtime: { kind: "hosted" },
+      permissions: { network: spec.hosts },
+      contributes: { source: spec.source },
+    },
+  };
+  return {
+    detail: {
+      id: spec.id,
+      name: spec.name,
+      version: spec.version,
+      kind: "source",
+      summary: spec.summary,
+      enabled: true,
+      verified: true,
+      shadow: false,
+      autoUpdate: true,
+      health: "ok",
+      capabilities: ["stream_source"],
+      roles: [{ role: "stream_source", on: true }],
+      sourceKind: "catalogue",
+      installedAt: NOW - 86400 * 9,
+      manifest,
+      permissions: {
+        lines: spec.hosts.map((h) => `Connects to ${h}`),
+        declared: { network: spec.hosts },
+        grants: {},
+        needsViewers: false,
+        needsFolders: false,
+      },
+      healthDetail: { status: "ok", restarts: 0, slow: 0, drops: 0, observed: {}, egressBytes: 0 },
+      privacy: { declaredHosts: spec.hosts, observedHosts: {} },
+      impact: {
+        calls: spec.calls,
+        errors: 0,
+        p50Ms: spec.p50Ms,
+        p95Ms: spec.p50Ms * 3,
+        egressBytes: 0,
+        kvBytes: 0,
+        slow: 0,
+        eventDrops: 0,
+        restarts: 0,
+      },
+    } as unknown as PluginDetail,
+    settings: {},
+    schema: {},
+    descriptors: [
+      {
+        kind: "sourceKind",
+        id: `plugin:${spec.id}/stream`,
+        owner: spec.id,
+        label: { resolved: spec.name, plugin: spec.id },
+        order: 100,
+        meta: { ...spec.source },
+      },
+    ],
+    journal: [],
+    shadowJournal: [],
+    logs: [],
+    calls: [],
   };
 }
 
@@ -581,7 +673,7 @@ function fixturePlugins(): Fixture[] {
     },
   };
   const streamAddon: Fixture = {
-    detail: addonDetail("addon.mockstreams", "Stream Addon", "addon.example", [
+    detail: addonDetail("addon.mockstreams", "Community Streams", "addon.example", [
       { role: "stream_source", on: true },
       { role: "list_source", on: false },
     ]),
@@ -686,8 +778,35 @@ function fixturePlugins(): Fixture[] {
     },
   };
 
+  const easynews = sourcePluginFixture({
+    id: "community.easynews.source",
+    name: "Easynews",
+    version: "1.4.0",
+    summary: "Streams Easynews search results directly over HTTPS",
+    source: { class: "direct", abilities: ["search", "movie-search", "tv-search"] },
+    hosts: ["members.easynews.com"],
+    calls: 212,
+    p50Ms: 380,
+  });
+  const animeTosho = sourcePluginFixture({
+    id: "org.ether.examples.anime-tosho",
+    name: "Anime Tosho",
+    version: "0.6.1",
+    summary: "Searches the Anime Tosho feed for anime releases",
+    source: {
+      class: "indexer",
+      abilities: ["search"],
+      limits: { dailySearches: 1000, dailyGrabs: 300 },
+    },
+    hosts: ["feed.animetosho.org"],
+    calls: 64,
+    p50Ms: 540,
+  });
+
   return [
     streamAddon,
+    easynews,
+    animeTosho,
     {
       detail: sports,
       settings: {
@@ -1157,6 +1276,7 @@ export function createPluginsMock(): {
   handle: ExtendHandler;
   descriptors: () => Descriptor[];
   pluginEnabled: (id: string) => boolean | undefined;
+  sourcePlugins: () => MockSourcePlugin[];
   version: () => number;
 } {
   let version = 1;
@@ -1968,6 +2088,30 @@ export function createPluginsMock(): {
   return {
     handle,
     pluginEnabled: (id) => byId(id)?.detail.enabled,
+    // Installed plugins that offer a streams role, in name order like
+    // plugins.Manager.List: the rows /indexer-order lists.
+    sourcePlugins: () =>
+      fixtures
+        .filter(
+          (f) =>
+            f.detail.roles?.some((r) => r.role === "stream_source") ||
+            f.detail.capabilities?.includes("stream_source"),
+        )
+        .map((f) => {
+          const role = f.detail.roles?.find((r) => r.role === "stream_source");
+          const ether = (f.detail.manifest as { ether?: { contributes?: { source?: unknown } } })
+            .ether;
+          return {
+            id: f.detail.id,
+            name: f.detail.name,
+            enabled: f.detail.enabled,
+            streamsOn: role ? role.on : true,
+            rolesOff: (f.detail.roles ?? []).filter((r) => !r.on).map((r) => r.role),
+            source: ether?.contributes?.source as MockSourcePlugin["source"],
+            version: f.detail.version,
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
     descriptors: () =>
       fixtures
         .filter((f) => f.detail.enabled)

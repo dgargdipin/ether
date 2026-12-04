@@ -196,7 +196,7 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 		group := strings.TrimSpace(firstNonEmpty(raw.Group, raw.Category))
 		rating := strings.TrimSpace(firstNonEmpty(raw.Rating, raw.ContentRating))
 
-		streams := k.buildStreamSources(chID, rawID, raw)
+		streams := k.buildStreamSources(src.ID, chID, rawID, raw)
 		if len(streams) == 0 {
 			continue
 		}
@@ -247,7 +247,7 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 	}, nil
 }
 
-func (k *channelSourceKind) buildStreamSources(chID, rawChID string, raw pluginChannel) []livetv.StreamSource {
+func (k *channelSourceKind) buildStreamSources(authSourceID, chID, rawChID string, raw pluginChannel) []livetv.StreamSource {
 	inputs := raw.Streams
 	if len(inputs) == 0 {
 		inputs = raw.StreamSources
@@ -275,11 +275,12 @@ func (k *channelSourceKind) buildStreamSources(chID, rawChID string, raw pluginC
 			}
 		}
 		out = append(out, livetv.StreamSource{
-			ID:       id,
-			Name:     name,
-			URL:      streamURL,
-			Enabled:  true,
-			Priority: priority,
+			ID:           id,
+			Name:         name,
+			URL:          streamURL,
+			Enabled:      true,
+			Priority:     priority,
+			AuthSourceID: authSourceID,
 		})
 	}
 

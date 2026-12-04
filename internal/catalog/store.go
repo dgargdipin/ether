@@ -306,6 +306,10 @@ func (c *Catalog) hydrateVisibilityFacts(ctx context.Context, items []core.Title
 // hydrateFacts fills facts of items, batched: one statement per 200 titles,
 // none when facts is empty. Facts it reads must not be on items already.
 func (c *Catalog) hydrateFacts(ctx context.Context, items []core.Title, facts core.TitleFacts) error {
+	return c.hydrateFactsSet(ctx, items, facts, 200)
+}
+
+func (c *Catalog) hydrateFactsSet(ctx context.Context, items []core.Title, facts core.TitleFacts, batch int) error {
 	if facts == 0 || len(items) == 0 {
 		return nil
 	}
@@ -322,7 +326,7 @@ func (c *Catalog) hydrateFacts(ctx context.Context, items []core.Title, facts co
 			items[i].HomeReleaseFallbackAdmitted = false
 		}
 	}
-	for chunk := range store.Chunks(keys, 200) {
+	for chunk := range store.Chunks(keys, batch) {
 		if err := c.hydrateFactBatch(ctx, items, idx, chunk, factSet(facts)); err != nil {
 			return err
 		}
@@ -969,32 +973,25 @@ func (c *Catalog) upsertMany(ctx context.Context, titles []core.Title, o upsertO
 	return c.upsertSummaryChunks(ctx, items, 0)
 }
 
-// upsertSummaryChunks stores items in transactions sized to hold the
-// writer about backgroundWriteHold (write_hold.go), each with budget (0 for
-// none), then runs after in the last one. Every upsert is idempotent: a
-// failure leaves the earlier chunks stored, and a retry rewrites nothing
-// they hold. Writers waiting on the write gate take their turn between
-// chunks.
+// upsertSummaryChunks stores independently retryable chunks. The final
+// callbacks commit with the last chunk, after all their titles are visible.
 func (c *Catalog) upsertSummaryChunks(ctx context.Context, items []upsertItem, budget time.Duration, after ...func(context.Context, *sql.Tx) error) error {
 	if len(items) == 0 {
 		_, err := c.upsertTx(ctx, nil, budget, after...)
 		return err
 	}
-	for start := 0; start < len(items); {
-		n := min(c.holds.summary.size(summaryHold), len(items)-start)
-		chunk := items[start : start+n]
-		start += n
+	sqlite := store.DialectOf(c.db) == store.SQLite
+	return c.writeSummaryChunks(ctx, len(items), func(start, end int) (time.Duration, error) {
 		var then []func(context.Context, *sql.Tx) error
-		if start == len(items) {
+		if end == len(items) {
 			then = after
 		}
-		held, err := c.upsertTx(ctx, chunk, budget, then...)
-		c.holds.summary.observe(summaryHold, len(chunk), held)
-		if err != nil {
-			return err
+		b := budget
+		if sqlite && end-start > 1 && (b == 0 || b > catalogWriteChunkBudget) {
+			b = catalogWriteChunkBudget
 		}
-	}
-	return nil
+		return c.upsertTx(ctx, items[start:end], b, then...)
+	})
 }
 
 // upsertItem is one title and its write options.
@@ -1018,98 +1015,78 @@ func (c *Catalog) upsertItemsBudget(ctx context.Context, items []upsertItem, bud
 
 // upsertTx is upsertItemsBudget, reporting how long the transaction held
 // the writer (from admission to commit or rollback).
-func (c *Catalog) upsertTx(ctx context.Context, items []upsertItem, budget time.Duration, after ...func(context.Context, *sql.Tx) error) (held time.Duration, err error) {
+func (c *Catalog) upsertTx(ctx context.Context, items []upsertItem, budget time.Duration, after ...func(context.Context, *sql.Tx) error) (time.Duration, error) {
 	if len(items) == 0 && len(after) == 0 {
 		return 0, nil
 	}
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	admitted := time.Now()
-	defer func() {
-		_ = tx.Rollback()
-		if held == 0 {
-			held = time.Since(admitted)
-		}
-	}()
-	parent := ctx
-	if budget > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, budget)
-		defer cancel()
-	}
-	now := c.now().Unix()
 	region := c.config().Region
 	cuts := c.ratingCuts()
+	postgres := store.DialectOf(c.db) == store.Postgres
 	titles := make([]core.Title, len(items))
 	for i := range items {
 		titles[i] = items[i].t
 	}
-	stored, err := storedKeys(ctx, tx, titles)
-	if err != nil {
-		return 0, err
-	}
-	// Fold the new rows into the title search index (fts_fold.go).
 	var fresh []int64
-	seen := map[int64]bool{}
-	for _, t := range titles {
-		if k := int64(t.Key); !stored[k] && !seen[k] {
-			seen[k] = true
-			fresh = append(fresh, k)
+	held, err := c.runWriteChunk(ctx, budget, func(ctx context.Context, tx *sql.Tx) error {
+		now := c.now().Unix()
+		stored, err := storedKeys(ctx, tx, titles)
+		if err != nil {
+			return err
 		}
-	}
-	// A bulk transaction (two or more new titles, or credits) sets the
-	// marker the search-index triggers check, and folds instead.
-	anyCredits := false
-	for i := range titles {
-		anyCredits = anyCredits || hasCredits(&titles[i])
-	}
-	// The marker is a write, so it is set only when a fold will run: up
-	// front for new titles, and around the credit inserts themselves for
-	// person names (join_batch.go), so an unchanged refresh writes nothing.
-	bulk := c.ftsFold && len(fresh) >= ftsFoldMin
-	if bulk {
-		if err := beginBulk(ctx, tx); err != nil {
-			return 0, err
+		// Fold the new rows into the title search index (fts_fold.go).
+		seen := map[int64]bool{}
+		for _, t := range titles {
+			if k := int64(t.Key); !stored[k] && !seen[k] {
+				seen[k] = true
+				fresh = append(fresh, k)
+			}
 		}
-	}
-	joins := &joinBatch{personFold: c.personFold && anyCredits, bulk: bulk}
-	for _, it := range items {
-		o := it.o
-		o.region, o.ratingCuts, o.stored, o.joins = region, &cuts, stored, joins
-		o.postgres = store.DialectOf(c.db) == store.Postgres
-		if err := upsertOne(ctx, tx, it.t, o, now); err != nil {
-			return 0, err
+		// A bulk transaction (two or more new titles, or credits) sets the
+		// marker the search-index triggers check, and folds instead.
+		anyCredits := false
+		for i := range titles {
+			anyCredits = anyCredits || hasCredits(&titles[i])
 		}
-	}
-	if err := joins.flush(ctx, tx, now); err != nil {
-		return 0, err
-	}
-	if bulk {
-		// With the marker set, the title trigger skipped every new row.
-		if err := foldTitleSearch(ctx, tx, fresh); err != nil {
-			return 0, err
+		// The marker is a write, so it is set only when a fold will run: up
+		// front for new titles, and around the credit inserts themselves for
+		// person names (join_batch.go), so an unchanged refresh writes nothing.
+		bulk := c.ftsFold && len(fresh) >= ftsFoldMin
+		if bulk {
+			if err := beginBulk(ctx, tx); err != nil {
+				return err
+			}
 		}
-		if err := endBulk(ctx, tx); err != nil {
-			return 0, err
+		joins := &joinBatch{personFold: c.personFold && anyCredits, bulk: bulk}
+		for _, it := range items {
+			o := it.o
+			o.region, o.ratingCuts, o.stored, o.joins = region, &cuts, stored, joins
+			o.postgres = postgres
+			if err := upsertOne(ctx, tx, it.t, o, now); err != nil {
+				return err
+			}
 		}
-	}
-	for _, f := range after {
-		if err := f(ctx, tx); err != nil {
-			return 0, err
+		if err := joins.flush(ctx, tx, now); err != nil {
+			return err
 		}
+		if bulk {
+			// With the marker set, the title trigger skipped every new row.
+			if err := foldTitleSearch(ctx, tx, fresh); err != nil {
+				return err
+			}
+			if err := endBulk(ctx, tx); err != nil {
+				return err
+			}
+		}
+		for _, f := range after {
+			if err := f(ctx, tx); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return held, err
 	}
-	// The budget bounds the statements; once they all ran, committing
-	// keeps the work the hold already paid for. A rollback here would
-	// only repeat the same hold on the retry.
-	if err := parent.Err(); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	held = time.Since(admitted)
 	c.writeGen.Add(1)
 	c.noteSearchWrites(titles)
 	if len(fresh) > 0 {

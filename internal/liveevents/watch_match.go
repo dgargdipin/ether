@@ -952,11 +952,10 @@ func phraseMatched(haystack []string, phrases [][]string) (matched bool, distinc
 		}
 		matched = true
 		if len(p) >= 2 || (len(p) == 1 && len(p[0]) >= 3) {
-			distinctive = true
 			return true, true
 		}
 	}
-	return matched, distinctive
+	return matched, false
 }
 
 // callsignMatchesChannel checks whether any normalized event callsign matches

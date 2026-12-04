@@ -134,6 +134,21 @@ it("keeps configured TMDB available and opens its full settings tab", async () =
   expect(fake.state.config.catalog.tmdbKey).toBe("[configured]");
 });
 
+it("keeps the TMDB overview switch editable when the environment owns the key", async () => {
+  const { fake } = renderApp("/services/overview", { envMetadataKeys: ["tmdb"] }, (f) => {
+    f.state.config.catalog.tmdbKey = "";
+    f.state.config.catalog.tmdbDisabled = true;
+  });
+  const manage = await screen.findByRole("link", { name: "Manage TMDB" });
+  const toggle = screen.getByRole("switch", { name: "TMDB enabled" });
+  expect(toggle).toBeEnabled();
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
+  await waitFor(() => expect(fake.state.config.catalog.tmdbDisabled).toBe(false));
+  fireEvent.click(manage);
+  expect(await screen.findByLabelText("TMDB API key")).toBeDisabled();
+});
+
 it("enables and disables MDBList and Ratings from /services/overview", async () => {
   const { fake } = renderApp("/services/overview", {}, (f) => {
     f.state.config.mdblist = { enabled: false };

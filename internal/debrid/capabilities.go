@@ -1,6 +1,49 @@
 package debrid
 
-import "context"
+import (
+	"context"
+	"strings"
+	"time"
+)
+
+// CacheState is one provider's answer about a hash: cached, definitively
+// not cached, or unknown. Unknown covers degraded/transient upstreams
+// that could not answer; it is never a "not cached" verdict.
+type CacheState int
+
+const (
+	CacheUnknown CacheState = iota
+	CacheCached
+	CacheNotCached
+)
+
+// CacheVerdict is a CacheState with the provider's caching guarantee.
+type CacheVerdict struct {
+	State CacheState
+	// TTL bounds how long the verdict may be remembered. Negative means
+	// the provider gave no TTL (Service defaults apply); zero means no
+	// caching guarantee, so the verdict is used now and not remembered.
+	TTL time.Duration
+}
+
+// VerdictOf reads the tri-state CheckCached result for one hash.
+func VerdictOf(res map[string]bool, hash string) CacheState {
+	c, ok := res[strings.ToLower(strings.TrimSpace(hash))]
+	if !ok {
+		return CacheUnknown
+	}
+	if c {
+		return CacheCached
+	}
+	return CacheNotCached
+}
+
+// verdictCacheChecker is a provider whose bulk check can answer unknown
+// per hash and attach a per-hash TTL (see CacheVerdict). Service prefers
+// it over CheckCached when present.
+type verdictCacheChecker interface {
+	checkCachedVerdicts(ctx context.Context, hashes []string) (map[string]CacheVerdict, error)
+}
 
 // knownTorrentFinder is a package-specific optional capability.
 type knownTorrentFinder interface{ findKnown(string) string }

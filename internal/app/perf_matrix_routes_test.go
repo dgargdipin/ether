@@ -34,7 +34,7 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 		"/ether/api/discovery", "/ether/api/discovery/", "/ether/api/discovery/overlays", "/ether/api/discovery/overlays/",
 		"/ether/api/discovery/ratings", "/ether/api/discovery/ratings/", "/ether/api/experience",
 		"/ether/api/extend/registry", "/ether/api/extend/registry/", "/ether/api/flows", "/ether/api/flows/",
-		"/ether/api/indexer-sites", "/ether/api/indexer-sites/", "/ether/api/indexer-usage", "/ether/api/indexer-usage/",
+		"/ether/api/indexer-order", "/ether/api/indexer-order/", "/ether/api/indexer-sites", "/ether/api/indexer-sites/", "/ether/api/indexer-usage", "/ether/api/indexer-usage/",
 		"/ether/api/livetv", "/ether/api/livetv/", "/ether/api/markers", "/ether/api/markers/",
 		"/ether/api/mdblist", "/ether/api/mdblist/", "/ether/api/metadata", "/ether/api/metadata/",
 		"/ether/api/notifications", "/ether/api/notifications/", "/ether/api/onair", "/ether/api/onair/",

@@ -490,7 +490,7 @@ func TestProwlarrSyncKeepsOwnerOverrides(t *testing.T) {
 	if err := store.Update(func(c *config.Config) error {
 		for i := range c.Indexers {
 			if c.Indexers[i].ID == prefix+"4" {
-				c.Indexers[i].DailyLimit, c.Indexers[i].DailyGrabs, c.Indexers[i].Priority, c.Indexers[i].Enabled = 50, 5, 1, false
+				c.Indexers[i].DailyLimit, c.Indexers[i].DailyGrabs, c.Indexers[i].Priority, c.Indexers[i].Enabled, c.Indexers[i].TimeoutSeconds = 50, 5, 1, false, 90
 			}
 		}
 		return nil
@@ -507,10 +507,34 @@ func TestProwlarrSyncKeepsOwnerOverrides(t *testing.T) {
 	for _, ix := range store.Get().Indexers {
 		got[ix.ID] = ix
 	}
-	if ix := got[prefix+"4"]; ix.DailyLimit != 50 || ix.DailyGrabs != 5 || ix.Priority != 1 || ix.Enabled {
+	if ix := got[prefix+"4"]; ix.DailyLimit != 50 || ix.DailyGrabs != 5 || ix.Priority != 1 || ix.Enabled || ix.TimeoutSeconds != 90 {
 		t.Fatalf("owner edits lost on sync: %+v", ix)
 	}
 	if ix := got[prefix+"5"]; ix.DailyLimit != 200 || ix.Priority != 20 || !ix.Enabled {
 		t.Fatalf("untouched indexer did not follow the connection: %+v", ix)
+	}
+}
+
+func TestProwlarrEnvironmentKeyIsLinkedWithoutSavingIt(t *testing.T) {
+	t.Setenv("ETHER_PROWLARR_API_KEY", "environment-key")
+	body := `[{"id":4,"name":"News","enable":true,"protocol":"usenet"}]`
+	status := http.StatusOK
+	a, store, url := prowlarrTestApp(t, &body, &status, "")
+	if w := postProwlarr(t, a, url, true); w.Code != http.StatusOK {
+		t.Fatalf("import returned %d", w.Code)
+	}
+
+	cfg := store.Get()
+	if len(cfg.Indexers) != 1 || cfg.Indexers[0].APIKey != "" {
+		t.Fatal("import copied the connection secret into an indexer setting")
+	}
+	runtime := admin.RuntimeSourceConfig(cfg)
+	if len(runtime.Indexers) != 1 || runtime.Indexers[0].APIKey != "environment-key" {
+		t.Fatal("the imported indexer did not receive its runtime credential")
+	}
+	moved := cfg.Indexers[0]
+	moved.URL = "https://different.example.com/4"
+	if cfg.IndexerWithProwlarrKey(moved).APIKey != "" {
+		t.Fatal("the connection credential followed an unrelated URL")
 	}
 }

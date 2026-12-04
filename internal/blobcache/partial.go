@@ -344,6 +344,9 @@ func (n *Namespace) OpenPartial(ctx context.Context, key string) (*Partial, erro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if n.cache.options.Disabled {
+		return nil, ErrTooLarge
+	}
 	n.cache.mu.Lock()
 	closed := n.cache.closed
 	n.cache.mu.Unlock()

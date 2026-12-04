@@ -140,6 +140,10 @@
           "minimum": 0,
           "description": "Optional torrent file count hint for release_files or debrid_acquire when passing a magnet or infoHash without a file list, so zip-only debrid caches (e.g. TorBox at 100+ files) are checked via cached-only add."
         },
+        "skipProbe": {
+          "type": "boolean",
+          "description": "release_files, Usenet releases only. Skip the PAR2/yEnc content probe when every non-PAR2 file name in the NZB is readable. A file whose size is already known keeps that exact size; every other file gets a size estimated from the NZB segment totals and marked sizeApproximate (check the flag per file, never treat an approximate size as exact). If any non-PAR2 name is obfuscated the probe still runs. The answer's probeSkipped says which happened; hosts without this field ignore it and probe as usual."
+        },
         "nzbRef": {
           "type": "string",
           "description": "Opaque Ether NZB search or vault reference."
@@ -280,6 +284,10 @@
             "$ref": "#/$defs/indexerRef"
           },
           "description": "Indexers still running in the background (present on early-returning indexer_search responses and on streaming indexer_search / indexer_search_results / indexer_search_cancel responses)."
+        },
+        "probeSkipped": {
+          "type": "boolean",
+          "description": "release_files only. True when the listing ran without the content probe because the query set skipProbe; files without an already known size are then approximate (sizeApproximate). Absent when the probe ran or the host does not support skipProbe."
         },
         "searchId": {
           "type": "string",

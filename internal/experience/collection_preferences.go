@@ -231,6 +231,10 @@ func (s *Service) viewCollections(ctx context.Context, v *core.User, q frontend.
 		return page, nil
 	}
 
+	if q.IndexedOnly {
+		return frontend.CollectionPage{}, core.ErrNotAvailable
+	}
+
 	complete, ok := s.d.Collections.(interface {
 		ListComplete(context.Context, *core.User, core.MediaType) ([]core.Collection, error)
 	})
@@ -458,6 +462,9 @@ func (s *Service) viewCollectionsPageFirst(ctx context.Context, v *core.User, ty
 }
 
 func (s *Service) visitVisibleOwned(ctx context.Context, v *core.User, typ core.MediaType, stored *core.Library, q frontend.CollectionQuery, seen map[core.RatingKey]bool, ownedVisible *[]core.Collection) (bool, error) {
+	if q.IndexedOnly && q.ServerOnly {
+		return s.visitPublishedCollections(ctx, v, typ, stored, q, ownedVisible)
+	}
 	counter, err := s.ownedMemberBatchCounter(ctx, v, stored, typ)
 	if err != nil {
 		return false, err
@@ -483,7 +490,7 @@ func (s *Service) visitVisibleOwned(ctx context.Context, v *core.User, typ core.
 		err = core.ErrNotAvailable
 	}
 	if errors.Is(err, core.ErrNotAvailable) {
-		if q.After != 0 {
+		if q.After != 0 || q.IndexedOnly {
 			return false, err
 		}
 		lister, ok := s.d.Collections.(ownedCompleteLister)
@@ -505,6 +512,49 @@ func (s *Service) visitVisibleOwned(ctx context.Context, v *core.User, typ core.
 	return includeFranchises, nil
 }
 
+func (s *Service) visitPublishedCollections(ctx context.Context, v *core.User, typ core.MediaType, stored *core.Library, q frontend.CollectionQuery, out *[]core.Collection) (bool, error) {
+	visitor, ok := s.d.Collections.(interface {
+		VisitPublishedCollections(context.Context, *core.User, core.MediaType, string, int, core.RatingKey, func([]core.Collection) (bool, error)) (bool, error)
+	})
+	if !ok {
+		return false, core.ErrNotAvailable
+	}
+	var counter ownedCountBatch
+	if stored != nil && stored.ID != core.LibraryMovies && stored.ID != core.LibraryShows {
+		var err error
+		counter, err = s.ownedMemberBatchCounter(ctx, v, stored, typ)
+		if err != nil {
+			return false, err
+		}
+		if counter == nil {
+			return false, core.ErrNotAvailable
+		}
+	}
+	limit := normalizeListLimit(q.Limit)
+	return visitor.VisitPublishedCollections(ctx, v, typ, strings.ToLower(strings.TrimSpace(q.Query)), min(limit, 100), q.After, func(cols []core.Collection) (bool, error) {
+		var counts map[int64]int
+		if counter != nil {
+			var err error
+			counts, err = counter(cols)
+			if err != nil {
+				return false, err
+			}
+		}
+		for _, c := range cols {
+			if c.OwnerUserID != 0 || !s.d.Visibility.CollectionAllowed(v, &c) {
+				continue
+			}
+			if counter != nil {
+				c.ChildCount = min(c.ChildCount, counts[ownedCountID(c)])
+			}
+			if c.ChildCount != 0 {
+				*out = append(*out, c)
+			}
+		}
+		return len(*out) >= q.Offset+limit, nil
+	})
+}
+
 type ownedCountBatch func([]core.Collection) (map[int64]int, error)
 
 func (s *Service) visibleOwnedBatch(ctx context.Context, v *core.User, typ core.MediaType, stored *core.Library, q frontend.CollectionQuery, counter ownedCountBatch, owned []core.Collection, seenColKey map[core.RatingKey]bool) ([]core.Collection, error) {
@@ -519,7 +569,7 @@ func (s *Service) visibleOwnedBatch(ctx context.Context, v *core.User, typ core.
 	seenMemberKey := map[core.RatingKey]bool{}
 	eligible := make([]core.Collection, 0, len(owned))
 	for _, c := range owned {
-		if (lowerQuery != "" && !strings.Contains(strings.ToLower(c.Title), lowerQuery)) || c.Type != typ || seenColKey[c.Key] || !s.d.Visibility.CollectionAllowed(v, &c) || (c.OwnerUserID != 0 && c.OwnerUserID != v.ID) {
+		if (q.ServerOnly && (c.OwnerUserID != 0 || c.Key.IsEphemeral())) || (lowerQuery != "" && !strings.Contains(strings.ToLower(c.Title), lowerQuery)) || c.Type != typ || seenColKey[c.Key] || !s.d.Visibility.CollectionAllowed(v, &c) || (c.OwnerUserID != 0 && c.OwnerUserID != v.ID) {
 			continue
 		}
 		eligible = append(eligible, c)

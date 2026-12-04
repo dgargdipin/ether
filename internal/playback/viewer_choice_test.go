@@ -34,6 +34,46 @@ func (r *recordingChoiceResolver) count() int {
 	return len(r.records)
 }
 
+func TestViewerVersionChoiceExactSourceBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		binding core.SourceBinding
+		want    int
+	}{
+		{name: "track restart", binding: core.SourceBindingRemembered},
+		{name: "automatic version", binding: core.SourceBindingAuto},
+		{name: "before binding", binding: core.SourceBindingUnspecified},
+		{name: "viewer pick", binding: core.SourceBindingExplicit, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const release = "rel-720p"
+			h := newHarness(t, []*fakeRelease{mkv(release, 10000, time.Minute)}, []string{release})
+			rec := &recordingChoiceResolver{Resolver: h.resolver}
+			h.m.deps.Resolver = rec
+			caps := defaultCaps("phone")
+			caps.Protocol = "plex"
+			caps.MaxHeight = 720
+			caps.MaxBitrateKbps = 2000
+
+			// The restart opens the capped source by ID to preserve its
+			// tracks. A concrete release ID alone doesn't imply a viewer pick.
+			ps, err := h.m.PrepareExactVariant(t.Context(), owner, epKey, caps, release)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ps.Resolution.Release.ID != release {
+				t.Fatalf("opened %q, want %q", ps.Resolution.Release.ID, release)
+			}
+			h.m.BindSource(ps.ID, tc.binding)
+			h.m.NoteStartPosition(ps.ID, 0)
+			h.m.PlaybackProgress(owner.ID, caps.ClientID, epKey, 30*time.Second, "playing")
+			if got := rec.count(); got != tc.want {
+				t.Fatalf("recorded %d viewer choices, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestViewerVersionChoiceRecordsOnlyAfterRealPlayOnExplicitVersion(t *testing.T) {
 	h := newHarness(t, nil, []string{"rel-alt"})
 	rec := &recordingChoiceResolver{Resolver: h.resolver}

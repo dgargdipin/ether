@@ -1,3 +1,4 @@
+import { useAppOptional } from "../../app-context";
 import { Button, Input, SettingsSection, Spinner, Switch, toast } from "@braedonsaunders/appkit-ui";
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, XCircle } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
@@ -21,7 +22,7 @@ import { t, tx } from "../../i18n";
 import { API_BASE, ApiError, apiBlob, apiFetch, errorMessage } from "../../lib/api";
 import { useAsync } from "../../lib/hooks";
 import type { EtherConfig } from "../../lib/types";
-import { SchemaField } from "../settings/SchemaForm";
+import { environmentLockNote, SchemaField } from "../settings/SchemaForm";
 import { SERVER } from "../settings/schema";
 import { StremioMark } from "../sources/marks";
 import { appLabel, appPath } from "./catalog";
@@ -533,11 +534,13 @@ export function ServerAddressPanel({
   configData,
   configError,
   onReloadConfig,
+  proxyAuthEnabled,
 }: {
   frontends: HubFrontendInfo[];
   configData?: EtherConfig;
   configError?: unknown;
   onReloadConfig?: () => Promise<unknown>;
+  proxyAuthEnabled?: boolean;
 }) {
   const internalConfig = useAsync(
     () =>
@@ -620,33 +623,41 @@ export function ServerAddressPanel({
           <SettingsRow
             setting="allowRemoteConsole"
             title={t("Open this console from outside your network")}
-            description={t(
-              "For reaching this console through your own domain or reverse proxy when you're away. Only the Plex account that owns this server can sign in. Off keeps it to your home network and VPN.",
-            )}
+            description={
+              proxyAuthEnabled
+                ? t("Your reverse proxy controls access to this console.")
+                : t(
+                    "For reaching this console through your own domain or reverse proxy when you're away. Only the Plex account that owns this server can sign in. Off keeps it to your home network and VPN.",
+                  )
+            }
             control={
-              <Switch
-                aria-label={t("Open this console from outside your network")}
-                checked={allowRemote}
-                disabled={savingSwitch}
-                onChange={(e) => {
-                  const next = e.currentTarget.checked;
-                  setRemoteOverride(next);
-                  setSavingSwitch(true);
-                  void apiFetch("/config/server", {
-                    method: "PUT",
-                    body: JSON.stringify({ allowRemoteConsole: next }),
-                  })
-                    .then(async () => {
-                      await reloadConfig();
-                      setRemoteOverride(undefined);
+              proxyAuthEnabled ? (
+                <span className="text-sm text-fg-muted">{t("Not applicable")}</span>
+              ) : (
+                <Switch
+                  aria-label={t("Open this console from outside your network")}
+                  checked={allowRemote}
+                  disabled={savingSwitch}
+                  onChange={(e) => {
+                    const next = e.currentTarget.checked;
+                    setRemoteOverride(next);
+                    setSavingSwitch(true);
+                    void apiFetch("/config/server", {
+                      method: "PUT",
+                      body: JSON.stringify({ allowRemoteConsole: next }),
                     })
-                    .catch((err: unknown) => {
-                      setRemoteOverride(undefined);
-                      toast.error(t("Couldn't save"), { description: errorMessage(err) });
-                    })
-                    .finally(() => setSavingSwitch(false));
-                }}
-              />
+                      .then(async () => {
+                        await reloadConfig();
+                        setRemoteOverride(undefined);
+                      })
+                      .catch((err: unknown) => {
+                        setRemoteOverride(undefined);
+                        toast.error(t("Couldn't save"), { description: errorMessage(err) });
+                      })
+                      .finally(() => setSavingSwitch(false));
+                  }}
+                />
+              )
             }
           />
           {moreFields.length > 0 && draft ? (
@@ -749,11 +760,13 @@ function StatusIndicator({
 export function AppOverviewRow({
   info,
   busy,
+  fixed,
   disabled,
   onToggle,
 }: {
   info: HubFrontendInfo;
   busy: boolean;
+  fixed?: boolean;
   disabled: boolean;
   onToggle: (enabled: boolean) => void;
 }) {
@@ -811,7 +824,8 @@ export function AppOverviewRow({
           <Switch
             aria-label={t("{app} enabled", { app: name })}
             checked={info.enabled}
-            disabled={busy || disabled}
+            disabled={busy || disabled || fixed}
+            title={fixed ? t("Fixed by operator policy") : undefined}
             onChange={(e) => onToggle(e.currentTarget.checked)}
           />
           <ChevronRight
@@ -829,6 +843,7 @@ export function AppAddressCard({
   info,
   configuredRemote,
   publishedAddresses,
+  publishedAddressLock,
   onEditPublishedAddresses,
   velaPort,
   port,
@@ -841,6 +856,7 @@ export function AppAddressCard({
   info: HubFrontendInfo;
   configuredRemote?: string;
   publishedAddresses?: string[];
+  publishedAddressLock?: string;
   onEditPublishedAddresses?: () => void;
   velaPort?: { port?: number; serveOnMainPort: boolean; onEdit: () => void };
   port?: number;
@@ -888,6 +904,7 @@ export function AppAddressCard({
   }, [savedPlexPort]);
 
   const editableDedicatedPort = DEDICATED_PORT_APPS.has(id);
+  const mainPortLock = useAppOptional()?.boot?.environmentLocks?.["server.port"];
   const editablePlexPort = id === "plex" && onSavePlexPort != null;
   const plexPortDirty = plexPortText.trim() !== String(savedPlexPort);
 
@@ -1045,9 +1062,13 @@ export function AppAddressCard({
           <SettingsRow
             setting="port"
             title={<label htmlFor="plex-port">{t("Port")}</label>}
-            description={t(
-              "Ether's main port on this computer — Plex Media Server uses 32400. Saving restarts Ether and reconnects this page.",
-            )}
+            description={
+              mainPortLock
+                ? environmentLockNote(mainPortLock)
+                : t(
+                    "Ether's main port on this computer — Plex Media Server uses 32400. Saving restarts Ether and reconnects this page.",
+                  )
+            }
             control={
               <div className="flex items-center gap-2">
                 <Input
@@ -1058,7 +1079,7 @@ export function AppAddressCard({
                   max={65535}
                   className="w-28"
                   value={plexPortText}
-                  disabled={plexPortSaving}
+                  disabled={plexPortSaving || !!mainPortLock}
                   onChange={(e) => setPlexPortText(e.currentTarget.value)}
                 />
                 {plexPortDirty ? (
@@ -1127,7 +1148,14 @@ export function AppAddressCard({
           }
         />
       )}
-      {onEditPublishedAddresses ? (
+      {publishedAddressLock ? (
+        <SettingsRow
+          setting="publishedAddresses"
+          title={t("Published addresses")}
+          description={environmentLockNote(publishedAddressLock)}
+          control={<code className="break-all text-xs">{effectivePublished.join(", ")}</code>}
+        />
+      ) : onEditPublishedAddresses ? (
         <SettingsRow
           setting="publishedAddresses"
           title={t("Published addresses")}
@@ -1317,10 +1345,11 @@ export function ConnectDeviceCard({
   const id = info.descriptor.id;
   const conflict = portConflictInfo(info.status);
   const effectivePublished = publishedAddresses ?? info.status.publishedAddresses ?? [];
+  const appPort = String(
+    conflict?.actualPort ?? preferredPort ?? info.descriptor.defaultPort ?? "",
+  );
   const { primary } = classifyAppAddresses(info.status, {
-    preferredPort: String(
-      conflict?.actualPort ?? preferredPort ?? info.descriptor.defaultPort ?? "",
-    ),
+    preferredPort: appPort,
     configuredRemote,
     publishedAddresses: effectivePublished,
   });
@@ -1328,8 +1357,8 @@ export function ConnectDeviceCard({
   const displayAddress =
     shareAddress ||
     (info.descriptor.defaultPort
-      ? `http://<server-ip>:${info.descriptor.defaultPort}`
-      : `http://<server-ip>:32400/${id === "plex" ? "" : id}`);
+      ? `http://<server-ip>:${appPort}`
+      : `http://<server-ip>:${appPort || 32400}/${id === "plex" ? "" : id}`);
   const showQR = info.enabled && Boolean(shareAddress) && PHONE_QR_APPS.has(id);
   const [qr, setQR] = useState<string>();
 

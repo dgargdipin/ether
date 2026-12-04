@@ -7,11 +7,33 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 type qualityTranscoder struct{ fakeMediaTranscoder }
 
 func (*qualityTranscoder) ProactiveFallbackAvailable() bool { return true }
+
+type toneMapQualityTranscoder struct {
+	qualityTranscoder
+	hevc  bool
+	admit func(core.MediaInfo, core.Decision) error
+}
+
+func (t *toneMapQualityTranscoder) QualitySupport() transcode.QualitySupport {
+	return transcode.QualitySupport{ToneMap: true, HEVC: t.hevc}
+}
+
+func (t *toneMapQualityTranscoder) AdaptiveQualitySupport(core.MediaInfo, core.Decision) transcode.QualitySupport {
+	return transcode.QualitySupport{ToneMap: true, HEVC: t.hevc}
+}
+
+func (t *toneMapQualityTranscoder) AdmitDecision(info core.MediaInfo, d core.Decision) error {
+	if t.admit != nil {
+		return t.admit(info, d)
+	}
+	return nil
+}
 
 func TestQualityPolicyInvariants(t *testing.T) {
 	info := core.MediaInfo{Container: "mp4", Duration: time.Hour, BitrateKbps: 15000, Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080}, {Index: 1, Type: "audio", Codec: "aac", BitrateKbps: 192}}}
@@ -178,4 +200,112 @@ func TestQualityPlanDirectPlayReDecidesForHLSLadder(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAdaptiveQualityVariantsRespectsToneMapCeiling(t *testing.T) {
+	info := core.MediaInfo{
+		Container:   "mpegts",
+		Duration:    time.Hour,
+		BitrateKbps: 60000,
+		Streams: []core.StreamInfo{
+			{
+				Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160,
+				ColorTransfer: "smpte2084", ColorPrimaries: "bt2020", ColorSpace: "bt2020nc",
+			},
+			{Index: 1, Type: "audio", Codec: "aac", Channels: 2, BitrateKbps: 192},
+		},
+	}
+	b := &Broker{deps: BrokerDeps{Transcoder: &toneMapQualityTranscoder{}}}
+	caps := core.ClientCaps{VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, MaxHeight: 2160}
+	dec := core.Decision{
+		Kind:       core.DecisionTranscode,
+		Container:  "fmp4",
+		VideoCodec: "h264",
+		MaxHeight:  1080,
+		ToneMap:    true,
+		AudioCodec: "aac",
+	}
+	s := &brokerSession{
+		public:   frontend.Session{Protocol: "vela", ViewerID: 1, Item: core.MovieKey(1)},
+		caps:     caps,
+		opts:     core.DecideOptions{MaxHeight: 2160, DirectPlay: true, DirectStream: true},
+		decision: dec,
+	}
+	variants, _ := b.qualityVariants(info, dec, s, caps, 0, true)
+	if len(variants) == 0 {
+		t.Fatal("expected adaptive tone-map variants up to 1080p")
+	}
+	for _, v := range variants {
+		if v.Rung.Height > 1080 {
+			t.Fatalf("adaptive tone-map variant exceeded base decision ceiling: %+v", v.Rung)
+		}
+	}
+
+	t.Run("video-copy HDR base drops 2160p SDR rung above ToneMapMaxHeight and prunes unadmitted tone-map rungs", func(t *testing.T) {
+		hdrCaps := core.ClientCaps{
+			VideoCodecs: []string{"h264", "hevc"},
+			AudioCodecs: []string{"aac"},
+			HDR10:       true,
+			HDRFormats:  []string{"hdr10"},
+		}
+		copyDec := core.Decision{
+			Kind:       core.DecisionRemux,
+			Container:  "fmp4",
+			VideoCopy:  true,
+			VideoCodec: "hevc",
+			MaxHeight:  2160,
+			AudioCodec: "aac",
+		}
+		bHEVC := &Broker{deps: BrokerDeps{Transcoder: &toneMapQualityTranscoder{hevc: true}}}
+		uncappedSess := &brokerSession{
+			public:   frontend.Session{Protocol: "vela", ViewerID: 1, Item: core.MovieKey(1)},
+			caps:     hdrCaps,
+			opts:     core.DecideOptions{DirectPlay: true, DirectStream: true},
+			decision: copyDec,
+		}
+		uncapped, _ := bHEVC.qualityVariants(info, copyDec, uncappedSess, hdrCaps, 0, false)
+		var had2160SDR bool
+		for _, v := range uncapped {
+			if v.Decision.ToneMap && v.Rung.Height == 2160 {
+				had2160SDR = true
+			}
+		}
+		if !had2160SDR {
+			t.Fatal("precondition failed: uncapped HDR ladder should include 2160p SDR tone-map rung")
+		}
+
+		// With ToneMapMaxHeight=720, the 2160p tone-mapped SDR rung must be filtered out.
+		sess := &brokerSession{
+			public:   frontend.Session{Protocol: "vela", ViewerID: 1, Item: core.MovieKey(1)},
+			caps:     hdrCaps,
+			opts:     core.DecideOptions{ToneMapMaxHeight: 720, DirectPlay: true, DirectStream: true},
+			decision: copyDec,
+		}
+		variants, _ := bHEVC.qualityVariants(info, copyDec, sess, hdrCaps, 0, false)
+		if len(variants) == 0 {
+			t.Fatal("expected non-empty HDR quality variants")
+		}
+		for _, v := range variants {
+			if v.Decision.ToneMap && v.Rung.Height > 720 {
+				t.Fatalf("tone-mapped SDR variant escaped ToneMapMaxHeight=720: %+v", v.Rung)
+			}
+		}
+
+		// When AdmitDecision rejects tone-mapped encodes, all tone-map variants are pruned.
+		bReject := &Broker{deps: BrokerDeps{Transcoder: &toneMapQualityTranscoder{
+			hevc: true,
+			admit: func(_ core.MediaInfo, d core.Decision) error {
+				if d.ToneMap {
+					return &transcode.GraphError{Message: "tone-map unavailable"}
+				}
+				return nil
+			},
+		}}}
+		pruned, _ := bReject.qualityVariants(info, dec, s, caps, 0, true)
+		for _, v := range pruned {
+			if v.Decision.ToneMap {
+				t.Fatalf("unadmitted tone-map variant was not pruned: %+v", v.Rung)
+			}
+		}
+	})
 }

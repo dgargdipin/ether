@@ -50,6 +50,30 @@ func RestoreDialect(ctx context.Context) Dialect {
 	return SQLite
 }
 
+type restoreMigrationsKey struct{}
+
+// RestoreSourceVersion reports the source backup's schema version for a
+// component inside a RestoreHook.
+func RestoreSourceVersion(ctx context.Context, component string) int {
+	versions, _ := ctx.Value(restoreMigrationsKey{}).(map[string]int)
+	return versions[component]
+}
+
+type backupRestoreKey struct{}
+
+// WithBackupRestore marks ctx for a logical import that restores a backup,
+// unlike a consistent copy of a live database (forming a cluster).
+func WithBackupRestore(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backupRestoreKey{}, true)
+}
+
+// BackupRestore reports inside a RestoreHook whether the import restores a
+// backup, whose rows may have been changed or revoked since it was taken.
+func BackupRestore(ctx context.Context) bool {
+	v, _ := ctx.Value(backupRestoreKey{}).(bool)
+	return v
+}
+
 var (
 	restoreHooks     = map[string]RestoreHook{}
 	restoreMaintains = map[string]bool{}

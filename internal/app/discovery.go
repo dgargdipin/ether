@@ -6,6 +6,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/discovery"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/langfeat"
 	"github.com/braedonsaunders/ether/internal/overlays"
 	"github.com/braedonsaunders/ether/internal/personalize"
@@ -155,6 +156,7 @@ func (a *App) buildDiscovery() {
 		Audio:      a.languageAudio,
 		SourceText: a.languageSourceText,
 	})
+	a.closers = append(a.closers, a.lang.Close)
 	a.discoveryFeatures.OverviewTranslate = a.lang.Overview
 }
 
@@ -370,14 +372,9 @@ func (a *App) overlayFacts(ctx context.Context, u *core.User, t *core.Title, sta
 	return f
 }
 func (a *App) discoveryHandlers(m map[string]http.Handler) {
-	base := a.watchlist.Router()
-	m["discovery"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/translate" {
-			a.translateOverview(w, r)
-			return
-		}
-		base.ServeHTTP(w, r)
-	})
+	discovery := route.NewSwitch(route.Segments, route.Opaque(a.watchlist.Router()))
+	discovery.HandleFunc(http.MethodPost, "/translate", a.translateOverview)
+	m["discovery"] = discovery
 	m["discovery/ratings"] = a.ratings.Router(a.catalog)
 	m["discovery/overlays"] = a.overlays.Router(a.catalog, func(r *http.Request, id int64) (*core.User, error) {
 		u, err := a.users.User(r.Context(), id)

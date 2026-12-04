@@ -29,7 +29,7 @@ func TestCollectionPosterWidthsShareRenders(t *testing.T) {
 	if len(files) != 1 {
 		t.Fatalf("40 nearby widths produced %d cached posters, want 1", len(files))
 	}
-	for _, c := range []struct{ in, want int }{{0, 0}, {-5, 0}, {1, 150}, {150, 150}, {151, 300}, {601, 900}, {5000, 1200}} {
+	for _, c := range []struct{ in, want int }{{0, 0}, {-5, 0}, {1, 150}, {150, 150}, {151, 300}, {601, 900}, {1201, 1920}, {5000, 2560}} {
 		if got := posterWidth(c.in); got != c.want {
 			t.Fatalf("posterWidth(%d) = %d, want %d", c.in, got, c.want)
 		}

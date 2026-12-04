@@ -88,7 +88,8 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 	if err := gob.NewEncoder(&keyBuf).Encode(ck); err != nil {
 		return [32]byte{}, err
 	}
-	encoded, err := json.Marshal([]any{keyBuf.Bytes(), s.qualityCfg(), s.resolverCfg()})
+	videoOff, remoteCap := s.transcodeSettingsFor(req.Client)
+	encoded, err := json.Marshal([]any{keyBuf.Bytes(), s.qualityCfg(), s.resolverCfg(), videoOff, remoteCap})
 	if err != nil {
 		return [32]byte{}, err
 	}

@@ -46,14 +46,16 @@ type ownedTimeline struct {
 	// gets the in-flight allowance before slate.
 	producing func() bool
 
-	mu          sync.Mutex
-	target      time.Duration // fixed at the first publication
-	windowSpan  time.Duration
-	dvrWindow   time.Duration
-	dvr         *transcode.LiveDVRStore
-	startBehind time.Duration
-	targetFloor time.Duration
-	startSegs   int // segments the first playlist waits for
+	mu                 sync.Mutex
+	target             time.Duration // fixed at the first publication
+	windowSpan         time.Duration
+	dvrWindow          time.Duration
+	dvr                *transcode.LiveDVRStore
+	startBehind        time.Duration
+	targetFloor        time.Duration
+	startSegs          int   // segments the first playlist waits for
+	startBurstSegments int   // include these when already available at first publication
+	openingDemand      int64 // publish this many ready cuts without steady-state pacing
 	// startMedia, when set, also starts the first playlist once that much
 	// media is in hand (a real-time producer's long first segment).
 	startMedia time.Duration
@@ -283,6 +285,13 @@ func (t *ownedTimeline) hasResource(name string) bool {
 // ingest queues a fetched segment. A producer sets disc for source
 // discontinuities, gaps and source changes; codec changes are detected here.
 func (t *ownedTimeline) ingest(seg *ownedSegment) {
+	t.ingestBatch([]*ownedSegment{seg})
+}
+
+func (t *ownedTimeline) ingestBatch(segments []*ownedSegment) {
+	if len(segments) == 0 {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
@@ -292,7 +301,7 @@ func (t *ownedTimeline) ingest(seg *ownedSegment) {
 	if t.firstAt.IsZero() {
 		t.firstAt = now
 	}
-	t.pending = append(t.pending, seg)
+	t.pending = append(t.pending, segments...)
 	t.tickLocked(now)
 }
 
@@ -470,7 +479,7 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 		// The first playlist carries at least startSegs segments and enough
 		// media to cover minMedia; any further backlog stays pending as the
 		// reserve.
-		n := min(t.startSegs, len(t.pending))
+		n := min(max(t.startSegs, t.startBurstSegments), len(t.pending))
 		if ahead {
 			n = min(max(n, t.startAheadSegs), len(t.pending))
 		}
@@ -501,7 +510,7 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 		// must not hold the next one back for its whole length.
 		due := t.lastAt.Add(t.nextDueLocked())
 		excess := t.depthLocked()-head.dur >= t.reserve+t.target
-		if t.reserve > 0 && now.Before(due) && !excess {
+		if t.nextSeq >= t.openingDemand && t.reserve > 0 && now.Before(due) && !excess {
 			break
 		}
 		at := due
@@ -1009,11 +1018,26 @@ func (t *ownedTimeline) publishSlateLocked() bool {
 	return true
 }
 
+// requestOpeningWindow lets a cold browser tune consume cuts already available
+// without waiting for their normal publication cadence. Later media stays paced.
+func (t *ownedTimeline) requestOpeningWindow(count int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.nextSeq < int64(count) {
+		t.openingDemand = max(t.openingDemand, int64(count))
+		t.tickLocked(t.now())
+	}
+}
+
 // waitStarted blocks until the first playlist exists.
 func (t *ownedTimeline) waitStarted(ctx context.Context) error {
+	return t.waitStartedSegments(ctx, 1)
+}
+
+func (t *ownedTimeline) waitStartedSegments(ctx context.Context, count int) error {
 	for {
 		t.mu.Lock()
-		if len(t.window) > 0 {
+		if len(t.window) >= count {
 			t.mu.Unlock()
 			return nil
 		}

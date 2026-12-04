@@ -77,6 +77,9 @@ func (s *Service) SetChannelsApp(ctx context.Context, change ChannelAppChange) (
 		return 0, err
 	}
 	defer tx.Rollback()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return 0, err
+	}
 
 	var ids []string
 	switch {
@@ -251,6 +254,9 @@ func (s *Service) applyOwnerGroupAppRule(ctx context.Context, groupID, app strin
 		return nil, false, 0, err
 	}
 	defer tx.Rollback()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return nil, false, 0, err
+	}
 
 	if len(ids) > 0 {
 		if err := s.lockChannelBatchSources(ctx, tx, ids); err != nil {

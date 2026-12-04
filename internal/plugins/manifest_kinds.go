@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -34,6 +35,44 @@ var kindEnvelopeKeys = map[string]bool{
 var kindFieldTypes = map[string]bool{
 	"string": true, "int": true, "float": true, "bool": true, "date": true,
 	"duration": true, "enum": true, "strings": true, "people": true,
+}
+
+// CanSort reports whether a field supports indexed numeric browse ordering.
+func (f KindField) CanSort() bool {
+	switch f.Type {
+	case "int", "float", "date", "duration":
+		return f.Indexed
+	default:
+		return false
+	}
+}
+
+// ParseKindFieldSort parses a browse request's case-sensitive field key and optional direction.
+func ParseKindFieldSort(sort string) (key, direction string, ok bool) {
+	sort = strings.TrimSpace(sort)
+	if !strings.HasPrefix(strings.ToLower(sort), "field:") {
+		return "", "", false
+	}
+	key = sort[len("field:"):]
+	if field, suffix, found := strings.Cut(key, ":"); found {
+		switch strings.ToLower(suffix) {
+		case "asc", "desc":
+			key, direction = field, strings.ToLower(suffix)
+		}
+	}
+	return key, direction, true
+}
+
+// IndexedSortField resolves a field sort declared by this kind.
+func (k MediaKindMeta) IndexedSortField(key string) (KindField, bool) {
+	if slices.Contains(k.Browse.Sorts, "field:"+key) {
+		for _, field := range k.Fields {
+			if field.Key == key && field.CanSort() {
+				return field, true
+			}
+		}
+	}
+	return KindField{}, false
 }
 
 var kindSorts = map[string]bool{
@@ -309,8 +348,14 @@ func validateMediaKind(m Manifest, k MediaKindMeta, base string, hasProvider boo
 
 	seenSort := map[string]bool{}
 	for j, s := range k.Browse.Sorts {
-		if !kindSorts[s] || seenSort[s] {
-			add(fmt.Sprintf("%s.browse.sorts[%d]", base, j), "must be title, added, released, year, rating, index or lastViewed, listed once")
+		key, fieldSort := strings.CutPrefix(s, "field:")
+		switch path := fmt.Sprintf("%s.browse.sorts[%d]", base, j); {
+		case seenSort[s]:
+			add(path, "is listed twice")
+		case fieldSort && !fields[key].CanSort():
+			add(path, "must name an indexed int, float, date or duration field")
+		case !fieldSort && !kindSorts[s]:
+			add(path, "must be title, added, released, year, rating, index, lastViewed or field:<key>")
 		}
 		seenSort[s] = true
 	}

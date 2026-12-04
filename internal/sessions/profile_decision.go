@@ -91,18 +91,37 @@ func applySubtitleProfiles(caps *core.ClientCaps) {
 		if !strings.EqualFold(p.Method, "embed") {
 			continue
 		}
-		codec := strings.ToLower(p.Format)
-		switch codec {
-		case "pgs":
-			caps.SubtitleCodecs = append(caps.SubtitleCodecs, "pgs", "hdmv_pgs_subtitle")
-		case "dvdsub", "vobsub":
-			caps.SubtitleCodecs = append(caps.SubtitleCodecs, "vobsub", "dvd_subtitle")
-		default:
-			if codec != "" {
-				caps.SubtitleCodecs = append(caps.SubtitleCodecs, codec)
+		for _, format := range strings.Split(strings.ToLower(p.Format), ",") {
+			codec := strings.TrimSpace(format)
+			if codec == "" {
+				continue
+			}
+			names := []string{codec}
+			for _, group := range imageSubtitleProfileNames {
+				if slices.Contains(group, codec) {
+					names = group
+					break
+				}
+			}
+			for _, name := range names {
+				if !slices.Contains(caps.SubtitleCodecs, name) {
+					caps.SubtitleCodecs = append(caps.SubtitleCodecs, name)
+				}
 			}
 		}
 	}
+}
+
+// imageSubtitleProfileNames groups the names a declared subtitle profile can
+// use for one bitmap format. Jellyfin and its clients (Swiftfin, Findroid,
+// Jellyfin for Android TV) declare FFmpeg's short names (pgssub, dvdsub,
+// dvbsub), while the probe reports pgs, vobsub and dvbsub. An Embed
+// declaration must cover the probed name, or a client that renders the
+// track itself gets it burned into a video transcode.
+var imageSubtitleProfileNames = [][]string{
+	{"pgs", "pgssub", "hdmv_pgs_subtitle"},
+	{"vobsub", "dvdsub", "dvd_subtitle"},
+	{"dvbsub", "dvb_subtitle"},
 }
 
 func profileEqualsAny(value, want string) bool {
@@ -1651,7 +1670,7 @@ func (b *Broker) originalBudgetRejection(info core.MediaInfo, req frontend.PlanR
 		sourceKbps = int(float64(info.Size*8) / info.Duration.Seconds() / 1000)
 	}
 	if bitrateCap > 0 && sourceKbps > bitrateCap {
-		reasons = append(reasons, fmt.Sprintf("bitrate %d kbps exceeds %d kbps limit", sourceKbps, bitrateCap))
+		reasons = append(reasons, req.Caps.BitrateLimitReason(sourceKbps, bitrateCap))
 	}
 	return reasons
 }

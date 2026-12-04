@@ -3,7 +3,12 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { RuntimeLimitsEditor } from "./RuntimeLimitsEditor";
 
 const apiFetch = vi.hoisted(() => vi.fn());
-vi.mock("../../lib/api", () => ({ apiFetch, ApiError: Error, errorMessage: String }));
+vi.mock("../../lib/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/api")>()),
+  apiFetch,
+  ApiError: Error,
+  errorMessage: String,
+}));
 
 beforeEach(() => {
   apiFetch.mockReset();

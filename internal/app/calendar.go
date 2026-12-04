@@ -7,6 +7,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/calendar"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // buildCalendar wires the owner's release calendar to watch state,
@@ -50,4 +51,32 @@ func (a *App) buildCalendar() {
 		Image:  admin.ImageURL,
 		Logger: a.log.With("component", "calendar"),
 	})
+}
+
+func (a *App) viewerReleaseCalendar(exp frontend.Experience) frontend.ReleaseCalendar {
+	visibility, ok := exp.(interface {
+		ScheduledVisibility(context.Context, *core.Viewer, string, []core.Title) (map[core.RatingKey]bool, error)
+	})
+	if !ok {
+		return nil
+	}
+	return func(ctx context.Context, viewer *frontend.Viewer, q frontend.ReleaseCalendarQuery) ([]frontend.ReleaseEvent, error) {
+		if a.calendar == nil {
+			return nil, core.ErrNotAvailable
+		}
+		var picks map[core.RatingKey]bool
+		if q.Personal {
+			ctx = core.WithCatalogViewer(ctx, viewer)
+			if q.Filter != "mine" {
+				picks = a.llm.CachedHomePickKeys(viewer.ID)
+			}
+		}
+		return a.calendar.ViewerWindow(ctx, q, picks, func(titles []core.Title) (map[core.RatingKey]bool, error) {
+			return visibility.ScheduledVisibility(ctx, viewer, q.LibraryID, titles)
+		}, func(keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+			return a.state.CalendarFollowed(ctx, viewer.ID, keys)
+		}, func(keys []core.RatingKey) (map[core.RatingKey]core.WatchStatus, error) {
+			return a.state.PageUserData(ctx, viewer.ID, keys)
+		})
+	}
 }

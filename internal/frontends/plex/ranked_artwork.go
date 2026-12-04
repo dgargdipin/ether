@@ -40,6 +40,12 @@ func (s *Server) serveRankedArtwork(w http.ResponseWriter, r *http.Request, key 
 		writeHTTPError(w, 404)
 		return
 	}
+	if width == 0 {
+		width = photoCanvasWidth(r, false)
+		if width == 0 {
+			width = unsizedImageWidth(r, "poster", 500)
+		}
+	}
 	rank, err := strconv.Atoi(r.URL.Query().Get("ranked"))
 	shape := r.URL.Query().Get("rankshape")
 	if err != nil || rank < 1 || rank > 10 || (shape != "" && shape != "wide") || (key.Kind() != frontend.KindMovie && key.Kind() != frontend.KindShow) {
@@ -58,7 +64,7 @@ func (s *Server) serveRankedArtwork(w http.ResponseWriter, r *http.Request, key 
 	if err != nil || !complete {
 		// Upcoming titles use collection authorization instead of the
 		// released-title artwork list, including canonical Home image URLs.
-		if s.serveRankedPlaceholder(w, r, key, rank, shape == "wide") {
+		if s.serveRankedPlaceholder(w, r, key, rank, shape == "wide", width) {
 			return
 		}
 		writeHTTPError(w, 404)
@@ -72,11 +78,11 @@ func (s *Server) serveRankedArtwork(w http.ResponseWriter, r *http.Request, key 
 				if img.Kind != frontend.ImageBackdrop {
 					continue
 				}
-				data, _, err := art.Read(r.Context(), req, img, frontend.ArtworkTransform{Width: 960})
+				data, _, err := art.Read(r.Context(), req, img, frontend.ArtworkTransform{Width: max(960, photoCanvasWidth(r, true))})
 				if err != nil || !rankedBackdrop(data) {
 					continue
 				}
-				data, ct, err := discovery.Overlays.Ranked(r.Context(), data, rank, true)
+				data, ct, err := discovery.Overlays.Ranked(r.Context(), data, rank, true, photoCanvasWidth(r, true))
 				if err == nil && s.writeRankedImage(w, r, data, ct) {
 					return
 				}
@@ -87,7 +93,7 @@ func (s *Server) serveRankedArtwork(w http.ResponseWriter, r *http.Request, key 
 		if img.Kind != frontend.ImagePoster {
 			continue
 		}
-		data, ct, err := art.Read(r.Context(), req, frontend.RankedArtwork(img, rank, false), frontend.ArtworkTransform{})
+		data, ct, err := art.Read(r.Context(), req, frontend.RankedArtwork(img, rank, false), frontend.ArtworkTransform{Width: width})
 		if err == nil && len(data) > 0 && s.writeRankedImage(w, r, data, ct) {
 			return
 		}
@@ -136,7 +142,7 @@ func paintRankedCollection(pr *Request, mc *model.MediaContainer, offset int) {
 // flow. rv contributes only an optional collection proof, never a fetch URL.
 // Home uses canonical URLs: resolve those through the same bounded, viewer-
 // authorized membership lookup as ordinary artwork.
-func (s *Server) serveRankedPlaceholder(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, rank int, wide bool) bool {
+func (s *Server) serveRankedPlaceholder(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, rank int, wide bool, width int) bool {
 	original, err := url.Parse(r.URL.Query().Get("rv"))
 	if err != nil {
 		return false
@@ -151,9 +157,9 @@ func (s *Server) serveRankedPlaceholder(w http.ResponseWriter, r *http.Request, 
 		return false
 	}
 	if wide && title.BackdropPath != "" && s.svc().images != nil {
-		img, err := s.svc().images.Get(r.Context(), s.svc().imageURL(title.BackdropPath, "w1280"), s.now())
+		img, err := s.svc().images.Get(r.Context(), s.svc().imageURL(title.BackdropPath, tmdbSize(max(1280, photoCanvasWidth(r, true)))), s.now())
 		if err == nil && rankedBackdrop(img.Data) {
-			data, ct, err := discovery.Overlays.Ranked(r.Context(), img.Data, rank, true)
+			data, ct, err := discovery.Overlays.Ranked(r.Context(), img.Data, rank, true, photoCanvasWidth(r, true))
 			if err == nil && s.writeRankedImage(w, r, data, ct) {
 				return true
 			}
@@ -161,19 +167,19 @@ func (s *Server) serveRankedPlaceholder(w http.ResponseWriter, r *http.Request, 
 	}
 	var data []byte
 	if title.PosterPath != "" && s.svc().images != nil {
-		image, err := s.svc().images.Get(r.Context(), s.svc().imageURL(title.PosterPath, "w500"), s.now())
+		image, err := s.svc().images.Get(r.Context(), s.svc().imageURL(title.PosterPath, tmdbSize(kitimages.PosterWidthBucket(width))), s.now())
 		if err != nil {
 			return false
 		}
 		data = image.Data
 	} else {
-		generated, _, ok, err := frontend.RenderTitlePoster(r.Context(), s.svc().generatedPosters, title, 500)
+		generated, _, ok, err := frontend.RenderTitlePoster(r.Context(), s.svc().generatedPosters, title, kitimages.PosterWidthBucket(width))
 		if err != nil || !ok {
 			return false
 		}
 		data = generated
 	}
-	data, ct, err := discovery.Overlays.Ranked(r.Context(), data, rank, false)
+	data, ct, err := discovery.Overlays.Ranked(r.Context(), data, rank, false, width)
 	if err != nil {
 		return false
 	}

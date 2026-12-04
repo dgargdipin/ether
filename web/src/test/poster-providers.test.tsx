@@ -4,7 +4,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import { PosterAccounts } from "../pages/settings/PosterAccounts";
 import { PosterProviders } from "../pages/metadata/PosterProviders";
 import { api, apiFetch } from "../lib/api";
-vi.mock("../lib/api", () => ({ api: { getConfig: vi.fn() }, apiFetch: vi.fn() }));
+vi.mock("../lib/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/api")>()),
+  api: { getConfig: vi.fn() },
+  apiFetch: vi.fn(),
+}));
 afterEach(cleanup);
 it("sets up RPDB and Custom from a fresh config before choosing either in Artwork", async () => {
   let stored: Record<string, unknown> = {};

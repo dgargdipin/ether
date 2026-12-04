@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
 const defaultLinkCacheBytes = 2 << 30
@@ -140,6 +141,9 @@ func (s *Service) lookupReelClipMeta(reelID, clipID string) (reelClipMeta, bool)
 
 // AddLinkClip stores a link-backed clip on reelID without downloading media.
 func (s *Service) AddLinkClip(ctx context.Context, reelID string, in LinkClipInput) (ReelClip, error) {
+	if err := s.o.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
+		return ReelClip{}, err
+	}
 	r, err := s.Reel(ctx, reelID)
 	if err != nil {
 		return ReelClip{}, err
@@ -301,6 +305,9 @@ func (s *Service) ResolveReelClip(ctx context.Context, reelID, clipID string) (R
 				c.Cached = true
 				return c, nil
 			}
+			if err := s.o.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
+				return ReelClip{}, err
+			}
 			s.mu.Lock()
 			delete(s.reelReady, c.ID)
 			s.mu.Unlock()
@@ -333,6 +340,10 @@ func (s *Service) ResolveReelClip(ctx context.Context, reelID, clipID string) (R
 			c.DurationMS = ent.Duration.Milliseconds()
 		}
 		return c, nil
+	}
+	if err := s.o.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
+		s.mu.Unlock()
+		return ReelClip{}, err
 	}
 	delete(s.failed, "link-"+key)
 	if s.manualLink == nil {
@@ -389,7 +400,7 @@ func (s *Service) ensureReelClip(r core.ClipRequest) {
 		s.mu.Unlock()
 		return
 	}
-	if s.pending["link-"+key] {
+	if !s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode) || s.pending["link-"+key] {
 		s.mu.Unlock()
 		return
 	}
@@ -452,6 +463,9 @@ func (s *Service) cancelLinkClip(reelID string, c ReelClip) {
 }
 
 func (s *Service) runLinkJob(parent context.Context, key, reelID, clipID string, manual bool) error {
+	if err := s.o.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
+		return err
+	}
 	now := s.now()
 	s.mu.Lock()
 	if ent, ok := s.linkCache[key]; ok {

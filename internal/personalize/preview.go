@@ -50,7 +50,9 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 	for _, r := range rows {
 		switch {
 		case !r.Hidden:
-			r.Present = presentationFor(r, libs, int(library))
+			if r.Source != core.RowSourcePrecomposed || key != core.PageHome {
+				r.Present = presentationFor(r, libs, int(library))
+			}
 			r = e.withAccessFlags(ctx, r, user)
 			r.Kind = e.previewSourceKind(r.HubID, r.Kind)
 			out.Rows = append(out.Rows, r)
@@ -98,8 +100,68 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 			out.Summary.Auto++
 		}
 	}
+	e.applyContinuePreviewArtwork(core.WithCatalogViewer(ctx, user), out.Rows)
 	out.Access = e.viewerAccess(ctx, viewer)
 	return out, nil
+}
+
+// applyContinuePreviewArtwork supplies both shapes used by the console.
+// Catalogue episodes store their still in PosterPath, but a portrait card
+// should use the parent show's poster. Landscape cards prefer the still.
+func (e *Engine) applyContinuePreviewArtwork(ctx context.Context, rows []core.HomeRow) {
+	shows := make(map[core.RatingKey]core.Title)
+	var showKeys []core.RatingKey
+	for i := range rows {
+		row := &rows[i]
+		if row.Kind != KindContinue {
+			continue
+		}
+		row.Items = slices.Clone(row.Items)
+		for _, item := range row.Items {
+			key := continuePreviewShow(item)
+			if _, seen := shows[key]; key != 0 && !seen {
+				shows[key] = core.Title{}
+				showKeys = append(showKeys, key)
+			}
+		}
+	}
+	if len(showKeys) == 0 {
+		return
+	}
+	for key, show := range mirroredTitles(ctx, e.catalog, showKeys) {
+		shows[key] = show
+	}
+	for _, key := range showKeys {
+		if shows[key].Key == 0 {
+			if show, err := e.catalog.Get(ctx, key); err == nil && show != nil {
+				shows[key] = *show
+			}
+		}
+	}
+	for i := range rows {
+		if rows[i].Kind != KindContinue {
+			continue
+		}
+		for j := range rows[i].Items {
+			item := &rows[i].Items[j]
+			if key := continuePreviewShow(*item); key != 0 {
+				item.PosterPath = shows[key].PosterPath
+				if item.StillPath != "" {
+					item.BackdropPath = item.StillPath
+				}
+			}
+		}
+	}
+}
+
+func continuePreviewShow(item core.Title) core.RatingKey {
+	if item.Type != core.TypeEpisode || (item.MediaClass != "" && item.MediaClass != core.MediaClassVideo) {
+		return 0
+	}
+	if item.ShowKey != 0 {
+		return item.ShowKey
+	}
+	return item.Key.Parent().Parent()
 }
 
 // previewContext prepares a preview: the draft page (validated), the page
@@ -177,6 +239,15 @@ func (e *Engine) previewRows(ctx context.Context, user *core.User, hc core.HubCo
 		return nil, err
 	}
 	if key == core.PageHome {
+		if e.opts.HomePageRows != nil {
+			served, available, err := e.opts.HomePageRows(ctx, user, hc, count)
+			if err != nil {
+				return nil, err
+			}
+			if available {
+				return e.describeServedHome(ctx, user, served, p.Rows), nil
+			}
+		}
 		pl := e.planFor(ctx, user.ID, surfHome)
 		var visible []core.HomeRow
 		for _, r := range p.Rows {
@@ -197,6 +268,43 @@ func (e *Engine) previewRows(ctx context.Context, user *core.User, hc core.HubCo
 		return append(withStubs, hidden...), nil
 	}
 	return p.Rows, nil
+}
+
+// describeServedHome adds the Designer's placement explanations to the
+// runtime rows. Candidate diagnostics never add a visible row to the visit.
+func (e *Engine) describeServedHome(ctx context.Context, user *core.User, served, preview []core.HomeRow) []core.HomeRow {
+	byHub := make(map[string]core.HomeRow, len(preview))
+	for _, row := range preview {
+		byHub[row.HubID] = row
+	}
+	pl := e.planFor(ctx, user.ID, surfHome)
+	shown := make(map[string]bool, len(served))
+	for i := range served {
+		row := &served[i]
+		previous := byHub[row.HubID]
+		row.Why, row.Note, row.ItemReasons = previous.Why, previous.Note, previous.ItemReasons
+		if rule := pl.byRow[row.RowID]; rule != nil {
+			row.Look, row.Mode = rule.Look, rule.Mode
+		}
+		row.Slot = i + 1
+		shown[row.HubID] = true
+		if row.RowID != "" {
+			shown[row.RowID] = true
+		}
+	}
+	for _, row := range preview {
+		if shown[row.HubID] || row.RowID != "" && shown[row.RowID] {
+			continue
+		}
+		if !row.Hidden {
+			if row.RowID == "" {
+				continue
+			}
+			row.Hidden, row.HiddenCode, row.HiddenReason = true, "empty", "No titles right now"
+		}
+		served = append(served, row)
+	}
+	return served
 }
 
 func sectionOfKey(key core.PageKey) string {
@@ -314,6 +422,16 @@ func (e *Engine) PreviewPageRow(ctx context.Context, viewer *core.User, key core
 		if r.RowID == row.ID {
 			out.Rows = append(out.Rows, r)
 			out.Total += len(r.Items) + len(r.Hub.Collections)
+		}
+	}
+	if req.CollectionPage && row.CollectionPage != nil {
+		req.Row = clonePage(probe).Rows[0]
+		if err := normalizeCollectionPage(key, &req.Row); err != nil {
+			return nil, err
+		}
+		out.CollectionPage, err = e.previewCollectionPage(ctx, viewer, req, out.Rows)
+		if err != nil {
+			return nil, err
 		}
 	}
 	return out, nil

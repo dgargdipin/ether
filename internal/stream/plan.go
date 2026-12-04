@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -92,11 +93,16 @@ type plan struct {
 	report   sync.Once
 	restored bool
 	siblings []*plan
+	disc     *disc // selected image and its cached analysis, when available
 	kind     planKind
 	name     string
 	size     int64
-	vols     []*postedFile
-	rel      *release
+	// authoredDuration is the exact main-feature length from DVD IFO or
+	// Blu-ray MPLS metadata. MPEG program/transport streams frequently do not
+	// publish a container duration even though their track table is valid.
+	authoredDuration time.Duration
+	vols             []*postedFile
+	rel              *release
 
 	// RAR: the member name every continuation header must carry, and
 	// whether volumes use RAR5 headers.
@@ -135,6 +141,9 @@ type plan struct {
 	// PAR2 verification verdict of the first volume (see verifyPar2).
 	par2Done bool
 	par2Err  error
+	// invalidateLayout drops a persistent RAR listing if a demanded byte read
+	// proves its stored offsets stale. It is nil for freshly parsed layouts.
+	invalidateLayout func()
 }
 
 func newPlan(rel *release, kind planKind, name string, size int64, vols []*postedFile, info []volInfo, verified []bool) *plan {

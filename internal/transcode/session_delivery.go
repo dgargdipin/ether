@@ -14,6 +14,10 @@ import (
 func (s *Session) HasBufferedPosition(at time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.measuredArchive {
+		return !s.closed && !s.inputFailed && at >= 0 &&
+			len(s.archiveEnds) > 0 && at < s.archiveEnds[len(s.archiveEnds)-1]
+	}
 	return !s.closed && s.segmentPublishedLocked(0, s.segForOffsetLocked(at))
 }
 
@@ -22,6 +26,9 @@ func (s *Session) HasBufferedPosition(at time.Duration) bool {
 func (s *Session) ArchiveRangeComplete() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.measuredArchive {
+		return s.archiveEOF
+	}
 	return s.total > 0 && s.segmentPublishedLocked(0, s.total-1)
 }
 
@@ -34,6 +41,15 @@ func (s *Session) ServeSegment(w http.ResponseWriter, r *http.Request, n int) {
 	if n == InitSegment {
 		s.serveInit(w, r, 0)
 		return
+	}
+	if s.measuredArchive {
+		s.mu.Lock()
+		listed := n >= 0 && n < len(s.archiveEnds)
+		s.mu.Unlock()
+		if !listed {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	s.serveSegment(w, r, 0, n)
 }
@@ -119,7 +135,7 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		if s.closed {
 			s.mu.Unlock()
 			if waitingRun != 0 || superseded {
-				writeSupersededMedia(w)
+				s.writeMediaStartError(w, "segment", t, n, errStartSuperseded)
 			} else {
 				http.Error(w, "session closed", http.StatusGone)
 			}
@@ -141,10 +157,47 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 				s.notePlayheadLocked(t, n)
 			}
 		}
+		if n < len(s.replaySegments) && !stale && s.replayOpeningActiveLocked(t) && !s.done[t][n] {
+			data := s.replaySegments[n]
+			// Start the same continuous run at zero so the first uncached
+			// segment continues the original mux clock.
+			if s.cur == nil && !s.pendingStart && r.Method == http.MethodGet {
+				s.wantTrack = 0
+				if err := s.startRunForLocked(0, false, "replayed opening"); err != nil {
+					s.log.Warn("cannot continue replayed HLS opening", "err", err)
+					s.mu.Unlock()
+					http.Error(w, "could not start segment producer", http.StatusServiceUnavailable)
+					return
+				}
+			}
+			s.mu.Unlock()
+			s.setSegmentHeaders(w)
+			armSegmentDeadline(w)
+			s.serveCounted(w, r, s.segName(n), time.Time{}, bytes.NewReader(data), t, n)
+			return
+		}
 		paths, availability := s.segmentFilesLocked(t, n, r.Method)
 		if availability == segmentRetry {
 			s.mu.Unlock()
 			continue
+		}
+		if availability == segmentReady && !s.startupBufferReadyLocked(t, n) {
+			if !s.startupWaitLogged {
+				s.startupWaitLogged = true
+				s.log.Warn("holding first HLS media response for startup buffer", "segment", n, "track", t, "required", s.startupSegments)
+			}
+			ch := s.changed
+			s.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-r.Context().Done():
+				return
+			case <-timeout.C:
+				s.log.Warn("timed out waiting for startup buffer", "segment", n)
+				http.Error(w, "timed out waiting for segment", http.StatusGatewayTimeout)
+				return
+			}
 		}
 		if availability == segmentReady {
 			s.log.Debug("segment ready to send", "segment", n, "track", t, "ready_after", time.Since(waitStart), "restarts", restarts)
@@ -165,13 +218,13 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		waitTail := availability == segmentFinalizing
 		if stale && !waitTail && !s.replacementCoversSegmentLocked(t, n) {
 			s.mu.Unlock()
-			writeSupersededMedia(w)
+			s.writeMediaStartError(w, "segment", t, n, errStartSuperseded)
 			return
 		}
 
 		if s.inputFailed {
 			s.mu.Unlock()
-			writeStartError(w, errInputExhausted)
+			s.writeMediaStartError(w, "segment", t, n, errInputExhausted)
 			return
 		}
 		if s.endSeg >= 0 && n > s.endSeg && (s.total == 0 || n >= s.total) {
@@ -204,7 +257,7 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		// Only the oldest outstanding fetch may move the encoder. A request
 		// for a segment the encoder has already raced to is a buffer fill,
 		// not a seek, and must not abandon the segment the client is on.
-		if !stale && !handoffFetch && !waitTail && s.needsRestartLocked(n) {
+		if !s.measuredArchive && !stale && !handoffFetch && !waitTail && s.needsRestartLocked(n) {
 			if !s.mayMoveEncoderLocked(t, n, tracked) {
 				s.throttleLocked()
 				s.mu.Unlock()
@@ -244,16 +297,15 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 				if s.cur != nil && (n < s.cur.startSeg || n < s.cur.next()) {
 					why = "fetch behind"
 				}
-				if err := s.tryStartRunForLocked(n, s.failures > 0, why); err != nil {
+				if err := s.tryStartRunWithDemandLocked(r.Context(), n, s.failures > 0, why); err != nil {
 					s.mu.Unlock()
 					if err == errStartSuperseded {
 						superseded = true
 						continue
 					}
-					if err != errStartInterrupted {
-						s.log.Error("start ffmpeg", "segment", n, "err", err)
+					if r.Context().Err() == nil {
+						s.writeMediaStartError(w, "segment", t, n, err)
 					}
-					writeStartError(w, err)
 					return
 				}
 			}
@@ -299,6 +351,30 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		}
 		stopTimer(dwell)
 	}
+}
+
+// startupBufferReadyLocked holds the first response until a client-specific
+// leading buffer is on disk. Some players accept a slow first segment but give
+// the immediately following request only a few milliseconds; serving the
+// opening segment alone lets the player cancel before the next one is ready.
+func (s *Session) startupBufferReadyLocked(t, n int) bool {
+	if s.replayOpeningActiveLocked(t) || s.startupSegments <= 1 || n != s.startupSegment || s.liveInput || s.startupBuffered[t] {
+		return true
+	}
+	end := n + s.startupSegments
+	if s.total > 0 {
+		end = min(end, s.total)
+	}
+	for i := n; i < end; i++ {
+		if !s.segmentPublishedLocked(t, i) {
+			return false
+		}
+	}
+	if s.startupBuffered == nil {
+		s.startupBuffered = make(map[int]bool)
+	}
+	s.startupBuffered[t] = true
+	return true
 }
 
 // emptyAliasSize reports whether an in-GOP placeholder segment is written
@@ -665,6 +741,13 @@ func (s *Session) rungDwellLocked(media bool, n int) time.Duration {
 	if r == nil || r.finished || r.stopped || r.err != nil || r.track == s.wantTrack || s.m.opts.rungDwell <= 0 {
 		return 0
 	}
+	// A client with an explicit startup lead has not committed to a rendition
+	// until that rendition's leading segments have been delivered together.
+	// Do not make its first request on a new rendition sit behind the probe
+	// dwell; the startup buffer itself prevents an incomplete handoff.
+	if media && n == s.startupSegment && s.startupSegments > 1 && !s.liveInput && !s.startupBuffered[s.wantTrack] {
+		return 0
+	}
 	// The eager base encoder is not yet a player choice. Honor the first
 	// requested rendition immediately, including init-first HLS startup.
 	// A restart increments runSeq, so this cannot excuse repeated probes.
@@ -735,7 +818,7 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 		if s.closed {
 			s.mu.Unlock()
 			if waitingRun != 0 || superseded {
-				writeSupersededMedia(w)
+				s.writeMediaStartError(w, "init", t, InitSegment, errStartSuperseded)
 			} else {
 				http.Error(w, "session closed", http.StatusGone)
 			}
@@ -765,7 +848,7 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 		}
 		if s.inputFailed {
 			s.mu.Unlock()
-			writeStartError(w, errInputExhausted)
+			s.writeMediaStartError(w, "init", t, InitSegment, errInputExhausted)
 			return
 		}
 		// A DASH player requests initialization before media. Selecting a
@@ -791,7 +874,7 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 		if (probe || superseded) && !activeTrack {
 			s.mu.Unlock()
 			if superseded {
-				writeSupersededMedia(w)
+				s.writeMediaStartError(w, "init", t, InitSegment, errStartSuperseded)
 			} else {
 				http.Error(w, "initialization not ready", http.StatusServiceUnavailable)
 			}
@@ -827,13 +910,15 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 				if start < 0 {
 					start = 0
 				}
-				if err := s.tryStartRunForLocked(start, s.failures > 0, "rendition init"); err != nil {
+				if err := s.tryStartRunWithDemandLocked(r.Context(), start, s.failures > 0, "rendition init"); err != nil {
 					s.mu.Unlock()
 					if err == errStartSuperseded {
 						superseded = true
 						continue
 					}
-					writeStartError(w, err)
+					if r.Context().Err() == nil {
+						s.writeMediaStartError(w, "init", t, start, err)
+					}
 					return
 				}
 			}

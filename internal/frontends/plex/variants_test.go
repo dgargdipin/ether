@@ -47,8 +47,9 @@ func (r *fakeVariantResolver) Variants(_ context.Context, req core.ResolveReques
 // fakeVariantPlayback adds PrepareVariant to the shared fake playback.
 type fakeVariantPlayback struct {
 	*fakePlayback
-	variantCalls []string
-	resumed      map[resumedFactKey]resumedFact
+	variantCalls    []string
+	variantProtocol string
+	resumed         map[resumedFactKey]resumedFact
 }
 
 func (p *fakeVariantPlayback) PrepareVariant(_ context.Context, u *core.User, k core.RatingKey, caps core.ClientCaps, releaseID string) (*core.PlaySession, error) {
@@ -61,7 +62,7 @@ func (p *fakeVariantPlayback) PrepareVariant(_ context.Context, u *core.User, k 
 	}
 	ps := &core.PlaySession{
 		ID: id, UserID: u.ID, ClientID: caps.ClientID, Key: k, Info: p.info, StartedAt: fixedNow,
-		Resolution: &core.Resolution{Title: k, Release: core.Release{ID: releaseID}},
+		Resolution: &core.Resolution{Title: k, Release: core.Release{ID: releaseID, Protocol: p.variantProtocol}},
 	}
 	p.sessions[id] = ps
 	if u != nil && u.ID > 0 && releaseID != "" && !p.info.Estimated && len(p.info.Streams) > 0 {
@@ -636,8 +637,8 @@ func TestSameQualityAlternativesAreSeparateVersions(t *testing.T) {
 	}
 	f.resolver.byKey[fightClub.Key] = []core.ReleaseVariant{
 		mkVariant("rel-auto", "Auto / Best for Device", "", true, 1080, "h264", "eac3", false, 7600),
-		alt("rel-alt1", "1080p WEB-DL · DD+ 5.1 · 2.3 GB · FLUX"),
-		alt("rel-alt2", "1080p WEB-DL · AAC 2.0 · 1.6 GB · EDITH"),
+		alt("rel-alt1", "1080p WEB-DL · DD+ 5.1 · 2.3 GB"),
+		alt("rel-alt2", "1080p WEB-DL · AAC 2.0 · 1.6 GB"),
 		mkVariant("rel-4k", "4K Dolby Vision Remux", "", false, 2160, "hevc", "truehd", true, 45000),
 		mkVariant("rel-compat", "720p Blu-ray (High Compatibility)", "", false, 720, "h264", "aac", false, 4000),
 	}
@@ -649,7 +650,7 @@ func TestSameQualityAlternativesAreSeparateVersions(t *testing.T) {
 	if f.resolver.lastMax != core.MaxVariants {
 		t.Errorf("render asked for %d versions, want core.MaxVariants=%d", f.resolver.lastMax, core.MaxVariants)
 	}
-	auto, a1, a2 := strings.Index(body, `title="Auto / Best`), strings.Index(body, "FLUX"), strings.Index(body, "EDITH")
+	auto, a1, a2 := strings.Index(body, `title="Auto / Best`), strings.Index(body, "2.3 GB"), strings.Index(body, "1.6 GB")
 	if auto < 0 || !(auto < a1 && a1 < a2) {
 		t.Errorf("labels out of order auto=%d alt1=%d alt2=%d", auto, a1, a2)
 	}
@@ -772,18 +773,18 @@ func TestAutoScope1080pAndSecondRowReleaseConsistency(t *testing.T) {
 		},
 	}
 
-	vAuto := mkVariant(row1Rel.ID, "Auto · 1080p WEB-DL · DD+ 5.1 · FLUX", "", true, 1080, "h264", "eac3", false, 9400)
+	vAuto := mkVariant(row1Rel.ID, "Auto · 1080p WEB-DL · DD+ 5.1", "", true, 1080, "h264", "eac3", false, 9400)
 	vAuto.Release = row1Rel
-	vRow2 := mkVariant(scopeRel.ID, "1080p WEB-DL · DD+ Atmos 5.1 · 6.8 GB · SCOPE", "", false, 1080, "h264", "eac3", false, 8200)
+	vRow2 := mkVariant(scopeRel.ID, "1080p WEB-DL · DD+ Atmos 5.1 · 6.8 GB", "", false, 1080, "h264", "eac3", false, 8200)
 	vRow2.Release = scopeRel
 	v720 := mkVariant("rel-720", "720p WEB-DL", "", false, 720, "h264", "aac", false, 3800)
-	vSD := mkVariant(rbbRel.ID, "SD Blu-ray · rbb", "", false, 480, "h264", "aac", false, 1100)
+	vSD := mkVariant(rbbRel.ID, "SD Blu-ray", "", false, 480, "h264", "aac", false, 1100)
 	vSD.Release = rbbRel
 
 	f.resolver.byKey[fightClub.Key] = []core.ReleaseVariant{vAuto, vRow2, v720, vSD}
 
 	// 1. Scope-aspect 1920x800 probe when Auto picked the second row (SCOPE):
-	// Auto must read "Auto · 1080p WEB-DL · DD+ Atmos 5.1 · SCOPE" (never "800p · EAC3"),
+	// Auto must read "Auto · 1080p WEB-DL · DD+ Atmos 5.1" (never "800p · EAC3"),
 	// videoResolution="1080", and carry the chosen second row's bitrate (8200 kbps).
 	scopeProbe := core.MediaInfo{
 		Container:   "mkv",
@@ -807,7 +808,7 @@ func TestAutoScope1080pAndSecondRowReleaseConsistency(t *testing.T) {
 	if strings.Contains(body, "800p") {
 		t.Fatalf("scope 1920x800 mislabelled as 800p:\n%s", body)
 	}
-	wantAutoTitle := `title="Auto · 1080p WEB-DL · DD+ Atmos 5.1 · SCOPE"`
+	wantAutoTitle := `title="Auto · 1080p WEB-DL · DD+ Atmos 5.1"`
 	if !strings.Contains(body, wantAutoTitle) {
 		t.Fatalf("auto title did not match second-row release (%s):\n%s", wantAutoTitle, body)
 	}
@@ -844,7 +845,7 @@ func TestAutoScope1080pAndSecondRowReleaseConsistency(t *testing.T) {
 		t.Fatalf("detail sd fallback %d: %s", rec.Code, rec.Body.String())
 	}
 	body = rec.Body.String()
-	if !strings.Contains(body, `title="Auto · SD WEB-DL · AAC · FLUX"`) {
+	if !strings.Contains(body, `title="Auto · SD WEB-DL · AAC"`) {
 		t.Fatalf("probe-corrected SD fallback dropped release source/group:\n%s", body)
 	}
 	if !strings.Contains(body, `videoResolution="480"`) {

@@ -3,6 +3,8 @@ package resolver
 import (
 	"context"
 	"fmt"
+	"slices"
+
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -22,10 +24,6 @@ import (
 //   - work nobody is waiting to watch (core.OnDemandStreamsAllowed) opens
 //     none and stops at the first one, keeping rank order intact.
 //
-//   - except: a foreground check of a stream the add-on marks
-//     debrid-cached (core.OnDemandCached) may be joined by one hedge after
-//     onDemandHedgeDelay, since opening it queues nothing (ranked_window.go).
-//
 // Debrid torrents and Usenet releases are unaffected.
 
 // onDemandBudget is how long one on-demand check may take: an add-on that
@@ -42,14 +40,7 @@ const finalCandidateBudget = 16 * time.Second
 
 var errOnDemandForeground = fmt.Errorf("add-on streams open only for Play: %w", core.ErrForegroundOnly)
 
-// checkBudget is one candidate check's deadline.
-func checkBudget(rel core.Release) time.Duration {
-	if rel.OpensOnDemand() {
-		return onDemandBudget
-	}
-	return candidateBudget
-}
-
+// checkBudgetFor is one candidate check's deadline.
 func checkBudgetFor(ctx context.Context, rel core.Release, final bool) time.Duration {
 	if rel.OpensOnDemand() {
 		return onDemandBudget
@@ -60,9 +51,16 @@ func checkBudgetFor(ctx context.Context, rel core.Release, final bool) time.Dura
 	return candidateBudget
 }
 
-// onDemandHedgeDelay is how long a foreground check of a debrid-cached
-// add-on stream runs alone before one more candidate (native, or another
-// cached add-on stream) starts beside it. Opening a cached link costs the
-// add-on no import, so a slow or dead lead fails over to a check that is
-// already under way. Usenet-import and unmarked links stay sequential.
-const onDemandHedgeDelay = 2 * time.Second
+// Give a single add-on's ordered playback links the remaining Play budget.
+// Mixed pools and calls without a Play deadline keep the validation budget.
+func validationContext(ctx context.Context, cands []candidate) (context.Context, context.CancelFunc) {
+	if _, bounded := ctx.Deadline(); bounded && playbackSearch(ctx) && len(cands) > 0 {
+		id := cands[0].rel.IndexerID
+		if id != "" && !slices.ContainsFunc(cands, func(c candidate) bool {
+			return c.rel.IndexerID != id || !c.rel.OpensOnDemand() || c.keys.addonOrder == 0
+		}) {
+			return context.WithCancel(ctx)
+		}
+	}
+	return context.WithTimeout(ctx, validationBudget)
+}

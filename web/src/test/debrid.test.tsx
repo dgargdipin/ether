@@ -85,6 +85,40 @@ describe("Sources › Debrid", () => {
     expect(screen.queryByText(/Ether ships no/)).toBeNull();
   });
 
+  it("offers only operator-allowed kinds even before the registry responds", async () => {
+    renderApp("/sources/debrid", { bootstrap: { debridKinds: ["torbox"] } });
+    fireEvent.click(await screen.findByRole("button", { name: "Add a debrid service" }, WAIT));
+    const drawer = await screen.findByRole("dialog", { name: "New debrid provider" });
+    const service = within(drawer).getByRole("button", { name: "Service" });
+    expect(service).toHaveTextContent("TorBox");
+    fireEvent.click(service);
+    expect(await screen.findByRole("option", { name: "TorBox" })).toBeVisible();
+    expect(screen.queryByRole("option", { name: "Real-Debrid" })).toBeNull();
+  });
+
+  it.each([false, true])("prefills the built-in service address (locked: %s)", async (locked) => {
+    renderApp("/sources/debrid", {
+      bootstrap: {
+        debridKinds: ["debridge"],
+        debridDefaultUrls: { debridge: { url: "http://debridge.internal:8080", locked } },
+      },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Add a debrid service" }, WAIT));
+    const drawer = within(await screen.findByRole("dialog", { name: "New debrid provider" }));
+    const address = drawer.getByRole("textbox", { name: "Service address" });
+    expect(address).toHaveValue("http://debridge.internal:8080");
+    expect(drawer.getByText("Built in")).toBeVisible();
+    if (locked) {
+      expect(address).toHaveAttribute("readonly");
+      expect(drawer.getByText("Locked")).toBeVisible();
+    } else {
+      expect(address).not.toHaveAttribute("readonly");
+      fireEvent.change(address, { target: { value: "https://custom.example" } });
+      expect(address).toHaveValue("https://custom.example");
+      expect(drawer.queryByText("Built in")).toBeNull();
+    }
+  });
+
   it("adds a provider from a drawer, tests it, and keeps stored keys", async () => {
     const { fake } = renderApp("/sources/debrid");
     fireEvent.click(await screen.findByRole("button", { name: "Add a debrid service" }, WAIT));
@@ -117,6 +151,26 @@ describe("Sources › Debrid", () => {
       { name: "AD", kind: "alldebrid", apiKey: "k-123", priority: 2, enabled: true },
     ]);
     expect(await screen.findByRole("button", { name: "Edit AD" }, WAIT)).toBeInTheDocument();
+  });
+
+  it("offers Debridge from the server kind list and asks for its service address", async () => {
+    const { fake } = renderApp("/sources/debrid");
+    fireEvent.click(await screen.findByRole("button", { name: "Add a debrid service" }, WAIT));
+    const drawer = await screen.findByRole("dialog", { name: "New debrid provider" });
+    expect(within(drawer).queryByLabelText("Service address")).not.toBeInTheDocument();
+    await choose("Service", "Debridge");
+    const address = await within(drawer).findByLabelText("Service address", {}, WAIT);
+    fireEvent.change(address, { target: { value: "https://db.example:8443" } });
+    fireEvent.change(within(drawer).getByLabelText("API key"), { target: { value: "tok-1" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/debrid")).toHaveLength(1));
+    const body = calls(fake, "PUT", "/config/debrid")[0]!.body as DebridConfig;
+    expect(body.providers?.[2]).toMatchObject({
+      kind: "debridge",
+      baseUrl: "https://db.example:8443",
+      apiKey: "tok-1",
+    });
+    expect(await screen.findByRole("button", { name: "Edit Debridge" }, WAIT)).toBeInTheDocument();
   });
 
   it("tests a saved provider with its redacted key and shows its KPI strip", async () => {

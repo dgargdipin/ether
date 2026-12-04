@@ -46,3 +46,44 @@ func (s *State) FollowedShows(ctx context.Context, since time.Time) ([]ShowActiv
 	}
 	return out, rows.Err()
 }
+
+// CalendarFollowed checks watch activity for the dated candidates of one
+// viewer. The range lookup uses state_watch's (user_id, rating_key) key.
+func (s *State) CalendarFollowed(ctx context.Context, userID int64, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	out := make(map[core.RatingKey]bool)
+	for start := 0; start < len(keys); start += 100 {
+		batch := keys[start:min(start+100, len(keys))]
+		query := ""
+		var args []any
+		for _, key := range batch {
+			first, last := key, key
+			if key.Kind() == core.KindShow {
+				first = core.EpisodeKey(key.TMDB(), 1, 1) - 10_001
+				last = first + 9_999_999
+			}
+			if query != "" {
+				query += " UNION ALL "
+			}
+			query += "SELECT CAST(? AS BIGINT) WHERE EXISTS (SELECT 1 FROM state_watch WHERE user_id=? AND rating_key BETWEEN ? AND ? AND (view_count>0 OR view_offset_ns>0))"
+			args = append(args, int64(key), userID, int64(first), int64(last))
+		}
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var key core.RatingKey
+			if err := rows.Scan(&key); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[key] = true
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}

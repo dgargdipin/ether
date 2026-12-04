@@ -84,7 +84,13 @@ func (f *fakePages) PreviewPage(context.Context, *core.User, core.PageKey, core.
 	return &core.PagePreview{Rows: []core.HomeRow{}, Picks: []core.PreviewPick{}, NotShown: []core.NotShownRow{}}, nil
 }
 func (f *fakePages) PreviewPageRow(_ context.Context, _ *core.User, _ core.PageKey, req core.RowPreviewRequest) (*core.RowPreview, error) {
-	return &core.RowPreview{Rows: []core.HomeRow{{HubID: "h", Title: req.Row.Name, Items: []core.Title{poster}}}, Total: 1}, nil
+	out := &core.RowPreview{Rows: []core.HomeRow{{HubID: "h", Title: req.Row.Name, Items: []core.Title{poster}}}, Total: 1}
+	if req.CollectionPage && req.Row.CollectionPage != nil {
+		out.CollectionPage = &core.CollectionPagePreview{Name: "Services", Rows: []core.HomeRow{
+			{HubID: "recent", Title: "Recent"}, {HubID: "popular", Title: "Popular", Items: []core.Title{poster}},
+		}}
+	}
+	return out, nil
 }
 func (f *fakePages) PageImpact(context.Context, core.PageKey, core.RowPage, string, time.Time) (core.PageImpact, error) {
 	return core.PageImpact{Viewers: 3, WithChanges: 1}, nil
@@ -160,6 +166,12 @@ func TestPagesAPI(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"title":"The Signal"`) || !strings.Contains(rec.Body.String(), `"total":1`) {
 		t.Fatalf("row preview: %d %s", rec.Code, rec.Body)
 	}
+	rec = serve(h, req(http.MethodPost, "/ether/api/pages/home/rows/preview", `{"device":"tv","collectionPage":true,"row":{"source":{"kind":"collection-cards"},"collectionPage":{"rows":[{"source":{"kind":"collection-recent"}}]}}}`))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"collectionPage":{"name":"Services"`) ||
+		!strings.Contains(rec.Body.String(), `"title":"Recent"`) || !strings.Contains(rec.Body.String(), `"title":"Popular"`) {
+		t.Fatalf("collection page preview: %d %s", rec.Code, rec.Body)
+	}
+
 	rec = serve(h, req(http.MethodGet, "/ether/api/collections/42/usage", ""))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"pageName":"Films › Kids"`) {
 		t.Fatalf("usage: %d %s", rec.Code, rec.Body)

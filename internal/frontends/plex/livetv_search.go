@@ -129,7 +129,13 @@ func (s *Server) handleLiveChannelSearch(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	source := s.liveProviderSource()
+	noChannel := searchChannelUnsupported(FromContext(r.Context()))
 	for _, c := range results.Channels {
+		if noChannel {
+			md := s.liveChannelSearchMetadata(r, c, source)
+			mc.SearchResult = append(mc.SearchResult, model.SearchResult{Score: 1, Metadata: &md})
+			continue
+		}
 		mc.SearchResult = append(mc.SearchResult, model.SearchResult{Score: 1, Channel: s.liveSearchChannel(r, c)})
 	}
 	parents := map[string]frontend.LiveTVChannel{}
@@ -147,6 +153,22 @@ func (s *Server) handleLiveChannelSearch(w http.ResponseWriter, r *http.Request)
 	}
 	mc.Size = len(mc.SearchResult)
 	s.write(w, r, mc)
+}
+
+// searchChannelUnsupported reports clients that must not receive
+// SearchResult.Channel. Plex for Roku (9.20.12 and 9.22.12 checked) exits to
+// the Roku home screen as soon as a /library/search reply holds a Channel
+// hit; it renders Metadata hits. Those clients get each matched channel as
+// the same tunable Metadata the Live TV /hubs/search hub carries.
+func searchChannelUnsupported(pr *Request) bool {
+	return pr != nil && strings.EqualFold(pr.Platform, "Roku")
+}
+
+// liveChannelSearchMetadata is a matched channel as a Metadata search hit.
+func (s *Server) liveChannelSearchMetadata(r *http.Request, c frontend.LiveTVChannel, source string) model.Metadata {
+	md := s.liveChannelMetadata(r, c)
+	md.Extra = append(md.Extra, model.A("source", source))
+	return md
 }
 
 func (s *Server) liveSearchChannel(r *http.Request, c frontend.LiveTVChannel) *model.SearchChannel {
@@ -259,12 +281,14 @@ func (s *Server) searchLiveTVLibrary(r *http.Request, pr *Request, query string,
 		}
 	}
 
+	noChannel := searchChannelUnsupported(pr)
 	for i, id := range matchedIDs {
 		c := matchedByID[id]
 		out.hasChannelMatches = true
 		airRaw := max(liveChannelMatchRawFloor+0.001, liveChannelMatchRawBase-float64(i)*0.0005)
 		chanRaw := airRaw - 0.0001
 		wireScore := math.Round(max(0.99, 1.0-float64(i)*0.0001)*10000) / 10000
+		emitted := false
 		if i < onNowCap {
 			if p, ok := onNowByChannel[c.ID]; ok {
 				if md, onAir := s.liveChannelMatchAiringMetadata(r, c, p, now, source); onAir {
@@ -273,16 +297,29 @@ func (s *Server) searchLiveTVLibrary(r *http.Request, pr *Request, query string,
 						Metadata: &md,
 					})
 					out.scores = append(out.scores, airRaw)
+					emitted = true
 				}
 			} else {
-				md := s.liveChannelMetadata(r, c)
-				md.Extra = append(md.Extra, model.A("source", source))
+				md := s.liveChannelSearchMetadata(r, c, source)
 				out.results = append(out.results, model.SearchResult{
 					Score:    wireScore,
 					Metadata: &md,
 				})
 				out.scores = append(out.scores, airRaw)
+				emitted = true
 			}
+		}
+		if noChannel {
+			// The Metadata hit stands in for the Channel element.
+			if !emitted {
+				md := s.liveChannelSearchMetadata(r, c, source)
+				out.results = append(out.results, model.SearchResult{
+					Score:    wireScore,
+					Metadata: &md,
+				})
+				out.scores = append(out.scores, chanRaw)
+			}
+			continue
 		}
 		out.results = append(out.results, model.SearchResult{
 			Score:   wireScore,

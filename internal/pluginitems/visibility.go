@@ -176,7 +176,7 @@ func (s *Service) LibraryPolicy(ctx context.Context, lib core.Library) (*library
 		return nil, nil
 	}
 	f, err := s.CompilePolicy(ctx, lib.ID, lib.Rules, lib.VisibilityDefault)
-	if err == nil && core.ExplicitSearch(ctx) {
+	if err == nil && core.DiscoveryRulesWaived(ctx) {
 		f = f.ForSearch()
 	}
 	return f, err

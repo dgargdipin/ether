@@ -4,6 +4,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 const (
@@ -11,17 +13,13 @@ const (
 	// metadata browsing and segment bitrate spikes.
 	TargetUtilizationPct = 85
 
-	// MinStreamBitrateKbps prevents extreme crowding from crushing a stream to
-	// an unplayable rate.
-	MinStreamBitrateKbps = 800
+	constraintFloorKbps = 1500
+	hdFloorKbps         = 3500
+	uhdFloorKbps        = 8000
 
 	// DefaultLiveStreamKbps is the fallback estimate for an active remote Live
 	// TV stream whose bitrate has not been probed yet.
 	DefaultLiveStreamKbps = 4000
-
-	// StepDownMarginPct avoids reacting to negligible (<8%) budget shifts on
-	// an already-running stream when total usage is within target.
-	StepDownMarginPct = 92
 
 	// StepUpMarginPct requires >= 15% headroom above the next quality step
 	// before stepping an adaptive stream back up (hysteresis).
@@ -36,12 +34,16 @@ const (
 type ActiveStream struct {
 	ID              string
 	Remote          bool
+	Client          core.ClientCaps
+	BufferEvents    int
 	Live            bool
 	DirectPlay      bool
 	Adaptive        bool
+	MinKbps         int   // minimum budget-imposed target
 	BitrateKbps     int   // current effective stream bitrate
 	BaseBitrateKbps int   // uncapped natural/base bitrate demand (0 = unknown/high)
-	CurrentCapKbps  int   // currently applied upload-budget cap (0 = uncapped)
+	CurrentCapKbps  int   // runtime upload-budget cap (0 = uncapped)
+	AdmittedCapKbps int   // configured cap used to construct the original output
 	RungKbps        []int // optional descending ladder rung bitrates (base -> lowest)
 }
 
@@ -58,11 +60,7 @@ func UsableBudgetKbps(capacityKbps int) int {
 	if capacityKbps <= 0 {
 		return 0
 	}
-	u := capacityKbps * TargetUtilizationPct / 100
-	if u < MinStreamBitrateKbps {
-		u = MinStreamBitrateKbps
-	}
-	return u
+	return max(1, capacityKbps*TargetUtilizationPct/100)
 }
 
 func effectiveStreamBitrate(s ActiveStream) int {
@@ -78,120 +76,112 @@ func effectiveStreamBitrate(s ActiveStream) int {
 	return 0
 }
 
+func congestionFloor(caps core.ClientCaps) int {
+	// An unspecified height permits HD, as do TV profiles that declare
+	// codec-specific ceilings instead of a global height limit.
+	if caps.MaxHeight == 0 || caps.MaxHeight >= 1080 {
+		return hdFloorKbps
+	}
+	for _, height := range caps.VideoMaxHeights {
+		if height >= 1080 {
+			return hdFloorKbps
+		}
+	}
+	return constraintFloorKbps
+}
+
+func streamFloor(caps core.ClientCaps, usable int, congested bool) int {
+	floor := congestionFloor(caps)
+	if !congested {
+		if caps.MaxHeight >= 2160 && usable >= uhdFloorKbps {
+			floor = uhdFloorKbps
+		}
+		for _, height := range caps.VideoMaxHeights {
+			if height >= 2160 && usable >= uhdFloorKbps {
+				floor = uhdFloorKbps
+			}
+		}
+	}
+	if usable < floor {
+		return 1
+	}
+	return floor
+}
+
 type elasticDemand struct {
 	id     string
-	demand int // 0 means unbounded (wants as much as fair share allows)
+	demand int // 0 means unbounded.
+	floor  int
 }
 
-// waterFill divides pool across streams using max-min fairness so streams that
-// naturally need less than an equal share leave the surplus for higher-bitrate
-// streams.
-func waterFill(pool int, streams []elasticDemand) map[string]int {
-	out := make(map[string]int, len(streams))
-	if len(streams) == 0 {
-		return out
+func (s elasticDemand) atShare(share int) int {
+	rate := max(share, s.floor, 1)
+	if s.demand > 0 {
+		rate = min(rate, s.demand)
 	}
-	if pool <= 0 {
+	return rate
+}
+
+// waterFill finds the largest common share that fits the pool, respecting
+// each stream's floor and demand. Floors apply symmetrically under overload.
+func waterFill(pool int, streams []elasticDemand) int {
+	lo, hi := 0, max(0, pool)
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		total := 0
 		for _, s := range streams {
-			out[s.id] = MinStreamBitrateKbps
+			total += s.atShare(mid)
 		}
-		return out
+		if total <= pool {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
 	}
-
-	// Finite demands sorted ascending come first; unbounded (0) demands last.
-	ordered := make([]elasticDemand, len(streams))
-	copy(ordered, streams)
-	sort.SliceStable(ordered, func(i, j int) bool {
-		di, dj := ordered[i].demand, ordered[j].demand
-		if di == 0 {
-			return false
-		}
-		if dj == 0 {
-			return true
-		}
-		return di < dj
-	})
-
-	rem := pool
-	for i, s := range ordered {
-		left := len(ordered) - i
-		share := rem / left
-		if share < MinStreamBitrateKbps {
-			share = MinStreamBitrateKbps
-		}
-		if s.demand > 0 && s.demand <= share {
-			out[s.id] = s.demand
-			rem -= s.demand
-			if rem < 0 {
-				rem = 0
-			}
-			continue
-		}
-		for _, rest := range ordered[i:] {
-			out[rest.id] = share
-		}
-		break
-	}
-	return out
+	return lo
 }
 
-// AllocateForNewStream computes the dynamic bitrate cap (kbps) for a newly
-// starting remote stream so that all active remote streams (Ether VOD + Live
-// TV + external sibling PMS WAN streams) stay within usableKbps (~85% of total
-// budget). Returns 0 when no upload budget is active.
-//
-// Invariants:
-//   - LAN streams (!s.Remote) are never counted.
-//   - Direct-play / non-adaptive remote streams are counted at their bitrate
-//     without being forced to transcode.
-//   - Live TV remote streams are counted.
-func AllocateForNewStream(usableKbps, externalKbps int, active []ActiveStream, excludeID string, newDemandKbps int) int {
+// AllocateForNewStream includes the joining stream in the same fair share
+// calculation as running adaptive Ether streams. Fixed Ether streams consume
+// budget at their current bitrate.
+func AllocateForNewStream(usableKbps, externalKbps int, active []ActiveStream, excludeID string, demandKbps, existingCapKbps, floorKbps int) int {
 	if usableKbps <= 0 {
 		return 0
 	}
-	if externalKbps < 0 {
-		externalKbps = 0
+	if existingCapKbps > 0 && (demandKbps == 0 || existingCapKbps < demandKbps) {
+		demandKbps = existingCapKbps
 	}
-
-	fixedKbps := externalKbps
-	const newKey = "\x00new"
-	elastics := make([]elasticDemand, 0, len(active)+1)
-
+	usableKbps -= max(0, externalKbps)
+	joining := elasticDemand{demand: demandKbps, floor: floorKbps}
+	elastics := []elasticDemand{joining}
 	for _, s := range active {
-		if !s.Remote {
-			continue // LAN streams are never counted or affected.
-		}
-		if excludeID != "" && s.ID == excludeID {
+		if !s.Remote || s.ID == excludeID {
 			continue
 		}
+		current := effectiveStreamBitrate(s)
 		if s.DirectPlay || !s.Adaptive {
-			fixedKbps += effectiveStreamBitrate(s)
+			usableKbps -= current
 			continue
 		}
-		demand := s.BaseBitrateKbps
-		if demand <= 0 {
-			demand = effectiveStreamBitrate(s)
-		}
-		elastics = append(elastics, elasticDemand{id: s.ID, demand: demand})
+		elastics = append(elastics, s.elastic(current))
 	}
-	elastics = append(elastics, elasticDemand{id: newKey, demand: 0})
+	return joining.atShare(waterFill(usableKbps, elastics))
+}
 
-	alloc := waterFill(usableKbps-fixedKbps, elastics)
-	capKbps := alloc[newKey]
-	if capKbps < MinStreamBitrateKbps {
-		capKbps = MinStreamBitrateKbps
+func (s ActiveStream) elastic(current int) elasticDemand {
+	demand := s.BaseBitrateKbps
+	if demand <= 0 {
+		demand = current
 	}
-	return capKbps
+	return elasticDemand{id: s.ID, demand: demand, floor: s.MinKbps}
 }
 
 // HysteresisController tracks per-session step-down / step-up timing so
 // running adaptive HLS remote streams step down promptly when capacity tightens
 // and step back up smoothly without flapping once headroom stabilizes.
 type HysteresisController struct {
-	mu              sync.Mutex
-	sessions        map[string]*hysteresisEntry
-	lastRemoteCount int
-	lastExternal    int
+	mu       sync.Mutex
+	sessions map[string]*hysteresisEntry
 }
 
 type hysteresisEntry struct {
@@ -212,18 +202,12 @@ func NewHysteresisController() *HysteresisController {
 // Reconcile computes budget cap adjustments for currently running adaptive
 // remote streams. LAN streams and direct-play/non-adaptive streams are never
 // adjusted.
-func (h *HysteresisController) Reconcile(now time.Time, usableKbps, externalKbps int, active []ActiveStream) []Adjustment {
+func (h *HysteresisController) Reconcile(now time.Time, usableKbps, externalKbps int, active []ActiveStream, allowDownshift bool) []Adjustment {
 	if h == nil {
 		return nil
 	}
-	if externalKbps < 0 {
-		externalKbps = 0
-	}
-
-	// Filter to active remote streams and compute aggregate demand.
-	fixedKbps := externalKbps
-	totalCurrentKbps := externalKbps
-	remoteCount := 0
+	fixedKbps := max(0, externalKbps)
+	totalCurrentKbps := fixedKbps
 	var elastics []elasticDemand
 	adaptiveByID := make(map[string]ActiveStream, len(active))
 	liveIDs := make(map[string]struct{}, len(active))
@@ -232,7 +216,6 @@ func (h *HysteresisController) Reconcile(now time.Time, usableKbps, externalKbps
 		if !s.Remote {
 			continue // LAN streams are completely exempt.
 		}
-		remoteCount++
 		liveIDs[s.ID] = struct{}{}
 		cur := effectiveStreamBitrate(s)
 		totalCurrentKbps += cur
@@ -240,11 +223,7 @@ func (h *HysteresisController) Reconcile(now time.Time, usableKbps, externalKbps
 			fixedKbps += cur
 			continue
 		}
-		demand := s.BaseBitrateKbps
-		if demand <= 0 {
-			demand = cur
-		}
-		elastics = append(elastics, elasticDemand{id: s.ID, demand: demand})
+		elastics = append(elastics, s.elastic(cur))
 		adaptiveByID[s.ID] = s
 	}
 
@@ -258,17 +237,13 @@ func (h *HysteresisController) Reconcile(now time.Time, usableKbps, externalKbps
 		}
 	}
 
-	loadIncreased := remoteCount > h.lastRemoteCount || externalKbps > h.lastExternal+500
-	h.lastRemoteCount = remoteCount
-	h.lastExternal = externalKbps
-
 	if len(elastics) == 0 {
 		return nil
 	}
 
-	var alloc map[string]int
+	var fairShare int
 	if usableKbps > 0 {
-		alloc = waterFill(usableKbps-fixedKbps, elastics)
+		fairShare = waterFill(usableKbps-fixedKbps, elastics)
 	}
 
 	var out []Adjustment
@@ -287,17 +262,23 @@ func (h *HysteresisController) Reconcile(now time.Time, usableKbps, externalKbps
 			st.appliedCap = currentCap
 		}
 
+		if usableKbps == 0 {
+			if currentCap > 0 {
+				out = append(out, Adjustment{SessionID: s.ID})
+			}
+			delete(h.sessions, s.ID)
+			continue
+		}
+
 		// Desired cap: 0 means uncapped (base bitrate fits comfortably).
 		desiredCap := 0
-		if usableKbps > 0 {
-			share := alloc[s.ID]
-			base := s.BaseBitrateKbps
-			if base <= 0 {
-				base = effectiveStreamBitrate(s)
-			}
-			if base == 0 || share < base {
-				desiredCap = max(share, MinStreamBitrateKbps)
-			}
+		share := ed.atShare(fairShare)
+		base := s.BaseBitrateKbps
+		if base <= 0 {
+			base = effectiveStreamBitrate(s)
+		}
+		if base == 0 || share < base {
+			desiredCap = share
 		}
 
 		// Determine if this is a step-down, step-up, or steady state.
@@ -316,22 +297,34 @@ func (h *HysteresisController) Reconcile(now time.Time, usableKbps, externalKbps
 
 		if isStepDown {
 			st.upEligibleSince = time.Time{}
-			// Ignore tiny noise unless total usage actually exceeds 85% budget.
-			baseline := currentCap
-			if baseline == 0 {
-				baseline = s.BaseBitrateKbps
-				if baseline == 0 {
-					baseline = effectiveStreamBitrate(s)
+			if !allowDownshift || !overBudget {
+				continue
+			}
+			if !st.lastChangeAt.IsZero() && now.Sub(st.lastChangeAt) < StepDownCooldown {
+				continue
+			}
+			// Keep each change to one decoder-safe rung. Reconciliation
+			// will continue toward the fair share after the cooldown.
+			if len(s.RungKbps) > 1 {
+				currentRung := s.RungKbps[0]
+				for i, rung := range s.RungKbps {
+					if currentCap > 0 && rung > currentCap {
+						continue
+					}
+					currentRung = rung
+					if i+1 < len(s.RungKbps) {
+						nextRung := s.RungKbps[i+1]
+						if nextRung >= s.MinKbps {
+							desiredCap = max(desiredCap, nextRung)
+						} else {
+							desiredCap = max(desiredCap, currentRung)
+						}
+					}
+					break
 				}
-			}
-			meaningful := overBudget || baseline == 0 || desiredCap*100 <= baseline*StepDownMarginPct
-			if !meaningful {
-				continue
-			}
-			// Step down immediately when a new stream pushed total load up;
-			// otherwise respect StepDownCooldown.
-			if !loadIncreased && !st.lastChangeAt.IsZero() && now.Sub(st.lastChangeAt) < StepDownCooldown {
-				continue
+				if desiredCap >= currentRung {
+					continue
+				}
 			}
 			st.appliedCap = desiredCap
 			st.lastDownAt = now

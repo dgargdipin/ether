@@ -27,7 +27,7 @@ func TestWarmExistingTorBoxLinkReusesOnlyTheRememberedFile(t *testing.T) {
 		URL: "https://edge.tb-cdn.pw/dld/old", Expires: now.Add(-time.Hour),
 	}
 	const warmURL = "https://edge.tb-cdn.pw/dld/prepared"
-	cfg := config.Debrid{DirectToClient: true, Providers: []config.DebridProvider{{ID: "tb", Kind: config.DebridTorBox, Enabled: true}}}
+	cfg := config.Debrid{DirectToClient: true, Providers: []config.DebridProvider{{ID: "tb", Kind: config.DebridTorBox, Enabled: true, APIKey: "test-key"}}}
 	var svc *Service
 	var concurrentPayload *Payload
 	calls := 0

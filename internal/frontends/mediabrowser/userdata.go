@@ -96,6 +96,18 @@ func (i *instance) mutationRoutes() error {
 				return err
 			}
 		}
+		if i.protocol != "emby" {
+			continue
+		}
+		// Emby accepts aliases that undo a favorite, a played mark or a rating via POST.
+		kind := path.kind
+		if err := i.router.Handle("POST", path.pattern+"/Delete", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			undo := r.Clone(r.Context())
+			undo.Method = http.MethodDelete
+			i.mutate(w, undo, kind)
+		})); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -54,6 +54,8 @@ type hlsIngest struct {
 	// live marks an origin that cuts segments in real time (a local
 	// relay): its short first playlist is not a short backlog.
 	live bool
+	// ownTarget keeps a relay's client target independent of its private muxer.
+	ownTarget bool
 	// split may cut a segment into several (a relay's overlong copy cut).
 	split func(*ownedSegment) []*ownedSegment
 	// accept may veto a segment (the relay drops keyframe-starved
@@ -179,7 +181,9 @@ func (in *hlsIngest) step(ctx context.Context) (progress bool, err error) {
 			// Everything a fresh local producer lists is new media (its
 			// backlog primes the reserve).
 			from = 0
-			in.tl.expectStart(0, m.target)
+			if !in.ownTarget {
+				in.tl.expectStart(0, m.target)
+			}
 		} else {
 			in.tl.expectStart(min(in.startSegs, len(segs)-from), m.target)
 		}
@@ -222,6 +226,12 @@ func (in *hlsIngest) step(ctx context.Context) (progress bool, err error) {
 		in.prefetch(ctx, segs[from:min(len(segs), from+in.startSegs)])
 	}
 	defer func() { in.prefetched = nil }()
+	// A local muxer can list several opening cuts in one update. Publish
+	// those together before waking the tune so the player can fetch them
+	// immediately. No extra poll or network request is needed.
+	batchOpening := in.ownTarget && !in.tl.started()
+	var opening []*ownedSegment
+	defer func() { in.tl.ingestBatch(opening) }()
 	for i := from; i < len(segs); i++ {
 		s := segs[i]
 		if s.gap {
@@ -270,7 +280,16 @@ func (in *hlsIngest) step(ctx context.Context) (progress bool, err error) {
 			}
 			part.disc = part.disc || in.gapNext || disc
 			in.gapNext, disc = false, false
-			in.tl.ingest(part)
+			if batchOpening {
+				opening = append(opening, part)
+				if len(opening) == browserOpeningSegments {
+					in.tl.ingestBatch(opening)
+					opening = nil
+					batchOpening = false
+				}
+			} else {
+				in.tl.ingest(part)
+			}
 			in.media += part.dur
 			progress = true
 		}

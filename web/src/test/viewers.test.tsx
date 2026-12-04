@@ -60,6 +60,29 @@ const withPlexDefaults = (server: FakeServer) => {
 };
 
 describe("Viewers", () => {
+  it("shows a viewer's Home without a device switch", async () => {
+    const { fake } = renderApp(
+      "/viewers/2/home",
+      {},
+      extraRoutes((method, path) => {
+        if (method !== "POST" || path !== "/pages/home/preview") return;
+        return {
+          rows: [
+            {
+              hubId: "common",
+              title: "Common row",
+              present: {},
+              items: [{ key: "A", title: "A", type: "movie" }],
+            },
+          ],
+        };
+      }),
+    );
+    await screen.findByRole("region", { name: "Common row" }, WAIT);
+    expect(calls(fake, "POST", "/pages/home/preview")).toHaveLength(1);
+    expect(screen.queryByRole("radiogroup")).toBeNull();
+  });
+
   it("lists viewers with activity and opens a profile", async () => {
     renderApp("/viewers");
     const row = await screen.findByText("Sam Rivera", {}, WAIT);

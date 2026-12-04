@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -48,7 +49,7 @@ func (s *Service) DescriptiveSearch(ctx context.Context, v *core.Viewer, d core.
 	return s.describeSearch(ctx, v, d, query, q, false)
 }
 
-func (s *Service) describeSearch(ctx context.Context, v *core.Viewer, _ core.Device, query string, q frontend.ItemQuery, wait bool) (frontend.SearchPage, error) {
+func (s *Service) describeSearch(ctx context.Context, v *core.Viewer, d core.Device, query string, q frontend.ItemQuery, wait bool) (frontend.SearchPage, error) {
 	source := s.descriptiveSource()
 	if source == nil || !source.DescriptiveSearchAvailable() {
 		return frontend.SearchPage{}, frontend.ErrNotAvailable
@@ -68,6 +69,12 @@ func (s *Service) describeSearch(ctx context.Context, v *core.Viewer, _ core.Dev
 	allowed, err := s.allowTitles(ctx, viewer, result.Items)
 	if err != nil {
 		return frontend.SearchPage{}, err
+	}
+	if q.SearchView != "" && len(allowed) > 0 {
+		allowed, err = s.scopeDescribedTitles(ctx, viewer, d, q.SearchView, allowed)
+		if err != nil {
+			return frontend.SearchPage{}, err
+		}
 	}
 	var items []core.Title
 	for _, title := range allowed {
@@ -92,4 +99,26 @@ func (s *Service) describeSearch(ctx context.Context, v *core.Viewer, _ core.Dev
 		continuation = frontend.ContinuationUnknown
 	}
 	return frontend.SearchPage{Page: core.Page{Items: items[offset:min(offset+limit, total)], Total: total}, Descriptive: status, Continuation: continuation}, nil
+}
+
+// scopeDescribedTitles uses the same library predicates as the lexical
+// search. Probe only these candidate keys, then keep the AI's rank order.
+func (s *Service) scopeDescribedTitles(ctx context.Context, v *core.Viewer, d core.Device, view string, candidates []core.Title) ([]core.Title, error) {
+	keys := make([]core.RatingKey, len(candidates))
+	for i, title := range candidates {
+		keys[i] = title.Key
+	}
+	ctx = core.WithSearchLocalOnly(s.NoProviderWait(ctx))
+	page, err := s.LibraryItems(ctx, v, d, view, frontend.ItemQuery{
+		IndexedOnly: true, CatalogueOnly: true, NoTotal: true, Limit: len(keys), Sort: core.SortKey,
+		Filter: core.Filter{LocalOnly: true, IncludeKeys: keys},
+	})
+	if err != nil {
+		return nil, err
+	}
+	members := make(map[core.RatingKey]bool, len(page.Items))
+	for _, title := range page.Items {
+		members[title.Key] = true
+	}
+	return slices.DeleteFunc(candidates, func(title core.Title) bool { return !members[title.Key] }), nil
 }

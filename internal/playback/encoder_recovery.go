@@ -8,6 +8,7 @@ import (
 )
 
 const (
+	encoderRecoveryProbeBudget = 3 * time.Second
 	encoderRecoveryBaseDelay   = 30 * time.Second
 	maxEncoderRecoveryAttempts = 3
 )
@@ -124,7 +125,7 @@ func (m *Manager) backgroundEncoderFailover(s *session, g *generation, at time.D
 	go func() {
 		defer m.wg.Done()
 		defer g.backgroundFailover.Store(false)
-		ctx, cancel := context.WithTimeout(m.ctx, m.opts.FailoverTimeout)
+		ctx, cancel := context.WithTimeout(m.ctx, min(m.opts.FailoverTimeout, encoderRecoveryProbeBudget))
 		defer cancel()
 		if s.stopCtx != nil {
 			stop := context.AfterFunc(s.stopCtx, cancel)
@@ -159,7 +160,7 @@ func (m *Manager) backgroundEncoderFailover(s *session, g *generation, at time.D
 			s.speedMu.Unlock()
 			return
 		}
-		if err != nil && ctx.Err() == nil {
+		if err != nil && m.ctx.Err() == nil && (s.stopCtx == nil || s.stopCtx.Err() == nil) {
 			s.speedMu.Lock()
 			s.encoderMisses++
 			misses := s.encoderMisses

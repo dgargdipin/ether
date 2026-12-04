@@ -942,6 +942,14 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 		return res, err
 	}
 	defer tx.Rollback()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return res, err
+	}
+	origByID := make(map[string]Channel, len(cs))
+	for _, orig := range cs {
+		origByID[orig.ID] = orig
+	}
+	skippedIDs := map[string]bool{}
 	for _, c := range changed {
 		b, err := json.Marshal(c)
 		if err != nil {
@@ -957,10 +965,8 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 			if err = json.Unmarshal(raw, &current); err != nil {
 				return res, err
 			}
-			for _, original := range cs {
-				if original.ID == c.ID && aiHash(current) != aiHash(original) {
-					return res, fmt.Errorf("channel changed; review again")
-				}
+			if orig, ok := origByID[c.ID]; ok && aiHash(current) != aiHash(orig) {
+				return res, fmt.Errorf("channel changed; review again")
 			}
 			updated, e := tx.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, string(b), c.ID, string(raw))
 			if e != nil {
@@ -975,9 +981,43 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 			}
 			continue
 		}
+		var raw []byte
+		if err = tx.QueryRowContext(ctx, `SELECT data FROM livetv_channels WHERE id=?`, c.ID).Scan(&raw); err != nil {
+			return res, err
+		}
+		var current Channel
+		if err = json.Unmarshal(raw, &current); err != nil {
+			return res, err
+		}
+		if orig, ok := origByID[c.ID]; !req.Overwrite && ok && (current.GuideID != orig.GuideID || current.GuideSourceID != orig.GuideSourceID) {
+			skippedIDs[c.ID] = true
+			if res.Matched > 0 {
+				res.Matched--
+			}
+			res.Skipped++
+			continue // channel mapping changed concurrently; do not overwrite
+		}
+		current.GuideID = c.GuideID
+		current.GuideSourceID = c.GuideSourceID
+		if c.Logo != "" && current.Logo == "" {
+			current.Logo = c.Logo
+		}
+		b, err = json.Marshal(current)
+		if err != nil {
+			return res, err
+		}
 		if _, err = tx.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=?`, b, c.ID); err != nil {
 			return res, err
 		}
+	}
+	if len(skippedIDs) > 0 {
+		filtered := res.Changes[:0]
+		for _, ch := range res.Changes {
+			if !skippedIDs[ch.ChannelID] {
+				filtered = append(filtered, ch)
+			}
+		}
+		res.Changes = filtered
 	}
 	if _, _, err := s.reconcileAutoBackupsTx(ctx, tx, 0, nil); err != nil {
 		return res, err
@@ -1324,7 +1364,21 @@ func (s *Service) refreshSource(ctx context.Context, id, reason string) (Source,
 		}
 		errCtx, errCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer errCancel()
-		if _, e := s.o.DB.ExecContext(errCtx, q, msg, at, id); e != nil {
+		tx, e := s.o.DB.BeginTx(errCtx, nil)
+		if e != nil {
+			return v, errors.Join(err, e)
+		}
+		defer tx.Rollback()
+		if e := s.lockChannelWriter(errCtx, tx); e != nil {
+			return v, errors.Join(err, e)
+		}
+		if e := s.lockSourceEdits(errCtx, tx, []string{id}); e != nil {
+			return v, errors.Join(err, e)
+		}
+		if _, e := tx.ExecContext(errCtx, q, msg, at, id); e != nil {
+			return v, errors.Join(err, e)
+		}
+		if e := tx.Commit(); e != nil {
 			return v, errors.Join(err, e)
 		}
 		s.notifySourcesChanged()

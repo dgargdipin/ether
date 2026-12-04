@@ -82,6 +82,11 @@ const (
 	// CapDebridCacheHints lets a plugin say which torrents a debrid service
 	// already holds before a Play spends an add (docs/plugin-debrid.md).
 	CapDebridCacheHints Capability = "debrid_cache_hints"
+	// CapDebridCacheHintsSearch lets a plugin say which torrents a debrid
+	// service holds when a title's search results are gathered, with a
+	// longer deadline than Play's (docs/plugin-debrid.md). It stands on its
+	// own: a plugin with only this capability is never asked at Play.
+	CapDebridCacheHintsSearch Capability = "debrid_cache_hints_search"
 )
 
 // Reserved capabilities are known names a manifest may not claim in v1.
@@ -368,6 +373,26 @@ type SourceMeta struct {
 	// Without it the plugin is asked by title id only and category
 	// searches refuse it.
 	Search *SourceSearchMeta `json:"search,omitempty"`
+	// FileCoverage opts a hosted folder stream source in to POST /ether/source/file-coverage.
+	FileCoverage bool `json:"fileCoverage,omitempty"`
+	// Season says the plugin can answer a whole season in one lookup. The
+	// console's "Pin a release for every episode" then asks it once for the
+	// season (the stream route for the season's first episode, with the
+	// season hint and no episode hint) and fills every episode row from that
+	// answer instead of asking per episode. Play still asks per episode.
+	Season bool `json:"season,omitempty"`
+}
+
+// FileCoverageRequest asks which entries are already matched. Paths are up to
+// 32 slash-separated paths relative to the owner-granted root, including directories.
+type FileCoverageRequest struct {
+	Root  string   `json:"root"`
+	Paths []string `json:"paths"`
+}
+
+// FileCoverageResponse lists the exact requested paths already covered by the plugin.
+type FileCoverageResponse struct {
+	Covered []string `json:"covered"`
 }
 
 // SourceSearchMeta declares the category searches a stream_source plugin
@@ -428,6 +453,14 @@ func (m Manifest) SourceSearch() *SourceSearchMeta {
 		return nil
 	}
 	return m.Ether.Contributes.Source.Search
+}
+
+// AnswersSeason reports a source plugin that answers a whole season in one
+// lookup (SourceMeta.Season). Unlike a category search, the season lookup is
+// a stream route, so a plugin that answers as a Stremio add-on takes it too.
+func (m Manifest) AnswersSeason() bool {
+	return m.Ether != nil && m.HasCapability(CapStreamSource) &&
+		m.Ether.Contributes.Source != nil && m.Ether.Contributes.Source.Season
 }
 
 // ChannelsMeta is mandatory for livetv_channels.
@@ -814,7 +847,10 @@ const MaxKindLibraryShelves = 40
 //  3. A single rule object: {"field":"viewer","value":{"history":true}}
 //  4. An array of rules: [{"field":"viewer","value":{"history":true}}]
 //
-// Omitted "op" on a "viewer" rule defaults to "is".
+// Omitted "op" on a "viewer" rule defaults to "is". A viewer rule with
+// {"ratingAtLeast":8} includes items the viewer rated 8 or higher on the 0–10
+// scale. The threshold must be greater than 0. To include favourites as well,
+// use a separate {"favorite":true} rule and set "match" to "any".
 type KindLibraryShelfFilters struct {
 	Facets map[string][]string
 	Tab    *core.TabFilter
@@ -1089,6 +1125,14 @@ type KindField struct {
 	// Nil follows the default rule (non-structural fields appear as facts);
 	// explicit true/false overrides it.
 	Fact *bool `json:"fact,omitempty"`
+	// Rules opts a field out of rule and facet pickers when false.
+	// Omitted or true keeps the default visibility for the field type.
+	Rules *bool `json:"rules,omitempty"`
+}
+
+// RulesVisible reports whether the field can appear in rule and facet pickers.
+func (f KindField) RulesVisible() bool {
+	return f.Rules == nil || *f.Rules
 }
 
 // KindArt declares one extra artwork role.
@@ -1167,7 +1211,7 @@ func (d *KindRelatedDecl) Answers(purpose string) bool {
 
 // KindBrowseDecl is how a kind library is browsed.
 type KindBrowseDecl struct {
-	Sorts        []string          `json:"sorts,omitempty"`        // subset of title|added|released|year|rating|index
+	Sorts        []string          `json:"sorts,omitempty"`        // title|added|released|year|rating|index|lastViewed or field:<indexed number field>
 	Facets       []string          `json:"facets,omitempty"`       // field keys; each must be indexed
 	Search       bool              `json:"search"`                 // full-text over the title plus SearchFields
 	SearchFields []string          `json:"searchFields,omitempty"` // declared text fields included in search
@@ -1308,6 +1352,17 @@ type Request struct {
 	// "complete+search" so hosted runtimes allow Deadline up to the AI search
 	// route bound. Host-side only.
 	AISearch bool `json:"-"`
+	// CacheHintSearch marks a search-time /ether/debrid/hints ask: Deadline
+	// may then exceed Play's route deadline up to CacheHintSearchDeadline
+	// (within the granted deadline), and a hosted call that would wait for
+	// an instance is refused as busy instead. Host-side only.
+	// Its X-Ether-Deadline carries milliseconds (DeadlineLayout).
+	CacheHintSearch bool `json:"-"`
+	// CacheHintPlay marks the hints adapter's Play /ether/debrid/hints ask:
+	// it reaches only a plugin that declares debrid_cache_hints alone among
+	// the two hint capabilities. Other POSTs to that route (setup tests,
+	// schedules, flow actions) are ordinary calls. Host-side only.
+	CacheHintPlay bool `json:"-"`
 	// CheckResponse validates a successful body before recording the call. Host-side only.
 	CheckResponse func(json.RawMessage) error `json:"-"`
 }
@@ -1956,4 +2011,16 @@ type OnAirSegment struct {
 	File     string   `json:"file"`
 	Feeds    []string `json:"feeds"`
 	Rating   string   `json:"rating,omitempty"`
+}
+
+// DeadlineLayout is the time layout X-Ether-Deadline is written in for req:
+// RFC 3339 in UTC with milliseconds for a search-time cache-hint ask, whose
+// two seconds would lose too much to whole seconds, and whole seconds
+// (time.RFC3339) for every other call. Both truncate, so the advertised
+// deadline is never later than the real one.
+func DeadlineLayout(req Request) string {
+	if req.CacheHintSearch && wasm.OptionalCallPath(req.Path) {
+		return "2006-01-02T15:04:05.000Z07:00"
+	}
+	return time.RFC3339
 }

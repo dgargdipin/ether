@@ -45,3 +45,22 @@ func TestSupportTraceCapOnlyIncludesMatchingIdentity(t *testing.T) {
 		t.Fatalf("support traces = %+v, %v", got, err)
 	}
 }
+
+func TestSupportTracesDeduplicatesCompactedHistory(t *testing.T) {
+	svc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	defer svc.Close()
+	now := time.Now()
+	tr := Trace{
+		At: now, TitleKey: core.MovieKey(1), UserID: 42, ClientID: "requested",
+		Winner: "release", Candidates: make([]CandidateTrace, maxTraceCandidates+1),
+	}
+	svc.addTrace(tr)
+	svc.queueHistory(tr, nil)
+	got, err := svc.SupportTraces(t.Context(), now, now, 42, "requested")
+	if err != nil || len(got) != 1 {
+		t.Fatalf("got %d traces, want one: %v", len(got), err)
+	}
+	if count := len(got[0].Trace.Candidates); count != len(tr.Candidates) {
+		t.Fatalf("got %d candidates, want all %d from memory", count, len(tr.Candidates))
+	}
+}

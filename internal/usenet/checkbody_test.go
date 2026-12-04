@@ -113,14 +113,19 @@ func TestCheckBodyPartCatchesTakedownBehindStat223(t *testing.T) {
 	addSeg(t, block, "gone@x", []byte("alpha"))
 	bp := block.Provider("block", 1)
 	bp.Backfill = true
-	ctx := context.Background()
+	ctx, _ := core.WithReleaseEvidence(t.Context())
 
 	only := newFetcher(t, []config.UsenetProvider{primary.Provider("p", 1)}, Options{})
 	if ok, err := only.Stat(ctx, "gone@x"); err != nil || !ok {
 		t.Fatalf("STAT fixture: %v %v", ok, err)
 	}
-	if err := only.CheckBodyPart(ctx, "gone@x", nil, core.PriorityLive, core.ArticlePart{Part: 1, Total: 1}); !errors.Is(err, core.ErrArticleMissing) {
+	err := only.CheckBodyPart(ctx, "gone@x", nil, core.PriorityLive, core.ArticlePart{Part: 1, Total: 1})
+	if !errors.Is(err, core.ErrArticleMissing) {
 		t.Fatalf("BODY takedown not detected: %v", err)
+	}
+
+	if hosts := core.ConfirmedArticleAbsence(err); len(hosts) != 1 || hosts[0] != primary.Provider("p", 1).Host {
+		t.Fatalf("missing BODY lost confirmed provider evidence: %v", hosts)
 	}
 
 	both := newFetcher(t, []config.UsenetProvider{primary.Provider("p", 1), bp}, Options{})
@@ -282,12 +287,18 @@ func TestStatStreamIgnoresAuthLockedProvider(t *testing.T) {
 	f := newFetcher(t, []config.UsenetProvider{bp, gp}, Options{MinIdle: -1})
 	for pass := 0; pass < 2; pass++ { // mid-request lockout, then already disabled
 		got := map[string]bool{}
-		err := f.StatStream(context.Background(), []string{"here@x", "gone@x"}, func(id string, present bool) bool {
+		ctx, evidence := core.WithReleaseEvidence(t.Context())
+		err := f.StatStream(ctx, []string{"here@x", "gone@x"}, func(id string, present bool) bool {
 			got[id] = present
 			return true
 		})
 		if err != nil {
 			t.Fatalf("pass %d: %v", pass, err)
+		}
+		evidence.ConfirmMissing("gone@x")
+		_, hosts := evidence.Hosts()
+		if len(hosts) != 0 {
+			t.Fatalf("auth lockout counted as external missing evidence: %v", hosts)
 		}
 		if p, ok := got["gone@x"]; !ok || p || !got["here@x"] {
 			t.Fatalf("pass %d: got %v", pass, got)

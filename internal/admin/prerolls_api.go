@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/prerolls"
 )
 
@@ -144,6 +145,9 @@ func (h *Handler) handlePrerollDelete(w http.ResponseWriter, r *http.Request) {
 // handlePrerollVideo takes a multipart "file" (streamed to disk, never
 // buffered) or a JSON {"path": "..."} on the server.
 func (h *Handler) handlePrerollVideo(w http.ResponseWriter, r *http.Request) {
+	if !h.deps.Config.OperatorPolicy().AdmitHTTP(w, operatorpolicy.VideoEncode) {
+		return
+	}
 	id := r.PathValue("id")
 	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if ct == "multipart/form-data" {
@@ -212,6 +216,9 @@ func (h *Handler) handlePrerollSimulate(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) handlePrerollImport(w http.ResponseWriter, r *http.Request) {
+	if !h.deps.Config.OperatorPolicy().AdmitHTTP(w, operatorpolicy.VideoEncode) {
+		return
+	}
 	var body struct {
 		Paths string `json:"paths"`
 	}

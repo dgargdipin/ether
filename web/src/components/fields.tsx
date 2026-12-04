@@ -172,7 +172,7 @@ export function SecretInput({
           onChange={(e) => onChange(e.currentTarget.value)}
         />
       )}
-      {isStored ? (
+      {isStored && !disabled ? (
         <p className="text-xs text-fg-muted">
           {t("Saved. Leave as is to keep it, or type a new value to replace it.")}
         </p>

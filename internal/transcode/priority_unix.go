@@ -12,3 +12,5 @@ const encoderBackgroundNice = 5
 // thread, and a fork inherits it. Raising it back needs no privilege loss:
 // lowering is always permitted.
 func lowerEncoderPriority() { _ = syscall.Setpriority(syscall.PRIO_PROCESS, 0, encoderBackgroundNice) }
+
+func lowerPreviewPriority() { _ = syscall.Setpriority(syscall.PRIO_PROCESS, 0, 19) }

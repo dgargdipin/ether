@@ -291,3 +291,30 @@ func TestVelaBootstrapIsolatesAcceptLanguage(t *testing.T) {
 		t.Fatalf("cached GB bootstrap = (%q, %q), want (12A, GB)", rGB2, cGB2)
 	}
 }
+
+func TestVelaLibraryFieldSortOptions(t *testing.T) {
+	const sort = "field:performerCount"
+	view := frontend.View{
+		ID: "1", Name: "Shows", KindKey: "show", PluginID: "test.show",
+		Sorts: []string{sort}, SortLabels: map[string]string{sort: "Performers"},
+	}
+	library := libraryWire(view)
+	opts := library["browse"].(object)
+	sorts := opts["sorts"].([]object)
+	if sorts[0]["label"] != "Performers" || opts["defaultSort"] != sort || opts["defaultDirection"] != "asc" {
+		t.Fatalf("field sort options = %+v", opts)
+	}
+	for _, tc := range []struct {
+		query string
+		desc  bool
+	}{
+		{"", false},
+		{"?sort=field%3AperformerCount&direction=desc", true},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/vela/v0/libraries/1/items"+tc.query, nil)
+		q, _, _, code := libraryQuery(req, view, library)
+		if code != 0 || string(q.Sort) != sort || q.Desc != tc.desc {
+			t.Fatalf("query %q: sort=%q desc=%v status=%d", tc.query, q.Sort, q.Desc, code)
+		}
+	}
+}

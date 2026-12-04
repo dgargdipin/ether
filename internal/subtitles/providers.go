@@ -5,11 +5,9 @@ package subtitles
 // An add-on whose manifest resources include "subtitles" answers
 // GET /subtitles/{type}/{id}[/videoHash=…&videoSize=…].json with
 // {url, lang} entries. Listing is a search: Ether calls it only from
-// the viewer-driven SearchOnDemand, and a file is downloaded only when
-// the viewer picks it (DownloadOnDemand), through the same normalise
-// and cache pipeline as OpenSubtitles. The moviehash is sent only when
-// a caller already has it from cached ranges; nothing here ever fetches
-// a release to compute one (see MovieHash).
+// on-demand search or the opt-in automatic playback worker. Downloads
+// use the same normalise and cache pipeline as OpenSubtitles. Callers send
+// moviehash only when already available from cached ranges (see MovieHash).
 
 import (
 	"context"
@@ -145,6 +143,7 @@ func (s *Service) UpdateProviders(ps []config.SubtitleProvider) {
 func (s *Service) searchProviders(ctx context.Context, title *core.Title, lang, releaseName, movieHash string, videoSize int64) ([]Candidate, error) {
 	var all []Candidate
 	var firstErr error
+	var openSubtitlesPaused bool
 	for i, p := range s.providerList() {
 		var cands []Candidate
 		var err error
@@ -152,6 +151,16 @@ func (s *Service) searchProviders(ctx context.Context, title *core.Title, lang, 
 		case config.SubtitleProviderOpenSubtitles:
 			if !s.openSubtitlesEnabled() {
 				continue
+			}
+			if budget := automaticBudget(ctx); budget != nil {
+				paused, err := budget.openSubtitlesPaused(ctx, s.now())
+				if err != nil {
+					return nil, err
+				}
+				if paused {
+					openSubtitlesPaused = true
+					continue
+				}
 			}
 			cands, err = s.searchWithHashAndSize(ctx, title, lang, releaseName, movieHash, videoSize)
 			for j := range cands {
@@ -227,6 +236,9 @@ func (s *Service) searchProviders(ctx context.Context, title *core.Title, lang, 
 	}
 	if len(all) == 0 && firstErr != nil {
 		return nil, firstErr
+	}
+	if len(all) == 0 && openSubtitlesPaused {
+		return nil, errAutomaticProviderPaused
 	}
 	filtered := all[:0]
 	seen := map[offerKey]bool{}

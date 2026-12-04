@@ -3,14 +3,15 @@ package sessions
 import (
 	"context"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/frontend"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 func TestTrailerPreviewPurposeIsolation(t *testing.T) {
@@ -21,6 +22,7 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 	defer events.Close()
 	pb := &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 0}
 	progress := &fakeProgress{}
+	var picture *frontend.ActivePicture
 	timeline := 0
 	fills := 0
 	cold := make(chan struct{})
@@ -39,16 +41,16 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 			}
 		}
 		fills++
-		return PreviewSource{MIMEType: "video/mp4", SourceGeneration: "internal-hash", Open: func() (*os.File, error) { return os.Open(path) }}, nil
+		return PreviewSource{MIMEType: "video/mp4", SourceGeneration: "internal-hash", Open: func() (*os.File, error) { return os.Open(path) }, ActivePicture: func() *frontend.ActivePicture { return picture }}, nil
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer b.Close(ctx)
-	req := PreviewRequest{Viewer: &core.Viewer{ID: 1}, Device: core.Device{ID: "device"}, Protocol: "jellyfin", Item: core.MovieKey(1), IdempotencyKey: "focus-1"}
+	req := PreviewRequest{Viewer: &core.Viewer{ID: 1}, Device: core.Device{ID: "device"}, Protocol: "vela", Item: core.MovieKey(1), IdempotencyKey: "focus-1"}
 	// Exercise the wrapper used by real adapters too.
-	previews := BindSurface(b, "jellyfin").(frontend.TrailerPreviews)
-	status := BindSurface(b, "jellyfin").(frontend.TrailerPreviewStatuses)
+	previews := BindSurface(b, "vela").(frontend.TrailerPreviews)
+	status := BindSurface(b, "vela").(frontend.TrailerPreviewStatuses)
 	if _, err := status.TrailerPreviewStatus(ctx, req); err != nil || fills != 0 || len(b.previewPreparations) != 0 {
 		t.Fatal("status started preparation", err)
 	}
@@ -57,11 +59,12 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 		t.Fatal(result, err)
 	}
 	grant := result.Grant
-	if grant.Purpose != "preview" || grant.SourceGeneration != 1 || grant.SeekGeneration != 1 {
+	if grant.Purpose != "preview" || grant.SourceGeneration != 1 || grant.SeekGeneration != 1 || grant.ActivePicture != nil {
 		t.Fatal("wrong grant purpose/generations", grant)
 	}
+	picture = &frontend.ActivePicture{Y: 0.125, Width: 1, Height: 0.75}
 	retry, err := status.TrailerPreviewStatus(ctx, req)
-	if err != nil || retry.Grant.SessionID != grant.SessionID || fills != 1 {
+	if err != nil || retry.Grant.SessionID != grant.SessionID || retry.Grant.ActivePicture != picture || fills != 1 {
 		t.Fatal("idempotent retry changed grant", retry, err)
 	}
 	access := frontend.SessionAccess{Viewer: req.Viewer, Device: req.Device, Protocol: req.Protocol}
@@ -151,11 +154,11 @@ func TestTrailerPreviewPurposeIsolation(t *testing.T) {
 			}
 			return b.deps.PreviewSource(ctx, v, title, lang)
 		}
-		extras := BindSurface(b, "jellyfin").(frontend.ExtraPlaybacks)
+		extras := BindSurface(b, "vela").(frontend.ExtraPlaybacks)
 		fullReq := req
 		fullReq.Item, fullReq.IdempotencyKey = extra, "explicit-play"
 		full, err := extras.ExtraPlayback(ctx, fullReq)
-		if err != nil || full.State != "ready" || full.Grant.Purpose != "playback" {
+		if err != nil || full.State != "ready" || full.Grant.Purpose != "playback" || full.Grant.ActivePicture != nil {
 			t.Fatal(full, err)
 		}
 		again, err := extras.ExtraPlayback(ctx, fullReq)

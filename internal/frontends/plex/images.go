@@ -45,8 +45,44 @@ func resizeTMDBURL(u string, width int) string {
 // ---------------------------------------------------------------------------
 // Handlers
 
-// artPath picks the TMDB path for an item's element.
-type refreshingArtworkCatalog struct{ frontend.Catalog }
+// refreshingArtworkCatalog keeps the primary title for the lifetime of one
+// artwork request. Parent and collection member reads use the same element.
+type refreshingArtworkCatalog struct {
+	frontend.Catalog
+	element string
+	key     frontend.RatingKey
+	loaded  bool
+	title   *frontend.Title
+	err     error
+}
+
+func (c *refreshingArtworkCatalog) StoredTitle(ctx context.Context, key frontend.RatingKey) (*frontend.Title, error) {
+	if key != c.key {
+		return c.lookup(ctx, key)
+	}
+	if !c.loaded {
+		c.title, c.err = c.lookup(ctx, key)
+		c.loaded = true
+	}
+	return c.title, c.err
+}
+
+// titleArtworkPath matches the title's own art selection before parent fallback.
+func titleArtworkPath(t *frontend.Title, element string) string {
+	switch element {
+	case "art", "background":
+		return t.BackdropPath
+	case "clearLogo", "logo":
+		return t.LogoPath
+	case "banner":
+		return ""
+	default:
+		if t.Type == frontend.TypeEpisode && t.StillPath != "" {
+			return t.StillPath
+		}
+		return t.PosterPath
+	}
+}
 
 // memoryTitles is the catalogue's read of titles held without a row
 // (catalog.MemoryTitle).
@@ -54,10 +90,14 @@ type memoryTitles interface {
 	MemoryTitle(context.Context, frontend.RatingKey) (*frontend.Title, bool, error)
 }
 
-// StoredTitle reads a stored title through Get, which refreshes a stale
-// row. A search or list hit without a row is read from memory: fetching its
-// thumbnail must not promote it into the library (Get would).
-func (c refreshingArtworkCatalog) StoredTitle(ctx context.Context, key frontend.RatingKey) (*frontend.Title, error) {
+// lookup refreshes a stale row through Get when the mirrored row lacks the
+// requested artwork. When it already has the requested path and passes the
+// catalogue's visibility gates (CachedGet: release, season and adult
+// checks), poster grids read it without waiting on a live metadata refresh.
+// A hidden, missing or artless row still goes through Get, which decides.
+// A search or list hit without a row is read from memory so fetching its
+// thumbnail never promotes it into the library.
+func (c *refreshingArtworkCatalog) lookup(ctx context.Context, key frontend.RatingKey) (*frontend.Title, error) {
 	if m, ok := c.Catalog.(memoryTitles); ok {
 		t, stored, err := m.MemoryTitle(ctx, key)
 		switch {
@@ -69,11 +109,17 @@ func (c refreshingArtworkCatalog) StoredTitle(ctx context.Context, key frontend.
 			return nil, frontend.ErrNotFound
 		}
 	}
+	if cached, ok := c.Catalog.(frontend.CachedTitleReader); ok {
+		if t, err := cached.CachedGet(ctx, key); err == nil && t != nil && t.Key == key &&
+			titleArtworkPath(t, c.element) != "" {
+			return t, nil
+		}
+	}
 	return c.Get(ctx, key)
 }
 
 // UndatedSearchHit forwards catalog.UndatedSearchHit to the artwork source.
-func (c refreshingArtworkCatalog) UndatedSearchHit(ctx context.Context, key frontend.RatingKey) bool {
+func (c *refreshingArtworkCatalog) UndatedSearchHit(ctx context.Context, key frontend.RatingKey) bool {
 	u, ok := c.Catalog.(frontend.UndatedSearchHitCatalog)
 	return ok && u.UndatedSearchHit(ctx, key)
 }
@@ -81,16 +127,22 @@ func (c refreshingArtworkCatalog) UndatedSearchHit(ctx context.Context, key fron
 // serveGeneratedPoster serves Ether's poster for a movie or show the viewer
 // may see that has no artwork. Seasons and episodes point at their show's
 // thumb, so they reach this through the show.
-func (s *Server) serveGeneratedPoster(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, element string, width int) bool {
+func (s *Server) serveGeneratedPoster(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, element string, width int, catalog *refreshingArtworkCatalog) bool {
 	if s.svc().generatedPosters == nil || (element != "thumb" && element != "poster") || (key.Kind() != frontend.KindMovie && key.Kind() != frontend.KindShow) {
 		return false
 	}
 	ctx := r.Context()
-	t, err := (refreshingArtworkCatalog{s.catalog()}).StoredTitle(ctx, key)
+	t, err := catalog.StoredTitle(ctx, key)
 	if err != nil || t == nil || t.Key != key || t.Adult || t.IsFutureRelease(s.now()) || !s.visibleTitle(ctx, FromContext(ctx).User, t) {
 		return false
 	}
-	data, ct, ok, err := frontend.RenderTitlePoster(ctx, s.svc().generatedPosters, t, width)
+	if width == 0 {
+		width = photoCanvasWidth(r, false)
+		if width == 0 {
+			width = unsizedImageWidth(r, element, 0)
+		}
+	}
+	data, ct, ok, err := frontend.RenderTitlePoster(ctx, s.svc().generatedPosters, t, kitimages.PosterWidthBucket(width))
 	if !ok || err != nil {
 		return false
 	}
@@ -104,9 +156,9 @@ func (s *Server) serveGeneratedPoster(w http.ResponseWriter, r *http.Request, ke
 	return true
 }
 
-func (s *Server) artPath(ctx context.Context, key frontend.RatingKey, element string) (string, int, error) {
+func (s *Server) artPath(ctx context.Context, key frontend.RatingKey, element string, catalog *refreshingArtworkCatalog) (string, int, error) {
 	cfg := (FrontendArtwork{Server: s}).cfg()
-	cfg.Catalog = refreshingArtworkCatalog{s.catalog()}
+	cfg.Catalog = catalog
 	pr := FromContext(ctx)
 	cfg.CollectionDevice = pr.Device
 	return frontend.NewArtworkSource(cfg).ArtPath(ctx, frontend.ArtworkRequest{Viewer: pr.User, Item: key, Device: frontend.Device{Product: pr.Product, Platform: pr.Platform}}, element)
@@ -133,12 +185,13 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.serveItemImage(w, r, key, element)
+	s.serveItemImage(w, r, key, element, chi.URLParam(r, "ts"))
 }
 
-func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, element string) {
+func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, element, stamp string) {
 	r = r.WithContext(kitimages.TrackCachePolicy(r.Context()))
-	width, height := photoDimensions(r)
+	_, height := photoDimensions(r)
+	width := photoSourceWidth(r, element == "art" || element == "background" || (element == "thumb" && key.Kind() == frontend.KindEpisode))
 	if r.URL.Query().Get("collectionCard") == "1" && key.Kind() == frontend.KindSmart {
 		s.serveCardArtwork(w, r, key, element, width)
 		return
@@ -146,6 +199,23 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 	if r.URL.Query().Has("ranked") {
 		s.serveRankedArtwork(w, r, key, width)
 		return
+	}
+	if r.URL.Path == "/photo/:/transcode" && (element == "thumb" || element == "poster") {
+		switch key.Kind() {
+		case frontend.KindMovie, frontend.KindShow, frontend.KindSeason:
+			r = r.WithContext(context.WithValue(r.Context(), posterPhotoKey{}, true))
+		}
+	}
+	catalog := &refreshingArtworkCatalog{Catalog: s.catalog(), key: key, element: element}
+	var pluginTitle *frontend.Title
+	if key.IsPluginKey() {
+		pr := FromContext(r.Context())
+		title, err := s.kindItem(r.Context(), pr, key)
+		if err != nil || !s.canSeePluginTitle(pr.User, title) {
+			writeHTTPError(w, http.StatusNotFound)
+			return
+		}
+		pluginTitle = title
 	}
 	if reader, ok := s.getHost().Artwork.(frontend.OwnerArtworkReader); ok {
 		kind := ""
@@ -156,7 +226,14 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 			kind = frontend.ImageBackdrop
 		}
 		if kind != "" {
-			if data, ct, err := reader.OwnerArtwork(r.Context(), frontend.ArtworkRequest{Viewer: FromContext(r.Context()).User, Item: key}, kind); err == nil {
+			ctx := r.Context()
+			if key.IsTitleKey() {
+				t, err := catalog.StoredTitle(ctx, key)
+				if err == nil && t != nil && t.Key == key {
+					ctx = frontend.WithArtworkTitle(ctx, t)
+				}
+			}
+			if data, ct, err := reader.OwnerArtwork(ctx, frontend.ArtworkRequest{Viewer: FromContext(r.Context()).User, Item: key}, kind); err == nil {
 				data, ct, err = s.transformPhoto(r, data, ct)
 				if err != nil {
 					writeHTTPError(w, http.StatusBadGateway)
@@ -176,21 +253,22 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 	if element == "composite" || element == "squareArt" {
 		element = "thumb"
 	}
-	if key.IsPluginKey() && s.servePluginItemImage(w, r, key, element, width) {
+	if pluginTitle != nil {
+		s.servePluginItemImage(w, r, pluginTitle, element, width)
 		return
 	}
 	raw := r.URL.Query().Get("collection")
 	if raw == "" && s.serveCollectionArtwork(w, r, key, element, width) {
 		return
 	}
-	path, defWidth, err := s.artPath(r.Context(), key, element)
+	path, defWidth, err := s.artPath(r.Context(), key, element, catalog)
 	if raw != "" || err != nil || path == "" {
 		t, _, e := s.lookupPlaceholder(r.Context(), FromContext(r.Context()), key, raw)
 		if e != nil && raw == "" {
 			t, e = s.scheduledEpisode(r.Context(), FromContext(r.Context()), key)
 		}
 		if e != nil {
-			if s.servePlexOverlayImage(w, r, key, element) || (raw == "" && s.serveGeneratedPoster(w, r, key, element, width)) {
+			if s.servePlexOverlayImage(w, r, key, element, catalog.StoredTitle) || (raw == "" && s.serveGeneratedPoster(w, r, key, element, width, catalog)) {
 				return
 			}
 			writeHTTPError(w, http.StatusNotFound)
@@ -207,20 +285,23 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 			path = ""
 		}
 		if path == "" {
-			if s.servePlexOverlayImage(w, r, key, element) || (raw == "" && s.serveGeneratedPoster(w, r, key, element, width)) {
+			if s.servePlexOverlayImage(w, r, key, element, catalog.StoredTitle) || (raw == "" && s.serveGeneratedPoster(w, r, key, element, width, catalog)) {
 				return
 			}
 			writeHTTPError(w, http.StatusNotFound)
 			return
 		}
 		if width <= 0 && height == 0 {
-			width = unsizedImageWidth(element, 500)
+			width = unsizedImageWidth(r, element, 500)
 		}
 		s.serveRemoteImage(w, r, s.svc().imageURL(path, tmdbSize(width)))
 		return
 	}
+	if t := catalog.title; t != nil && t.Key == key && titleArtworkPath(t, element) == path {
+		r = r.WithContext(s.withArtworkStamp(r.Context(), t, element, stamp))
+	}
 	if width <= 0 && height == 0 {
-		width = unsizedImageWidth(element, defWidth)
+		width = unsizedImageWidth(r, element, defWidth)
 	}
 	s.serveRemoteImage(w, r, s.svc().imageURL(path, tmdbSize(width)))
 }
@@ -230,9 +311,13 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 // parameters; the TMDB original is a 2-8 MB 4K file that took up to 8 s per
 // image. Serve what a 1080p TV can show instead: w1280 art, w780 for posters
 // and stills, or the artwork source's own smaller default.
-func unsizedImageWidth(element string, def int) int {
+func unsizedImageWidth(r *http.Request, element string, def int) int {
 	if element == "art" || element == "background" {
 		return 1280
+	}
+	pr := FromContext(r.Context())
+	if (element == "thumb" || element == "poster") && frontend.ClassifyDevice(pr.Product, pr.Platform, pr.Device) == "tv" {
+		return 780
 	}
 	if def > 0 && def <= 780 {
 		return def
@@ -242,14 +327,16 @@ func unsizedImageWidth(element string, def int) int {
 
 // servePlexOverlayImage is the last-resort artwork path: only when the owner
 // toggle is on and this key already has a cached overlay URL for the element.
-func (s *Server) servePlexOverlayImage(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, element string) bool {
+func (s *Server) servePlexOverlayImage(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, element string,
+	loadTitle func(context.Context, frontend.RatingKey) (*frontend.Title, error),
+) bool {
 	remote := s.plexMetaRemoteImage(r.Context(), key, element)
 	if remote == "" {
 		return false
 	}
 	// This runs when the catalogue art path refused or had nothing, which
 	// includes titles this viewer may not see: check before serving.
-	t, err := s.catalog().Get(r.Context(), key)
+	t, err := loadTitle(r.Context(), key)
 	if err != nil || t == nil || t.Adult || !t.IsReleased(s.now()) || !s.visibleTitle(r.Context(), FromContext(r.Context()).User, t) {
 		return false
 	}
@@ -278,6 +365,18 @@ func (s *Server) writeRemoteImage(w http.ResponseWriter, r *http.Request, u stri
 	if err != nil {
 		return err
 	}
+	// When the sharper original was wanted but could not be fetched, the
+	// smaller image is a stand-in: it must keep revalidating, whatever
+	// freshness the URL or stamp would otherwise earn, so the sharper image
+	// shows up on a later request.
+	smallerFallback := false
+	if original := largerPhotoSource(r, u, img.Data); original != "" {
+		if larger, fetchErr := s.svc().images.Get(r.Context(), original, s.now()); fetchErr == nil {
+			img = larger
+		} else {
+			smallerFallback = true
+		}
+	}
 	data, ct, err := s.transformPhoto(r, img.Data, img.ContentType)
 	if err != nil {
 		return err
@@ -286,9 +385,15 @@ func (s *Server) writeRemoteImage(w http.ResponseWriter, r *http.Request, u stri
 	h.Add("Vary", "X-Plex-Product")
 	h.Add("Vary", "X-Plex-Token")
 	cacheControl := kitimages.Revalidate
-	if explicit, _ := r.Context().Value(explicitPhotoURLKey{}).(bool); explicit {
+	if smallerFallback {
+		// keep revalidating
+	} else if explicit, _ := r.Context().Value(explicitPhotoURLKey{}).(bool); explicit {
 		if cache, ok := s.svc().images.(frontend.ArtworkImmutableURLCache); ok && cache.IsImmutableURL(u) {
 			cacheControl = kitimages.Immutable
+		}
+	} else if stamped, _ := r.Context().Value(stampedArtworkKey{}).(bool); stamped {
+		if cache, ok := s.svc().images.(frontend.ArtworkImmutableURLCache); ok && cache.IsImmutableURL(u) {
+			cacheControl = stampedArtworkCacheControl
 		}
 	}
 	writeArtworkBytes(w, r, data, ct, cacheControl)
@@ -296,10 +401,41 @@ func (s *Server) writeRemoteImage(w http.ResponseWriter, r *http.Request, u stri
 }
 
 type explicitPhotoURLKey struct{}
+type stampedArtworkKey struct{}
+
+// stampedArtworkCacheControl lets Plex clients cache content-stamped artwork
+// URLs (/library/metadata/{key}/{element}/{ts}) locally for 7 days while
+// keeping responses private per viewer (Vary: X-Plex-Product, X-Plex-Token).
+const stampedArtworkCacheControl = "private, max-age=604800"
+
+// withArtworkStamp grants seven-day freshness to the provider artwork named
+// by the current stamp. An owner's stamp remains revalidating when the owner
+// file is unavailable and the provider artwork is served in its place.
+func (s *Server) withArtworkStamp(ctx context.Context, t *frontend.Title, element, ts string) context.Context {
+	if ts == "" || ts == "1" || strings.HasPrefix(ts, "1-p") {
+		return ctx
+	}
+	var issued, kind string
+	switch element {
+	case "thumb", "poster", "composite", "squareArt":
+		issued = s.stampedThumbURL(t, imageStamp(t))
+		kind = frontend.ImagePoster
+	case "art", "background":
+		issued = s.stampedArtURL(t, imageStamp(t))
+		kind = frontend.ImageBackdrop
+	}
+	if issued == "" || issued[strings.LastIndexByte(issued, '/')+1:] != ts || s.ownerArtworkVersion(t, kind) != "" {
+		return ctx
+	}
+	return context.WithValue(ctx, stampedArtworkKey{}, true)
+}
 
 func writeArtworkBytes(w http.ResponseWriter, r *http.Request, data []byte, contentType, cacheControl string) {
 	h := w.Header()
 	setArtworkHeaders(h, contentType)
+	if width, height := photoDimensions(r); width == 0 && height == 0 {
+		h.Add("Vary", "X-Plex-Platform, X-Plex-Device")
+	}
 	h.Set("Cache-Control", cacheControl)
 	if kitimages.NoStore(r.Context()) {
 		h.Set("Cache-Control", "private, no-store")
@@ -452,10 +588,14 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
-	width, _ := photoDimensions(r)
+	width := photoSourceWidth(r, false)
 	u, err := url.Parse(raw)
 	if err != nil {
 		writeHTTPError(w, http.StatusBadRequest)
+		return
+	}
+	if m := signedLiveLogoMatch(u); m != nil {
+		s.serveSignedLiveLogo(w, r, m[1], m[2])
 		return
 	}
 	// Android can reuse a nested URL from a different server address.
@@ -485,13 +625,6 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 	// viewer; never dial that hostname or use credentials from the nested URL.
 	androidLocal := plexAndroidClient(FromContext(r.Context())) && (u.Scheme == "http" || u.Scheme == "https") &&
 		(metadataImageRe.MatchString(u.Path) || discoveryImageRe.MatchString(u.Path) || personImageRe.MatchString(u.Path) || playlistImageRe.MatchString(u.Path) || liveChannelLogoRe.MatchString(u.Path))
-	// A signed guide logo needs no host check: the signature names the
-	// channel and nothing is dialled. A client may wrap the public address
-	// Plex's cloud was given.
-	if m := signedLogoRe.FindStringSubmatch(u.Path); m != nil && (u.Scheme == "" || u.Scheme == "http" || u.Scheme == "https") {
-		s.serveSignedLiveLogo(w, r, m[1], m[2])
-		return
-	}
 	if !u.IsAbs() || s.isSelfHost(r, u.Scheme, u.Host) || androidLocal {
 		path := u.Path
 		if m := liveChannelLogoRe.FindStringSubmatch(path); m != nil {
@@ -505,7 +638,7 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			params := u.Query()
-			s.serveDiscoveryPoster(w, r, key, params.Get("kind"), params.Get("lang"))
+			s.serveDiscoveryPoster(w, r.WithContext(frontend.WithDirectLookup(r.Context())), key, params.Get("kind"), params.Get("lang"))
 			return
 		}
 		if m := personImageRe.FindStringSubmatch(path); m != nil {
@@ -514,7 +647,7 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 				writeHTTPError(w, http.StatusNotFound)
 				return
 			}
-			s.servePersonImage(w, r, key, m[2], m[3])
+			s.servePersonImage(w, r.WithContext(frontend.WithDirectLookup(r.Context())), key, m[2], m[3])
 			return
 		}
 		if m := metadataImageRe.FindStringSubmatch(path); m != nil {
@@ -523,6 +656,11 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 				writeHTTPError(w, http.StatusNotFound)
 				return
 			}
+			ctx := r.Context()
+			if strings.HasPrefix(path, "/library/metadata/") {
+				ctx = frontend.WithDirectLookup(ctx)
+			}
+			r = r.WithContext(ctx)
 			inner := u.Query()
 			if strings.HasPrefix(path, "/library/metadata/") && !inner.Has("ranked") {
 				if _, kind, lang, ok := decodeDiscoveryArtworkToken(m[3]); ok && discoveryElementMatchesKind(m[2], kind) {
@@ -543,7 +681,7 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 				}
 				r.URL.RawQuery = q.Encode()
 			}
-			s.serveItemImage(w, r, key, m[2])
+			s.serveItemImage(w, r, key, m[2], m[3])
 			return
 		}
 		if m := playlistImageRe.FindStringSubmatch(path); m != nil {
@@ -552,7 +690,7 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 				writeHTTPError(w, http.StatusNotFound)
 				return
 			}
-			s.serveItemImage(w, r, key, m[2])
+			s.serveItemImage(w, r, key, m[2], "")
 			return
 		}
 		if m := partIndexFrameRe.FindStringSubmatch(path); m != nil {
@@ -569,6 +707,9 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.allowedImageHost(u.Host) {
+		if s.servePublishedLiveLogo(w, r, raw) {
+			return
+		}
 		writeHTTPError(w, http.StatusForbidden)
 		return
 	}
@@ -578,6 +719,15 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 var liveChannelLogoRe = regexp.MustCompile(`^/livetv/channels/([^/]+)/logo\.(?:svg|png)$`)
 
 var signedLogoRe = regexp.MustCompile(`^/livetv/logos/([^/]+)/([A-Za-z0-9_-]+)\.png$`)
+
+// The signature authorizes the local channel lookup. The nested host is
+// never contacted, so a cached logo URL survives a change of server address.
+func signedLiveLogoMatch(u *url.URL) []string {
+	if u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https" {
+		return nil
+	}
+	return signedLogoRe.FindStringSubmatch(u.Path)
+}
 
 // isSelfHost reports whether host refers to this server.
 func (s *Server) isSelfHost(r *http.Request, scheme, host string) bool {

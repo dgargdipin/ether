@@ -44,7 +44,7 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 		ctx = core.WithSpeculativeGrabs(ctx)
 	}
 	ctx = core.WithForegroundReserve(ctx, cfg.ReservePercent)
-	return core.WithBackgroundBudget(ctx, func(ctx context.Context, resource, source string, n int64) error {
+	return core.WithQuotaBudget(ctx, func(ctx context.Context, resource, source string, n int64) error {
 		if n < 0 {
 			s.settle(ctx, resource, -n)
 			return nil

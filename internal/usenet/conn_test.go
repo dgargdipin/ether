@@ -7,6 +7,8 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -324,5 +326,214 @@ func TestBodyEndlessLineIsBounded(t *testing.T) {
 	}
 	if n := sent.Load(); n >= 64<<20 {
 		t.Fatalf("read the whole %d-byte line", n)
+	}
+}
+
+func TestDialDoesNotRestartDeadlineOrRepeatIPv4(t *testing.T) {
+	t.Run("stalled dial respects single deadline", func(t *testing.T) {
+		var networks []string
+		start := time.Now()
+		_, err := Dial(context.Background(), DialOptions{
+			Host:    "aunews.frugalusenet.com",
+			Port:    563,
+			Timeout: 50 * time.Millisecond,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				networks = append(networks, network)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		})
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected deadline error")
+		}
+		if len(networks) != 1 || networks[0] != "tcp" {
+			t.Fatalf("networks = %v, want single [tcp] dial", networks)
+		}
+		if elapsed > 90*time.Millisecond {
+			t.Fatalf("dial restarted deadline: elapsed = %s, want ~50ms", elapsed)
+		}
+	})
+
+	t.Run("IPv4 literal does not repeat tcp4", func(t *testing.T) {
+		var networks []string
+		_, err := Dial(context.Background(), DialOptions{
+			Host:    "192.0.2.1",
+			Port:    563,
+			Timeout: 200 * time.Millisecond,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				networks = append(networks, network)
+				return nil, errors.New("connect: network is unreachable")
+			},
+		})
+		if err == nil {
+			t.Fatal("expected error for unreachable IPv4 literal")
+		}
+		if len(networks) != 1 || networks[0] != "tcp" {
+			t.Fatalf("networks = %v, want single [tcp] dial", networks)
+		}
+	})
+}
+
+func TestDialIPv4FallbackOnNetworkUnreachable(t *testing.T) {
+	var networks []string
+	c, err := Dial(context.Background(), DialOptions{
+		Host:    "aunews.frugalusenet.com",
+		Port:    563,
+		Timeout: time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			networks = append(networks, network)
+			if network == "tcp" {
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: network is unreachable")}
+			}
+			client, server := net.Pipe()
+			go func() {
+				defer server.Close()
+				_, _ = server.Write([]byte("200 hello\r\n"))
+			}()
+			return client, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer c.Close()
+	if len(networks) != 2 || networks[0] != "tcp" || networks[1] != "tcp4" {
+		t.Fatalf("networks = %v, want [tcp tcp4]", networks)
+	}
+}
+
+func TestDialNoIPv4FallbackForIPv6Literal(t *testing.T) {
+	var networks []string
+	_, err := Dial(context.Background(), DialOptions{
+		Host:    "2607:bc40:102::3",
+		Port:    563,
+		Timeout: 50 * time.Millisecond,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			networks = append(networks, network)
+			return nil, errors.New("connect: network is unreachable")
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for unreachable IPv6 literal")
+	}
+	if len(networks) != 1 || networks[0] != "tcp" {
+		t.Fatalf("networks = %v, want [tcp]", networks)
+	}
+}
+
+// A dual-stack hostname whose IPv4 address the address planner already tried
+// during the "tcp" dial must not be dialed again by the tcp4 fallback.
+func TestDialIPv4FallbackSkipsAddressesAlreadyTried(t *testing.T) {
+	v4 := netip.MustParseAddr("192.0.2.10")
+	v6 := netip.MustParseAddr("2001:db8::10")
+	var mu sync.Mutex
+	attempts := map[string]int{}
+	ap := &addrPlan{
+		host: "news.example.net",
+		port: 563,
+		lookup: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{v6, v4}, nil
+		},
+		dial: func(_ context.Context, _, addr string) (net.Conn, error) {
+			mu.Lock()
+			attempts[addr]++
+			mu.Unlock()
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: network is unreachable")}
+		},
+		now:   time.Now,
+		rates: make(map[netip.Addr]addrRateStat),
+	}
+	_, err := Dial(context.Background(), DialOptions{
+		Host:        "news.example.net",
+		Port:        563,
+		Timeout:     time.Second,
+		DialContext: ap.dialContext,
+	})
+	if err == nil {
+		t.Fatal("expected dial error")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if n := attempts[net.JoinHostPort(v4.String(), "563")]; n != 1 {
+		t.Fatalf("IPv4 address dialed %d times, want 1 (attempts: %v)", n, attempts)
+	}
+}
+
+func TestDialIPv4FallbackTriesAddressesBeyondFirstRace(t *testing.T) {
+	ips := []netip.Addr{
+		netip.MustParseAddr("192.0.2.1"),
+		netip.MustParseAddr("192.0.2.2"),
+		netip.MustParseAddr("192.0.2.3"),
+		netip.MustParseAddr("192.0.2.4"),
+		netip.MustParseAddr("192.0.2.5"),
+		netip.MustParseAddr("192.0.2.6"),
+		netip.MustParseAddr("192.0.2.7"),
+		netip.MustParseAddr("2001:db8::1"),
+	}
+	const reachable = "192.0.2.7:119"
+	ap := newAddrPlan("news.example.net", 119, false)
+	ap.lookup = func(context.Context, string) ([]netip.Addr, error) { return ips, nil }
+	var mu sync.Mutex
+	attempts := make(map[string]int)
+	ap.dial = func(_ context.Context, network, addr string) (net.Conn, error) {
+		mu.Lock()
+		attempts[addr]++
+		mu.Unlock()
+		if network == "tcp4" && addr == reachable {
+			client, server := net.Pipe()
+			go func() {
+				defer server.Close()
+				_, _ = io.WriteString(server, "200 ready\r\n")
+			}()
+			return client, nil
+		}
+		return nil, &net.OpError{Op: "dial", Net: network, Err: errors.New("network is unreachable")}
+	}
+	c, err := Dial(context.Background(), DialOptions{Host: ap.host, Timeout: time.Second, DialContext: ap.dialContext})
+	if err != nil {
+		t.Fatalf("fallback skipped the reachable seventh IPv4 address: %v", err)
+	}
+	_ = c.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	for addr, n := range attempts {
+		if n != 1 {
+			t.Errorf("%s dialed %d times, want 1", addr, n)
+		}
+	}
+}
+
+func TestSTATRejectsMismatchedEcho(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		text string
+	}{
+		{"present", 223, "0 <different@test>"},
+		{"absent", 430, "no such article <different@test>"},
+		{"absent number", 423, "0 <different@test>"},
+		{"taken down", 451, "0 <different@test>"},
+		{"missing success echo", 223, "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := nntptest.Start(t, nntptest.Options{})
+			s.SetFault(func(cmd, arg string) nntptest.Fault {
+				if cmd == "STAT" && arg == "asked@test" {
+					return nntptest.Fault{Code: tc.code, Text: tc.text}
+				}
+				return nntptest.Fault{}
+			})
+			ctx := context.Background()
+			pipelined := dialServer(t, s)
+			got, err := pipelined.StatMany(ctx, []string{"asked@test", "second@test"})
+			if err == nil || len(got) != 0 || !pipelined.Broken() {
+				t.Fatalf("pipelined STAT = (%v, %v), broken=%v", got, err, pipelined.Broken())
+			}
+			sequential := dialServer(t, s)
+			if _, err := sequential.Stat(ctx, "asked@test"); err == nil || !sequential.Broken() {
+				t.Fatalf("sequential STAT error = %v, broken=%v", err, sequential.Broken())
+			}
+		})
 	}
 }

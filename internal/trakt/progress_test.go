@@ -225,3 +225,89 @@ func TestTraktProgressImport(t *testing.T) {
 		t.Fatal("imported account changes were queued for upload")
 	}
 }
+
+func TestProgressSnapshotItemCount(t *testing.T) {
+	const actual, stale, pages = 10494, 10480, 42
+	watched := time.Date(2026, 2, 3, 4, 0, 0, 0, time.UTC)
+	items := make([]progressItem, actual)
+	for i := range items {
+		items[i] = progressItem{ID: int64(actual - i), Watched: watched, Paused: watched}
+		items[i].Episode.IDs.Trakt = 1 // Repeated plays of the same episode still count separately.
+	}
+	items[actual-1].Episode.IDs.Trakt = 2
+	// The first page's stale count and the previous head would permit an
+	// append if the overlap on page two validated against that stale count.
+	prior := historyCursor{head: items[1].ID, total: stale - 1, overlapDigest: historyDigest(items[1:1+historyOverlap], "episodes")}
+	for _, tc := range []struct {
+		name     string
+		playback bool
+		first    int
+		second   int
+		breakAt  int
+		batch    []progressItem
+		wantErr  bool
+	}{
+		{name: "stale first and final counts", first: stale, second: actual},
+		{name: "stale middle count", first: actual, second: stale},
+		{name: "incomplete history", first: stale, second: actual + 1, wantErr: true},
+		{name: "duplicate play", first: stale, second: actual, breakAt: 2, batch: items[:progressPageSize], wantErr: true},
+		{name: "empty intermediate page", first: stale, second: actual, breakAt: 2, batch: []progressItem{}, wantErr: true},
+		{name: "playback count changes", playback: true, first: stale, second: actual, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			db, err := store.OpenMemory(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			section := progressSection{media: "episodes", playback: tc.playback}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				if r.URL.Path != "/sync/"+section.path() || r.URL.Query().Get("limit") != strconv.Itoa(progressPageSize) || page < 1 || page > pages {
+					t.Errorf("unexpected Trakt request %s", r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				count := tc.first
+				if page == 2 {
+					count = tc.second
+				}
+				w.Header().Set("X-Pagination-Item-Count", strconv.Itoa(count))
+				w.Header().Set("X-Pagination-Page-Count", strconv.Itoa(pages))
+				offset := (page - 1) * progressPageSize
+				batch := items[offset:min(offset+progressPageSize, actual)]
+				if page == tc.breakAt {
+					batch = tc.batch
+				}
+				if err := json.NewEncoder(w).Encode(batch); err != nil {
+					t.Errorf("encode page %d: %v", page, err)
+				}
+			}))
+			defer server.Close()
+			c := New(Options{Config: config.Trakt{Enabled: true, ClientID: "fixture"}, DB: db, BaseURL: server.URL})
+			defer c.Close()
+			if err := c.saveTokens(ctx, Tokens{UserID: 1, AccessToken: "fixture"}); err != nil {
+				t.Fatal(err)
+			}
+			tokens, _, err := c.Tokens(ctx, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			imp := progressImport{client: c, userID: 1, link: tokens.linkID}
+			got, err := imp.fetchSection(ctx, section, prior, false)
+			if tc.wantErr {
+				if err == nil || err.Error() != "trakt: progress snapshot changed during pagination" {
+					t.Fatalf("expected inconsistent snapshot error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.full || got.total != actual || got.items[2].ID != items[actual-1].ID {
+				t.Fatalf("expected a complete %d-play snapshot including the final episode, got full=%v total=%d final play=%d", actual, got.full, got.total, got.items[2].ID)
+			}
+		})
+	}
+}

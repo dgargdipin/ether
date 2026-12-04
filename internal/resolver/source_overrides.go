@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,11 +16,31 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+const sourceOverrideMigrations = "ether_source_overrides"
+
 func init() {
-	store.Register("resolver", 12, `CREATE TABLE resolver_source_overrides (
+	// Keep fork migrations out of upstream's resolver version sequence.
+	store.RegisterAfter(sourceOverrideMigrations, "resolver")
+	store.Register(sourceOverrideMigrations, 1, `CREATE TABLE IF NOT EXISTS resolver_source_overrides (
  rating_key BIGINT PRIMARY KEY,
  override_json TEXT NOT NULL
 );`)
+	// Older fork databases used resolver/12 for the table above. They skip
+	// upstream's resolver/12, which adds fallback to resolver_pins.
+	const pinFallback = `ALTER TABLE resolver_pins ADD COLUMN fallback INTEGER NOT NULL DEFAULT 0;`
+	store.Register(sourceOverrideMigrations, 2, pinFallback)
+	store.RegisterDialect(sourceOverrideMigrations, 2, store.Postgres, `ALTER TABLE resolver_pins ADD COLUMN IF NOT EXISTS fallback INTEGER NOT NULL DEFAULT 0;`)
+	store.RegisterSQLiteApply(sourceOverrideMigrations, 2, func(ctx context.Context, tx *sql.Tx) error {
+		var present bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('resolver_pins') WHERE name='fallback')`).Scan(&present); err != nil {
+			return err
+		}
+		if present {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, pinFallback)
+		return err
+	})
 }
 
 type sourceOverrideMode string

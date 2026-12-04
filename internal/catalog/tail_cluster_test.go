@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"sync"
 	"testing"
 	"time"
@@ -42,11 +41,7 @@ func (l *liveSearchTMDB) set(hit *tmdb.Movie, down bool) {
 
 func tailDirFiles(t *testing.T, dir string) int {
 	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return len(entries)
+	return len(tailFiles(dir))
 }
 
 func searchKeys(t *testing.T, c *Catalog, q string) map[core.RatingKey]bool {

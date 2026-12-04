@@ -384,8 +384,8 @@ func timelineStopEvent(s *session, now time.Time) (TimelineEvent, bool) {
 	if s == nil || !s.timelineEnabled {
 		return TimelineEvent{}, false
 	}
-	bytes := s.bytes.Load()
 	s.mu.Lock()
+	bytes := s.servedBytesLocked()
 	preparedOnly := s.preparedOnly
 	failure := s.exp.failure
 	hasViewerPos := !s.viewerAt.IsZero()
@@ -430,4 +430,55 @@ func formatTimelineBytes(n int64) string {
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
+}
+
+func (m *Manager) recordSourceSelection(s *session, g *generation, profile core.QualityProfile, tried []string) {
+	info := g.infoSnapshot()
+	v := info.Video()
+	if v == nil {
+		return
+	}
+	videoRange := "SDR"
+	switch {
+	case v.DolbyVision:
+		videoRange = "Dolby Vision"
+	case v.ColorTransfer == "smpte2084":
+		videoRange = "HDR10"
+	case v.ColorTransfer == "arib-std-b67":
+		videoRange = "HLG"
+	}
+	if info.Estimated {
+		videoRange = "unknown range"
+		switch {
+		case g.res.Release.Info.DolbyVision:
+			videoRange = "Dolby Vision (release label)"
+		case g.res.Release.Info.HDR10:
+			videoRange = "HDR (release label)"
+		case g.res.Release.Info.Height > 0:
+			videoRange = "SDR (release label)"
+		}
+	}
+	reason := g.res.SelectionDetail
+	if reason == "" {
+		switch {
+		case !isAutoVersionSelector(s.prefer) && g.res.MatchesVersion(s.prefer):
+			reason = "the version you picked"
+		case m.hasAuthoritativeAutoChoice(s, g.releaseID()):
+			reason = "a saved viewer or owner choice"
+		case len(tried) > 0:
+			reason = "an earlier source failed to open or pass playback checks"
+		case !profile.AllowHDR && !profile.AllowDolbyVision:
+			reason = "the active quality profile uses SDR"
+		case !s.caps.HDR10 && !s.caps.DolbyVision:
+			reason = "the device declared no HDR or Dolby Vision support"
+		case g.res.AutoSelectionReason == core.AutoResumeSource:
+			reason = "the remembered source was still usable"
+		default:
+			reason = "an available source matched Auto's playback requirements"
+		}
+	}
+	m.recordTimeline(s, TimelineEvent{
+		Kind: "source_selection", Level: "info",
+		Message: "Selected " + videoRange + " source", Detail: reason,
+	})
 }

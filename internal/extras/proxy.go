@@ -36,8 +36,8 @@ func runnerProxyFrom(ctx context.Context) (runnerProxyConfig, bool) {
 // returns egress.ErrNotConfigured so callers fail closed.
 func extrasProxyFor(targetURL string) (*url.URL, bool, []string, error) {
 	p := egress.Current()
-	proxy, err := p.ProxyURL(egress.CapExtras, targetURL)
-	return proxy, p.Enabled, p.Bypass, err
+	proxy, managed, err := p.ToolProxy(egress.CapExtras, targetURL)
+	return proxy, managed, p.Bypass, err
 }
 
 // subprocessEnv constructs a child process environment honoring Ether's
@@ -125,7 +125,7 @@ func (s *Service) httpClient(timeout time.Duration) *http.Client {
 // muxInputArgs builds the ffmpeg input arguments for split video+audio URLs.
 // When an input has an http:// proxy, httpproxy is added to the protocol
 // whitelist and -http_proxy is placed before -i.
-func muxInputArgs(inputs []string, headers map[string]string, proxies []*url.URL) ([]string, error) {
+func muxInputArgs(inputs []string, headers map[string]string, proxies []*url.URL, formats string) ([]string, error) {
 	var headerArg string
 	if len(headers) > 0 {
 		var b strings.Builder
@@ -156,6 +156,9 @@ func muxInputArgs(inputs []string, headers map[string]string, proxies []*url.URL
 		}
 		if headerArg != "" {
 			args = append(args, "-headers", headerArg)
+		}
+		if formats != "" {
+			args = append(args, "-format_whitelist", formats)
 		}
 		args = append(args, "-i", input)
 	}

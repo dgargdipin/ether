@@ -273,7 +273,9 @@ func policyOf(c config.Config) string {
 }
 
 func settingsPolicy(c config.Config) string {
-	b, _ := json.Marshal([]any{"source-suitability-v2", c.Quality, c.Resolver, c.Usenet, c.Debrid, c.Indexers})
+	// The node-local streaming parallelism is not suitability policy (and
+	// differs between cluster nodes); without it the stamp is unchanged.
+	b, _ := json.Marshal([]any{"source-suitability-v2", c.Quality, c.Resolver, c.Usenet.WithoutStreamParallelism(), c.Debrid, c.Indexers})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }

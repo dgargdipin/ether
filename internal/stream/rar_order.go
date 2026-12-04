@@ -139,9 +139,21 @@ func rarVolumeIsLastSplit(v *archive.RARVolume) bool {
 	return f.SplitBefore && !f.SplitAfter
 }
 
+type rarArticleMiss struct {
+	file *postedFile
+	err  error
+}
+
+func (e *rarArticleMiss) Error() string { return e.err.Error() }
+func (e *rarArticleMiss) Unwrap() error { return e.err }
+
 func (b *builder) fetchCountedSeg(ctx context.Context, pf *postedFile, slot int, fetches *atomic.Int64) (*segData, error) {
 	fetches.Add(1)
-	return b.e.segment(ctx, b.rel, pf, slot, b.prio, b.fo)
+	seg, err := b.e.segment(ctx, b.rel, pf, slot, b.prio, b.fo)
+	if isMissing(err) {
+		return nil, &rarArticleMiss{file: pf, err: err}
+	}
+	return seg, err
 }
 
 func canBudget(fetches *atomic.Int64, maxFetches, need int) bool {

@@ -92,7 +92,7 @@ func TestSeekSlotHandover(t *testing.T) {
 	}
 	s.mu.Lock()
 	s.last = 0
-	s.sustain.rate, s.sustain.rateAt, s.sustain.lastRead = 8<<20, now, now
+	s.sustain.rate, s.sustain.rateAt = 8<<20, now
 	s.mu.Unlock()
 	f.bmu.Lock()
 	f.tput = 2 << 20

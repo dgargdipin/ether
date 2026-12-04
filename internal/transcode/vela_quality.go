@@ -51,8 +51,8 @@ func AdaptiveAudio(info core.MediaInfo, base core.Decision, caps core.ClientCaps
 	}
 	base.AudioStream = a.Index
 	base.AudioCodec, base.AudioCopy = "aac", false
-	base.AudioChannels, base.AudioSampleRate, base.AudioBitrateKbps = min(2, max(1, a.Channels)), 48000, 0
-	applyAudioLimits(&base, a, caps, false, "aac")
+	base.AudioChannels, base.AudioSampleRate, base.AudioBitrateKbps = targetAudioChannels("aac", a), 48000, 0
+	applyAudioLimits(&base, a, caps)
 	if base.AudioSampleRate != 48000 {
 		return base, false
 	}
@@ -255,6 +255,16 @@ func qualityMetadata(info core.MediaInfo, r rung) (video, peak int, codec, dr st
 		peak = max(video, (r.peakKbps-decisionAudioKbps(info, r.decision))*1000)
 	}
 	return
+}
+
+// HDROutput reports a decision whose HLS output carries HDR (PQ or HLG,
+// including a Dolby Vision copy) rather than SDR.
+func HDROutput(info core.MediaInfo, d core.Decision) bool {
+	if info.Video() == nil {
+		return false
+	}
+	_, _, _, dr := qualityMetadata(info, rung{decision: d})
+	return dr != rangeSDR
 }
 
 func qualityHEVCProfileAllowed(profiles []string, dr string) bool {

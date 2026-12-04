@@ -1,3 +1,4 @@
+import { ConfigSaveFeedback } from "./components/ConfigProblems";
 import { McpAuthorize } from "./components/agent/McpAuthorize";
 import {
   AppShell,
@@ -77,6 +78,7 @@ import { SettingFocus } from "./components/SettingFocus";
 import { AutomaticWhatsNew } from "./components/UpdateNotesDrawer";
 import { UpdateReady } from "./components/UpdateReady";
 import { HealthPill, useServerVerdict } from "./components/HealthPill";
+import { UpdatePill, useServerUpdate } from "./components/UpdatePill";
 import { useOwnerViewerPath } from "./components/pickers";
 import { api, getToken, setToken } from "./lib/api";
 import { BUILTIN, textOf, useRegistry, type Descriptor } from "./lib/extend";
@@ -98,6 +100,7 @@ import type { Bootstrap } from "./lib/types";
 import { theme } from "./theme";
 import Home from "./pages/Home";
 import Login from "./pages/Login";
+import { SetupCode } from "./pages/SetupCode";
 import Startup, { isStarting } from "./pages/Startup";
 import { studioBackLink } from "./pages/collections/links";
 
@@ -277,6 +280,34 @@ function HealthIndicator({ mobile = false }: { mobile?: boolean } = {}) {
         items={health}
         verdict={verdict}
         label={(status) => t("Server health: {status}", { status })}
+        onNavigate={mobile ? () => closeMobileDrawer(ref.current) : undefined}
+      />
+    </span>
+  );
+}
+
+/** An available Ether update or active install, from the shared dashboard snapshot. */
+function UpdateIndicator({
+  compact = false,
+  mobile = false,
+}: { compact?: boolean; mobile?: boolean } = {}) {
+  const notice = useServerUpdate();
+  const ref = useRef<HTMLSpanElement>(null);
+  if (!notice) return null;
+  return (
+    <span
+      ref={ref}
+      className={
+        mobile
+          ? "inline-flex h-9 items-center px-2"
+          : compact
+            ? "inline-flex h-9 items-center px-1"
+            : "inline-flex h-9 items-center px-1.5"
+      }
+    >
+      <UpdatePill
+        notice={notice}
+        compact={compact}
         onNavigate={mobile ? () => closeMobileDrawer(ref.current) : undefined}
       />
     </span>
@@ -541,6 +572,7 @@ function Shell() {
                 <span className="hidden truncate sm:inline">{serverName}</span>
               </span>
               <HealthIndicator />
+              <UpdateIndicator />
               <WatchButton />
               <AskEther />
               <ThemeToggle collapsed labels={themeLabels} />
@@ -561,15 +593,21 @@ function Shell() {
           ) : (
             <>
               {wideSearch ? (
-                <span
-                  className="inline-flex h-9 min-w-0 max-w-[14rem] items-center gap-1.5 rounded-md px-2.5 text-sm text-fg-muted"
-                  title={serverName}
-                >
-                  <Server size={15} className="shrink-0" aria-hidden />
-                  <span className="truncate">{serverName}</span>
-                </span>
+                <>
+                  <span
+                    className="inline-flex h-9 min-w-0 max-w-[14rem] items-center gap-1.5 rounded-md px-2.5 text-sm text-fg-muted"
+                    title={serverName}
+                  >
+                    <Server size={15} className="shrink-0" aria-hidden />
+                    <span className="truncate">{serverName}</span>
+                  </span>
+                  <UpdateIndicator />
+                </>
               ) : (
-                <CommandSearch compact />
+                <>
+                  <CommandSearch compact />
+                  <UpdateIndicator compact />
+                </>
               )}
               <AskEther />
             </>
@@ -579,7 +617,10 @@ function Shell() {
           isDesktop ? undefined : (
             <div className="flex w-full flex-col gap-2 pb-[env(safe-area-inset-bottom)]">
               <div className="-mx-2 flex flex-wrap items-center justify-between gap-1">
-                <HealthIndicator mobile />
+                <div className="flex flex-wrap items-center gap-1">
+                  <HealthIndicator mobile />
+                  <UpdateIndicator mobile />
+                </div>
                 <WatchButton popoverSide="top" />
               </div>
               <div className="-mx-2 flex flex-wrap items-center justify-between gap-1 border-t border-border-subtle pt-2">
@@ -638,12 +679,22 @@ function Shell() {
       >
         <SaveBarHost>
           <SettingFocus />
+          <ConfigSaveFeedback />
           <Suspense fallback={<PageFallback />}>
             <Routes>
               <Route path="/setup" element={<Setup />} />
               <Route path="/mcp/authorize" element={<McpAuthorize />} />
               <Route path="/plugins/reference/:topic?" element={<DeveloperReference />} />
-              <Route path="/plugins/studio" element={<Studio />} />
+              <Route
+                path="/plugins/studio"
+                element={
+                  boot.capabilities?.["plugins.code"] === false ? (
+                    <Navigate to="/plugins" replace />
+                  ) : (
+                    <Studio />
+                  )
+                }
+              />
               <Route path="/plugins/:tab?/*" element={<Plugins />} />
               <Route path="/p/:plugin/:page/*" element={<PluginPage />} />
               {registryLoading && navDescriptors.length === 0 ? (
@@ -714,10 +765,25 @@ function Gate({ onReady }: { onReady: (animation?: boolean, version?: string) =>
   const [boot, setBoot] = useState<Bootstrap | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [unlocked, setUnlocked] = useState(false);
+  const [setupCodeError, setSetupCodeError] = useState<unknown>(null);
+  const pendingCode = useRef<string | null>(null);
+  const initialBootStarted = useRef(false);
 
   const loadBoot = useCallback(async () => {
     try {
-      const next = await api.bootstrap();
+      let next = await api.bootstrap();
+      if (pendingCode.current !== null) {
+        const code = pendingCode.current;
+        pendingCode.current = null;
+        if (next.setupCodeRequired) {
+          try {
+            await api.redeemSetupCode(code);
+            next = await api.bootstrap();
+          } catch (err) {
+            setSetupCodeError(err);
+          }
+        }
+      }
       setBoot(next);
       onReady(next.startupAnimation !== false, next.version);
       setError(null);
@@ -726,6 +792,14 @@ function Gate({ onReady }: { onReady: (animation?: boolean, version?: string) =>
     }
   }, [onReady]);
   useEffect(() => {
+    if (initialBootStarted.current) return;
+    initialBootStarted.current = true;
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("setup")) {
+      pendingCode.current = url.searchParams.get("setup");
+      url.searchParams.delete("setup");
+      window.history.replaceState(window.history.state, "", url);
+    }
     void loadBoot();
   }, [loadBoot]);
   useEffect(() => {
@@ -737,9 +811,11 @@ function Gate({ onReady }: { onReady: (animation?: boolean, version?: string) =>
       ? { matched: true, parts: [t("Starting")] }
       : !boot
         ? { matched: true, parts: [] }
-        : boot.authRequired && !boot.authenticated && !unlocked
-          ? { matched: true, parts: [t("Sign in")] }
-          : null;
+        : boot.setupCodeRequired
+          ? { matched: true, parts: [t("Enter setup code")] }
+          : boot.authRequired && !boot.authenticated && !unlocked
+            ? { matched: true, parts: [t("Sign in")] }
+            : null;
   useDocumentBrand(boot?.serverName);
   useRouteDocumentTitle(gateTitle);
 
@@ -759,6 +835,9 @@ function Gate({ onReady }: { onReady: (animation?: boolean, version?: string) =>
         )}
       </main>
     );
+  }
+  if (boot.setupCodeRequired) {
+    return <SetupCode error={setupCodeError} onReady={loadBoot} />;
   }
   if (boot.authRequired && !boot.authenticated && !unlocked) {
     return (

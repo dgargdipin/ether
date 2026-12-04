@@ -18,6 +18,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/extras"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -319,6 +320,9 @@ func (s *Service) Import(ctx context.Context, reel string, in ImportRequest) ([]
 		return nil, fmt.Errorf("link mode requires a reel")
 	}
 	if reel != "" {
+		if err := s.o.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
+			return nil, err
+		}
 		if _, e := s.Reel(ctx, reel); e != nil {
 			return nil, e
 		}
@@ -399,6 +403,11 @@ func (s *Service) runImport(ctx context.Context, reel string, j ImportJob) (err 
 			s.saveImport(context.WithoutCancel(ctx), reel, j)
 		}
 	}()
+	if reel != "" {
+		if err := s.o.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
+			return err
+		}
+	}
 	// Check that the job was not cancelled while waiting in the queue.
 	var exists int
 	if e := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM onair_imports WHERE id=?", j.ID).Scan(&exists); e != nil {

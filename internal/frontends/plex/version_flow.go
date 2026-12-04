@@ -35,6 +35,8 @@ func (v *versionFlowStore) call(ctx context.Context, k playIdentityKey, vs []fro
 }
 
 func (s *Server) endVersionFlow(ctx context.Context, k playIdentityKey) {
+	now := s.now()
+	restarting := s.trackRestarts.pending(k, now)
 	s.playIDs.mu.Lock()
 	if e := s.playIDs.m[k]; e != nil {
 		// End the freeze, keep the issued list: a stopped timeline is also
@@ -44,12 +46,15 @@ func (s *Server) endVersionFlow(ctx context.Context, k playIdentityKey) {
 		// mediaIndex; clearing the list here collapsed that re-read to
 		// one Media and refused the index. The list expires with the
 		// identity instead (playIdentityTTL from last use).
-		e.frozen = false
+		if !e.configured || !restarting {
+			e.frozen = false
+			e.selected = 0
+			e.admittedRelease = ""
+			e.admittedPlayID = ""
+			e.autoAligned = ""
+		}
 		e.flowUntil = time.Time{}
-		e.selected = 0
-		e.admittedRelease = ""
-		e.autoAligned = ""
-		e.at = s.now()
+		e.at = now
 	}
 	s.playIDs.mu.Unlock()
 	if s.versionFlows != nil {

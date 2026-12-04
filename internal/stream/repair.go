@@ -9,6 +9,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/par2"
 )
@@ -71,9 +73,37 @@ func (r *release) repairParity(pf *postedFile) bool {
 	return pf.file.Info.Kind == nzb.KindPar2
 }
 
-// prepareRepair does no speculative full-media download. Metadata remains
-// bounded; small recovery probes may choose summary equations in advance.
-// Caller holds r.repairMu. Ambiguous file identities disable repair.
+// Warm summary metadata opportunistically. An actual gap can still initialize
+// repair on demand. A healthy open need not wait for parity article reads.
+func (e *Engine) warmRepair(r *release, releaseID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || !r.repairMu.TryLock() {
+		return
+	}
+	if r.repair != nil {
+		r.repairMu.Unlock()
+		return
+	}
+	select {
+	case e.repairWarm <- struct{}{}:
+	default:
+		r.repairMu.Unlock()
+		return
+	}
+	r.refs++
+	e.wg.Go(func() {
+		defer e.release(r)
+		defer func() { <-e.repairWarm }()
+		defer r.repairMu.Unlock()
+		ctx, cancel := context.WithTimeout(e.ctx, 2*time.Second)
+		defer cancel()
+		e.prepareRepair(ctx, r, core.PriorityReadahead, fetchOpts{cacheID: releaseID, noRepair: true})
+	})
+}
+
+// prepareRepair reads bounded metadata. Small recovery probes may choose
+// summary equations in advance. Caller holds r.repairMu.
 func (e *Engine) prepareRepair(ctx context.Context, r *release, prio core.Priority, fo fetchOpts) *repairSession {
 	if r.repair != nil {
 		return r.repair
@@ -352,6 +382,14 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 		return nil, false
 	}
 	e.repairAttempts.Add(1)
+	if debuggate.Enabled(ctx, e.log) {
+		e.log.Debug("stream: repair triggered",
+			"release_ref", logredact.Fingerprint(fo.cacheID),
+
+			"slot", slot,
+			"prio", prio,
+		)
+	}
 	success := false
 	defer func() {
 		if !success {
@@ -545,7 +583,9 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 		if err != nil {
 			reason := err.Error()
 			e.repairLast.Store(&reason)
-			e.log.Debug("repair did not finish", "reason", err)
+			if debuggate.Enabled(ctx, e.log) {
+				e.log.Debug("repair did not finish", "outcome", logredact.ErrorKind(err))
+			}
 			return nil, false
 		}
 		if s.fixedLimit > 0 {
@@ -583,6 +623,16 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 	}
 	success = true
 	e.repairSuccesses.Add(1)
+	if debuggate.Enabled(ctx, e.log) {
+		e.log.Debug("stream: repair succeeded",
+			"release_ref", logredact.Fingerprint(fo.cacheID),
+
+			"slot", slot,
+			"span_first", first,
+			"span_last", last,
+			"bytes", len(data),
+		)
+	}
 	return seg, true
 }
 
@@ -615,12 +665,16 @@ func (e *Engine) persistRepair(cacheID string, pf *postedFile, first, last int, 
 		// Store the span once; the other slots it covers reference it.
 		target := pf.cacheSlot(first)
 		if err := e.cache.Put(cacheID, target, encodeSegment(seg)); err != nil {
-			e.log.Debug("repair cache write failed", "err", err)
+			if debuggate.Enabled(context.Background(), e.log) {
+				e.log.Debug("repair cache write failed", "outcome", logredact.ErrorKind(err))
+			}
 			return
 		}
 		for j := first + 1; j <= last; j++ {
 			if err := e.cache.Put(cacheID, pf.cacheSlot(j), encodeSpanRef(target, seg)); err != nil {
-				e.log.Debug("repair cache write failed", "err", err)
+				if debuggate.Enabled(context.Background(), e.log) {
+					e.log.Debug("repair cache write failed", "outcome", logredact.ErrorKind(err))
+				}
 			}
 		}
 	}()

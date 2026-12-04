@@ -125,6 +125,82 @@ describe("calendar page", () => {
     expect(fake.state.calls.some((c) => c.path === "/catalog/title/2000000000000102")).toBe(true);
   });
 
+  it("opens a bottom-row day drawer and stacks title details above it", async () => {
+    const user = userEvent.setup();
+    const anchor = "2026-11-18";
+    const { to: day } = periodRange("month", anchor);
+    const titleKey = "2000000000000102";
+    renderAppWith(`/calendar/month?date=${anchor}`, (method, path) => {
+      if (method === "POST" && path === `/catalog/title/${titleKey}`) {
+        return { key: titleKey, type: "show", title: "Little Engines", summary: "Trains." };
+      }
+      if (method === "GET" && path.startsWith("/calendar/")) {
+        return {
+          today: localToday(),
+          shows: 1,
+          viewers: [],
+          entries: [
+            {
+              id: "episode",
+              key: "3000000000000102",
+              open: titleKey,
+              date: day,
+              airAt: `${day}T20:00:00Z`,
+              kind: "episode",
+              title: "Little Engines",
+              season: 2,
+              episode: 1,
+              episodeTitle: "First Journey",
+              state: "upcoming",
+              viewers: [],
+              reasons: [],
+            },
+          ],
+        };
+      }
+      return undefined;
+    });
+
+    const grid = await screen.findByRole("grid", { name: "Release calendar" }, WAIT);
+    const trigger = within(grid).getByRole("button", { name: `Show ${formatDay.long(day)}` });
+    await user.click(trigger);
+    const drawer = await screen.findByRole("dialog", { name: formatDay.long(day) }, WAIT);
+    expect(grid).not.toContainElement(drawer);
+    expect(within(drawer).getByText("1 release")).toBeInTheDocument();
+    const entry = within(drawer).getByRole("button", { name: /^Little Engines, S02E01/ });
+    expect(entry).toHaveTextContent("First Journey");
+    expect(entry.querySelector("time")).toHaveAttribute("datetime", `${day}T20:00:00Z`);
+
+    entry.focus();
+    await user.keyboard("{Enter}");
+    const details = await screen.findByRole("dialog", { name: "Little Engines" }, WAIT);
+    expect(within(details).getByText("Trains.")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(details).not.toBeInTheDocument(), WAIT);
+    expect(drawer).toBeInTheDocument();
+    expect(entry).toHaveFocus();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(drawer).not.toBeInTheDocument(), WAIT);
+    expect(trigger).toHaveFocus();
+  });
+
+  it.each(["{Enter}", " "])("opens an empty day with %j", async (key) => {
+    const user = userEvent.setup();
+    renderAppWith("/calendar/month", () => undefined);
+    const grid = await screen.findByRole("grid", { name: "Release calendar" }, WAIT);
+    const cell = within(grid)
+      .getAllByRole("gridcell")
+      .find((day) => within(day).queryAllByRole("listitem").length === 0)!;
+    cell.focus();
+    await user.keyboard(key);
+    const drawer = await screen.findByRole("dialog", {}, WAIT);
+    expect(within(drawer).getByText("Nothing scheduled")).toBeInTheDocument();
+    await user.click(within(drawer).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(drawer).not.toBeInTheDocument(), WAIT);
+    expect(cell).toHaveFocus();
+  });
+
   it("navigates with keyboard shortcuts", async () => {
     renderAppWith("/calendar/month", () => undefined);
     await screen.findByRole("grid", { name: "Release calendar" }, WAIT);

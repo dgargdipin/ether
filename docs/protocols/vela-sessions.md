@@ -1,5 +1,17 @@
 # Vela v0 playback sessions
 
+## Source display names
+
+`GET /vela/v0/titles/{id}/versions` may include a `releaseName` string on
+each `versions[]` item. Playback plans also carry it on the `paths[]`
+entry whose `id` matches `selectedPathId`. Read that entry to display
+the source actually playing, and use the latest plan after a version
+switch or source failover.
+
+The string describes the source and its media characteristics, such as
+`DVD · SD · 9.4 GB`. The field is available to signed-in viewers and is
+omitted when a source display name is unavailable.
+
 ## Observations and events
 
 Send an increasing `sequence`, the current `sourceGeneration` and
@@ -28,6 +40,8 @@ measured active download rate for playback media in bits per second. Omit
 the field until there is a fresh measurement. A supplied value must be a
 finite number greater than zero and at most 10,000,000,000. Use bytes read
 while downloading to calculate the rate, excluding idle player time.
+Ether discards invalid optional observation fields and still accepts current,
+valid progress and state. Discarded measurements do not update delivery estimates.
 
 Ether keeps at most five recent samples per viewer, device, and client
 address on the serving node. It takes at most one sample every two seconds

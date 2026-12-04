@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -52,4 +53,13 @@ func TestCollectionCardSeeksVisibleMixedMembers(t *testing.T) {
 	if err != nil || len(restricted) != 1 || restricted[0].Key != show {
 		t.Fatalf("restricted page = %v, err %v", restricted, err)
 	}
+	added := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	if _, err = db.ExecContext(e.ctx, "UPDATE catalog_titles SET added_at=? WHERE key=?", added.Unix(), show); err != nil {
+		t.Fatal(err)
+	}
+	card, layout, err := e.svc.CollectionLayoutMembers(e.ctx, &core.User{ID: 2}, k)
+	if err != nil || card.Key != k || len(layout) != 1 || layout[0].Key != show || !layout[0].CatalogAddedAt.Equal(added) {
+		t.Fatalf("layout card = %v, members = %v, err %v", card.Key, layout, err)
+	}
+
 }

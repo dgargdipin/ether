@@ -1,3 +1,4 @@
+import { useAppOptional } from "../../app-context";
 import { ViewerCatalogRules } from "./ViewerCatalogRules";
 import {
   Alert,
@@ -205,6 +206,7 @@ function overrideLabel(o: {
  * One in-place form; the save bar writes whichever parts changed.
  */
 export function ViewerAccess({ viewer }: { viewer: Viewer }) {
+  const allowDownloads = useAppOptional()?.boot.capabilities?.downloads !== false;
   const id = viewer.id;
   const name = viewerName(viewer);
   const users = useAsync(() => api.users(), []);
@@ -469,7 +471,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
                 </Alert>
               </div>
             ) : null}
-            {!isOwner ? (
+            {!isOwner && allowDownloads ? (
               <>
                 <SettingsRow
                   setting="downloads"

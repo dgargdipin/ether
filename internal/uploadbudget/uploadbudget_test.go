@@ -3,6 +3,7 @@ package uploadbudget
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -75,7 +76,7 @@ func TestBudgetAllocationFairnessAndHeadroom(t *testing.T) {
 		{ID: "elastic-1", Remote: true, Adaptive: true, BitrateKbps: 12_000, BaseBitrateKbps: 12_000},
 		{ID: "lan-4k", Remote: false, DirectPlay: true, BitrateKbps: 60_000},
 	}
-	capKbps := AllocateForNewStream(usable, 4_000, active, "", 20_000)
+	capKbps := AllocateForNewStream(usable, 4_000, active, "", 20_000, 0, hdFloorKbps)
 	if capKbps != 8_000 {
 		t.Fatalf("cap = %d kbps, want 8000 kbps (fair share of 16000 across 2 elastic streams)", capKbps)
 	}
@@ -87,7 +88,7 @@ func TestBudgetAllocationFairnessAndHeadroom(t *testing.T) {
 		{ID: "elastic-low", Remote: true, Adaptive: true, BitrateKbps: 4_000, BaseBitrateKbps: 4_000},
 		{ID: "lan-4k", Remote: false, DirectPlay: true, BitrateKbps: 60_000},
 	}
-	capLow := AllocateForNewStream(usable, 4_000, activeLow, "", 20_000)
+	capLow := AllocateForNewStream(usable, 4_000, activeLow, "", 20_000, 0, hdFloorKbps)
 	if capLow != 12_000 {
 		t.Fatalf("water-fill cap = %d kbps, want 12000 kbps", capLow)
 	}
@@ -114,19 +115,19 @@ func TestLANExemptionAndDirectPlayNotForcedToTranscode(t *testing.T) {
 	})
 
 	// LAN request is never capped even when override is tight.
-	capKbps, fromBudget := mgr.RemoteCapForNewStream(context.Background(), "lan-new", false, true, 0, 50_000)
+	capKbps, fromBudget := mgr.RemoteCapForNewStream(context.Background(), "lan-new", core.ClientCaps{Remote: false}, true, 0, 50_000)
 	if fromBudget || capKbps != 0 {
 		t.Fatalf("LAN stream must be exempt: cap=%d fromBudget=%v", capKbps, fromBudget)
 	}
 
 	// Direct-play-only remote stream (allowTranscoding == false) must never be forced to transcode.
-	capKbps, fromBudget = mgr.RemoteCapForNewStream(context.Background(), "wan-dp", true, false, 0, 25_000)
+	capKbps, fromBudget = mgr.RemoteCapForNewStream(context.Background(), "wan-dp", core.ClientCaps{Remote: true}, false, 0, 25_000)
 	if fromBudget || capKbps != 0 {
 		t.Fatalf("direct-play-only remote stream must not be forced to transcode: cap=%d fromBudget=%v", capKbps, fromBudget)
 	}
 
 	// Remote stream starting alongside 130 Mbps of LAN traffic sees full 17,000 kbps budget.
-	capKbps, fromBudget = mgr.RemoteCapForNewStream(context.Background(), "wan-1", true, true, 0, 25_000)
+	capKbps, fromBudget = mgr.RemoteCapForNewStream(context.Background(), "wan-1", core.ClientCaps{Remote: true}, true, 0, 25_000)
 	if !fromBudget || capKbps != 17_000 {
 		t.Fatalf("remote stream cap = (%d, %v), want (17000, true) ignoring LAN load", capKbps, fromBudget)
 	}
@@ -138,7 +139,7 @@ func TestLANExemptionAndDirectPlayNotForcedToTranscode(t *testing.T) {
 	}
 }
 
-func TestLiveTVAndDirectPlayCountingAndNoLimitUntilEvidence(t *testing.T) {
+func TestLiveTVAndDirectPlayCountingAndNoLimitWithoutOverride(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	override := 0
 	sessions := []*core.PlaySession{
@@ -152,7 +153,7 @@ func TestLiveTVAndDirectPlayCountingAndNoLimitUntilEvidence(t *testing.T) {
 	})
 
 	// Before passive evidence exists and without override: assume no limit.
-	capKbps, fromBudget := mgr.RemoteCapForNewStream(context.Background(), "wan-new", true, true, 0, 12_000)
+	capKbps, fromBudget := mgr.RemoteCapForNewStream(context.Background(), "wan-new", core.ClientCaps{Remote: true}, true, 0, 12_000)
 	if fromBudget || capKbps != 0 {
 		t.Fatalf("without override or measured evidence, expected no limit; got (%d, %v)", capKbps, fromBudget)
 	}
@@ -173,28 +174,21 @@ func TestLiveTVAndDirectPlayCountingAndNoLimitUntilEvidence(t *testing.T) {
 		})
 	}
 
-	measured, source, _, _, samples := mgr.EffectiveCapacity()
-	if source != "measured" || measured <= 0 || samples < 4 {
-		t.Fatalf("expected passive measured capacity, got (%d, %q, samples=%d)", measured, source, samples)
-	}
-	// Concurrent aggregate throughput on the uplink is 30,000 kbps (dp-1) +
-	// 4,000 kbps (concurrent live-1) = 34,000 kbps; conservative 95% estimate
-	// should stay strictly below raw 34,000 kbps (~32,300 kbps).
-	if measured >= 34_000 || measured < 25_000 {
-		t.Fatalf("measured capacity = %d kbps, expected conservative estimate in [25000, 34000)", measured)
-	}
-
-	// Status accounts for direct play (10,000) + Live TV fallback (4,000) = 14,000 kbps.
 	st := mgr.Status()
+	if st.Enabled || st.UsableKbps != 0 || st.MeasuredKbps != 34_000 || st.MeasuredSamples < 4 {
+		t.Fatalf("expected passive delivery diagnostics with caps disabled, got %+v", st)
+	}
+	if capKbps, limited := mgr.RemoteCapForNewStream(t.Context(), "wan-new", core.ClientCaps{Remote: true, MaxHeight: 1080}, true, 0, 29_518); limited || capKbps != 0 {
+		t.Fatalf("real starvation without a configured upload budget must leave admission uncapped: (%d, %v)", capKbps, limited)
+	}
 	if st.EtherRemoteKbps != 10_000+DefaultLiveStreamKbps {
-		t.Fatalf("ether remote usage = %d kbps, want %d (direct + live tv)", st.EtherRemoteKbps, 10_000+DefaultLiveStreamKbps)
+		t.Fatalf("Ether usage = %d kbps, want direct play plus live TV", st.EtherRemoteKbps)
 	}
 
-	// Owner override wins immediately over the measured estimate.
 	override = 50_000
-	eff, src, _, _, _ := mgr.EffectiveCapacity()
-	if src != "override" || eff != 50_000 {
-		t.Fatalf("override capacity = (%d, %q), want (50000, override)", eff, src)
+	st = mgr.Status()
+	if st.Source != "override" || st.EffectiveKbps != 50_000 || st.MeasuredKbps != 34_000 {
+		t.Fatalf("configured upload must win over observed delivery: %+v", st)
 	}
 }
 
@@ -206,7 +200,7 @@ func TestHysteresisStepDownNoFlapAndStepUp(t *testing.T) {
 
 	// Single viewer at 12 Mbps fits comfortably within 17 Mbps: no adjustment.
 	s1 := ActiveStream{ID: "s1", Remote: true, Adaptive: true, BitrateKbps: 12_000, BaseBitrateKbps: 12_000, RungKbps: rungs}
-	if adj := h.Reconcile(now, usable, 0, []ActiveStream{s1}); len(adj) != 0 {
+	if adj := h.Reconcile(now, usable, 0, []ActiveStream{s1}, true); len(adj) != 0 {
 		t.Fatalf("single stream fits, expected no adjustment, got %+v", adj)
 	}
 
@@ -215,7 +209,10 @@ func TestHysteresisStepDownNoFlapAndStepUp(t *testing.T) {
 	s2 := ActiveStream{ID: "s2", Remote: true, Adaptive: true, BitrateKbps: 12_000, BaseBitrateKbps: 12_000, RungKbps: rungs}
 	lan := ActiveStream{ID: "lan-1", Remote: false, Adaptive: true, BitrateKbps: 40_000, BaseBitrateKbps: 40_000, RungKbps: rungs}
 	now = now.Add(2 * time.Second)
-	adj := h.Reconcile(now, usable, 0, []ActiveStream{s1, s2, lan})
+	if adj := h.Reconcile(now, usable, 0, []ActiveStream{s1, s2, lan}, false); len(adj) != 0 {
+		t.Fatalf("load alone must never downshift running streams: %+v", adj)
+	}
+	adj := h.Reconcile(now, usable, 0, []ActiveStream{s1, s2, lan}, true)
 	if len(adj) != 2 {
 		t.Fatalf("expected both remote streams to step down when 2nd viewer joins (and LAN exempt), got %+v", adj)
 	}
@@ -235,25 +232,25 @@ func TestHysteresisStepDownNoFlapAndStepUp(t *testing.T) {
 
 	// Brief departure of s2 for 10s (less than StepUpCooldown 20s) MUST NOT step s1 up (anti-flap).
 	now = now.Add(10 * time.Second)
-	if adj := h.Reconcile(now, usable, 0, []ActiveStream{s1}); len(adj) != 0 {
+	if adj := h.Reconcile(now, usable, 0, []ActiveStream{s1}, true); len(adj) != 0 {
 		t.Fatalf("should not step up before cooldown, got %+v", adj)
 	}
 
 	// Brief blip where s2 returns resets the step-up headroom timer without flapping.
 	now = now.Add(5 * time.Second)
-	if adj := h.Reconcile(now, usable, 0, []ActiveStream{s1, s2}); len(adj) != 0 {
+	if adj := h.Reconcile(now, usable, 0, []ActiveStream{s1, s2}, true); len(adj) != 0 {
 		t.Fatalf("re-balanced two streams should not flap, got %+v", adj)
 	}
 
 	// Now s2 leaves for good. First check starts the headroom clock; still no immediate jump.
 	now = now.Add(2 * time.Second)
-	if adj := h.Reconcile(now, usable, 0, []ActiveStream{s1}); len(adj) != 0 {
+	if adj := h.Reconcile(now, usable, 0, []ActiveStream{s1}, true); len(adj) != 0 {
 		t.Fatalf("first check after leave should start headroom timer without jumping, got %+v", adj)
 	}
 
 	// After sustained headroom >= StepUpCooldown (20s), s1 steps cleanly back up.
 	now = now.Add(StepUpCooldown + time.Second)
-	adj = h.Reconcile(now, usable, 0, []ActiveStream{s1})
+	adj = h.Reconcile(now, usable, 0, []ActiveStream{s1}, true)
 	if len(adj) != 1 || adj[0].StepDown || adj[0].CapKbps != 0 {
 		t.Fatalf("expected clean step-up releasing cap after sustained headroom, got %+v", adj)
 	}
@@ -292,16 +289,17 @@ func TestPMSPollerOnlyPollsDuringRemoteStreamsAndCountsWANOnly(t *testing.T) {
 	defer srv.Close()
 
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	shared := false
 	poller := NewPMSPoller(PMSPollerOptions{
 		HTTP: srv.Client(),
 		Now:  func() time.Time { return now },
 		LinkedPMS: func(context.Context) ([]ServerTarget, error) {
 			return []ServerTarget{{
-				MachineID: "pms-real",
-				Name:      "Living Room PMS",
-				BaseURLs:  []string{srv.URL},
-				Token:     "tok",
-				Source:    "linked_pms",
+				MachineID:    "pms-real",
+				Name:         "Living Room PMS",
+				BaseURL:      srv.URL,
+				Token:        "tok",
+				SharesUplink: shared,
 			}}, nil
 		},
 	})
@@ -323,6 +321,14 @@ func TestPMSPollerOnlyPollsDuringRemoteStreamsAndCountsWANOnly(t *testing.T) {
 	// Once Ether has a remote stream, PMS is polled and counts only its WAN playing stream.
 	active = append(active, remoteTranscodeSession("wan-1", 8_000))
 	mgr.ReconcileOnce(context.Background())
+	if got := mgr.Status().OtherPMSKbps; got != 0 {
+		t.Fatalf("unshared linked PMS must not count against configured upload, got %d kbps", got)
+	}
+	caps := core.ClientCaps{Remote: true, MaxHeight: 1080}
+	unsharedCap, _ := mgr.RemoteCapForNewStream(t.Context(), "new", caps, true, 0, 50_000)
+	shared = true
+	mgr.InvalidateLinkedPMS()
+	mgr.ReconcileOnce(context.Background())
 	if polls.Load() != 1 {
 		t.Fatalf("expected 1 PMS poll when Ether has a remote stream, got %d", polls.Load())
 	}
@@ -332,6 +338,17 @@ func TestPMSPollerOnlyPollsDuringRemoteStreamsAndCountsWANOnly(t *testing.T) {
 	}
 	if len(st.OtherServers) != 1 || st.OtherServers[0].RemoteStreams != 1 {
 		t.Fatalf("external servers = %+v, want 1 server with 1 remote stream", st.OtherServers)
+	}
+
+	sharedCap, _ := mgr.RemoteCapForNewStream(t.Context(), "new", caps, true, 0, 50_000)
+	if unsharedCap-sharedCap != st.OtherPMSKbps {
+		t.Fatalf("shared link should contribute only when enabled: unshared=%d shared=%d", unsharedCap, sharedCap)
+	}
+
+	shared = false
+	mgr.InvalidateLinkedPMS()
+	if got := mgr.Status().OtherPMSKbps; got != 0 {
+		t.Fatalf("disabling the shared uplink must drop cached usage immediately, got %d", got)
 	}
 
 	// When Ether's remote stream leaves, PMS stops polling and clears idle state.
@@ -403,7 +420,7 @@ func TestClientPacedDirectPlayIsNotCapacity(t *testing.T) {
 		})
 		mgrNow = mgrNow.Add(2 * time.Second)
 	}
-	if capKbps, fromBudget := mgr.RemoteCapForNewStream(context.Background(), "dp-4k-next", true, true, 0, 19168); fromBudget || capKbps != 0 {
+	if capKbps, fromBudget := mgr.RemoteCapForNewStream(context.Background(), "dp-4k-next", core.ClientCaps{Remote: true}, true, 0, 19168); fromBudget || capKbps != 0 {
 		t.Fatalf("next play of 19168 kbps file after client-paced play must not be capped: got (%d, %v)", capKbps, fromBudget)
 	}
 }
@@ -566,43 +583,86 @@ func TestSmoothPlaybackFloorNeverLowersBudgetBelowSmoothStream(t *testing.T) {
 		t.Fatalf("multi-stream ISP slowdown should retire stale smooth floor, got %d kbps", adapted)
 	}
 
-	// 4. Manager also protects a currently playing smooth PlaySession (via live
-	//    telemetry even without prior smooth delivery samples), while an
-	//    explicit manual override still always wins.
+}
+
+func TestConfiguredBudgetAdmissionIgnoresPassiveCapacity(t *testing.T) {
+	now := time.Date(2026, 11, 29, 18, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
 	override := 0
-	live := []*core.PlaySession{{
-		ID:       "live-smooth",
-		Liveness: core.SessionLivenessPlaying,
-		Client:   core.ClientCaps{Remote: true},
-		Decision: core.DecisionDirectPlay,
-		Info:     core.MediaInfo{BitrateKbps: 19168},
-		Experience: &core.PlayExperience{
-			Requested:  true,
-			Pictured:   true,
-			PicturedAt: now.Add(-30 * time.Second),
+	pms := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[
+			{"Session":{"bandwidth":11000,"location":"wan"},"Player":{"state":"playing"}},
+			{"Session":{"bandwidth":11000,"location":"wan"},"Player":{"state":"playing"}}
+		]}}`)
+	}))
+	t.Cleanup(pms.Close)
+	poller := NewPMSPoller(PMSPollerOptions{
+		Now: clock, HTTP: pms.Client(),
+		LinkedPMS: func(context.Context) ([]ServerTarget, error) {
+			return []ServerTarget{{MachineID: "sibling", BaseURL: pms.URL, Token: "mock", SharesUplink: true}}, nil
 		},
-	}}
-	mgr := NewManager(Options{
-		Now:            func() time.Time { return now },
-		OverrideKbps:   func() int { return override },
-		ActiveSessions: func() []*core.PlaySession { return live },
 	})
-	for i := 0; i < 4; i++ {
-		mgr.ObserveDelivery("mobile-2", Observation{
-			At: now, Bytes: 3_000_000, Duration: 2 * time.Second, // 12 Mbps
-			MediaBitrateKbps: 19168, TCPBacklogBytes: 256 << 10, Starved: true,
+	poller.PollIfDue(t.Context(), false)
+	ether := &core.PlaySession{
+		ID: "existing", Client: core.ClientCaps{Remote: true, MaxHeight: 1080},
+		Liveness: core.SessionLivenessPlaying, Decision: core.DecisionTranscode,
+		DeliveryDecision: &core.Decision{BitrateKbps: 12_000},
+	}
+	mgr := NewManager(Options{
+		Now: clock, OverrideKbps: func() int { return override }, Poller: poller,
+		ActiveSessions: func() []*core.PlaySession { return []*core.PlaySession{ether} },
+		AdaptiveInfo:   func(string) ([]int, int, bool) { return []int{12_000, 8_000, 4_000, 2_000}, 0, true },
+	})
+	for range 33 {
+		mgr.ObserveDelivery(ether.ID, Observation{
+			Bytes: 1_425_000, Duration: 2 * time.Second, MediaBitrateKbps: 4000,
+			TCPStall: sockerr.TCPStallCongestion, BufferFilling: true,
 		})
 		now = now.Add(2 * time.Second)
 	}
-	eff, src, _, _, _ := mgr.EffectiveCapacity()
-	if src != "measured" || UsableBudgetKbps(eff) < 19168 {
-		t.Fatalf("manager must never lower learned budget below active smooth stream: src=%q eff=%d usable=%d", src, eff, UsableBudgetKbps(eff))
+	if st := mgr.Status(); st.MeasuredKbps != 27_700 || st.MeasuredSamples != 33 ||
+		st.OtherPMSKbps != 22_000 || st.OtherPMSStreams != 2 || st.Enabled {
+		t.Fatalf("passive delivery plus linked PMS should appear as diagnostics only: %+v", st)
+	}
+	vela := core.ClientCaps{Remote: true, Protocol: "vela", MaxHeight: 1080}
+	admit := func(caps core.ClientCaps, clientCap int) (int, bool) {
+		return mgr.RemoteCapForNewStream(t.Context(), "new", caps, true, clientCap, 29_518)
+	}
+	if cap, limited := admit(vela, 0); limited || cap != 0 {
+		t.Fatalf("unconfigured upload must not cap the REMUX: (%d, %v)", cap, limited)
+	}
+	if got := mgr.ReconcileOnce(t.Context()); len(got) != 0 {
+		t.Fatalf("observed upload must not downshift running streams: %+v", got)
 	}
 
-	override = 10_000
-	eff, src, _, _, _ = mgr.EffectiveCapacity()
-	if src != "override" || eff != 10_000 {
-		t.Fatalf("manual override must still win over smooth floor: src=%q eff=%d", src, eff)
+	override = 40_000 // A 12 Mbps elastic pool after linked Plex usage.
+	if cap, limited := admit(vela, 0); !limited || cap != 6_000 {
+		t.Fatalf("expected a fair share of configured upload, got (%d, %v)", cap, limited)
+	}
+	uhd := vela
+	uhd.MaxHeight = 2160
+	if cap, limited := admit(uhd, 0); !limited || cap != uhdFloorKbps {
+		t.Fatalf("expected the 4K floor before stalls, got (%d, %v)", cap, limited)
+	}
+	if got := mgr.ReconcileOnce(t.Context()); len(got) != 0 {
+		t.Fatalf("configured upload alone must not downshift running streams: %+v", got)
+	}
+
+	override = 28_000 // Linked Plex leaves only 1.8 Mbps under the target.
+	if cap, limited := admit(vela, 0); !limited || cap != hdFloorKbps {
+		t.Fatalf("expected the 1080p floor under contention, got (%d, %v)", cap, limited)
+	}
+	if cap, limited := admit(vela, 1_000); limited || cap != 1_000 {
+		t.Fatalf("client's stricter cap must win, got (%d, %v)", cap, limited)
+	}
+	ether.Experience = &core.PlayExperience{BufferEvents: 1}
+	if got := mgr.ReconcileOnce(t.Context()); len(got) != 1 || !got[0].StepDown || got[0].CapKbps != 8_000 {
+		t.Fatalf("a playback stall should step down one rung: %+v", got)
+	}
+
+	override = 2_000
+	if cap, limited := admit(vela, 0); !limited || cap >= hdFloorKbps {
+		t.Fatalf("explicit low configured upload must win, got (%d, %v)", cap, limited)
 	}
 }
 

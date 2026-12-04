@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Drawer } from "../../components/Drawer";
 import { Segmented } from "../../components/fields";
 import { ErrorPanel } from "../../components/feedback";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
@@ -33,10 +34,13 @@ import {
   STATE_META,
   addDays,
   calendarApi,
+  daysBetween,
+  formatDay,
   groupByDay,
   localToday,
   periodRange,
   periodTitle,
+  relativeDay,
   shiftAnchor,
   weekStartDay,
   type CalendarEntry,
@@ -236,7 +240,6 @@ export default function Calendar() {
           month={anchor.slice(0, 7)}
           byDay={byDay}
           today={today}
-          viewers={viewers}
           focusDay={focusDay}
           onFocusDay={(d, o) => {
             setFocusDay(d);
@@ -245,19 +248,7 @@ export default function Calendar() {
           selectedDay={selectedDay}
           onSelectDay={setSelectedDay}
           onOpen={open}
-          wide={wide}
         />
-        {!wide ? (
-          <div className="border-t border-border bg-surface">
-            <DayList
-              day={selectedDay ?? focusDay}
-              entries={byDay.get(selectedDay ?? focusDay) ?? []}
-              today={today}
-              viewers={viewers}
-              onOpen={open}
-            />
-          </div>
-        ) : null}
         <Legend />
       </>
     );
@@ -283,6 +274,16 @@ export default function Calendar() {
       hint: v.owner ? t("Owner") : undefined,
     })),
   ];
+
+  const dayEntries = selectedDay ? (byDay.get(selectedDay) ?? []) : [];
+  const titleInspector = titleKey ? (
+    <TitleInspector
+      key={titleKey}
+      titleKey={titleKey}
+      onMatch={(key) => update({ title: key })}
+      onClose={() => update({ title: null })}
+    />
+  ) : null;
 
   return (
     <Workspace
@@ -447,14 +448,24 @@ export default function Calendar() {
           </aside>
         ) : null}
       </div>
-      {titleKey ? (
-        <TitleInspector
-          key={titleKey}
-          titleKey={titleKey}
-          onMatch={(key) => update({ title: key })}
-          onClose={() => update({ title: null })}
-        />
-      ) : null}
+      {selectedDay ? (
+        <Drawer
+          open
+          onClose={() => setSelectedDay(null)}
+          title={formatDay.long(selectedDay)}
+          description={
+            Math.abs(daysBetween(today, selectedDay)) <= 1
+              ? `${relativeDay(selectedDay, today)} · ${tn(dayEntries.length, "{count} release", "{count} releases")}`
+              : tn(dayEntries.length, "{count} release", "{count} releases")
+          }
+          size="lg"
+        >
+          <DayList entries={dayEntries} today={today} viewers={viewers} onOpen={open} />
+          {titleInspector}
+        </Drawer>
+      ) : (
+        titleInspector
+      )}
     </Workspace>
   );
 }
@@ -491,7 +502,7 @@ function ShortcutHelp() {
     ["T", t("Jump to today")],
     ["M · W · A", t("Month, week or agenda")],
     ["← ↑ → ↓", t("Move between days in the month")],
-    ["Enter", t("Open a day")],
+    ["Enter / Space", t("Open a day")],
   ];
   return (
     <Popover

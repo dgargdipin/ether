@@ -443,6 +443,9 @@ func (a *App) runSpecialist(ctx context.Context) error {
 	if a.cache != nil {
 		background.start(func() { a.cache.Run(ctx) })
 	}
+	if a.mediaFiles != nil {
+		background.start(func() { a.importLegacyMediaFiles(ctx) })
+	}
 
 	select {
 	case <-ctx.Done():

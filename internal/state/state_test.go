@@ -536,3 +536,185 @@ func TestRecentlyViewedKeysRanksDistinctRecentTitles(t *testing.T) {
 		t.Fatalf("recent keys: %v, %v", got, err)
 	}
 }
+
+func TestInProgressSkipsStoredPositionsTooEarlyToResume(t *testing.T) {
+	s, _ := newTestState(t)
+	hour := int64(time.Hour)
+	rows := []struct {
+		key      core.RatingKey
+		off, dur int64
+	}{
+		// Opened for seconds; past a minute but under 5%; a real resume point;
+		// no duration known but past a minute; no duration known, seconds in.
+		{core.MovieKey(1), int64(20 * time.Second), 2 * hour},
+		{core.MovieKey(2), int64(2 * time.Minute), 2 * hour},
+		{core.MovieKey(3), int64(30 * time.Minute), 2 * hour},
+		{core.MovieKey(4), int64(90 * time.Second), 0},
+		{core.MovieKey(5), int64(18 * time.Second), 0},
+	}
+	for n, row := range rows {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO state_watch(user_id, rating_key, view_offset_ns, duration_ns, last_viewed_at, updated_at) VALUES(1, ?, ?, ?, ?, ?)`,
+			int64(row.key), row.off, row.dur, int64(n+1), int64(n+1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ip, err := s.InProgress(ctx, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[core.RatingKey]bool{}
+	for _, ws := range ip {
+		got[ws.Key] = true
+	}
+	// Only the few-seconds open goes; past a minute is kept (Infuse's rule).
+	if got[core.MovieKey(1)] || got[core.MovieKey(5)] || !got[core.MovieKey(2)] || !got[core.MovieKey(3)] || !got[core.MovieKey(4)] {
+		t.Fatalf("in progress %v: want all but the title opened for seconds", got)
+	}
+}
+
+// A stale few-seconds row viewed more recently than a real resume point must
+// not take the only slot on a one-item page: the filter runs before LIMIT.
+func TestInProgressFiltersTooEarlyRowsBeforeLimit(t *testing.T) {
+	s, _ := newTestState(t)
+	hour := int64(time.Hour)
+	insert := func(key core.RatingKey, off, dur, at int64) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO state_watch(user_id, rating_key, view_offset_ns, duration_ns, last_viewed_at, updated_at) VALUES(1, ?, ?, ?, ?, ?)`,
+			int64(key), off, dur, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert(core.MovieKey(1), int64(30*time.Minute), 2*hour, 1) // older, real
+	insert(core.MovieKey(2), int64(20*time.Second), 2*hour, 2) // newer, stale
+	ip, err := s.InProgress(ctx, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ip) != 1 || ip[0].Key != core.MovieKey(1) {
+		t.Fatalf("one-item page = %+v, want the older real resume point", ip)
+	}
+
+	// With the owner's threshold, the cut is that threshold.
+	s.SetResumeAfter(25 * 60)
+	insert(core.MovieKey(3), int64(10*time.Minute), 2*hour, 3) // under threshold
+	ip, err = s.InProgress(ctx, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ip) != 1 || ip[0].Key != core.MovieKey(1) {
+		t.Fatalf("threshold page = %+v, want the position past the threshold", ip)
+	}
+}
+
+// A buffered (not yet saved) Plex progress update of a few seconds must not
+// bring a stale saved row back into Continue Watching: the merged position
+// is judged by the same eligibility rule as a saved one, so it cannot take
+// the only slot on a one-item page. A buffered position past the rule still
+// shows.
+func TestInProgressBufferedTooEarlyUpdateDoesNotResurrectStaleRow(t *testing.T) {
+	s, now := newTestState(t)
+	s.pending = &pendingWrites{s: s, entries: map[progressKey]pendingWrite{}, wake: make(chan struct{}, 1)}
+	defer func() { s.pending = nil }()
+	hour := int64(time.Hour)
+	insert := func(key core.RatingKey, off, dur, at int64) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO state_watch(user_id, rating_key, view_offset_ns, duration_ns, last_viewed_at, updated_at) VALUES(1, ?, ?, ?, ?, ?)`,
+			int64(key), off, dur, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert(core.MovieKey(1), int64(30*time.Minute), 2*hour, 1) // older, real
+	insert(core.MovieKey(2), int64(20*time.Second), 2*hour, 2) // newer, stale
+
+	// Buffered 10-second Plex progress update on the stale row.
+	*now = now.Add(time.Hour)
+	if err := s.Progress(ctx, 1, core.MovieKey(2), 10*time.Second, 2*time.Hour, "progress"); err != nil {
+		t.Fatal(err)
+	}
+	// A buffered position past the rule, with no saved row, still shows.
+	*now = now.Add(time.Hour)
+	if err := s.Progress(ctx, 1, core.MovieKey(4), 40*time.Minute, 2*time.Hour, "playing"); err != nil {
+		t.Fatal(err)
+	}
+
+	ip, err := s.InProgress(ctx, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ip) != 1 || ip[0].Key != core.MovieKey(4) {
+		t.Fatalf("one-item page = %+v, want the newest eligible resume point", ip)
+	}
+	ip, err = s.InProgress(ctx, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ws := range ip {
+		if ws.Key == core.MovieKey(2) {
+			t.Fatalf("buffered too-early update resurrected stale row: %+v", ip)
+		}
+	}
+	if len(ip) != 2 {
+		t.Fatalf("in progress = %+v, want the two eligible resume points", ip)
+	}
+
+	// With the owner's threshold, a buffered position under it is judged
+	// the same way.
+	s.SetResumeAfter(25 * 60)
+	insert(core.MovieKey(3), int64(10*time.Minute), 2*hour, 3) // under threshold
+	*now = now.Add(time.Hour)
+	if err := s.Progress(ctx, 1, core.MovieKey(3), 10*time.Minute, 2*time.Hour, "progress"); err != nil {
+		t.Fatal(err)
+	}
+	ip, err = s.InProgress(ctx, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ws := range ip {
+		if ws.Key == core.MovieKey(3) {
+			t.Fatalf("buffered under-threshold update resurrected row: %+v", ip)
+		}
+	}
+}
+
+// InProgress must stay within a small, fixed query budget no matter how
+// many stale or eligible rows and buffered updates it merges: the saved-row
+// filter runs in SQL before LIMIT and buffered positions merge in memory,
+// never one query per row.
+func TestInProgressQueryBudget(t *testing.T) {
+	s, now := newTestState(t)
+	s.pending = &pendingWrites{s: s, entries: map[progressKey]pendingWrite{}, wake: make(chan struct{}, 1)}
+	defer func() { s.pending = nil }()
+	hour := int64(time.Hour)
+	insert := func(key core.RatingKey, off, dur, at int64) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO state_watch(user_id, rating_key, view_offset_ns, duration_ns, last_viewed_at, updated_at) VALUES(1, ?, ?, ?, ?, ?)`,
+			int64(key), off, dur, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Many stale rows newer than the one real resume point, plus buffered
+	// too-early updates on some of them.
+	for i := 0; i < 100; i++ {
+		insert(core.MovieKey(int64(100+i)), int64(20*time.Second), 2*hour, int64(100+i))
+	}
+	insert(core.MovieKey(1), int64(30*time.Minute), 2*hour, 1)
+	for i := 0; i < 20; i++ {
+		*now = now.Add(time.Minute)
+		if err := s.Progress(ctx, 1, core.MovieKey(int64(100+i)), 10*time.Second, 2*time.Hour, "progress"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	statsCtx, stats := store.WithQueryStats(ctx)
+	ip, err := s.InProgress(statsCtx, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ip) != 1 || ip[0].Key != core.MovieKey(1) {
+		t.Fatalf("one-item page = %+v, want the older real resume point", ip)
+	}
+	t.Logf("InProgress queries=%d rows=%d", stats.Queries(), stats.Rows())
+	if stats.Queries() > 5 {
+		t.Fatalf("InProgress used %d queries, want a small fixed budget (<=5)", stats.Queries())
+	}
+}

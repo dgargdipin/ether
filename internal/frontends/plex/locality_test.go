@@ -21,6 +21,7 @@ func TestSourceIPDecidesLocalityOverDecisionLocationParam(t *testing.T) {
 
 	cfg := config.Defaults(t.TempDir())
 	cfg.Server.TrustedProxyCIDRs = []string{"172.16.50.5"}
+	cfg.Server.HomeNetworks = []string{"198.51.100.8", "2001:db8:cc00::/56"}
 	cfg.Transcode.RemoteMaxBitrateKbps = 8000
 
 	uploadCapCalls := 0
@@ -28,7 +29,7 @@ func TestSourceIPDecidesLocalityOverDecisionLocationParam(t *testing.T) {
 		setDepsConfig(d, func() config.Config { return cfg })
 	})
 	defer f.srv.Close()
-	f.srv.host.RemoteUploadCap = func(context.Context, string, bool, bool, int, int) (int, bool) {
+	f.srv.host.RemoteUploadCap = func(context.Context, string, core.ClientCaps, bool, int, int) (int, bool) {
 		uploadCapCalls++
 		return 6000, true
 	}
@@ -94,6 +95,23 @@ func TestSourceIPDecidesLocalityOverDecisionLocationParam(t *testing.T) {
 	}
 	sendTimeline("172.16.50.5:41001", "2001:db8:abcd:1::42", "lan-v6-claim", "sess-lan-v6")
 
+	sendDecision("172.16.50.5:41002", "198.51.100.8", "configured-home", "sess-configured-home", "wan")
+	if f.trans.lastCaps.Remote || f.trans.lastCaps.MaxBitrateKbps != 0 || f.trans.lastCaps.ClientIP != "198.51.100.8" || uploadCapCalls != 0 {
+		t.Fatalf("configured home IPv4 received away quality: %+v, upload cap calls %d", f.trans.lastCaps, uploadCapCalls)
+	}
+	sendTimeline("172.16.50.5:41002", "198.51.100.8", "configured-home", "sess-configured-home")
+
+	sendDecision("172.16.50.5:41003", "2001:db8:cc00:5::42", "configured-v6", "sess-configured-v6", "wan")
+	if f.trans.lastCaps.Remote || f.trans.lastCaps.MaxBitrateKbps != 0 || uploadCapCalls != 0 {
+		t.Fatalf("configured home IPv6 received away quality: %+v, upload cap calls %d", f.trans.lastCaps, uploadCapCalls)
+	}
+
+	sendDecision("198.51.100.77:41003", "198.51.100.8", "untrusted", "sess-untrusted", "lan")
+	if !f.trans.lastCaps.Remote || f.trans.lastCaps.ClientIP != "198.51.100.77" {
+		t.Fatalf("untrusted forwarded home IP affected playback: %+v", f.trans.lastCaps)
+	}
+	uploadCapCalls = 0
+
 	// 3. Public IPv4 client behind trusted reverse proxy claiming location=lan stays remote:
 	// remote bitrate cap and upload budget cap BOTH apply.
 	sendDecision("172.16.50.5:41002", "203.0.113.10", "wan-lan-claim", "sess-wan-lan", "lan")
@@ -105,7 +123,7 @@ func TestSourceIPDecidesLocalityOverDecisionLocationParam(t *testing.T) {
 	}
 	sendTimeline("172.16.50.5:41002", "203.0.113.10", "wan-lan-claim", "sess-wan-lan")
 
-	// 4. Verify /status/sessions reflects authenticated source locality for all three sessions.
+	// 4. Verify /status/sessions reflects authenticated source locality for each reported session.
 	poll := httptest.NewRequest(http.MethodGet, "/status/sessions", nil)
 	poll.RemoteAddr = "192.168.3.2:52000"
 	poll.Header.Set("X-Plex-Token", ownerToken)
@@ -135,9 +153,10 @@ func TestSourceIPDecidesLocalityOverDecisionLocationParam(t *testing.T) {
 		got[v.Player.MachineID] = struct{ addr, local, loc string }{v.Player.Address, v.Player.Local, v.Session.Location}
 	}
 	for id, want := range map[string]struct{ addr, local, loc string }{
-		"lan-wan-claim": {"192.168.3.10", "1", "lan"},
-		"lan-v6-claim":  {"2001:db8:abcd:1::42", "1", "lan"},
-		"wan-lan-claim": {"203.0.113.10", "0", "wan"},
+		"configured-home": {"198.51.100.8", "1", "lan"},
+		"lan-wan-claim":   {"192.168.3.10", "1", "lan"},
+		"lan-v6-claim":    {"2001:db8:abcd:1::42", "1", "lan"},
+		"wan-lan-claim":   {"203.0.113.10", "0", "wan"},
 	} {
 		if g, ok := got[id]; !ok || g != want {
 			t.Errorf("/status/sessions[%s] = %+v (ok=%v), want %+v", id, g, ok, want)

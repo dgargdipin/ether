@@ -8,8 +8,6 @@ package studio
 
 import (
 	"encoding/json"
-	"fmt"
-	"net/url"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/plugins"
@@ -26,18 +24,16 @@ type Template struct {
 	DefaultName     string               `json:"defaultName"`
 	DefaultRoute    string               `json:"defaultRoute"`
 	DefaultPage     string               `json:"defaultPage,omitempty"`
-	SupportsStremio bool                 `json:"supportsStremio,omitempty"`
 	SupportsSlot    bool                 `json:"supportsSlot,omitempty"`
 	Files           map[string]string    `json:"files"`
 }
 
 // CreateProjectOptions customizes a project scaffolded from a template.
 type CreateProjectOptions struct {
-	Template   string `json:"template"`
-	PluginID   string `json:"pluginId,omitempty"`
-	Name       string `json:"name,omitempty"`
-	Slot       string `json:"slot,omitempty"`
-	StremioURL string `json:"stremioUrl,omitempty"`
+	Template string `json:"template"`
+	PluginID string `json:"pluginId,omitempty"`
+	Name     string `json:"name,omitempty"`
+	Slot     string `json:"slot,omitempty"`
 	// LiveSearch, when set, writes browse.liveSearch on every declared
 	// media kind: client searches also ask the plugin live (§15.4).
 	LiveSearch *bool `json:"liveSearch,omitempty"`
@@ -47,9 +43,6 @@ type CreateProjectOptions struct {
 func Templates() []Template {
 	return []Template{
 		templateContentKind(),
-		templateChannels(),
-		templateVideoSource(),
-		templateStremioRemix(),
 		templateLocalFiles(),
 		templateList(),
 		templateNotification(),
@@ -75,180 +68,6 @@ func prettyJSON(v any) string {
 		return "{}"
 	}
 	return string(b) + "\n"
-}
-
-func templateStremioRemix() Template {
-	manifest := map[string]any{
-		"id":          "community.studio.remix",
-		"version":     "0.1.0",
-		"name":        "Stremio remix",
-		"description": "Adds settings, channel numbers and a console page to a Stremio add-on.",
-		"types":       []string{"movie", "series"},
-		"resources":   []string{"catalog", "stream"},
-		"catalogs": []map[string]any{
-			{"type": "movie", "id": "remix_top", "name": "Remixed shelf"},
-		},
-		"ether": map[string]any{
-			"protocol":     1,
-			"kind":         "extension",
-			"capabilities": []string{"list_source", "ui"},
-			"summary":      "$t:summary",
-			"author":       map[string]any{"name": "Server owner"},
-			"license":      "MIT",
-			"runtime":      map[string]any{"kind": "hosted", "entry": "src/plugin.ts"},
-			"permissions": map[string]any{
-				"network": []string{"v3-cinemeta.strem.io"},
-				"catalog": "read",
-			},
-			"settings": map[string]any{"$ref": "settings.schema.json"},
-			"strings":  map[string]any{"en": "i18n/en.json"},
-			"contributes": map[string]any{
-				"listSources": []map[string]any{
-					{
-						"key":      "remix_top",
-						"label":    "$t:list_label",
-						"hint":     "$t:list_hint",
-						"catalog":  "remix_top",
-						"maxItems": 100,
-						"refresh":  "6h",
-					},
-				},
-				"pages": []map[string]any{
-					{
-						"key":   "remix",
-						"label": "$t:page_label",
-						"route": "/ether/view/remix",
-					},
-				},
-			},
-		},
-	}
-	settings := map[string]any{
-		"fields": []map[string]any{
-			{
-				"key":   "upstreamUrl",
-				"kind":  "url",
-				"label": "Upstream manifest link",
-				"hint":  "Paste the Stremio add-on manifest link this remix wraps.",
-			},
-			{
-				"key":   "region",
-				"kind":  "select",
-				"label": "Region filter",
-				"hint":  "Keep items matching your preferred region.",
-			},
-		},
-	}
-	stringsEN := map[string]string{
-		"summary":        "Wraps a Stremio add-on with settings and a native status page.",
-		"list_label":     "Remixed catalogue shelf",
-		"list_hint":      "Curated titles pulled and filtered from the upstream add-on.",
-		"page_label":     "Remix overview",
-		"matched_titles": "Matched titles",
-		"remixed_items":  "Remixed items",
-	}
-	code := `// Stremio remix plugin: wraps an upstream Stremio add-on with settings and a page.
-type Request = {
-  method: string;
-  path: string;
-  query?: Record<string, string[]>;
-  headers?: Record<string, string>;
-  body?: unknown;
-};
-
-const UPSTREAM_ITEMS = [
-  { id: "tt0133093", type: "movie", name: "The Matrix", year: 1999 },
-  { id: "tt0816692", type: "movie", name: "Interstellar", year: 2014 },
-  { id: "tt0111161", type: "movie", name: "The Shawshank Redemption", year: 1994 },
-];
-
-export function handle(req: Request) {
-  if (req.path === "/ether/health") {
-    return { status: 200, body: { status: "ok", reason: "" } };
-  }
-  if (req.path === "/ether/test") {
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        message: "Upstream Stremio catalog responded.",
-        details: ["Matched 3 catalogue items with IMDb ids."],
-      },
-    };
-  }
-  if (req.path === "/ether/configure") {
-    return { status: 200, body: { errors: {} } };
-  }
-  if (req.path.startsWith("/catalog/")) {
-    return { status: 200, body: { metas: UPSTREAM_ITEMS } };
-  }
-  if (req.path === "/ether/view/remix") {
-    return {
-      status: 200,
-      body: {
-        title: "Remix overview",
-        spec: {
-          specVersion: 1,
-          layout: "detail",
-          header: [
-            {
-              kind: "page-header",
-              title: { $: "title" },
-              description: { $: "subtitle" },
-            },
-          ],
-          body: [
-            {
-              kind: "stat-tile",
-              iconKey: "layers",
-              accent: "primary",
-              label: "$t:matched_titles",
-              value: { $: "matchedCount" },
-            },
-            {
-              kind: "panel",
-              title: "$t:remixed_items",
-              blocks: [
-                {
-                  kind: "text",
-                  content: { $: "note" },
-                },
-              ],
-            },
-          ],
-        },
-        data: {
-          title: "Remix overview",
-          subtitle: "Filtered Stremio add-on items ready for collections and Home rows.",
-          matchedCount: "3",
-          note: "All 3 upstream items carry valid IMDb ids.",
-        },
-      },
-    };
-  }
-  return { status: 404, body: { error: { code: "not_found", message: "Route not found." } } };
-}
-
-(globalThis as any).handle = handle;
-`
-	return Template{
-		ID:              "stremio_remix",
-		Label:           "From a Stremio add-on link",
-		Summary:         "Install a Stremio add-on directly, or create a remix with settings and a page.",
-		Kind:            plugins.KindExtension,
-		Capabilities:    []plugins.Capability{plugins.CapListSource, plugins.CapUI},
-		DefaultPluginID: "community.studio.remix",
-		DefaultName:     "Stremio remix",
-		DefaultRoute:    "/catalog/movie/remix_top.json",
-		DefaultPage:     "remix",
-		SupportsStremio: true,
-		Files: map[string]string{
-			"manifest.json":        prettyJSON(manifest),
-			"settings.schema.json": prettyJSON(settings),
-			"i18n/en.json":         prettyJSON(stringsEN),
-			"src/plugin.ts":        code,
-		},
-	}
 }
 
 func templateLocalFiles() Template {
@@ -990,7 +809,7 @@ export function handle(req: Request) {
 	}
 }
 
-// applyProjectOptions customizes a template's files for the given PluginID, Name, Slot, or StremioURL.
+// applyProjectOptions customizes a template's files for the given PluginID, Name, Slot, or LiveSearch.
 func applyProjectOptions(tpl Template, opts CreateProjectOptions) (pluginID, name string, files map[string]string) {
 	files = make(map[string]string, len(tpl.Files))
 	for k, v := range tpl.Files {
@@ -1056,14 +875,6 @@ func applyProjectOptions(tpl Template, opts CreateProjectOptions) (pluginID, nam
 				entry["route"] = "/ether/view/overview"
 			}
 			contributes["slots"] = []map[string]any{entry}
-		}
-	}
-
-	// Add-on links often carry a debrid key in the path, so only the host is
-	// written into source; the link itself is never stored with the draft.
-	if u, err := url.Parse(strings.TrimSpace(opts.StremioURL)); err == nil && u.Host != "" {
-		if src, ok := files["src/plugin.ts"]; ok {
-			files["src/plugin.ts"] = fmt.Sprintf("// Upstream Stremio add-on host: %s\n", u.Host) + src
 		}
 	}
 

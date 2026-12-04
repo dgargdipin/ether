@@ -1,12 +1,13 @@
 {
   "schema": 1, "kind": "screen", "renderer": 19,
   "requires": ["sections", "table", "lineGraph"],
-  "screen": "sports", "page": "game", "version": "2.0.1",
+  "screen": "sports", "page": "game", "version": "2.0.4",
   "title": "{src.game.event.title}", "presentation": "page",
   "params": { "event": { "type": "ref" } },
   "sources": {
     "viewer": { "from": "viewer" },
-    "game": { "from": "liveEvent", "feed": "sports", "id": "{param.event}" }
+    "game": { "from": "liveEvent", "feed": "sports", "id": "{param.event}" },
+    "gameLinks": { "from": "plugin", "route": "game-links", "scope": "shared", "args": { "event": "{param.event}" } }
   },
   "focus": { "initial": "sports-watch-0" },
   "strings": {
@@ -239,8 +240,8 @@
           { "type": "box", "when": [{ "test": "src.game.detail.playsNewest.0", "not": true }, { "test": "src.game.event.phase", "is": "ne", "value": "upcoming" }, { "test": "src.game.event.spoiler" }], "style": { "flex": "1", "align-self": "stretch" }, "below": { "760": { "flex": "none" } }, "children": [{ "type": "use", "template": "plays" }] }
         ] },
 
-        { "type": "box", "id": "links", "when": [{ "test": "src.game.detail.links.0" }, { "test": "env.isTV", "not": true }], "style": { "flex-direction": "row", "flex-wrap": "wrap", "gap": "10px" }, "children": [
-          { "type": "repeat", "over": "src.game.detail.links", "as": "link", "item": { "type": "use", "template": "vela:pill", "with": { "label": "{link.label}", "glyph": "external", "small": "true" },
+        { "type": "box", "id": "links", "when": [{ "test": "src.gameLinks.links.0" }, { "test": "env.isTV", "not": true }], "style": { "flex-direction": "row", "flex-wrap": "wrap", "gap": "10px" }, "children": [
+          { "type": "repeat", "over": "src.gameLinks.links", "as": "link", "item": { "type": "use", "template": "vela:pill", "when": [{ "test": "link.url.href" }], "with": { "label": "{link.label}", "glyph": "external", "small": "true" },
             "press": { "action": "openLink", "args": { "href": "{link.url.href}" } } } } ] }
       ] }
     ]

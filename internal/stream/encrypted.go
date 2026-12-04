@@ -391,7 +391,7 @@ func readEncryptedPlan(parent context.Context, e *Engine, rel *release, p *plan,
 	results := make([]result, count)
 	jobs := make(chan int)
 	var wg sync.WaitGroup
-	for i := 0; i < min(count, max(1, e.opts.ReadParallel)); i++ {
+	for i := 0; i < min(count, max(1, e.readParallel())); i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

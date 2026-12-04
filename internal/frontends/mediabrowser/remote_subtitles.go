@@ -73,32 +73,46 @@ func (i *instance) downloadSubtitle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if i.protocol == "emby" {
-		if values := route.Query(r.URL.Query(), "MediaSourceId"); len(values) != 1 || values[0] == "" {
-			http.Error(w, "Bad Request", http.StatusBadRequest)
-			return
-		}
+	sources := route.Query(r.URL.Query(), "MediaSourceId")
+	plays := route.Query(r.URL.Query(), "PlaySessionId")
+	if len(sources) > 1 || len(plays) > 1 || (i.protocol == "emby" && (len(sources) != 1 || sources[0] == "")) {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
 	}
 	offerID := strings.TrimSpace(r.PathValue("subtitleId"))
 	if offerID == "" || strings.ContainsAny(offerID, "/\\") {
 		http.NotFound(w, r)
 		return
 	}
-	key, ok := i.subtitleItem(w, r, viewer)
-	if !ok {
-		return
-	}
 	if i.host.Subtitles == nil || !i.host.Subtitles.Enabled() {
 		http.NotFound(w, r)
 		return
 	}
-	index, err := i.host.Subtitles.Download(r.Context(), viewer, device(r), key, offerID)
-	if err != nil {
-		if errors.Is(err, frontend.ErrNotFound) {
+	var index int
+	if downloader, ok := i.host.Subtitles.(frontend.PlaybackSubtitleDownloader); ok {
+		key, target, targetErr := i.subtitleDownloadTarget(r, viewer, sources, plays)
+		if targetErr != nil || !i.authorizeSubtitleItem(r, viewer, key) {
 			http.NotFound(w, r)
 			return
 		}
-		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+		access := frontend.SessionAccess{Viewer: viewer, Device: device(r), Protocol: i.protocol}
+		index, err = downloader.DownloadForPlayback(r.Context(), access, key, offerID, target)
+	} else {
+		key, ok := i.subtitleItem(w, r, viewer)
+		if !ok {
+			return
+		}
+		index, err = i.host.Subtitles.Download(r.Context(), viewer, device(r), key, offerID)
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, frontend.ErrSourceChanged), errors.Is(err, frontend.ErrSourceGone):
+			http.Error(w, "Playback source changed", http.StatusConflict)
+		case errors.Is(err, frontend.ErrNotFound):
+			http.NotFound(w, r)
+		default:
+			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+		}
 		return
 	}
 	if i.protocol == "jellyfin" {
@@ -108,21 +122,55 @@ func (i *instance) downloadSubtitle(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, map[string]any{"NewIndex": index})
 }
 
-func (i *instance) subtitleItem(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer) (frontend.RatingKey, bool) {
-	if i.host.Experience == nil {
-		http.NotFound(w, r)
-		return 0, false
+func (i *instance) subtitleDownloadTarget(r *http.Request, viewer *frontend.Viewer, sources, plays []string) (frontend.RatingKey, frontend.SubtitlePlaybackTarget, error) {
+	var target frontend.SubtitlePlaybackTarget
+	if len(plays) == 1 {
+		target.SessionID = plays[0]
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	itemID := r.PathValue("id")
+	key, err := ids.ParseRatingKeyGUID(itemID)
+	if err != nil || key == 0 {
+		target.MediaSourceHandle = itemID
+		if len(sources) == 1 && sources[0] != "" && !sameVersionHandle(sources[0], itemID) {
+			return 0, target, frontend.ErrNotFound
+		}
+	} else if len(sources) == 1 && sources[0] != "" {
+		sourceKey, err := ids.ParseRatingKeyGUID(sources[0])
+		if err == nil && sourceKey == key {
+			target.DefaultSource = true
+		} else {
+			target.MediaSourceHandle = sources[0]
+		}
+	}
+	if target.MediaSourceHandle == "" {
+		return key, target, nil
+	}
+	scope, err := i.versionScope(r, viewer)
 	if err != nil {
-		http.NotFound(w, r)
-		return 0, false
+		return 0, target, err
 	}
-	if _, err = i.host.Experience.Item(i.identityContext(r), frontend.ItemRequest{Viewer: viewer, Device: device(r), Key: key}); err != nil {
+	resolved, _, _, err := i.resolveSourceFor(r, scope, key, target.MediaSourceHandle)
+	if err != nil || (key != 0 && resolved != key) {
+		return 0, target, frontend.ErrNotFound
+	}
+	return resolved, target, nil
+}
+
+func (i *instance) subtitleItem(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer) (frontend.RatingKey, bool) {
+	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	if err != nil || !i.authorizeSubtitleItem(r, viewer, key) {
 		http.NotFound(w, r)
 		return 0, false
 	}
 	return key, true
+}
+
+func (i *instance) authorizeSubtitleItem(r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey) bool {
+	if i.host.Experience == nil || key == 0 {
+		return false
+	}
+	_, err := i.host.Experience.Item(i.identityContext(r), frontend.ItemRequest{Viewer: viewer, Device: device(r), Key: key})
+	return err == nil
 }
 
 func (i *instance) remoteSubtitleDTO(requested, normalized string, offer frontend.SubtitleOffer) map[string]any {

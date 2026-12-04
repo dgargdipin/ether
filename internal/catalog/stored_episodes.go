@@ -600,6 +600,20 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 		bkey += "|list-display"
 	}
 	cursorPrefix := fmt.Sprintf("cursor:%s|%s|%v|%v|", ckey, q.Sort, q.Desc, q.SecondarySorts)
+	keyOrder := !q.SortLastViewed && len(q.SecondarySorts) == 0 && (q.Sort == "" || (q.Sort == core.SortPopularity && !q.Desc))
+	scope := core.BrowseScope(ctx)
+	scopedWalk := scope != "" && keyOrder && !uncacheable
+	var walkKey episodeWalkKey
+	var afterKey core.RatingKey
+	if scopedWalk {
+		walkKey = storedEpisodeWalkKey(scope, q.Filter, offset)
+		if offset > 0 {
+			afterKey = c.episodeWalkAfter(walkKey)
+			// A continuation can differ from an absolute offset after a
+			// catalogue or availability change. Cache by its boundary too.
+			bkey += "|walk-after:" + afterKey.String()
+		}
+	}
 
 	c.cacheMu.RLock()
 	if ent, ok := c.browseCache[bkey]; !uncacheable && !q.SortLastViewed && ok && ent.gen == gen && ent.minute == minBucket {
@@ -608,10 +622,12 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 			items[i] = cloneTitle(ent.page.Items[i])
 		}
 		c.cacheMu.RUnlock()
+		if scopedWalk {
+			c.rememberEpisodeWalk(walkKey, items)
+		}
 		return core.Page{Items: items, Total: ent.page.Total}, nil
 	}
-	var afterKey core.RatingKey
-	if offset > 0 && !uncacheable && !q.SortLastViewed {
+	if offset > 0 && !scopedWalk && !uncacheable && !q.SortLastViewed {
 		if cur, ok := c.browseCache[cursorPrefix+strconv.Itoa(offset)]; ok && pageCursorLive(cur, gen, minBucket) {
 			afterKey = cur.page.Items[0].Key
 		}
@@ -646,7 +662,6 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 		}
 		return core.Page{Items: items, Total: total}, nil
 	}
-	keyOrder := !q.SortLastViewed && len(q.SecondarySorts) == 0 && (q.Sort == "" || (q.Sort == core.SortPopularity && !q.Desc))
 	if !q.SortLastViewed && !keyOrder && len(q.SecondarySorts) == 0 && q.Sort == core.SortPopularity {
 		if unranked, err := c.EpisodesUnranked(ctx); err == nil && unranked {
 			keyOrder = true
@@ -751,13 +766,16 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 		// The cursor is stored even when a write landed during the read:
 		// it only names where this sequential walk reached, and losing it
 		// to background writes would break the chain on a busy catalogue.
-		if keyOrder && len(items) > 0 {
+		if !scopedWalk && keyOrder && len(items) > 0 {
 			last := items[len(items)-1].Key
 			c.browseCache[cursorPrefix+strconv.Itoa(offset+len(items))] = cachedBrowse{
 				page: core.Page{Items: []core.Title{{Key: last}}}, gen: gen, minute: minBucket, at: time.Now(),
 			}
 		}
 		c.cacheMu.Unlock()
+	}
+	if scopedWalk {
+		c.rememberEpisodeWalk(walkKey, items)
 	}
 	return core.Page{Items: items, Total: total}, nil
 }

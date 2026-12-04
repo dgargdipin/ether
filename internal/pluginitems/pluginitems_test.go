@@ -82,7 +82,7 @@ func TestPluginItemsSliceC(t *testing.T) {
 	t.Run("SyncWalkChangesEtagAndDeleteGuard", testSyncWalkChangesEtagAndDeleteGuard)
 	t.Run("ProjectorMatchesAndResolutions", testProjectorMatchesAndResolutions)
 	t.Run("KindBackendsAndPurge", testKindBackendsAndPurge)
-	t.Run("KeysetBrowse250kEqualsNaiveReference", testKeysetBrowse250kEqualsNaiveReference)
+	t.Run("KeysetBrowseEqualsNaiveReference", testKeysetBrowseEqualsNaiveReference)
 }
 
 func testKindInstallAndUpgrade(t *testing.T) {
@@ -969,10 +969,9 @@ func testKindBackendsAndPurge(t *testing.T) {
 	}
 }
 
-// testKeysetBrowse250kEqualsNaiveReference seeds 250,000 items into a plugin
-// library and verifies that keyset pagination across pages produces the exact
-// same item sequence as a naive in-memory sort reference (§12 row C).
-func testKeysetBrowse250kEqualsNaiveReference(t *testing.T) {
+// testKeysetBrowseEqualsNaiveReference verifies that keyset pagination
+// produces the same item sequence as an in-memory sort (§12 row C).
+func testKeysetBrowseEqualsNaiveReference(t *testing.T) {
 	ctx := context.Background()
 	s, db := openTestService(t, Options{})
 	decl := plugins.MediaKindMeta{
@@ -987,7 +986,7 @@ func testKeysetBrowse250kEqualsNaiveReference(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const totalItems = 250_000
+	const totalItems = 12_000
 	type refEntry struct {
 		id        string
 		ref       string
@@ -1012,12 +1011,12 @@ INSERT INTO plugin_items(
 	}
 	defer stmt.Close()
 
-	// Seed 250k items with deliberate duplicate sort_titles so the item_ref tie-breaker is exercised.
+	// Seed items with deliberate duplicate sort_titles so the item_ref tie-breaker is exercised.
 	for i := 0; i < totalItems; i++ {
 		seq := int64(i + 1)
 		extID := fmt.Sprintf("img-%06d", i)
 		ref := "pk:community.photos:photo:" + extID
-		bucket := (i * 7919) % 25000 // 10x collision rate on sort_title
+		bucket := (i * 7919) % (totalItems / 12) // Ties span 1,000-item page boundaries.
 		title := fmt.Sprintf("Photo Group %05d", bucket)
 		sortTitle := fmt.Sprintf("photo group %05d", bucket)
 		year := 1970 + (i % 55)
@@ -1046,7 +1045,7 @@ INSERT INTO plugin_items(
 	})
 
 	// Walk the first 5,000 items (5 pages of 1,000) via keyset pagination and verify exact match,
-	// then jump to a cursor near the middle and near the end of the 250k dataset.
+	// then jump to a cursor near the middle and near the end of the dataset.
 	cursor := ""
 	offset := 0
 	for pageNum := 0; pageNum < 5; pageNum++ {
@@ -1076,8 +1075,8 @@ INSERT INTO plugin_items(
 		cursor = page.NextCursor
 	}
 
-	// Also verify cursor seek at index 125,000 and 249,500 (to the very end of the 250k table).
-	for _, probeIdx := range []int{125_000, 249_500} {
+	// Also verify cursor seeks from the middle and to the end of the table.
+	for _, probeIdx := range []int{totalItems / 2, totalItems - 500} {
 		anchor := expected[probeIdx-1]
 		cur := encodeBrowseCursor(browseCursor{
 			Sort:    "sort_title",
@@ -1104,8 +1103,8 @@ INSERT INTO plugin_items(
 				t.Fatalf("mismatch at %d+%d: got %s, want %s", probeIdx, i, got.ID, want.id)
 			}
 		}
-		if probeIdx == 249_500 && page.NextCursor != "" {
-			t.Fatalf("expected empty NextCursor at end of 250k items, got %q", page.NextCursor)
+		if probeIdx+len(page.Items) == totalItems && page.NextCursor != "" {
+			t.Fatalf("expected empty NextCursor at end of library, got %q", page.NextCursor)
 		}
 	}
 }

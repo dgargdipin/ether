@@ -226,6 +226,23 @@ func TestParsePrivateFrameMarkerOffsetNZB(t *testing.T) {
 	}
 }
 
+func TestNameFromSubjectWithLoneClosingQuote(t *testing.T) {
+	const name = "Opening Scene - Part One [Extended Cut].mp4"
+	cases := map[string]string{
+		name + `" - yEnc (1/10)`:                               name,
+		name + ` - yEnc (1/10)`:                                name,
+		`"` + name + `" - yEnc (1/10)`:                         name,
+		`[1/3] "Show Collection/Screenshots.zip" - yEnc (1/2)`: "Screenshots.zip",
+		`[1/3] Show Collection/Screenshots.zip" - yEnc (1/2)`:  "Screenshots.zip",
+		`Show Collection Part 1.7z.001" (1/2)`:                 "Show Collection Part 1.7z.001",
+	}
+	for subject, want := range cases {
+		if got := NameFromSubject(subject); got != want {
+			t.Errorf("NameFromSubject(%q) = %q, want %q", subject, got, want)
+		}
+	}
+}
+
 func TestNameFromSubjectRealWorldUnquoted(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -61,6 +61,9 @@ func (s *State) hideContinue(ctx context.Context, uid int64, key core.RatingKey,
 	if err := saveTx(ctx, tx, uid, cur); err != nil {
 		return err
 	}
+	if err := clearListingTx(ctx, tx, uid); err != nil {
+		return err
+	}
 	identity, err := continueIdentity(ctx, tx, key)
 	if err != nil {
 		return err

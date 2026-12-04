@@ -44,12 +44,18 @@ type Thumbnails struct {
 	sem    chan struct{}
 	wg     sync.WaitGroup
 
-	mu      sync.Mutex
-	entries map[string]*thumbEntry
-	running map[string]*thumbJob
-	seq     uint64
-	rev     uint64
-	closed  bool
+	mu              sync.Mutex
+	entries         map[string]*thumbEntry
+	running         map[string]*thumbJob
+	seq             uint64
+	rev             uint64
+	closed          bool
+	disabled        bool
+	demand          bool
+	cacheDir        string
+	waitForPlayback func(context.Context) (context.Context, func(), error)
+	previewInput    func(context.Context, string) (string, func(), error)
+	hardware        func() string
 }
 
 var (
@@ -62,6 +68,13 @@ const thumbReadBehind = 30 * time.Second
 // ThumbOptions tunes a Thumbnails store. Runner and FFmpeg are required;
 // zero limits take the defaults documented on each field.
 type ThumbOptions struct {
+	CacheDir        string
+	OnDemand        bool
+	Disabled        bool
+	WaitForPlayback func(context.Context) (context.Context, func(), error)
+	PreviewInput    func(context.Context, string) (string, func(), error)
+	Hardware        func() string
+
 	Runner Runner
 	FFmpeg string
 	Logger *slog.Logger
@@ -79,9 +92,12 @@ type ThumbOptions struct {
 }
 
 type thumbJob struct {
-	cancel   context.CancelFunc
-	canceled bool
-	pending  *core.TrickplaySource
+	cancel       context.CancelFunc
+	canceled     bool
+	pending      *core.TrickplaySource
+	source       core.TrickplaySource
+	tap          *previewTap
+	tapPublished bool
 }
 
 type thumbEntry struct {
@@ -127,7 +143,9 @@ func NewThumbnails(o ThumbOptions) *Thumbnails {
 	} else if o.BatchPause == 0 {
 		o.BatchPause = 4 * time.Second
 	}
-	if o.MaxConcurrent <= 0 {
+	if o.OnDemand {
+		o.MaxConcurrent = 1
+	} else if o.MaxConcurrent <= 0 {
 		o.MaxConcurrent = 2
 	}
 	if o.MaxBytes <= 0 {
@@ -141,6 +159,7 @@ func NewThumbnails(o ThumbOptions) *Thumbnails {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Thumbnails{
+		disabled: o.Disabled, demand: o.OnDemand, cacheDir: o.CacheDir, waitForPlayback: o.WaitForPlayback, previewInput: o.PreviewInput, hardware: o.Hardware,
 		runner: o.Runner, ffmpeg: o.FFmpeg, log: o.Logger.With("component", "trickplay"),
 		interval: o.Interval, width: o.Width, quality: o.Quality,
 		frameTimeout: o.FrameTimeout, batchFrames: o.BatchFrames, batchPause: o.BatchPause,
@@ -187,7 +206,7 @@ func (t *Thumbnails) EnsureTrickplay(_ context.Context, src core.TrickplaySource
 		return
 	}
 	t.mu.Lock()
-	if t.closed {
+	if t.closed || t.disabled || (t.demand && (src.Request == nil || len(t.running) >= t.maxReleases && t.running[src.ReleaseID] == nil)) {
 		t.mu.Unlock()
 		return
 	}
@@ -201,20 +220,21 @@ func (t *Thumbnails) EnsureTrickplay(_ context.Context, src core.TrickplaySource
 		e.availableUntil = src.AvailableUntil
 	}
 	if job := t.running[src.ReleaseID]; job != nil {
-		if job.canceled {
+		if job.canceled || t.demand {
 			next := src
 			job.pending = &next
 		}
 		t.mu.Unlock()
 		return
 	}
-	if e.complete || time.Now().Before(e.retryAt) {
+	if (!t.demand && e.complete) || time.Now().Before(e.retryAt) {
 		t.mu.Unlock()
 		return
 	}
 	e.dead = false
 	jobCtx, cancel := context.WithCancel(t.ctx)
-	t.running[src.ReleaseID] = &thumbJob{cancel: cancel}
+	t.running[src.ReleaseID] = &thumbJob{cancel: cancel, source: src}
+	t.evictLocked(src.ReleaseID)
 	t.wg.Add(1)
 	t.mu.Unlock()
 	go t.generate(jobCtx, src)
@@ -237,19 +257,30 @@ func (t *Thumbnails) TrickplayAvailable(releaseID string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e, ok := t.entries[releaseID]
-	return ok && !e.dead
+	return !t.disabled && ok && !e.dead
 }
 
 // TrickplayBIF implements core.TrickplayProvider.
 func (t *Thumbnails) TrickplayBIF(releaseID string) ([]byte, bool) {
 	t.mu.Lock()
 	e, ok := t.entries[releaseID]
-	if !ok {
+	if t.disabled || !ok {
 		t.mu.Unlock()
 		return nil, false
 	}
 	t.touchLocked(e)
 	frames := e.snapshotLocked()
+	if t.demand {
+		frames = make([]BIFFrame, 0)
+		for _, tm := range intervalSlots(e.duration, core.TrickplayCoarseInterval) {
+			raw := e.frames[tm]
+			if len(raw) == 0 {
+				t.mu.Unlock()
+				return nil, false
+			}
+			frames = append(frames, BIFFrame{Time: tm, JPEG: raw})
+		}
+	}
 	t.mu.Unlock()
 	if len(frames) == 0 {
 		return nil, false
@@ -266,7 +297,7 @@ func (t *Thumbnails) TrickplayFrame(releaseID string, at time.Duration) ([]byte,
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e, ok := t.entries[releaseID]
-	if !ok {
+	if t.disabled || !ok {
 		return nil, false
 	}
 	t.touchLocked(e)
@@ -282,10 +313,13 @@ func (t *Thumbnails) TrickplayFrame(releaseID string, at time.Duration) ([]byte,
 	}
 	switch {
 	case found:
+		if t.demand && best < at-at%core.TrickplayCoarseInterval {
+			return nil, false
+		}
 		return append([]byte(nil), e.frames[best]...), true
 	case len(e.fallback) > 0:
 		return append([]byte(nil), e.fallback...), true
-	case haveFirst:
+	case haveFirst && !t.demand:
 		return append([]byte(nil), e.frames[first]...), true
 	}
 	return nil, false
@@ -298,7 +332,7 @@ func (t *Thumbnails) SetTrickplayFallback(releaseID string, jpeg []byte) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed {
+	if t.closed || t.disabled {
 		return
 	}
 	e := t.entryLocked(releaseID)
@@ -318,7 +352,7 @@ func (t *Thumbnails) TrickplayState(releaseID string, duration time.Duration) (c
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e, ok := t.entries[releaseID]
-	if !ok || e.dead {
+	if t.disabled || !ok || e.dead {
 		return core.TrickplayState{}, false
 	}
 	sample := e.sampleJPEGLocked()
@@ -342,7 +376,7 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e, ok := t.entries[releaseID]
-	if !ok || e.dead {
+	if t.disabled || !ok || e.dead {
 		return core.TrickplaySheetSnapshot{}, false
 	}
 	sample := e.sampleJPEGLocked()
@@ -359,6 +393,14 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 			continue
 		}
 		fallback = true
+		if t.demand {
+			at := time.Duration(startSlot+i) * t.interval
+			if raw := e.frames[at-at%core.TrickplayCoarseInterval]; len(raw) > 0 {
+				cells[i] = raw
+				drawn = true
+				continue
+			}
+		}
 		if len(e.fallback) > 0 {
 			cells[i] = e.fallback
 			drawn = true
@@ -670,10 +712,10 @@ func (t *Thumbnails) generate(ctx context.Context, src core.TrickplaySource) {
 		delete(t.running, src.ReleaseID)
 		// Restart only after the canceled extraction has exited. Keep the waitgroup
 		// reservation across the handoff so Close cannot return before the restart.
-		if job.pending != nil && !t.closed {
+		if job.pending != nil && !t.closed && !t.disabled {
 			next := *job.pending
 			jobCtx, cancel := context.WithCancel(t.ctx)
-			t.running[src.ReleaseID] = &thumbJob{cancel: cancel}
+			t.running[src.ReleaseID] = &thumbJob{cancel: cancel, source: next}
 			t.wg.Add(1)
 			go t.generate(jobCtx, next)
 		}
@@ -683,6 +725,10 @@ func (t *Thumbnails) generate(ctx context.Context, src core.TrickplaySource) {
 	case t.sem <- struct{}{}:
 		defer func() { <-t.sem }()
 	case <-ctx.Done():
+		return
+	}
+	if t.demand {
+		t.generateRequested(ctx, src)
 		return
 	}
 	plan, slotTimes := slotPlan(src.Info.Duration, t.interval, src.Info.Keyframes)

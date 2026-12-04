@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/frontend"
+
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
@@ -84,6 +86,9 @@ func (s *Server) handleActivityDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdaterCheck(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg().OperatorPolicy().AdmitHTTP(w, frontend.OperatorUpdates) {
+		return
+	}
 	// Ether is upgraded by its native manager, not the PMS binary updater. The
 	// measured unavailable/manual-install result resolves Plex Web's check UI.
 	s.publishNotification(model.NotificationContainer{Type: "update.statechange", Size: 1,

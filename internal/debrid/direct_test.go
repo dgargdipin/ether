@@ -63,6 +63,7 @@ type directRig struct {
 	mu                       sync.Mutex
 	addonHeaders, cdnHeaders []string
 	cdnFail                  atomic.Int64 // answer this many CDN requests with 403
+	cdnThrottled             atomic.Bool
 	svc                      *Service
 }
 
@@ -78,6 +79,11 @@ func newDirectRig(t *testing.T, cfg config.Debrid) *directRig {
 		r.mu.Lock()
 		r.cdnHeaders = append(r.cdnHeaders, req.Header.Get("X-Addon-Key"))
 		r.mu.Unlock()
+		if r.cdnThrottled.Load() {
+			w.Header().Set("Retry-After", "300")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
 		if r.cdnFail.Load() > 0 {
 			r.cdnFail.Add(-1)
 			http.Error(w, "expired", http.StatusForbidden)
@@ -173,6 +179,34 @@ func TestDirectPayloadProbesTheAddonLink(t *testing.T) {
 	}
 	if len(r.cdnHeaders) != 1 || r.cdnHeaders[0] != "" {
 		t.Fatalf("addon header followed the redirect to another origin: %v", r.cdnHeaders)
+	}
+}
+
+func TestDirectPayloadSkipsCoolingRedirectHost(t *testing.T) {
+	r := newDirectRig(t, config.Debrid{})
+	e := NewEngine(r.svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache(), HedgeDelay: -1})
+	defer e.Close()
+	clock := &testClock{t: time.Now()}
+	e.now = clock.now
+	r.cdnThrottled.Store(true)
+	ctx := t.Context()
+	for _, id := range []string{"original", "alternate"} {
+		rel := r.release("resolve")
+		rel.ID = id
+		if _, err := r.svc.DirectPayload(ctx, rel); !errors.Is(err, ErrRateLimited) {
+			t.Fatalf("%s: cooldown error = %v", id, err)
+		}
+	}
+	if hits := r.cdnHits.Load(); hits != 1 {
+		t.Fatalf("cooling CDN received %d requests", hits)
+	}
+	if _, err := r.svc.DirectPayload(ctx, r.release("same-origin.mkv")); err != nil {
+		t.Fatalf("alternate host could not serve while the CDN cooled: %v", err)
+	}
+	clock.add(5 * time.Minute)
+	r.cdnThrottled.Store(false)
+	if _, err := r.svc.DirectPayload(ctx, r.release("resolve")); err != nil {
+		t.Fatalf("CDN did not become eligible after Retry-After: %v", err)
 	}
 }
 

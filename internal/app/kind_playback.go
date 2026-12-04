@@ -130,17 +130,8 @@ func (a *App) kindSourceFunc() func(context.Context, *core.Viewer, core.RatingKe
 			if err != nil {
 				return nil, core.Release{}, err
 			}
-			rel := media.Release
-			if rel.ID == "" {
-				rel.ID = "kind:" + key.String()
-			}
-			if rel.Size <= 0 {
-				rel.Size = media.Size
-			}
-			if ms := media.MediaSource; ms != nil && ms.Size() == media.Size && ms.ReleaseID() == rel.ID {
-				return ms, rel, nil
-			}
-			return wrapKindMediaSource(media, rel.ID), rel, nil
+			source, release := kindMediaCandidate(media, key)
+			return source, release, nil
 		}
 		in.Open = func(octx context.Context) (core.MediaSource, error) {
 			ms, _, err := in.OpenCandidate(octx, nil)
@@ -148,6 +139,20 @@ func (a *App) kindSourceFunc() func(context.Context, *core.Viewer, core.RatingKe
 		}
 		return in, nil
 	}
+}
+
+func kindMediaCandidate(media *frontend.KindMedia, key core.RatingKey) (core.MediaSource, core.Release) {
+	rel := media.Release
+	if rel.ID == "" {
+		rel.ID = "kind:" + key.String()
+	}
+	if rel.Size <= 0 {
+		rel.Size = media.Size
+	}
+	if ms := media.MediaSource; ms != nil && ms.Size() == media.Size && ms.ReleaseID() == rel.ID {
+		return ms, rel
+	}
+	return wrapKindMediaSource(media, rel.ID), rel
 }
 
 // wrapKindMediaSource adapts a frontend.KindMedia into a core.MediaSource while
@@ -239,6 +244,11 @@ func (k *kindMediaSource) BufferedAhead() int64 {
 func (k *kindMediaSource) SetPlaybackDuration(d time.Duration) {
 	if ps, ok := k.inner.(core.PlaybackDurationSetter); ok {
 		ps.SetPlaybackDuration(d)
+	}
+}
+func (k *kindMediaSource) SetPlaybackRate(bytesPerSecond int64) {
+	if ps, ok := k.inner.(core.PlaybackRateSetter); ok {
+		ps.SetPlaybackRate(bytesPerSecond)
 	}
 }
 func (k *kindMediaSource) SetDamageHandler(handler func(int64, int64) bool) {

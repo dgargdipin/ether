@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/egress"
 )
 
 // CommunityClient reads only data visible to the owner's Plex account.
@@ -203,7 +205,8 @@ func (c *CommunityClient) query(ctx context.Context, token, query string, variab
 	}
 	client := c.Client
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		client = egress.Client(egress.CapPlexTV, 30*time.Second)
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
 
 	maxRetries := c.maxRetries()

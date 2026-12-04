@@ -247,3 +247,34 @@ func (e *recordedPlexEncoder) ForwardGrantMedia(w http.ResponseWriter, r *http.R
 	e.grantForwards++
 	return e.ForwardEncodedMedia(w, r, id)
 }
+
+func TestStandaloneHLSAttachesAdmittedReplaySource(t *testing.T) {
+	f := newFixture()
+	t.Cleanup(func() { _ = f.srv.Close() })
+	const playID, releaseID = "opened-play", "release-a"
+	ps := &core.PlaySession{
+		ID: playID, Key: core.MovieKey(550),
+		Source:     &playedSource{id: releaseID, size: 100},
+		Resolution: &core.Resolution{Release: core.Release{ID: releaseID}},
+	}
+	f.playback.sessions[playID] = ps
+	req := core.HLSRequest{SessionID: "local-hls", InputURL: f.playback.InputURL(playID), ReleaseID: releaseID}
+	for _, tc := range []struct {
+		name, input, release, want string
+	}{
+		{"same admission", req.InputURL, releaseID, core.SourceRevision(ps)},
+		{"old input generation", req.InputURL + "-old", releaseID, ""},
+		{"different release", req.InputURL, "release-b", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req.InputURL, req.ReleaseID = tc.input, tc.release
+			s, err := f.srv.startPlexHLS(t.Context(), nil, playID, req.SessionID, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := s.(*fakeHLS).req.ReplaySource; got != tc.want {
+				t.Fatalf("replay source = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

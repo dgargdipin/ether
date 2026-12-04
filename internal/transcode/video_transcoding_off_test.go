@@ -8,6 +8,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
 func TestVideoTranscodingOffRejectsEncodeAllowsCopyAndAudioConversion(t *testing.T) {
@@ -240,4 +241,43 @@ func TestPerViewerNoVideoTranscodeRejectsEncodeAllowsCopyAndOverridesAlwaysEncod
 	if conflictDec.Kind != core.DecisionRemux || !conflictDec.VideoCopy {
 		t.Fatalf("NoVideoTranscode must override AlwaysEncodeVideo: got %+v, want remux with VideoCopy=true", conflictDec)
 	}
+}
+
+func TestOperatorPolicyBlocksLiveAndSyntheticVideo(t *testing.T) {
+	t.Setenv(operatorpolicy.DisableEnv, operatorpolicy.VideoEncode)
+	store, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newTestManager(t, newFakeRunner(), store.Read().Transcode)
+	if got := m.Capability(); !got.NoticeInformational || got.Notice != hardwareProbingSkipped {
+		t.Fatalf("expected an informational policy notice, got %+v", got)
+	}
+	ctx := context.Background()
+	for _, proto := range []string{core.ProtocolHLS, core.ProtocolDASH, core.ProtocolHTTP} {
+		req := transcodeRequest(t, "live-policy")
+		req.LiveInput = true
+		req.Protocol = proto
+		if _, err := m.StartHLS(ctx, req); !errors.Is(err, ErrVideoTranscodingDisabled) {
+			t.Errorf("live %s video: %v", proto, err)
+		}
+	}
+	req := remuxRequest(t, "slate-policy", 10*time.Minute)
+	req.SlateText = []string{"Playback unavailable"}
+	if _, err := m.StartHLS(ctx, req); !errors.Is(err, ErrVideoTranscodingDisabled) {
+		t.Errorf("synthetic video: %v", err)
+	}
+	if _, err := m.StartEncoder(ctx, EncoderRequest{}); !errors.Is(err, ErrVideoTranscodingDisabled) {
+		t.Errorf("continuous video: %v", err)
+	}
+	audio := remuxRequest(t, "allowed-audio", 10*time.Minute)
+	caps := appleTV
+	caps.AlwaysEncodeVideo = true
+	d := m.Decide(audio.Info, caps, allow())
+	if !d.VideoCopy || d.AudioCopy {
+		t.Fatalf("expected video copy and audio conversion, got %+v", d)
+	}
+	audio.Decision, audio.LiveInput = d, true
+	s := startSession(t, m, audio)
+	defer m.Stop(s.ID())
 }

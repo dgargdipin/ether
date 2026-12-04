@@ -9,6 +9,7 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	"image/png"
+	"math"
 
 	"github.com/HugoSmits86/nativewebp"
 	_ "golang.org/x/image/webp"
@@ -17,11 +18,12 @@ import (
 // RasterTransform describes the requested output. Zero dimensions leave an
 // axis unconstrained when fitting, and Quality zero uses the encoder default.
 type RasterTransform struct {
-	Width, Height int
-	Quality       int
-	Fit           bool
-	Format        string
-	Blur          bool
+	Width, Height  int
+	Quality        int
+	Fit            bool
+	Cover, Upscale bool
+	Format         string
+	Blur           bool
 }
 
 func (t RasterTransform) changesRaster(contentType string) bool {
@@ -50,6 +52,9 @@ func RasterVariant(ctx context.Context, cache VariantCache, data []byte, content
 	} else {
 		w, h := fitKeySize(data, transform)
 		key := fmt.Sprintf("raster-transform-v2/%d/%d/%s/%t/%t/%d", w, h, transform.Format, transform.Fit, transform.Blur, transform.Quality)
+		if transform.Cover || transform.Upscale {
+			key = fmt.Sprintf("raster-transform-v3/%d/%d/%s/%t/%d", w, h, transform.Format, transform.Blur, transform.Quality)
+		}
 		out, outType, err = cache.Variant(ctx, data, contentType, key, render)
 	}
 	// Fitting only makes a picture smaller. When it fails (an oversized or
@@ -71,6 +76,9 @@ func fitKeySize(data []byte, transform RasterTransform) (int, int) {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 		return transform.Width, transform.Height
+	}
+	if transform.Cover || transform.Upscale {
+		return scaledSize(cfg, transform)
 	}
 	w, h := cfg.Width, cfg.Height
 	if transform.Width > 0 {
@@ -96,7 +104,12 @@ func transformRaster(data []byte, contentType string, transform RasterTransform)
 	if transform.Format != "jpeg" && contentType != "image/jpeg" {
 		transform.Quality = 0
 	}
-	if transform.Fit {
+	if transform.Fit && (transform.Cover || transform.Upscale) {
+		transform.Width, transform.Height = scaledSize(cfg, transform)
+		if transform.Width == cfg.Width && transform.Height == cfg.Height && transform.Format == "" && !transform.Blur && transform.Quality == 0 {
+			return data, contentType, nil
+		}
+	} else if transform.Fit {
 		maxWidth, maxHeight := cfg.Width, cfg.Height
 		if transform.Width > 0 {
 			maxWidth = min(maxWidth, transform.Width)
@@ -175,4 +188,29 @@ func transformRaster(data []byte, contentType string, transform RasterTransform)
 		return nil, "", err
 	}
 	return out.Bytes(), contentType, nil
+}
+
+// scaledSize preserves the source aspect ratio. A cover request uses the
+// larger scale factor, so either axis can overflow the requested box.
+func scaledSize(cfg image.Config, transform RasterTransform) (int, int) {
+	ratio := 1.0
+	w, h := min(transform.Width, 4000), min(transform.Height, 4000)
+	switch {
+	case w > 0 && h > 0:
+		x, y := float64(w)/float64(cfg.Width), float64(h)/float64(cfg.Height)
+		ratio = min(x, y)
+		if transform.Cover {
+			ratio = max(x, y)
+		}
+	case w > 0:
+		ratio = float64(w) / float64(cfg.Width)
+	case h > 0:
+		ratio = float64(h) / float64(cfg.Height)
+	}
+	if !transform.Upscale {
+		ratio = min(1, ratio)
+	}
+	ratio = min(ratio, 4000/float64(max(cfg.Width, cfg.Height)))
+	return max(1, min(4000, int(math.Round(float64(cfg.Width)*ratio)))),
+		max(1, min(4000, int(math.Round(float64(cfg.Height)*ratio))))
 }

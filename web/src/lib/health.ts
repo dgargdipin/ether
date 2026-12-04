@@ -1,3 +1,6 @@
+import { configFieldMessage, configFieldTarget } from "./config-fields";
+import { settingsIndex } from "./settings-index";
+import type { FieldError } from "./types";
 import { t, tn } from "../i18n";
 import {
   formatBytes,
@@ -13,6 +16,7 @@ export type HealthLevel = "ok" | "warn" | "error" | "off" | "unknown";
 
 export interface HealthItem {
   id:
+    | "configuration"
     | "debrid"
     | "iptv"
     | "usenet"
@@ -23,6 +27,8 @@ export interface HealthItem {
     | "remote"
     | "plexdirect"
     | "storage"
+    | "clients"
+    | "artwork"
     | "transcode";
   label: string;
   level: HealthLevel;
@@ -153,6 +159,12 @@ export function usenetProblem(state: unknown, lastError?: unknown): string | nul
     lower.includes("deadline exceeded") ||
     lower.includes("timed out")
   ) {
+    if (
+      !lower.includes("dial tcp") &&
+      (lower.includes("nntp:") || lower.includes("stat pipeline") || lower.includes("read tcp"))
+    ) {
+      return t("Provider timed out responding to NNTP commands.");
+    }
     return t("Connection timed out. Check the host and port.");
   }
   return t("Could not connect to this provider. Check the host and port.");
@@ -755,6 +767,10 @@ export function plexDirectHealth(v: unknown, now = new Date()): HealthItem {
   };
   if (!isPlainObject(v))
     return { ...base, level: "unknown", summary: t("Not reported"), details: [] };
+  if (v.plexDirectCertNotNeeded === true) {
+    const label = t("Not needed");
+    return { ...base, level: "ok", summary: label, statusLabel: label, details: [] };
+  }
   const cert = isPlainObject(v.cert) ? v.cert : null;
   if (!cert || cert.present !== true) {
     return {
@@ -863,11 +879,12 @@ export function transcodeHealth(v: unknown): HealthItem | null {
   const text = playback || notice;
   if (!text) return null;
   const details = playback && notice && playback !== notice ? [notice] : [];
+  const informational = v.noticeInformational === true && !playback;
   return {
     id: "transcode",
     label: t("Transcoding"),
     href: "/playback/transcoding",
-    level: "warn",
+    level: informational ? "off" : "warn",
     summary: text,
     details,
   };
@@ -996,10 +1013,88 @@ function plexConnectionHealth(remote: unknown, now: Date): HealthItem[] {
   return [remoteHealth(remote), plexDirectHealth(remote, now)];
 }
 
+/**
+ * Image hosts whose recent fetches all failed. Cached artwork keeps showing,
+ * so a blocked host otherwise only shows as new posters staying blank.
+ */
+export function artworkHealth(v: unknown): HealthItem | null {
+  if (!isPlainObject(v) || !Array.isArray(v.failing)) return null;
+  const hosts = v.failing.filter(isPlainObject).filter((h) => str(h.host));
+  if (hosts.length === 0) return null;
+  const reason = t("Images can't be fetched from {hosts}", {
+    hosts: hosts.map((h) => str(h.host)).join(", "),
+  });
+  const name = str(v.node);
+  return {
+    id: "artwork",
+    label: t("Artwork"),
+    href: "/metadata",
+    level: "warn",
+    summary: name ? t("{name}: {reason}", { name, reason }) : reason,
+    note: t("New posters stay blank until Ether can reach the host. Cached images still show."),
+    details: hosts.map((h) =>
+      str(h.loopback)
+        ? t(
+            "{host} resolves to {address}, this server itself. Check the DNS this server uses (a VPN, an ad blocker or a DNS filter).",
+            { host: str(h.host), address: str(h.loopback) },
+          )
+        : t("{host}: {error}", { host: str(h.host), error: str(h.lastError) }),
+    ),
+  };
+}
+
+/** Missing pre-seeded web clients when ETHER_CLIENTS_DIR is read-only. */
+export function clientsHealth(v: unknown): HealthItem | null {
+  if (!isPlainObject(v) || v.readOnly !== true) return null;
+  const vela = isPlainObject(v.vela) ? v.vela : null;
+  const jf = isPlainObject(v.jellyfinWeb) ? v.jellyfinWeb : null;
+  const velaMissing = vela?.missing === true;
+  const jfMissing = jf?.missing === true;
+  if (!velaMissing && !jfMissing) return null;
+  const envVar = str(v.variable) || "ETHER_CLIENTS_DIR";
+  const details: string[] = [];
+  if (velaMissing) {
+    details.push(
+      t("Expected {path} in the read-only {name} directory. Automatic downloads are disabled.", {
+        path: str(vela?.expected) || "vela/index.html",
+        name: envVar,
+      }),
+    );
+  }
+  if (jfMissing) {
+    details.push(
+      t("Expected {path} in the read-only {name} directory. Automatic downloads are disabled.", {
+        path: str(jf?.expected) || "jellyfin-web",
+        name: envVar,
+      }),
+    );
+  }
+  const summary =
+    velaMissing && jfMissing
+      ? t("Vela and Jellyfin Web are missing from {name}", { name: envVar })
+      : velaMissing
+        ? t("Vela is missing from {name}", { name: envVar })
+        : t("Jellyfin Web is missing from {name}", { name: envVar });
+  return {
+    id: "clients",
+    label: t("Web clients"),
+    level: "warn",
+    statusLabel: t("Needs attention"),
+    summary,
+    details,
+    href:
+      velaMissing && !jfMissing
+        ? "/apps/vela"
+        : jfMissing && !velaMissing
+          ? "/apps/jellyfin"
+          : "/apps",
+  };
+}
+
 export function computeHealth(
   sections: Record<string, unknown> | undefined,
   now = new Date(),
-  opts?: { plexEnabled?: boolean },
+  opts?: { plexEnabled?: boolean; configWarnings?: FieldError[] | null },
 ): HealthItem[] {
   const s = sections ?? {};
   const plexOn = opts?.plexEnabled !== false;
@@ -1010,10 +1105,27 @@ export function computeHealth(
     catalogHealth(s.catalog, now),
     databaseHealth(s.database, now),
     storageHealth(s.storage),
+    clientsHealth(s.clients),
+    artworkHealth(s.artwork),
     ...(plexOn ? plexConnectionHealth(s.remote, now) : []),
   ].filter((item): item is HealthItem => item !== null);
   const transcode = transcodeHealth(s.hwaccel);
   if (transcode) items.push(transcode);
+  if (opts?.configWarnings?.length) {
+    const index = settingsIndex();
+    const problems = opts.configWarnings.map((problem) => ({
+      ...configFieldTarget(problem.field, index, problem.item),
+      message: configFieldMessage(problem),
+    }));
+    items.push({
+      id: "configuration",
+      label: t("Settings"),
+      level: "warn",
+      summary: t("Saved settings need attention"),
+      details: problems.map(({ label, message }) => `${label} — ${message}`),
+      href: problems.find(({ href }) => href)?.href ?? "/server",
+    });
+  }
   return items;
 }
 
@@ -1092,6 +1204,8 @@ export interface NowPlaying {
   viewerState?: string;
   /** True only when the client explicitly reported paused. */
   paused?: boolean;
+  /** True when a long pause released conversion resources. */
+  resourcesReleased?: boolean;
   /** Viewer-experience accounting on the live session, when playback was requested. */
   startMs?: number | null;
   bufferEvents?: number | null;
@@ -1216,6 +1330,9 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       ...(liveness ? { liveness } : {}),
       ...(viewerState ? { viewerState } : {}),
       ...(paused ? { paused } : {}),
+      ...(isPlainObject(s.encoder) && s.encoder.phase === "released"
+        ? { resourcesReleased: true }
+        : {}),
       ...(exp ? { startMs, bufferEvents, bufferMs } : {}),
     };
   });

@@ -30,6 +30,10 @@ const (
 	Size    = 32062514
 )
 
+// ErrManagedMissing is returned when ReadOnly is true and the verified
+// Jellyfin Web build is not present in Dir.
+var ErrManagedMissing = errors.New("Jellyfin Web is not present in the read-only clients directory")
+
 // Extraction limits guard the disk against a hostile or corrupt archive.
 const (
 	maxExtractedBytes = 200 << 20 // 200 MiB
@@ -50,6 +54,9 @@ type Installer struct {
 	// Dir is the install root: Dir/Version holds the extracted files, and a
 	// ".complete" marker beside it records the verified version and sha.
 	Dir string
+	// ReadOnly disables runtime downloads and disk writes (used when
+	// ETHER_CLIENTS_DIR points to a read-only pre-seeded directory).
+	ReadOnly bool
 	// HTTP downloads the artifact. It should go through Ether's egress when a
 	// client is available to the caller; nil falls back to a plain client.
 	HTTP *http.Client
@@ -72,8 +79,7 @@ type flight struct {
 	err  error
 }
 
-// VerifyState proves the pinned artifact is trustworthy and reports whether a
-// file's sha256 matches. It is used by the extractor and by tests.
+// New constructs an Installer for dir.
 func New(dir string, httpClient *http.Client) *Installer {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 5 * time.Minute}
@@ -86,6 +92,16 @@ func New(dir string, httpClient *http.Client) *Installer {
 		Size:   Size,
 		now:    time.Now,
 	}
+}
+
+// Ready reports whether dir contains a verified Jellyfin Web install for the
+// pinned Version and SHA256 without writing to disk or starting a download.
+func Ready(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	_, ok := New(dir, nil).verifyMarker()
+	return ok
 }
 
 // Status is the observable state of the local install.
@@ -109,6 +125,9 @@ func (in *Installer) State() (Status, error) {
 	if _, ok := in.verifyMarker(); ok {
 		return StatusReady, nil
 	}
+	if in.ReadOnly {
+		return StatusFailed, ErrManagedMissing
+	}
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	if in.flight != nil {
@@ -130,6 +149,9 @@ func (in *Installer) Begin() (Status, error) {
 	}
 	if _, ok := in.verifyMarker(); ok {
 		return StatusReady, nil
+	}
+	if in.ReadOnly {
+		return StatusFailed, ErrManagedMissing
 	}
 	in.mu.Lock()
 	running := in.flight != nil
@@ -159,6 +181,9 @@ func (in *Installer) Ensure(ctx context.Context) (string, error) {
 	}
 	if dir, ok := in.verifyMarker(); ok {
 		return dir, nil
+	}
+	if in.ReadOnly {
+		return "", ErrManagedMissing
 	}
 
 	in.mu.Lock()

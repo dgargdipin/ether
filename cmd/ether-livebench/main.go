@@ -113,7 +113,7 @@ func run() error {
 		return err
 	}
 	defer db.Close()
-	fetcher := usenet.New(cfg.Usenet.Providers, usenet.Options{Logger: log, Balanced: cfg.Usenet.Balanced(), TraceProtocol: *trace})
+	fetcher := usenet.New(cfg.Usenet.Providers, usenet.Options{Logger: log, Balanced: cfg.Usenet.Balanced(), PrefetchFraction: cfg.Usenet.PrefetchFraction(), TraceProtocol: *trace})
 	defer fetcher.Close()
 	cache, err := segcache.Open(filepath.Join(dir, "cache"), 2<<30, log)
 	if err != nil {

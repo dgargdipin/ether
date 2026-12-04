@@ -349,6 +349,9 @@ func (b *Broker) playSource(s *brokerSession) string {
 
 func (b *Broker) openSubtitle(s *brokerSession, id, format string) (io.ReadCloser, string, error) {
 	source := b.playSource(s)
+	if id != "" && id == s.startupSubtitleID && b.deps.OpenStartupSubtitle != nil {
+		return b.deps.OpenStartupSubtitle(id, format, source)
+	}
 	if b.deps.OpenSubtitleFrom != nil && source != "" {
 		return b.deps.OpenSubtitleFrom(id, format, source)
 	}

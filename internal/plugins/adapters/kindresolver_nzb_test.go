@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/stats"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -69,7 +72,12 @@ func TestPluginNZBConformance(t *testing.T) {
 	mgr := newznab.NewManager(db, []config.Indexer{{ID: "test-indexer", Name: "Test", URL: server.URL, Enabled: true}},
 		newznab.Options{Vault: library, PluginReferences: sealer})
 	t.Cleanup(mgr.Close)
-	r := NewKindResolver(KindResolverDeps{Indexer: mgr, PluginNZBs: mgr, Engine: &keylessCheckEngine{}})
+	history := resolver.New(mgr, nil, db, config.Defaults(""), resolver.Options{})
+	t.Cleanup(func() { _ = history.Close() })
+	metrics := stats.New(db, stats.Options{})
+	t.Cleanup(func() { _ = metrics.Close(context.WithoutCancel(ctx)) })
+	t.Cleanup(mgr.Subscribe(metrics.ObserveIndexer))
+	r := NewKindResolver(KindResolverDeps{Indexer: mgr, PluginNZBs: mgr, Engine: &keylessCheckEngine{}, Resolver: history})
 	t.Cleanup(r.Close)
 	search, err := r.ResolveSources(ctx, "plugin.one", core.SourceQuery{Kind: "indexer_search", Query: "Artist Album", Category: "music"})
 	if err != nil || len(search) != 1 || search[0].NZBRef == "" || search[0].NZBURL != core.PluginNZBRefPrefix+search[0].NZBRef {
@@ -145,6 +153,37 @@ func TestPluginNZBConformance(t *testing.T) {
 	}
 	storeRef := got[0].NZBRef
 	hint := core.ReleaseHint{NZBRef: storeRef}
+	t.Run("opaque reference attribution", func(t *testing.T) {
+		playCtx := core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
+		item := core.KindItem{Key: core.PluginKey(1), Title: "Track"}
+		for _, src := range []core.PlayableSource{
+			{Pattern: kindstream.PatternRelease, Release: &core.ReleaseHint{NZBRef: candidate.NZBRef}},
+			{URL: "nzb:" + core.PluginNZBRefPrefix + storeRef},
+		} {
+			rel := r.kindDiagnosticRelease(playCtx, src, item.Title)
+			if rel.Indexer != "Test" || rel.IndexerID != "test-indexer" {
+				t.Fatalf("opaque reference did not retain its indexer: %+v", rel)
+			}
+			r.recordKindDecision(playCtx, "plugin.one", item, src, nil, false, nil)
+		}
+		var rows []resolver.HistoryRecord
+		var err error
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+			rows, _, err = history.History(ctx, resolver.HistoryFilter{TitleKey: item.Key})
+			if err != nil || len(rows) == 2 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err != nil || len(rows) != 2 || rows[0].Indexer != "Test" || rows[1].Indexer != "Test" {
+			t.Fatalf("resolver history lost the originating indexer: %+v, %v", rows, err)
+		}
+		var attempts, successes int
+		err = db.QueryRowContext(ctx, `SELECT SUM(grabs), SUM(grab_success) FROM stats_indexer_days WHERE indexer=?`, "Test").Scan(&attempts, &successes)
+		if err != nil || attempts != 1 || successes != 1 {
+			t.Fatalf("indexer stats grabs=%d successes=%d err=%v, want one successful grab", attempts, successes, err)
+		}
+	})
 	play := func(viewer int64) {
 		t.Helper()
 		media, err := r.openRelease(plugins.WithViewer(ctx, viewer), hint)

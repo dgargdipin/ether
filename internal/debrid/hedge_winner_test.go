@@ -193,7 +193,7 @@ func raceGet(t *testing.T, base context.Context, r *engineRig, primary, hedge de
 	slots := make(chan struct{}, 2)
 	ctx, cancel := context.WithTimeout(base, 2*time.Second)
 	t.Cleanup(cancel)
-	resp, _, err := r.eng.get(ctx, "http://media.invalid/file", 0, 3, 4, true, slots)
+	resp, _, err := r.eng.get(ctx, "http://media.invalid/file", 0, 3, 4, true, slots, nil)
 	return resp, err, slots
 }
 
@@ -435,7 +435,7 @@ func TestHedgeCancelWhileHoldingFailure(t *testing.T) {
 	})}
 	r.eng.hedge = &http.Client{Transport: failLeg(429, nil, "slow down", bodies)}
 	slots := make(chan struct{}, 2)
-	resp, _, err := r.eng.get(ctx, "http://media.invalid/file", 0, 3, 4, true, slots)
+	resp, _, err := r.eng.get(ctx, "http://media.invalid/file", 0, 3, 4, true, slots, nil)
 	if !errors.Is(err, context.Canceled) {
 		if err == nil {
 			resp.Body.Close()

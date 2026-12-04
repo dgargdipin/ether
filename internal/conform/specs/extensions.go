@@ -21,30 +21,44 @@ func Extend(protocol string, data []byte) ([]byte, error) {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, err
 	}
-	var components, schemas, plan, properties map[string]json.RawMessage
+	var components, schemas map[string]json.RawMessage
 	if err := json.Unmarshal(doc["components"], &components); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal(components["schemas"], &schemas); err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(schemas["PlaybackPlan"], &plan); err != nil {
-		return nil, err
+	// ProfileCollection gained these fields at the client baseline in
+	// docs/silo-s1.md, after the repository-wide conformance pin.
+	for name, fields := range map[string]map[string]json.RawMessage{
+		"PlaybackPlan": {"livePolicy": siloLivePolicy},
+		"ProfileCollection": {
+			"max_profiles":               json.RawMessage(`{"type":"integer","minimum":1}`),
+			"requests_allowed_supported": json.RawMessage(`{"type":"boolean"}`),
+		},
+	} {
+		var schema, properties map[string]json.RawMessage
+		if err := json.Unmarshal(schemas[name], &schema); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(schema["properties"], &properties); err != nil {
+			return nil, err
+		}
+		if properties == nil {
+			return nil, fmt.Errorf("silo %s has no properties", name)
+		}
+		for field, definition := range fields {
+			properties[field] = definition
+		}
+		var err error
+		if schema["properties"], err = json.Marshal(properties); err != nil {
+			return nil, err
+		}
+		if schemas[name], err = json.Marshal(schema); err != nil {
+			return nil, err
+		}
 	}
-	if err := json.Unmarshal(plan["properties"], &properties); err != nil {
-		return nil, err
-	}
-	if properties == nil {
-		return nil, fmt.Errorf("silo PlaybackPlan has no properties")
-	}
-	properties["livePolicy"] = siloLivePolicy
 	var err error
-	if plan["properties"], err = json.Marshal(properties); err != nil {
-		return nil, err
-	}
-	if schemas["PlaybackPlan"], err = json.Marshal(plan); err != nil {
-		return nil, err
-	}
 	if components["schemas"], err = json.Marshal(schemas); err != nil {
 		return nil, err
 	}

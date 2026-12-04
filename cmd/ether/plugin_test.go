@@ -19,6 +19,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/catalogue"
 	"github.com/braedonsaunders/ether/internal/plugins/kit"
@@ -273,4 +274,14 @@ func (w *reloadTestWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+func TestOperatorPolicyBlocksPluginKitCLI(t *testing.T) {
+	t.Setenv(operatorpolicy.DisableEnv, operatorpolicy.PluginCode)
+	for _, action := range []string{"check", "test", "pack", "dev", "publish"} {
+		var stderr bytes.Buffer
+		if status := runPlugin([]string{action}, io.Discard, &stderr); status != 1 || !strings.Contains(stderr.String(), "disabled by operator policy") {
+			t.Errorf("%s: exit %d, %s", action, status, stderr.String())
+		}
+	}
 }

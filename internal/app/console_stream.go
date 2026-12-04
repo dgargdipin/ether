@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
 // consoleStreamTopic carries console events between nodes. Every node runs
@@ -113,22 +114,19 @@ func (r *consoleStreamRuntime) Publish(ctx context.Context, typ string, data any
 	if bus == nil {
 		return nil
 	}
-	wire, err := json.Marshal(consoleWireEvent{Type: typ, Data: raw})
+	// Dashboard sections can be node-local. Peers receive an invalidation
+	// and build their own snapshot instead of forwarding this node's data.
+	wireEvent := consoleWireEvent{Type: typ, Data: raw}
+	if typ == admin.StreamDashboard {
+		wireEvent.Data = nil
+	}
+	wire, err := json.Marshal(wireEvent)
 	if err != nil {
 		return err
 	}
 	if len(wire) > cluster.MaxPayload {
-		// Dashboard payloads exceed the bus frame. Forward the type alone
-		// and let each node rebuild its own payload; anything else that
-		// large is a local-only event.
-		if typ != admin.StreamDashboard {
-			r.log.Warn("console event too large for cluster bus", "type", typ, "bytes", len(wire))
-			return nil
-		}
-		wire, err = json.Marshal(consoleWireEvent{Type: typ})
-		if err != nil {
-			return err
-		}
+		r.log.Warn("console event too large for cluster bus", "type", typ, "bytes", len(wire))
+		return nil
 	}
 	fwd, cancel := context.WithTimeout(ctx, clusterbus.PublishTimeout)
 	defer cancel()
@@ -196,8 +194,8 @@ func (r *consoleStreamRuntime) onClusterEvent(payload []byte) {
 	if err := json.Unmarshal(msg, &wire); err != nil {
 		return
 	}
-	if wire.Type == admin.StreamDashboard && len(wire.Data) == 0 {
-		// A dashboard too large for the bus frame: rebuild locally.
+	if wire.Type == admin.StreamDashboard {
+		// Rebuild locally even if a peer still sends the old full payload.
 		r.mu.Lock()
 		build := r.dashboard
 		r.mu.Unlock()
@@ -237,7 +235,7 @@ func (a *App) consoleStreamHandlers(m map[string]http.Handler) {
 		}
 	}
 	rt.mu.Unlock()
-	m["stream"] = admin.StreamHandler(rt.hub)
+	m["stream"] = route.Leaf(admin.StreamHandler(rt.hub))
 }
 
 // consoleSessionsEvery bounds how long a stream that started or ended takes

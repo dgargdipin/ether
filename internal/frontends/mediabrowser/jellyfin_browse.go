@@ -548,10 +548,15 @@ func (i *instance) genreItems(r *http.Request, viewer *frontend.Viewer, title fr
 		if id == "" {
 			continue
 		}
-		wireID, ok := i.namedFacetWireID(r.Context(), "genre", id)
-		if ok {
-			out = append(out, map[string]any{"Id": wireID, "Name": name})
+		var wireID any = id
+		if i.protocol == "emby" {
+			compact, err := i.embyFacetNumber(r.Context(), "genre", name)
+			if err != nil || compact <= 0 {
+				continue
+			}
+			wireID = compact
 		}
+		out = append(out, map[string]any{"Id": wireID, "Name": name})
 	}
 	return out
 }
@@ -561,7 +566,9 @@ func (i *instance) writeBoxSets(w http.ResponseWriter, r *http.Request, viewer *
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if slices.Contains(q.ExcludedTypes, frontend.MediaType("boxset")) {
+	// MediaBrowser favorites use title keys. BoxSets have no favorite
+	// membership on this surface.
+	if slices.Contains(q.ExcludedTypes, frontend.MediaType("boxset")) || (q.Favorite != nil && *q.Favorite) {
 		jsonReply(w, i.queryResult([]any{}, 0, q.Offset))
 		return
 	}

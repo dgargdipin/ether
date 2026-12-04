@@ -63,3 +63,50 @@ func TestRepairLegacyServerToken(t *testing.T) {
 		t.Fatal("1080 must not fall back to shared_servers")
 	}
 }
+
+func TestRejectedReplacementTokenDoesNotTriggerRepeatedClaims(t *testing.T) {
+	f := newFakePlexTV(t, testMachineID)
+	f.addUser("account-token", owner())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/api/v2/server/access_tokens" {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"errors":[{"code":1080,"message":"A valid server token is required to perform this action"}]}`)
+			return
+		}
+		f.handle(w, req)
+	}))
+	defer srv.Close()
+	cfg := testConfig()
+	cfg.Plex.Token, cfg.Plex.OwnerPlexID, cfg.Plex.Claimed = "account-token", 42, true
+	store := &memConfig{cfg: cfg}
+	client, err := New(Options{BaseURL: srv.URL, Identity: ServerIdentity(cfg, ""), RetryBackoff: time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	r, err := NewRegistrar(RegistrarOptions{Config: store, Client: client, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	syncRejected := func(wantClaims int) {
+		t.Helper()
+		if err := r.SyncFriendsNow(ctx); !serverTokenRequired(err) {
+			t.Fatalf("sync error = %v, want Plex 1080", err)
+		}
+		if n := f.count("GET /api/claim/token.json"); n != wantClaims {
+			t.Fatalf("claim token requests = %d, want %d", n, wantClaims)
+		}
+	}
+	syncRejected(1)
+	if got := store.Get().Plex.Token; got != "server-token-42" {
+		t.Fatal("claim exchange did not replace the rejected credential")
+	}
+	now = now.Add(rejectedRetry - time.Second)
+	syncRejected(1)
+	now = now.Add(24 * time.Hour)
+	syncRejected(1)
+	if d := r.Status().TokenDiagnostics; d == nil || !d.ClaimIdentityMatchesConfig || len(d.ClaimResponseShapes) == 0 {
+		t.Fatalf("missing post-exchange diagnostics: %+v", d)
+	}
+}

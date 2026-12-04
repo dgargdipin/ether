@@ -129,7 +129,9 @@ func (s *surfaceExperience) PageCachedRatings(ctx context.Context, viewer *core.
 			switch b.Source {
 			case "tomatoes":
 				r.Kind, r.State = "critic", "rotten"
-				if b.Value/b.Scale >= .6 {
+				if b.State == "certified" {
+					r.State = "certified"
+				} else if b.Value/b.Scale >= .6 {
 					r.State = "fresh"
 				}
 			case "metacritic":
@@ -139,7 +141,7 @@ func (s *surfaceExperience) PageCachedRatings(ctx context.Context, viewer *core.
 				if b.Value/b.Scale >= .6 {
 					r.State = "upright"
 				}
-			case "imdb", "letterboxd":
+			case "imdb", "letterboxd", "tmdb", "trakt":
 			default:
 				continue
 			}

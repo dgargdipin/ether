@@ -78,6 +78,25 @@ func TestListFilesExactSizesFromYEncWithoutPar2(t *testing.T) {
 	}
 }
 
+func TestListFilesSubjectWithLoneClosingQuote(t *testing.T) {
+	f := newFakeFetcher()
+	doc := post(t, f, 100,
+		postFile{name: "Opening Scene [Extended Cut].mp4", subject: `Opening Scene [Extended Cut].mp4" - yEnc (1/2)`, yName: "opening.mp4", data: randBytes(1, 150)},
+		postFile{name: "Closing Scene [Alternate Cut].mp4", subject: `Closing Scene [Alternate Cut].mp4" - yEnc (1/3)`, yName: "closing.mp4", data: randBytes(2, 250)},
+	)
+	e := newTestEngine(t, f, nil, Options{})
+	files, err := e.ListFiles(context.Background(), "rel-closing-quote", doc)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("ListFiles = %+v, %v, want two files", files, err)
+	}
+	if files[0].SizeApproximate || files[0].Size != 150 || files[1].SizeApproximate || files[1].Size != 250 {
+		t.Fatalf("ListFiles = %+v, want exact yEnc sizes", files)
+	}
+	if files[0].Path != "Opening Scene [Extended Cut].mp4" || files[1].Path != "Closing Scene [Alternate Cut].mp4" {
+		t.Fatalf("ListFiles paths = %q, %q, want full subject-derived names", files[0].Path, files[1].Path)
+	}
+}
+
 func TestListFilesObfuscatedPar2NonVideo(t *testing.T) {
 	f := newFakeFetcher()
 	track := randBytes(301, 140_777)

@@ -6,13 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langfeat"
 	"github.com/braedonsaunders/ether/internal/langtag"
+	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/speech"
+	"github.com/braedonsaunders/ether/internal/subtitles"
+	"github.com/braedonsaunders/ether/internal/trackprefs"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -29,7 +33,7 @@ func (a *App) languageGates() langfeat.Gates {
 		}
 	}
 	if a.cfg != nil {
-		c := a.cfg.Get().LLM
+		c := a.cfg.Get().LLM.Effective()
 		_, base := c.Endpoint()
 		g.TextReady = c.Enabled && strings.TrimSpace(c.Model) != "" && base != ""
 		g.SpeechReady = strings.TrimSpace(c.SpeechBaseURL) != "" && strings.TrimSpace(c.SpeechModel) != ""
@@ -77,8 +81,8 @@ func (a *App) languageAudio(ctx context.Context, user *core.User, title *core.Ti
 	return speech.ExtractWAV(ctx, a.transcoder.FFmpegPath(), input)
 }
 
-func (a *App) languageSourceText(ctx context.Context, user *core.User, title *core.Title, except string) (string, string, error) {
-	sess := a.languageSession(user, title)
+func (a *App) languageSourceText(ctx context.Context, user *core.User, title *core.Title, except, clientID string) (string, string, error) {
+	sess := a.playSession(user, title, clientID)
 	if sess == nil || a.playback == nil || a.transcoder == nil {
 		return "", "", errors.New("play the title, then ask for subtitles")
 	}
@@ -138,4 +142,45 @@ func (a *App) translateOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"summary": doc.Summary, "tagline": doc.Tagline})
+}
+
+// playingSubtitleText prefers a full English track among the exact release's
+// usable streams. An external track must already be in Ether's local cache.
+func (a *App) playingSubtitleText(ctx context.Context, title *core.Title, lease *playback.SubtitleSource, existing []core.StreamInfo, to, style string) (string, string, error) {
+	streams := slices.Clone(existing)
+	streams = append(streams, a.subtitles.ManualSidecars(title, streams)...)
+	slices.SortStableFunc(streams, func(x, y core.StreamInfo) int {
+		xEnglish, yEnglish := langtag.Normalize(x.Language) == "en", langtag.Normalize(y.Language) == "en"
+		if xEnglish == yEnglish {
+			return 0
+		}
+		if xEnglish {
+			return -1
+		}
+		return 1
+	})
+	ctx = transcode.WithSubtitleReader(transcode.WithSubtitleSource(ctx, lease.Session.Source.ReleaseID()), lease.Hold)
+	for _, st := range streams {
+		from := langtag.Normalize(st.Language)
+		if st.Type != "subtitle" || st.Forced || langtag.ForcedSubtitleTitle(st.Title) || langtag.MatchTier(to, from) > 0 || strings.Contains(st.Title, langfeat.TranslatedSubtitleLabel) {
+			continue
+		}
+		sdh := trackprefs.SDH(st)
+		if (style == "sdh" && !sdh) || (style == "normal" && sdh) {
+			continue
+		}
+		var raw []byte
+		if st.External {
+			raw = a.subtitles.CachedSourceText(st.ExternalURL)
+		} else if a.transcoder != nil && transcode.IsTextSubtitle(strings.ToLower(st.Codec)) {
+			var buf bytes.Buffer
+			if a.transcoder.ExtractSubtitle(ctx, lease.InputURL, st.Index, st.Codec, &buf) == nil {
+				raw = buf.Bytes()
+			}
+		}
+		if _, err := subtitles.ParseCues(string(raw)); err == nil {
+			return from, string(raw), nil
+		}
+	}
+	return "", "", core.ErrNotAvailable
 }

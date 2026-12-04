@@ -18,7 +18,7 @@ func (d *Features) Frontend() *frontend.DiscoveryFeatures {
 		OverviewTranslate: d.OverviewTranslate,
 		SelectArtworkFn:   d.SelectArtwork,
 		PrepareArtworkFn:  d.PrepareArtwork,
-		RenderArtworkFn:   d.RenderArtwork,
+		RenderArtworkFn:   d.RenderArtworkSized,
 		CachedRecapFn:     d.CachedRecap,
 	}
 	if d.Watchlist != nil {

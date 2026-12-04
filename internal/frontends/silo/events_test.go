@@ -3,7 +3,6 @@ package silo
 import (
 	"context"
 	"errors"
-	"github.com/braedonsaunders/ether/internal/conform/openapi/spectest"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,8 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/conform/openapi/spectest"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/coder/websocket"
 )
 
@@ -97,4 +99,65 @@ func TestEventSocketSendsViewerChange(t *testing.T) {
 	if err == nil || resp.StatusCode != http.StatusForbidden {
 		t.Fatal("replay accepted")
 	}
+}
+
+func TestEventSocketNotifications(t *testing.T) {
+	ch := make(chan frontend.Event, 2)
+	first := core.EpisodeKey(100, 1, 1)
+	next := core.EpisodeKey(100, 1, 2)
+	host := frontend.Host{
+		Identity: frontendtest.Identity{},
+		Tickets:  &testTickets{},
+		Events:   eventSource{ch},
+		EpisodeAlerts: func(_ context.Context, v *frontend.Viewer, item frontend.RatingKey) ([]frontend.EpisodeAlert, error) {
+			if v.ID != 7 {
+				return nil, errors.New("wrong viewer")
+			}
+			if item == 0 {
+				item = first
+			}
+			ep := frontend.Title{Key: item, ShowKey: core.ShowKey(100), Season: 1, Episode: 1}
+			return []frontend.EpisodeAlert{{Episode: ep, CreatedAt: time.Unix(1000, 0).UTC()}}, nil
+		},
+	}
+	instance, err := (Frontend{MachineID: "test"}).Mount(context.Background(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(instance.Handler())
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v2/events/ws",
+		&websocket.DialOptions{Subprotocols: []string{eventsProtocol, "silo.ticket.secret"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	read := func(want ...string) {
+		t.Helper()
+		_, data, err := c.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, value := range want {
+			if !strings.Contains(string(data), value) {
+				t.Fatalf("frame %s, wanted %s", data, value)
+			}
+		}
+	}
+	read(`"type":"hello"`, `"notifications"`)
+	for _, sub := range []struct{ channels, want string }{
+		{`["user_state"]`, `"channels":["user_state"]`},
+		{`["notifications"]`, `"channels":["notifications"]`},
+	} {
+		if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"subscribe","channels":`+sub.channels+`}`)); err != nil {
+			t.Fatal(err)
+		}
+		read(`"type":"subscribed"`, sub.want, `"rejected":[]`)
+	}
+	read(`"type":"snapshot"`, `"type":"episode.aired"`, ids.RatingKeyGUID(first))
+	ch <- frontend.Event{Type: frontend.EventEpisodeAlert, ViewerID: 8, Item: first}
+	ch <- frontend.Event{Type: frontend.EventEpisodeAlert, ViewerID: 7, Item: next}
+	read(`"event":"notification.created"`, `"profile_id":"7"`, ids.RatingKeyGUID(next))
 }

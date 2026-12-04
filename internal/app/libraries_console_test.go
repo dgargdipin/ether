@@ -703,7 +703,9 @@ func TestLibrariesConsoleFieldValuesAPI(t *testing.T) {
 		Library: plugins.KindLibraryDecl{Name: "Books"},
 		Levels:  []plugins.KindLevel{{Key: "book", Label: "Book", Playable: true}},
 		Fields: []plugins.KindField{
-			{Key: "tags", Type: "strings", Label: "Tags", Indexed: true, Values: []string{"Sci-Fi", "Unseen", "Café"}},
+			{Key: "tags", Type: "strings", Label: "Tags", Indexed: true, Values: []string{"Sci-Fi", "Unseen", "Café"}, Rules: new(false)},
+			{Key: "author", Type: "people", Label: "Author", Rules: new(false)},
+			{Key: "genre", Type: "string", Label: "Genre", Indexed: true},
 		},
 		Browse: plugins.KindBrowseDecl{Sorts: []string{"title"}, Facets: []string{"tags"}},
 		Sync:   plugins.KindSyncDecl{Mode: plugins.KindSyncPush},
@@ -725,6 +727,18 @@ func TestLibrariesConsoleFieldValuesAPI(t *testing.T) {
 		{ID: "2", Level: "book", Title: "Two", Playable: true, Fields: map[string]json.RawMessage{"tags": json.RawMessage(`["Sci-Fi"]`)}},
 	}); err != nil {
 		t.Fatal(err)
+	}
+
+	choices := c.buildLibraryTabsDTO(ctx, lib).AvailableFacets
+	var genreOffered bool
+	for _, facet := range choices.Collections {
+		if facet.ID == "tags" {
+			t.Fatal("hidden field offered as a collection facet")
+		}
+		genreOffered = genreOffered || facet.ID == "genre"
+	}
+	if !genreOffered || len(choices.People) != 0 {
+		t.Fatalf("unexpected facet choices: %+v", choices)
 	}
 
 	h := c.handler()

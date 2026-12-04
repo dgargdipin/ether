@@ -16,34 +16,38 @@ type mediaPause struct {
 }
 
 func mediaPauseKey(provider, raw string) string {
+	if raw == "" && provider != "" {
+		return provider + "\x00"
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
 		return ""
 	}
 	// Signed paths and queries are credentials, not a cooldown scope.
-	return provider + "\x00" + strings.ToLower(u.Scheme+"://"+u.Host)
+	return provider + "\x00" + strings.ToLower(u.Host)
 }
 
 func mediaPausedError(p mediaPause, now time.Time) error {
-	if p.status == http.StatusTooManyRequests {
+	if p.status == http.StatusTooManyRequests || p.status >= 500 {
 		return fmt.Errorf("debrid: media HTTP %d; retry in %s: %w: %w", p.status, p.until.Sub(now).Round(time.Millisecond), core.ErrSourceUnavailable, ErrRateLimited)
 	}
 	return fmt.Errorf("debrid: media HTTP %d; retry in %s: %w", p.status, p.until.Sub(now).Round(time.Millisecond), core.ErrSourceUnavailable)
 }
 
 func (e *Engine) checkMediaPause(provider, raw string) error {
-	key, now := mediaPauseKey(provider, raw), e.now()
+	now := e.now()
+	keys := [...]string{mediaPauseKey(provider, raw), mediaPauseKey(provider, "")}
 	e.mediaPauseMu.Lock()
 	defer e.mediaPauseMu.Unlock()
-	p, ok := e.mediaPauses[key]
-	if !ok {
-		return nil
+	for _, key := range keys {
+		if p, ok := e.mediaPauses[key]; ok {
+			if now.Before(p.until) {
+				return mediaPausedError(p, now)
+			}
+			delete(e.mediaPauses, key)
+		}
 	}
-	if !now.Before(p.until) {
-		delete(e.mediaPauses, key)
-		return nil
-	}
-	return mediaPausedError(p, now)
+	return nil
 }
 
 func (e *Engine) pauseMedia(provider, raw string, status int, after time.Duration) error {
@@ -104,9 +108,21 @@ func (f *remoteFile) pauseMedia(provider, raw string, status int, after time.Dur
 	if after <= 0 {
 		after = 2 * time.Second
 	}
+	key := mediaPauseKey(provider, raw)
+	pause := mediaPause{until: f.e.now().Add(after), status: status}
 	f.mu.Lock()
-	f.mediaPauseKey = mediaPauseKey(provider, raw)
-	f.mediaPause = mediaPause{until: f.e.now().Add(after), status: status}
+	if f.mediaPauseKey != key || pause.until.After(f.mediaPause.until) {
+		f.mediaPauseKey, f.mediaPause = key, pause
+	}
 	f.mu.Unlock()
-	return f.e.pauseMedia(provider, raw, status, after)
+	return f.e.recordMediaPause(provider, raw, status, after)
+}
+
+// A known provider account can hand out links on many CDN hosts. Gate its
+// acquisition before asking it for another link during the same cooldown.
+func (e *Engine) recordMediaPause(provider, raw string, status int, after time.Duration) error {
+	if e.svc != nil && e.svc.entryByID(provider) != nil {
+		e.pauseMedia(provider, "", status, after)
+	}
+	return e.pauseMedia(provider, raw, status, after)
 }

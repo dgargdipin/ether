@@ -79,12 +79,13 @@ type Cache struct {
 	ownerMu         sync.RWMutex // orders owner clearing against writes and new pins
 	blockCheck      func(string) bool
 
-	shared  *sharedCache
-	dir     string
-	dataDir string
-	logger  *slog.Logger
-	seed    maphash.Seed
-	stripes [numStripes]sync.RWMutex
+	passThrough bool
+	shared      *sharedCache
+	dir         string
+	dataDir     string
+	logger      *slog.Logger
+	seed        maphash.Seed
+	stripes     [numStripes]sync.RWMutex
 
 	mu                 sync.Mutex // guards everything below up to saveMu
 	closed             bool
@@ -207,6 +208,17 @@ type ReleaseUsage struct {
 // remaining disk contents after listening. logger may be nil (slog.Default()).
 func Open(dir string, budget int64, logger *slog.Logger) (*Cache, error) {
 	return openLocal(dir, budget, logger, time.Now)
+}
+
+// OpenPassThrough provides the segment-cache interface without a disk backend.
+func OpenPassThrough(dir string, logger *slog.Logger) *Cache {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Cache{
+		dir: dir, logger: logger.With("component", "segcache"), seed: maphash.MakeSeed(),
+		now: time.Now, passThrough: true, policy: Policy{Mode: "off"},
+	}
 }
 
 func openLocal(dir string, budget int64, logger *slog.Logger, now func() time.Time) (*Cache, error) {
@@ -530,6 +542,9 @@ func (c *Cache) Put(releaseID string, segment int, data []byte) error {
 // least one pin reason. Pins are persisted to pins.json. If persisting fails
 // the pin still applies in memory and the error is returned.
 func (c *Cache) Pin(releaseID string, reason string) error {
+	if c.passThrough {
+		return nil
+	}
 	c.ownerMu.RLock()
 	defer c.ownerMu.RUnlock()
 	if c.shared != nil {
@@ -678,6 +693,9 @@ func (c *Cache) Protect(fn func() map[string]bool) {
 // Remove drops all segments of a release from the index and disk. Pins are
 // kept.
 func (c *Cache) Remove(releaseID string) error {
+	if c.passThrough {
+		return nil
+	}
 	if c.shared != nil {
 		return c.shared.remove(releaseID)
 	}
@@ -1557,7 +1575,7 @@ func (c *Cache) loadPins() error {
 // discoverLocked checks only the requested key. The caller holds mu and a
 // stripe lock; no cache or library traversal is allowed on this path.
 func (c *Cache) discoverLocked(id string, seg int) *release {
-	if c.closed || validKey(id, seg) != nil {
+	if c.passThrough || c.closed || validKey(id, seg) != nil {
 		return nil
 	}
 	r := c.rels[id]

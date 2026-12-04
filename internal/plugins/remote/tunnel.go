@@ -700,7 +700,7 @@ func (c *tunnelConn) begin(ctx context.Context, req Request, credential string) 
 		Body:      encodeBody(req.Body),
 	}
 	if !deadline.IsZero() {
-		f.Deadline = deadline.UTC().Format(time.RFC3339)
+		f.Deadline = formatDeadline(req, deadline)
 	}
 
 	// Deadline watcher: drop the pending entry and tell the sidecar

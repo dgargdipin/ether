@@ -95,6 +95,8 @@ func recentCategories(cfg config.Indexer) []int {
 }
 
 func (c *Client) recent(ctx context.Context, offset, limit int) ([]core.Release, error) {
+	// Its own record of private copies, stored with the cached feed page.
+	ctx, _ = core.WithPrivateHashes(ctx)
 	cfg := c.Config()
 	caps, err := c.Caps(ctx)
 	if ctx.Err() != nil || errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrIndexerHostBusy) {
@@ -139,6 +141,8 @@ func (c *Client) cachedCategoryListing(ctx context.Context, cats []int) ([]core.
 		if !ok {
 			continue
 		}
+		core.NotePrivateHashes(ctx, doc.PrivateHashes)
+		core.NotePrivate(ctx, rs)
 		for _, r := range rs {
 			inCategory := slices.ContainsFunc(cats, func(cat int) bool {
 				return r.Category == cat || (cat%1000 == 0 && r.Category/1000 == cat/1000)
@@ -191,6 +195,8 @@ func (m *Manager) CachedReleases(ctx context.Context) ([]core.Release, error) {
 		if !ok {
 			continue
 		}
+		core.NotePrivateHashes(ctx, doc.PrivateHashes)
+		core.NotePrivate(ctx, rs)
 		for _, r := range rs {
 			if !seen[r.ID] {
 				seen[r.ID] = true

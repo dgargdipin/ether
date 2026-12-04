@@ -24,14 +24,14 @@ func TestVelaObservationOrdering(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
-			var throughput float64
+			var heartbeat frontend.Timeline
 			sessions := &frontendtest.Sessions{ReportFunc: func(_ context.Context, _ frontend.SessionAccess, _ string, report frontend.Timeline) error {
 				if report.Sequence == 1 {
 					close(entered)
 					<-release
 				}
-				if report.Sequence == 4 {
-					throughput = report.ThroughputBps
+				if report.Sequence >= 3 {
+					heartbeat = report
 				}
 				return nil
 			}, ServeMediaFunc: func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("media")) }}
@@ -90,15 +90,17 @@ func TestVelaObservationOrdering(t *testing.T) {
 					i.observe(w, request(payload))
 					return w.Code
 				}
-				if code := call(3, "playing", "-1"); code != 400 || s.sequence != 2 {
-					t.Fatalf("invalid throughput advanced observation: status=%d sequence=%d", code, s.sequence)
+				if code := call(3, "playing", "0"); code != 200 || s.sequence != 3 || heartbeat.Sequence != 3 ||
+					heartbeat.Position != 93*time.Second || heartbeat.State != "playing" || heartbeat.ThroughputBps != 0 {
+					t.Fatalf("zero throughput dropped the progress report or heartbeat: status=%d sequence=%d report=%+v", code, s.sequence, heartbeat)
 				}
-				if code := call(3, "playing", "10000000"); code != 200 {
-					t.Fatalf("playing observation: %d", code)
+				warned := s.lastObservationWarning
+				if warned.IsZero() {
+					t.Fatal("invalid throughput was discarded without a warning")
 				}
 				revision, cursor := s.revision, s.cursor
-				if code := call(4, "buffering", "10000001"); code != 200 || throughput != 10000001 {
-					t.Fatalf("throughput report: status=%d bps=%f", code, throughput)
+				if code := call(4, "buffering", "10000001"); code != 200 || heartbeat.ThroughputBps != 10000001 {
+					t.Fatalf("throughput report: status=%d report=%+v", code, heartbeat)
 				}
 				if s.revision <= revision || s.cursor != cursor || s.plan["positionSeconds"] != float64(94) || s.plan["state"] != "recovering" {
 					t.Fatalf("snapshot clock and SSE cursor diverged incorrectly: %v, cursor=%d", s.plan, s.cursor)
@@ -110,6 +112,35 @@ func TestVelaObservationOrdering(t *testing.T) {
 				cursor = s.cursor
 				if code := call(6, "paused", "10000000"); code != 200 || s.cursor <= cursor {
 					t.Fatalf("pause was not published: status=%d cursor=%d", code, s.cursor)
+				}
+				for n, sample := range []string{"-1", "10000000001", "1e500", `"fast"`, "null", "{}"} {
+					seq := n + 7
+					if code := call(seq, "playing", sample); code != 200 || heartbeat.Sequence != uint64(seq) || heartbeat.ThroughputBps != 0 {
+						t.Fatalf("invalid throughput %s affected the report: status=%d report=%+v", sample, code, heartbeat)
+					}
+				}
+				s.plan["selectedAudioTrackId"] = "1"
+				s.plan["selectedSubtitleTrackId"] = "2"
+				w := httptest.NewRecorder()
+				i.observe(w, request(`{"sourceGeneration":2,"seekGeneration":3,"sequence":13,"positionSeconds":103,"state":"playing","selectedPathId":"original","audioTrackId":7,"subtitleTrackId":[],"error":{"class":"decoder","message":4},"droppedFrames":"bad","transferredBytes":-1}`))
+				if w.Code != 200 || heartbeat.Sequence != 13 || heartbeat.AudioStreamIndex != nil || heartbeat.SubtitleStreamIndex != nil ||
+					s.plan["selectedAudioTrackId"] != "1" || s.plan["selectedSubtitleTrackId"] != "2" || len(s.clientErrors) != 0 {
+					t.Fatalf("invalid optional fields affected the observation: status=%d report=%+v plan=%v", w.Code, heartbeat, s.plan)
+				}
+				if s.lastObservationWarning != warned {
+					t.Fatal("repeated invalid optional fields were not rate limited")
+				}
+				for _, fields := range []string{
+					`"state":"playing"`,
+					`"state":"playing","positionSeconds":null`,
+					`"state":"playing","positionSeconds":-1`,
+					`"state":"invalid","positionSeconds":0`,
+				} {
+					w := httptest.NewRecorder()
+					i.observe(w, request(`{"sourceGeneration":2,"seekGeneration":3,"sequence":14,"selectedPathId":"original",`+fields+`}`))
+					if w.Code != 400 || heartbeat.Sequence != 13 {
+						t.Fatalf("invalid required fields %s reached the report: status=%d report=%+v", fields, w.Code, heartbeat)
+					}
 				}
 			}
 		})

@@ -57,7 +57,7 @@ func TestFetchToCacheParallelRanges(t *testing.T) {
 	openCache()
 	defer func() { cache.Close() }()
 
-	const block = 8 << 10
+	const block = 512 << 10
 	payload := make([]byte, 32*block)
 	for i := range payload {
 		payload[i] = byte(i ^ (i >> 8) ^ (i >> 15))
@@ -79,15 +79,16 @@ func TestFetchToCacheParallelRanges(t *testing.T) {
 		switch r.URL.Path {
 		case "/replicas", "/replicas-different-tag", "/replicas-different-length", "/replicas-weak":
 			target := primary.URL + "/primary" + r.URL.Path
-			if requested := r.Header.Get("Range"); requested != "" {
-				replicaRanges.Store(r.URL.Path, true)
-				if !strings.HasPrefix(requested, "bytes=0-") {
-					target = secondary.URL + "/secondary" + r.URL.Path
-				}
-			} else if _, attempted := replicaRanges.Load(r.URL.Path); attempted {
+			if _, attempted := replicaRanges.Load(r.URL.Path); attempted && r.Header.Get("Range") == "" {
 				replicaFallback.Store(r.URL.Path, true)
 			}
 			http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/primary/replicas") && r.Header.Get("Range") != "" {
+			path := strings.TrimPrefix(r.URL.Path, "/primary")
+			replicaRanges.Store(path, true)
+			http.Redirect(w, r, secondary.URL+"/secondary"+path, http.StatusTemporaryRedirect)
 			return
 		}
 		w.Header().Set("Accept-Ranges", "bytes")
@@ -158,15 +159,14 @@ func TestFetchToCacheParallelRanges(t *testing.T) {
 		}
 		w.(http.Flusher).Flush()
 
-		if r.URL.Path == "/resume" && ranged {
-			if retry.Load() {
+		if r.URL.Path == "/resume" {
+			if retry.Load() && ranged {
 				if start >= len(payload)/4 {
 					retriedFinishedRange.Store(true)
 				}
 				resumedOffset.Store(int64(start))
-			} else if start == 0 {
-				// The declared range is a quarter of the file. Close the
-				// response after sending only a prefix of that range.
+			} else if !retry.Load() && !ranged {
+				// Close the initial GET before it finishes part zero.
 				end = 2 * block
 			}
 		}
@@ -178,8 +178,8 @@ func TestFetchToCacheParallelRanges(t *testing.T) {
 					t.Error("parallel ranges shared a connection")
 				}
 				defer conn.active.Add(-1)
-				if r.ProtoMajor != 2 {
-					t.Error("expected to exercise HTTP/2")
+				if r.ProtoMajor != 1 || r.ProtoMinor != 1 {
+					t.Errorf("parallel range used %s, want HTTP/1.1", r.Proto)
 				}
 				inFlight := active.Add(1)
 				defer active.Add(-1)
@@ -231,9 +231,14 @@ func TestFetchToCacheParallelRanges(t *testing.T) {
 	job := withCallPath(ctx, "/ether/job/import")
 	fetch := func(t *testing.T, callCtx context.Context, path, name string, connections int, resume bool) (FetchCacheResult, error) {
 		t.Helper()
+		target := path
+		if strings.HasPrefix(path, "/") {
+			target = srv.URL + path
+		}
 		args, err := json.Marshal([]map[string]any{{
-			"url": srv.URL + path, "libraryKey": libraryKey,
+			"url": target, "libraryKey": libraryKey,
 			"name": name, "connections": connections, "resume": resume,
+			"headers": map[string]string{"Authorization": "Bearer origin-only"},
 		}})
 		if err != nil {
 			t.Fatal(err)
@@ -264,6 +269,119 @@ func TestFetchToCacheParallelRanges(t *testing.T) {
 		return out
 	}
 
+	t.Run("connection-setup", func(t *testing.T) {
+		for _, size := range []int{2 << 20, 12 << 20} {
+			t.Run(fmt.Sprintf("%dMiB", size>>20), func(t *testing.T) {
+				data := payload[:size]
+				var redirects, connections, storageRequests atomic.Int32
+				var ranges, rangeConnections sync.Map
+				startServer := func(handler http.HandlerFunc) *httptest.Server {
+					server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Context().Value(connectionKey{}).(*atomic.Bool).CompareAndSwap(false, true) {
+							time.Sleep(80 * time.Millisecond)
+						}
+						handler(w, r)
+					}))
+					server.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
+						connections.Add(1)
+						return context.WithValue(ctx, connectionKey{}, new(atomic.Bool))
+					}
+					server.Start()
+					t.Cleanup(server.Close)
+					return server
+				}
+				storage := startServer(func(w http.ResponseWriter, r *http.Request) {
+					storageRequests.Add(1)
+					if r.Header.Get("Authorization") != "" {
+						t.Error("origin authorization reached storage")
+					}
+					rangeHeader := r.Header.Get("Range")
+					ranges.Store(rangeHeader, true)
+					if rangeHeader != "" {
+						rangeConnections.Store(r.Context().Value(connectionKey{}), true)
+					}
+					w.Header().Set("ETag", `"v1"`)
+					http.ServeContent(w, r, "media.bin", time.Time{}, bytes.NewReader(data))
+				})
+				front := startServer(func(w http.ResponseWriter, r *http.Request) {
+					redirects.Add(1)
+					if r.Header.Get("Authorization") != "Bearer origin-only" {
+						t.Error("missing authorization on the origin request")
+					}
+					http.Redirect(w, r, storage.URL, http.StatusTemporaryRedirect)
+				})
+				start := time.Now()
+				out, err := fetch(t, job, front.URL, "setup.bin", 6, false)
+				elapsed := time.Since(start)
+				var requested []string
+				ranges.Range(func(key, _ any) bool {
+					requested = append(requested, key.(string))
+					return true
+				})
+				t.Logf("%v, %d new connections, %d redirect requests, ranges %q",
+					elapsed, connections.Load(), redirects.Load(), requested)
+				if err != nil || out.Size != int64(size) {
+					t.Fatalf("fetch = %+v, %v", out, err)
+				}
+				if redirects.Load() != 1 {
+					t.Fatalf("redirect requests = %d, want 1", redirects.Load())
+				}
+				wantParts := []string{""}
+				if size == 12<<20 {
+					wantParts = append(wantParts, "bytes=4194304-8388607", "bytes=8388608-12582911")
+				}
+				if len(requested) != len(wantParts) || int(storageRequests.Load()) != len(wantParts) {
+					t.Fatalf("requests = %q, want %q", requested, wantParts)
+				}
+				for _, part := range wantParts {
+					if _, ok := ranges.Load(part); !ok {
+						t.Fatalf("missing request %q in %q", part, requested)
+					}
+				}
+				if got, want := connections.Load(), int32(len(wantParts)+1); got != want {
+					t.Fatalf("new connections = %d, want %d", got, want)
+				}
+
+				if size == 12<<20 {
+					t.Run("resume-reuses-connection", func(t *testing.T) {
+						const name = "reuse.bin"
+						partial, err := env.m.kindBackends().CachePartial(ctx, rec.ID, libraryKey, front.URL+"\x00"+name)
+						if err != nil {
+							t.Fatal(err)
+						}
+						t.Cleanup(func() { _ = partial.Close() })
+						meta := blobcache.PartialMeta{
+							ETag: `"v1"`, ContentLength: int64(size), RangeProgress: make([]int64, 3),
+						}
+						if err := partial.Reset(meta); err != nil {
+							t.Fatal(err)
+						}
+						if _, err := partial.WriteRange(0, data[:block]); err != nil {
+							t.Fatal(err)
+						}
+						if err := partial.Close(); err != nil {
+							t.Fatal(err)
+						}
+						rangeConnections.Clear()
+						ranges.Clear()
+						resumed, err := fetch(t, job, front.URL, name, 1, true)
+						if err != nil || resumed.MD5 != out.MD5 || resumed.Size != out.Size {
+							t.Fatalf("resume = %+v, %v", resumed, err)
+						}
+						used := 0
+						rangeConnections.Range(func(_, _ any) bool {
+							used++
+							return true
+						})
+						if _, ok := ranges.Load("bytes=524288-4194303"); !ok || used != 1 {
+							t.Fatalf("saved parts did not resume on one connection: used %d", used)
+						}
+					})
+				}
+			})
+		}
+	})
+
 	t.Run("throttled", func(t *testing.T) {
 		start := time.Now()
 		serial := fetchOK(t, job, "/throttled", "serial.bin", 1, true)
@@ -277,7 +395,7 @@ func TestFetchToCacheParallelRanges(t *testing.T) {
 		if n := peak.Load(); n <= 1 || n > 4 {
 			t.Fatalf("peak of %d concurrent ranges, want overlap within host cap of 4", n)
 		}
-		t.Logf("throttled 256 KiB: one connection %v, four connections %v (%.2fx)",
+		t.Logf("throttled 16 MiB: one connection %v, four connections %v (%.2fx)",
 			serialTime, parallelTime, float64(serialTime)/float64(parallelTime))
 	})
 	t.Run("last-modified", func(t *testing.T) {

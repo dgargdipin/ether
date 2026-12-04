@@ -23,7 +23,22 @@ They expire two minutes after issuance. Both numeric wire generations start at
 source identity/settings is internal, never a wire generation. A new focus key
 replaces the viewer's prior preview and revokes its bytes immediately. Repeating
 an active key for the same viewer/device/title reuses the grant if its cached
-file remains valid. Preparing has no grant/session; poll using a fresh key.
+file remains valid. A preparing response has no grant or session. Poll the same
+title with `GET /vela/v0/titles/:id/trailer-preview` after the authenticated POST.
+
+A ready preview grant may include `grant.activePicture` with numeric `x`, `y`,
+`width`, and `height` in the range 0–1. The origin is the top-left of the
+decoded display frame after rotation and sample aspect ratio are applied.
+Vela crops to this rectangle and uses its display aspect ratio for the expanded
+card. An omitted rectangle means full frame or unknown.
+
+On a ready preview request Ether can queue a check of the cached video. It
+samples short windows past the opening, looks for agreeing crops on even pixel
+boundaries, and ignores edge insets under about 2%. Sampling runs at low CPU
+priority and yields to viewer encoder reservations through the node's shared
+idle gate. Results, including full frame and indeterminate crops, are saved
+alongside the cached source. Ready grants are returned immediately and can
+include the result on a later request for the same grant.
 
 Vela's existing session command route must recognize preview session IDs before
 looking up ordinary movie plans: validate the expected numeric generations

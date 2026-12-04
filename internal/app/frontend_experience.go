@@ -397,7 +397,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			out = append(out, frontend.NotInterestedEntry{Key: entry.Key, AddedAt: entry.AddedAt})
 		}
 		return out, nil
-	}, ByExternalID: a.catalog.ByExternalID, ResolveEpisode: a.catalog.ResolveEpisode, KeysByProviderID: a.catalog.KeysByProviderID, Active: a.users.PolicyUser, Libraries: libs, LiveLibraries: liveLibraries, Visibility: vis, State: a.state, Rows: rows, DeliveredRows: deliveredRows, Protocol: protocol, Browse: a.catalog.Browse, PageExclusions: newLibraryPageExclusionsFor(a, stepAside), ViewerRules: a.catalog.ViewerRulesJudge, FacetFilter: a.catalog.FacetFilter, FacetPage: a.catalog.FacetPage, StudioByFacetID: a.catalog.StudioByFacetID, PersonByFacetID: a.catalog.PersonByFacetID, CountWatched: a.catalog.CountWatched, WatchedTitles: a.catalog.WatchedTitles, CountBrowsable: a.catalog.CountBrowsable, CreditItems: a.catalog.CachedCreditItems, PeopleIndex: a.peopleIndex, PersonCredits: a.catalog.PersonCreditKeys, PersonCreditsMany: a.catalog.PersonCreditsMany, RankingDetails: a.catalog.RankingDetails, PersonMetadata: a.catalog.PersonMetadata, LibraryMembers: a.libraryRecommendationMembers, PersonCreditForms: a.catalog.PersonCreditForms, PersonFormKeys: a.catalog.PersonFormKeys, AiredEpisodes: a.catalog.CachedAiredEpisodes, AiredEpisodesMany: a.catalog.CachedAiredEpisodesMany, AiredEpisodeTallies: airedEpisodeTallies, EpisodesSettledBefore: func(ctx context.Context) time.Time {
+	}, ByExternalID: a.catalog.ByExternalID, ResolveEpisode: a.catalog.ResolveEpisode, KeysByProviderID: a.catalog.KeysByProviderID, Active: a.users.PolicyUser, Libraries: libs, LiveLibraries: liveLibraries, Visibility: vis, State: a.state, Rows: rows, DeliveredRows: deliveredRows, Protocol: protocol, Browse: a.catalog.Browse, PageExclusions: newLibraryPageExclusionsFor(a, stepAside), ViewerRules: a.catalog.ViewerRulesJudge, FacetFilter: a.catalog.FacetFilter, FacetPage: a.catalog.FacetPage, StudioByFacetID: a.catalog.StudioByFacetID, HasNamedFacet: a.catalog.HasNamedFacet, PersonByFacetID: a.catalog.PersonByFacetID, CountWatched: a.catalog.CountWatched, WatchedTitles: a.catalog.WatchedTitles, CountBrowsable: a.catalog.CountBrowsable, CreditItems: a.catalog.CachedCreditItems, PeopleIndex: a.peopleIndex, PersonCredits: a.catalog.PersonCreditKeys, PersonCreditsMany: a.catalog.PersonCreditsMany, RankingDetails: a.catalog.RankingDetails, PersonMetadata: a.catalog.PersonMetadata, LibraryMembers: a.libraryRecommendationMembers, PersonCreditForms: a.catalog.PersonCreditForms, PersonFormKeys: a.catalog.PersonFormKeys, AiredEpisodes: a.catalog.CachedAiredEpisodes, AiredEpisodesMany: a.catalog.CachedAiredEpisodesMany, AiredEpisodeTallies: airedEpisodeTallies, EpisodesSettledBefore: func(ctx context.Context) time.Time {
 		if a.availability == nil {
 			return time.Time{}
 		}
@@ -728,6 +728,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	deps.EpisodeOrder = a.episodeorder
 	if a.discoveryFeatures != nil {
 		deps.Discovery = a.discoveryFeatures.Frontend()
+		deps.Discovery.HomeAvailability = a.newlyAvailableHomeHubs
 	}
 	if a.stats != nil {
 		deps.Dashboard = a.stats.Dashboard()
@@ -766,7 +767,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				return a.catalog.TitlesInFilter(ctx, libraryAccessFilter(lib), keys)
 			},
 			Libraries: a.libraries,
-			Logger:    a.log,
+			Logger:    a.log.With("component", "kind-catalog"),
 		})
 	}
 	if a.playback != nil {
@@ -809,7 +810,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		}
 	}
 	deps.Now = a.fixtureClock()
-	deps.Log = a.log
+	deps.Log = a.log.With("component", "frontend")
 	if a.db != nil {
 		db := a.db
 		deps.HomeRevision = func(ctx context.Context, u *core.User) (frontend.HomeRevision, error) {
@@ -817,12 +818,21 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			revision, err := experience.ReadHomeRevision(ctx, db, u)
 			if pending != 0 {
 				revision.Viewer += "." + strconv.FormatUint(pending, 36)
+				revision.Listing += "." + strconv.FormatUint(pending, 36)
+			}
+			if err == nil && protocol == "vela" && a.availability != nil {
+				availability := a.availability.HomeRowsRevision(ctx)
+				revision.Viewer += "." + availability
+				revision.Listing += "." + availability
 			}
 			return revision, err
 		}
 		deps.NoProviderWait = func(ctx context.Context) context.Context {
 			return core.WithLocalResponse(catalog.WithReadWaitBudget(ctx, 0))
 		}
+	}
+	if protocol == "vela" {
+		deps.CollectionLayout = a.personalize
 	}
 	service, err := experience.NewService(deps)
 	if err != nil {
@@ -854,22 +864,15 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			gen = int64(uint64(gen)*1099511628211 ^ heldGen)
 		}
 		return gen, nil
-	}, catalogGen: func() uint64 {
-		var gen uint64
-		if a.catalog != nil {
-			gen = a.catalog.WriteGeneration()
-		}
-		if a.libraries != nil {
-			gen = gen*1099511628211 ^ a.libraries.Generation()
-		}
-		if a.pluginsRT != nil && a.pluginsRT.pluginitems != nil {
-			gen = gen*1099511628211 ^ a.pluginsRT.pluginitems.Generation()
-		}
-		return gen
 	}, rowWatch: func(ctx context.Context, id int64) (experience.WatchRevision, error) {
 		return experience.ReadWatchRevision(ctx, a.db, id, a.state.PendingWatchRevision(id))
 	}, rowWatchlist: func(ctx context.Context, id int64) (experience.WatchlistRevision, error) {
 		return experience.ReadWatchlistRevision(ctx, a.db, id)
+	}, layoutGen: func() uint64 {
+		if a.personalize == nil {
+			return 0
+		}
+		return a.personalize.LayoutVersion()
 	}, rowGen: func() uint64 {
 		if stepAside == nil {
 			return 0
@@ -968,8 +971,8 @@ type surfaceExperience struct {
 	playability           func(context.Context, frontend.ItemRequest) *bool
 	detail                detailPersonalization
 	generation            func(context.Context) (int64, error)
-	catalogGen            func() uint64
 	rowGen                func() uint64
+	layoutGen             func() uint64
 	rowWatchlist          func(context.Context, int64) (experience.WatchlistRevision, error)
 	rowWatch              func(context.Context, int64) (experience.WatchRevision, error)
 	posters               func(context.Context, core.MediaType, int) ([]core.Title, error)
@@ -1013,6 +1016,8 @@ func (s *surfaceExperience) pluginArtworkItem(ctx context.Context, viewer *core.
 	t := piv.Title
 	return &t, piv.Images, nil
 }
+
+const maxLibraryCollageSlots = 256
 
 type collageSlot struct {
 	gen   uint64
@@ -1138,16 +1143,25 @@ func (s *surfaceExperience) LibraryCollage(ctx context.Context, viewer *frontend
 		return frontend.Image{}, core.ErrNotFound
 	}
 	var gen uint64
-	if s.catalogGen != nil {
-		gen = s.catalogGen()
+	if s.publicEpoch != nil {
+		gen = s.publicEpoch()
 	}
-	if img, fresh := s.collageImage(viewID, gen); fresh {
-		return img, nil
-	} else if img.Path != "" {
-		s.startCollage(viewID, gen, typ, *viewer, device, builder)
-		return img, nil
+	// Keep the triggering profile and credentials apart even when they share
+	// a user ID. Account and content-policy changes invalidate existing slots.
+	slotKey := fmt.Sprintf("%s\x00%d:%t:%t:%s:%v", viewID, viewer.ID, viewer.IsOwner,
+		viewer.Delegated, viewer.MaxContentRating, viewer.AllowedLibraries)
+	if img, ok := s.collageImage(slotKey, gen); ok {
+		cache, checksFiles := s.artwork.(interface{ HasLibraryCollage(string) bool })
+		if !checksFiles || cache.HasLibraryCollage(img.Path) {
+			return img, nil
+		}
+		s.collageMu.Lock()
+		if slot := s.collage[slotKey]; !slot.busy && slot.img.Path == img.Path {
+			delete(s.collage, slotKey)
+		}
+		s.collageMu.Unlock()
 	}
-	s.startCollage(viewID, gen, typ, *viewer, device, builder)
+	s.startCollage(slotKey, viewID, gen, typ, *viewer, device, builder)
 	return frontend.Image{}, core.ErrNotFound
 }
 
@@ -1175,37 +1189,51 @@ func (s *surfaceExperience) libraryMediaType(ctx context.Context, viewer *fronte
 	return "", false
 }
 
-func (s *surfaceExperience) collageImage(viewID string, gen uint64) (frontend.Image, bool) {
+func (s *surfaceExperience) collageImage(slotKey string, gen uint64) (frontend.Image, bool) {
 	s.collageMu.Lock()
 	defer s.collageMu.Unlock()
-	slot, ok := s.collage[viewID]
-	if !ok || !slot.ready {
+	slot, ok := s.collage[slotKey]
+	if !ok || !slot.ready || slot.gen != gen {
 		return frontend.Image{}, false
 	}
-	return slot.img, slot.gen == gen
+	return slot.img, true
 }
 
-func (s *surfaceExperience) startCollage(viewID string, gen uint64, typ core.MediaType, viewer core.Viewer, device frontend.Device, builder interface {
+func (s *surfaceExperience) startCollage(slotKey, viewID string, gen uint64, typ core.MediaType, viewer core.Viewer, device frontend.Device, builder interface {
 	LibraryCollage(context.Context, *core.Viewer, core.Device, string, []core.Title) (frontend.Image, error)
 }) {
 	s.collageMu.Lock()
 	if s.collage == nil {
 		s.collage = map[string]collageSlot{}
 	}
-	slot := s.collage[viewID]
+	slot := s.collage[slotKey]
 	if slot.busy || (slot.ready && slot.gen == gen) {
 		s.collageMu.Unlock()
 		return
 	}
-	slot.busy = true
-	s.collage[viewID] = slot
+	if len(s.collage) >= maxLibraryCollageSlots && !slot.ready {
+		for key, candidate := range s.collage {
+			if !candidate.busy {
+				delete(s.collage, key)
+				break
+			}
+		}
+		if len(s.collage) >= maxLibraryCollageSlots {
+			s.collageMu.Unlock()
+			return
+		}
+	}
+	s.collage[slotKey] = collageSlot{busy: true}
 	s.collageMu.Unlock()
 	go func() {
+		var result collageSlot
 		defer func() {
 			s.collageMu.Lock()
-			slot := s.collage[viewID]
-			slot.busy = false
-			s.collage[viewID] = slot
+			if result.ready {
+				s.collage[slotKey] = result
+			} else {
+				delete(s.collage, slotKey)
+			}
 			s.collageMu.Unlock()
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1219,9 +1247,7 @@ func (s *surfaceExperience) startCollage(viewID string, gen uint64, typ core.Med
 			return
 		}
 		img.Subject = viewID
-		s.collageMu.Lock()
-		s.collage[viewID] = collageSlot{gen: gen, img: img, ready: true}
-		s.collageMu.Unlock()
+		result = collageSlot{gen: gen, img: img, ready: true}
 	}()
 }
 
@@ -1557,6 +1583,7 @@ func (a *App) prefetchDetailSearch(viewer *core.Viewer, deviceID string, title *
 }
 
 type rowCacheRevision struct {
+	layout    uint64
 	policy    int64
 	stepAside uint64
 	watchlist experience.WatchlistRevision
@@ -1605,6 +1632,9 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 	}
 	key, stepAside := s.rowCacheKey(req)
 	gen := rowCacheRevision{stepAside: stepAside}
+	if s.layoutGen != nil {
+		gen.layout = s.layoutGen()
+	}
 	if s.generation != nil {
 		policy, err := s.generation(ctx)
 		if err != nil {
@@ -1649,14 +1679,17 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkRowCachePolicy(ctx, gen); err != nil {
+	if err := s.checkRowCacheRevision(ctx, gen); err != nil {
 		return nil, err
 	}
 	s.storeRows(key, gen, rows)
 	return rows, nil
 }
 
-func (s *surfaceExperience) checkRowCachePolicy(ctx context.Context, gen rowCacheRevision) error {
+func (s *surfaceExperience) checkRowCacheRevision(ctx context.Context, gen rowCacheRevision) error {
+	if s.layoutGen != nil && s.layoutGen() != gen.layout {
+		return viewerpolicy.ErrChanged
+	}
 	if s.generation == nil {
 		return nil
 	}
@@ -1681,7 +1714,7 @@ func (s *surfaceExperience) refreshRows(key string, gen rowCacheRevision, req fr
 		s.rowMu.Unlock()
 	}()
 	rows, err := s.loadRows(ctx, req, issue)
-	if err != nil || s.checkRowCachePolicy(ctx, gen) != nil {
+	if err != nil || s.checkRowCacheRevision(ctx, gen) != nil {
 		return
 	}
 	s.storeRows(key, gen, rows)
@@ -1709,7 +1742,7 @@ func (s *surfaceExperience) rowCacheKey(req frontend.RowRequest) (string, uint64
 	if limit <= 0 {
 		limit = 50
 	}
-	key := fmt.Sprintf("%s\n%d\n%s\n%s\n%s\n%s\n%s\n%d\n%t", s.protocol, viewer, req.Device.ID, req.Device.Language, req.Placement, req.ViewID, req.Purpose, limit, ready)
+	key := fmt.Sprintf("%s\n%d\n%q\n%q\n%q\n%s\n%s\n%s\n%d\n%t", s.protocol, viewer, req.Device.ID, req.Device.Language, situationFor(req).Device, req.Placement, req.ViewID, req.Purpose, limit, ready)
 	// Home stays cached for the TTL. Catalogue write generation is not part of
 	// the key: a background title refresh bumps it on every provider hydrate
 	// and was forcing the next Home to rebuild. Step-aside revision is rare and

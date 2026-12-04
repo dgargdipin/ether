@@ -10,13 +10,19 @@ import (
 // timeout or an outage, is incomplete: its answer must not be cached as the
 // fleet's answer or turned into "unavailable", because the missing indexer
 // may hold the release.
-type SearchCoverage struct{ incomplete atomic.Bool }
+type SearchCoverage struct {
+	incomplete atomic.Bool
+	parent     *SearchCoverage
+}
 
 type searchCoverageKey struct{}
 
-// WithSearchCoverage returns ctx carrying a fresh coverage record.
+// WithSearchCoverage returns ctx carrying a fresh coverage record. A record
+// already on ctx becomes its parent: a gap noted on the new record is also
+// noted on the outer one, so a caller that spans several resolves (playback
+// retries) sees every gap while each resolve still judges only its own.
 func WithSearchCoverage(ctx context.Context) (context.Context, *SearchCoverage) {
-	c := &SearchCoverage{}
+	c := &SearchCoverage{parent: SearchCoverageFrom(ctx)}
 	return context.WithValue(ctx, searchCoverageKey{}, c), c
 }
 
@@ -37,7 +43,7 @@ func CarrySearchCoverage(dst, src context.Context) context.Context {
 
 // NoteSearchIncomplete marks ctx's search as missing an indexer's answer.
 func NoteSearchIncomplete(ctx context.Context) {
-	if c := SearchCoverageFrom(ctx); c != nil {
+	for c := SearchCoverageFrom(ctx); c != nil; c = c.parent {
 		c.incomplete.Store(true)
 	}
 }

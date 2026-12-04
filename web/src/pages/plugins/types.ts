@@ -261,6 +261,7 @@ export interface DurableQuota {
 }
 
 export interface PluginDetail extends PluginSummary {
+  connectionEndpoint?: string;
   durableQuota?: DurableQuota;
   runtimeLimits?: RuntimeLimits;
   listItems?: ListItemsGrant;

@@ -525,6 +525,26 @@ func (d *decideTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, opt
 }
 
 func TestPlexampAudioDecisionAndDirectStart(t *testing.T) {
+	tc := &decideTranscoder{fakeTranscoder: newFakeTranscoder(core.Decision{})}
+	withPlexAudioFixture(t, tc, "", func(f *fixture, track1Key, track2Key core.RatingKey) {
+		checkPlexampAudioDecisionAndDirectStart(t, f, tc, track1Key, track2Key)
+	})
+}
+
+type plexAudioPlayback struct {
+	*fakePlayback
+	inputURL string
+}
+
+func (p *plexAudioPlayback) InputURL(id string) string {
+	if p.inputURL != "" {
+		return p.inputURL
+	}
+	return p.fakePlayback.InputURL(id)
+}
+
+func withPlexAudioFixture(t *testing.T, tc core.Transcoder, inputURL string, check func(*fixture, core.RatingKey, core.RatingKey)) {
+	t.Helper()
 	const libID = core.LibraryID(7)
 	artistKey := core.PluginKey(801)
 	albumKey := core.PluginKey(802)
@@ -586,8 +606,7 @@ func TestPlexampAudioDecisionAndDirectStart(t *testing.T) {
 			{Index: 0, Type: "audio", Codec: "flac", Channels: 2, BitrateKbps: 1000, SampleRate: 44100, BitDepth: 24},
 		},
 	}
-	pb := newFakePlayback(flacInfo)
-	tc := &decideTranscoder{fakeTranscoder: newFakeTranscoder(core.Decision{})}
+	pb := &plexAudioPlayback{fakePlayback: newFakePlayback(flacInfo), inputURL: inputURL}
 	kindSrc := func(_ context.Context, _ *core.Viewer, key core.RatingKey) (*core.KindInput, error) {
 		switch key {
 		case track1Key:
@@ -692,6 +711,11 @@ func TestPlexampAudioDecisionAndDirectStart(t *testing.T) {
 		Sessions:   sessions.BindSurface(broker, "plex"),
 	})
 
+	check(f, track1Key, track2Key)
+}
+
+func checkPlexampAudioDecisionAndDirectStart(t *testing.T, f *fixture, tc *decideTranscoder, track1Key, track2Key core.RatingKey) {
+	t.Helper()
 	t.Run("Android FLAC metadata and direct play", func(t *testing.T) {
 		headers := map[string]string{
 			"Accept":                     "application/json",

@@ -1,14 +1,57 @@
 package egress
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
 	"testing"
 	"time"
 )
+
+func TestEnvironmentProxyBypass(t *testing.T) {
+	// net/http caches the environment proxy on first use in a process.
+	if os.Getenv("ETHER_TEST_ENVIRONMENT_PROXY") != "1" {
+		t.Setenv("ETHER_TEST_ENVIRONMENT_PROXY", "1")
+		t.Setenv("HTTP_PROXY", "http://proxy.example:8080")
+		t.Setenv("HTTPS_PROXY", "http://proxy.example:8443")
+		t.Setenv("NO_PROXY", "environment.example")
+		t.Setenv("REQUEST_METHOD", "")
+		cmd := exec.Command(os.Args[0], "-test.run=^TestEnvironmentProxyBypass$")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("proxy test subprocess: %v\n%s", err, out)
+		}
+		return
+	}
+
+	Set(Policy{Bypass: []string{".Owner.Example."}})
+	for raw, want := range map[string]string{
+		"http://owner.example/":          "",
+		"https://sub.owner.example:443/": "",
+		"http://environment.example/":    "",
+		"https://environment.example/":   "",
+		"http://not-owner.example/":      "http://proxy.example:8080",
+		"https://ordinary.example/":      "http://proxy.example:8443",
+		"http://192.168.0.42/":           "http://proxy.example:8080",
+	} {
+		req, err := http.NewRequest(http.MethodGet, raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := ProxyFunc(CapDirect)(req)
+		got := ""
+		if u != nil {
+			got = u.String()
+		}
+		if err != nil || got != want {
+			t.Errorf("%s: proxy = %q, err = %v, want %q", raw, got, err, want)
+		}
+	}
+}
 
 func TestRouteMatrix(t *testing.T) {
 	var hits int
@@ -62,6 +105,22 @@ func TestRouteMatrix(t *testing.T) {
 	if hits != before+1 {
 		t.Fatalf("metadata opt-in hits %d", hits)
 	}
+	before = hits
+
+	// A Plex-account-only deployment must not carry any media/source route.
+	Set(Policy{Enabled: true, Proxy: u, PlexTV: true})
+	if err := get(CapPlexTV, "http://plex.tv/api/v2/resources"); err != nil {
+		t.Fatal(err)
+	}
+	for _, cap := range []Capability{CapDirect, CapIndexers, CapStremio, CapPlugins, CapDebrid, CapUsenet, CapLiveTV, CapMetadata, CapExtras} {
+		_ = get(cap, "http://stream.example/media")
+	}
+	if conn, err := Dial(context.Background(), "tcp", "news.example.invalid:563"); err == nil {
+		_ = conn.Close()
+	}
+	if hits != before+1 {
+		t.Fatalf("Plex account route carried debrid, Usenet or stream relay traffic: %d -> %d", before, hits)
+	}
 
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -73,6 +132,66 @@ func TestRouteMatrix(t *testing.T) {
 	}
 	if hits != before {
 		t.Fatal("loopback was proxied")
+	}
+}
+
+func TestBypassAndNoProxyForInClusterHosts(t *testing.T) {
+	prev := Current()
+	t.Cleanup(func() { Set(prev) })
+
+	envProxy := "http://env-proxy.example:3128"
+	t.Setenv("HTTP_PROXY", envProxy)
+	t.Setenv("HTTPS_PROXY", envProxy)
+	t.Setenv("NO_PROXY", ".svc.cluster.local,metadata.internal,10.42.0.0/16")
+
+	mustReq := func(raw string) *http.Request {
+		req, err := http.NewRequest(http.MethodGet, raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+
+	// Policy disabled: outbound.bypass and NO_PROXY extend standard environment proxy behavior.
+	disabled := Policy{Enabled: false, Bypass: []string{"cache.local"}}
+	for _, target := range []string{
+		"http://10.42.0.15:8080/3/movie/1",
+		"http://127.0.0.1:9000/v4/login",
+		"http://tmdb.metadata.svc.cluster.local:8080/3/movie/1",
+		"http://metadata.internal/sync/watched",
+		"http://tmdb.cache.local/3/movie/1",
+	} {
+		got, err := disabled.selectProxy(mustReq(target), CapMetadata)
+		if err != nil || got != nil {
+			t.Fatalf("disabled selectProxy(%q) = (%v, %v), want direct", target, got, err)
+		}
+	}
+	if got, err := disabled.selectProxy(mustReq("https://api.themoviedb.org/3/movie/1"), CapMetadata); err != nil || got == nil || got.String() != envProxy {
+		t.Fatalf("disabled public selectProxy = (%v, %v), want %s", got, err, envProxy)
+	}
+
+	// Policy enabled with Metadata routed: private IPs, outbound.bypass, and NO_PROXY still stay direct.
+	cfgProxy, err := url.Parse("http://configured-proxy.example:8888")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled := Policy{Enabled: true, Proxy: cfgProxy, Metadata: true, Bypass: []string{"cache.local"}}
+	for _, target := range []string{
+		"http://10.42.0.15:8080/3/movie/1",
+		"http://tmdb.metadata.svc.cluster.local:8080/3/movie/1",
+		"http://tmdb.cache.local/3/movie/1",
+	} {
+		got, err := enabled.selectProxy(mustReq(target), CapMetadata)
+		if err != nil || got != nil {
+			t.Fatalf("enabled selectProxy(%q) = (%v, %v), want direct", target, got, err)
+		}
+		gotURL, err := enabled.ProxyURL(CapMetadata, target)
+		if err != nil || gotURL != nil {
+			t.Fatalf("enabled ProxyURL(%q) = (%v, %v), want direct", target, gotURL, err)
+		}
+	}
+	if got, err := enabled.selectProxy(mustReq("https://api.themoviedb.org/3/movie/1"), CapMetadata); err != nil || got == nil || got.String() != cfgProxy.String() {
+		t.Fatalf("enabled public selectProxy = (%v, %v), want %s", got, err, cfgProxy)
 	}
 }
 
@@ -94,4 +213,48 @@ func get(cap Capability, raw string) error {
 		resp.Body.Close()
 	}
 	return err
+}
+
+func TestOperatorCredentialProxySelection(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://ambient.example:8080")
+	t.Setenv("HTTPS_PROXY", "http://ambient.example:8443")
+	t.Setenv("NO_PROXY", "bypass.example")
+	t.Setenv("REQUEST_METHOD", "")
+	old := Current()
+	t.Cleanup(func() { Set(old) })
+	Set(Policy{Enabled: true, Metadata: true, Proxy: &url.URL{Scheme: "http", Host: "owner.example:8080"}})
+	for _, tc := range []struct {
+		name, target, route, want string
+		operator, wantError       bool
+	}{
+		{name: "owner", target: "https://service.example", want: "http://owner.example:8080"},
+		{name: "operator HTTP direct", target: "http://service.example", operator: true},
+		{name: "operator HTTPS direct", target: "https://service.example", operator: true},
+		{name: "operator proxy", target: "https://service.example", route: "socks5://operator.example:8080", want: "socks5://operator.example:8080", operator: true},
+		{name: "operator opt-in", target: "https://service.example", route: "environment", want: "http://ambient.example:8443", operator: true},
+		{name: "operator bypass", target: "https://bypass.example", route: "http://operator.example:8080", operator: true},
+		{name: "invalid operator route", target: "https://service.example", route: "invalid", operator: true, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ETHER_OPERATOR_PROXY", tc.route)
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			if tc.operator {
+				req = req.WithContext(WithOperatorCredential(req.Context()))
+			}
+			proxy, err := ProxyFunc(CapMetadata)(req)
+			got := ""
+			if proxy != nil {
+				got = proxy.String()
+			}
+			if (err != nil) != tc.wantError || got != tc.want {
+				t.Fatalf("proxy = %q, err = %v, want %q (error %v)", got, err, tc.want, tc.wantError)
+			}
+		})
+	}
+	t.Setenv("ETHER_OPERATOR_PROXY", "")
+	Set(Policy{})
+	req := httptest.NewRequest(http.MethodGet, "https://service.example", nil)
+	if proxy, err := ProxyFunc(CapMetadata)(req.WithContext(WithOperatorCredential(req.Context()))); proxy != nil || err != nil {
+		t.Fatalf("operator inherited ambient proxy with owner policy disabled: %v, %v", proxy, err)
+	}
 }

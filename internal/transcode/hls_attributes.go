@@ -38,6 +38,20 @@ func HLSVariantGeometry(info core.MediaInfo, d core.Decision) string {
 	return attrs
 }
 
+// hlsAudioCodecs turns the DASH/MSE codecs value into the one an HLS CODECS
+// attribute uses. HLS names FLAC and Opus by their MP4 sample entry (RFC 6381;
+// Jellyfin writes the same), while browsers' MSE wants lowercase. tvOS AVPlayer
+// drops a variant that declares "flac" right after reading the playlists.
+func hlsAudioCodecs(c string) string {
+	switch c {
+	case "flac":
+		return "fLaC"
+	case "opus":
+		return "Opus"
+	}
+	return c
+}
+
 func HLSVariantAttributes(info core.MediaInfo, d core.Decision) string {
 	var codecs []string
 	videoRange, supplemental := "", ""
@@ -97,7 +111,7 @@ func HLSVariantAttributes(info core.MediaInfo, d core.Decision) string {
 		}
 		codecs = append(codecs, c)
 	}
-	if audio := segmentedAudioCodecs(info, d); audio != "" {
+	if audio := hlsAudioCodecs(segmentedAudioCodecs(info, d)); audio != "" {
 		codecs = append(codecs, audio)
 	}
 	// Contract: the master for the Plex for Android Matroska transport carries

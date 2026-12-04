@@ -35,7 +35,7 @@ func TestUsenetPoolEmitsProviderEvents(t *testing.T) {
 		Port:        563,
 		Connections: 2,
 		Enabled:     true,
-	}, o, o.Logger, 0)
+	}, o, o.Logger, 0, nil)
 	defer p.close()
 	p.brk.now = clock
 

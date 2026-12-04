@@ -817,12 +817,6 @@ func (b *broadcast) noteFailure(p broadcastPlan, err error, now time.Time) {
 	}
 	b.retry[p.id] = retry
 }
-func (b *broadcast) unwatched(now time.Time) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	// A brand-new output has no viewer until acquire attaches its rendition.
-	return b.viewers == 0 && !b.closed && now.Sub(b.created) >= 2*time.Second
-}
 func (b *broadcast) run() {
 	defer func() {
 		b.logger.Debug("broadcast stopped", "reason", context.Cause(b.ctx))

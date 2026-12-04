@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/backup"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/startup"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -276,10 +277,49 @@ func (a *App) importRestoredDump(ctx context.Context) error {
 		return startFail(startup.FailRestore, fmt.Errorf("database: %w", err))
 	}
 	if imported {
+		a.dumpImported = true
 		a.log.Info("database: imported restored backup")
 		if a.restoreApplied() {
 			a.restored.Imported = true
 		}
+	}
+	return nil
+}
+
+// restoreCheckpoint is store.CheckpointFull; tests replace it.
+var restoreCheckpoint = store.CheckpointFull
+
+// revokeRestoredOwnerAPI revokes every owner API token when this start
+// restored a backup (a database image or an imported dump), before
+// anything serves: the backup may hold tokens revoked since it was taken.
+// An imported dump has already revoked them in its own transaction. A
+// restore stays unconfirmed until the server is ready, so a start that
+// stops before then puts the original data back. Confirming removes the
+// restore record and syncs that, while a pool commit on SQLite
+// (synchronous=NORMAL) reaches the database file only at a checkpoint, and
+// a token may already be revoked in a WAL that came with the restored
+// files (an undo puts the original WAL back), where the update writes
+// nothing. So on SQLite a full checkpoint follows whatever the update
+// changed: the revocation is in the synced database file before the
+// restore can be confirmed. A revocation or checkpoint that fails or is
+// held off fails the start, which puts the original data back. With
+// PostgreSQL's default durability settings, commit waits for the local WAL
+// flush, and nothing more is done.
+func (a *App) revokeRestoredOwnerAPI(ctx context.Context) error {
+	if !a.restoreApplied() && !a.dumpImported {
+		return nil
+	}
+	n, err := identity.RevokeAllOwnerAPI(ctx, a.db)
+	if err != nil {
+		return startFail(startup.FailRestore, fmt.Errorf("revoke owner API tokens after the restore: %w", err))
+	}
+	if a.restoreApplied() {
+		if err := restoreCheckpoint(ctx, a.db); err != nil {
+			return startFail(startup.FailRestore, fmt.Errorf("write the owner API token revocation to the database file: %w", err))
+		}
+	}
+	if n > 0 {
+		a.log.Info("restore: owner API tokens revoked; create new ones in the console", "tokens", n)
 	}
 	return nil
 }

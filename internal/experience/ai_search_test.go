@@ -68,3 +68,45 @@ func TestAISearchPolicyAndAvailability(t *testing.T) {
 		t.Fatal("disabled AI was called")
 	}
 }
+
+func TestTypeAheadDescriptionRespectsLibraryMembership(t *testing.T) {
+	viewer := &core.User{ID: 7, IsOwner: true}
+	in := core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Inside"}
+	out := core.Title{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Outside"}
+	source := &describeSource{enabled: true, fakeVibe: fakeVibe{items: []core.Title{out, in}}}
+	s := &Service{d: ServiceDeps{
+		Active: func(context.Context, int64) (*core.User, error) { return viewer, nil },
+		PluginLibraries: &fakePluginLibraries{libs: []core.Library{
+			{ID: core.LibraryMovies, Source: core.LibraryBuiltin, MediaType: core.TypeMovie},
+			{ID: 12, Source: core.LibraryCollection, CollectionID: 42, MediaType: core.TypeMovie},
+		}},
+		Visibility: Visibility{SectionFor: func(core.MediaType) (int, bool) { return int(core.LibraryMovies), true }},
+		PageExclusions: func(context.Context, *core.User, core.MediaType) LibraryPageExclusions {
+			return LibraryPageExclusions{}
+		},
+		Browse: func(_ context.Context, q core.BrowseQuery) (core.Page, error) {
+			if q.Filter.Query != "" {
+				return core.Page{}, nil // The query describes the film without naming it.
+			}
+			if q.Filter.CollectionMembers != 42 || len(q.Filter.IncludeKeys) != 2 {
+				t.Fatalf("unexpected membership probe: %+v", q)
+			}
+			return core.Page{Items: []core.Title{in}, Total: 1}, nil
+		},
+		Search: Search{Vibe: VibeSearch{Source: source}},
+	}}
+	query := "a night in the city"
+	q := frontend.ItemQuery{SearchView: "12", SearchSupplements: true}
+	page, err := s.SearchTypeAhead(t.Context(), viewer, core.Device{}, query, q)
+	if err != nil || len(page.Sources) != 1 || page.Sources[0].ID != "description" {
+		t.Fatalf("type-ahead sources = %+v, %v", page.Sources, err)
+	}
+	items, err := page.Sources[0].Read(t.Context())
+	if err != nil || len(items) != 1 || items[0].Key != in.Key {
+		t.Fatalf("scoped description items = %+v, %v", items, err)
+	}
+	pageAll, err := s.AISearch(t.Context(), viewer, core.Device{}, query, frontend.ItemQuery{})
+	if err != nil || len(pageAll.Page.Items) != 2 || pageAll.Page.Items[0].Key != out.Key {
+		t.Fatalf("global description items = %+v, %v", pageAll.Page.Items, err)
+	}
+}

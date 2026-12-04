@@ -80,6 +80,7 @@ type Routes struct {
 	Meta             func(ctx *Context, req MetaRequest) (MetaResponse, error)
 	Stream           func(ctx *Context, req StreamRequest) (StreamResponse, error)
 	OpenStream       func(ctx *Context, req OpenStreamRequest) (OpenStreamResponse, error)
+	FileCoverage     func(ctx *Context, req FileCoverageRequest) (FileCoverageResponse, error)
 	SourceSearch     func(ctx *Context, req SourceSearchRequest) (SourceSearchResponse, error)
 	ReleaseFiles     func(ctx *Context, req ReleaseFilesRequest) (ReleaseFilesResponse, error)
 	Subtitles        func(ctx *Context, req SubtitlesRequest) (SubtitlesResponse, error)
@@ -600,6 +601,24 @@ func (p *Plugin) Dispatch(ctx context.Context, req RawRequest) RawResponse {
 		res, err := p.routes.OpenStream(pctx, open)
 		if err != nil {
 			return toRouteErrorResponse(err)
+		}
+		return okJSON(res, http.StatusOK)
+	}
+
+	if method == http.MethodPost && path == "/ether/source/file-coverage" {
+		if p.routes.FileCoverage == nil {
+			return errorJSON(http.StatusNotFound, "not_found", "File coverage handler is not registered.")
+		}
+		var input FileCoverageRequest
+		if err := json.Unmarshal(req.Body, &input); err != nil || input.Root == "" || input.Paths == nil || len(input.Paths) > 32 {
+			return errorJSON(http.StatusBadRequest, "invalid_request", "File coverage requires a root and up to 32 paths.")
+		}
+		res, err := p.routes.FileCoverage(pctx, input)
+		if err != nil {
+			return toRouteErrorResponse(err)
+		}
+		if res.Covered == nil {
+			res.Covered = []string{}
 		}
 		return okJSON(res, http.StatusOK)
 	}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/usenet"
 )
 
@@ -118,5 +119,32 @@ func TestProviderImportNZBGet(t *testing.T) {
 	}
 	if got := apply().Code; got != http.StatusGone {
 		t.Fatalf("replayed apply status = %d", got)
+	}
+}
+
+func TestOperatorPolicyRejectsDebridProviderImportBeforeProbe(t *testing.T) {
+	t.Setenv(operatorpolicy.DebridKindsEnv, "torbox")
+	store := newStore(t, seededConfig)
+	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store), TestDebrid: func(_ context.Context, _ config.DebridProvider) error {
+		t.Error("blocked provider reached probe")
+		return nil
+	}})
+	ownerReq := func(path, body string) *http.Request {
+		r := req("POST", path, body)
+		r.Header.Set("X-Ether-Admin-Token", ownerToken)
+		return r
+	}
+	rec := serve(h, ownerReq("/api/provider-import/preview?source=decypharr", `{"debrids":[{"provider":"realdebrid","api_key":"test-key"}]}`))
+	var preview struct {
+		Token string
+		Rows  []struct{ Problem string }
+	}
+	decode(t, rec, &preview)
+	if rec.Code != 200 || len(preview.Rows) != 1 || preview.Rows[0].Problem != "operator_policy" {
+		t.Fatalf("preview: %d %s", rec.Code, rec.Body)
+	}
+	rec = serve(h, ownerReq("/api/provider-import/apply", `{"token":"`+preview.Token+`","indexes":[0]}`))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"reason":"operator_policy"`) {
+		t.Fatalf("apply: %d %s", rec.Code, rec.Body)
 	}
 }

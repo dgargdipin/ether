@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"github.com/braedonsaunders/ether/internal/admin"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/plugins"
@@ -33,10 +34,11 @@ func (a *App) installAddon(ctx context.Context, in plugins.AddonInstall) (plugin
 	return mgr.InstallAddon(ctx, in)
 }
 
-// addonIndexers expands the indexer list for the running search manager
-// (adapters.ExpandAddonIndexers).
-func (a *App) addonIndexers(ctx context.Context, rows []config.Indexer) []config.Indexer {
-	return adapters.ExpandAddonIndexers(ctx, a.pluginManager(), rows)
+// addonIndexers expands c's indexer list for the running search manager
+// and resolver (adapters.ExpandAddonIndexers): the owner's rows and plugin
+// sources in the one search order.
+func (a *App) addonIndexers(ctx context.Context, c config.Config) []config.Indexer {
+	return adapters.ExpandAddonIndexers(ctx, a.pluginManager(), c.Indexers, c.PluginIndexers)
 }
 
 // migrateLegacyStremio moves the add-on roles entered by link outside the
@@ -62,15 +64,20 @@ func (a *App) migrateLegacyStremio(ctx context.Context) {
 // withAddonIndexers is c with its add-on indexer rows expanded for the
 // running search manager (addonIndexers).
 func (a *App) withAddonIndexers(c config.Config) config.Config {
-	c.Indexers = a.addonIndexers(context.Background(), c.Indexers)
+	c.Indexers = a.addonIndexers(context.Background(), c)
 	return c
 }
 
 // reapplyAddonIndexers pushes add-on changes (installed, removed, enabled,
-// a role switched, a new link) into the running search manager.
+// a role switched, a new link) into the running search manager and the
+// resolver's source order.
 func (a *App) reapplyAddonIndexers() {
 	if a.indexers == nil || a.cfg == nil {
 		return
 	}
-	a.indexers.ApplyConfig(a.withAddonIndexers(a.cfg.Get()))
+	c := a.withAddonIndexers(admin.RuntimeSourceConfig(a.cfg.Get()))
+	a.indexers.ApplyConfig(c)
+	if a.resolver != nil {
+		a.resolver.UpdateConfig(c)
+	}
 }

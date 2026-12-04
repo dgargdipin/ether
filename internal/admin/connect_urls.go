@@ -140,15 +140,19 @@ func frontendPublishedURLs(cfg config.Config, id string) []string {
 }
 
 // publishedMainOrigin returns the first external published main-server origin
-// configured in Plex.CustomURLs or Plex.PublicHost, used for out-of-band links
-// such as viewer invites when no app-scoped request is in hand.
+// configured in Plex.CustomURLs or Plex.PublicHost (or ETHER_PUBLIC_URL,
+// which replaces both), used for out-of-band links such as viewer invites
+// when no app-scoped request is in hand.
 func publishedMainOrigin(cfg config.Config) (string, bool) {
-	for _, raw := range cfg.Plex.CustomURLs {
+	for _, raw := range cfg.Plex.EffectiveCustomURLs() {
 		c, err := remote.ParseCustomURL(strings.TrimSpace(raw))
 		if err != nil || c.Local || containerHost(c.Address) {
 			continue
 		}
 		return strings.TrimRight(c.URI, "/"), true
+	}
+	if config.EnvPublicURLSet() {
+		return "", false
 	}
 	if host := strings.TrimSpace(cfg.Plex.PublicHost); host != "" {
 		candidate := host
@@ -320,7 +324,7 @@ func publicRouteHost(cfg config.Config, host string) bool {
 	if host == "" {
 		return false
 	}
-	public := strings.TrimSpace(cfg.Plex.PublicHost)
+	public := strings.TrimSpace(cfg.Plex.EffectivePublicHost())
 	if _, rest, ok := strings.Cut(public, "://"); ok {
 		public = rest
 	}
@@ -328,7 +332,7 @@ func publicRouteHost(cfg config.Config, host string) bool {
 	if public != "" && sameHost(public, host) {
 		return true
 	}
-	for _, raw := range cfg.Plex.CustomURLs {
+	for _, raw := range cfg.Plex.EffectiveCustomURLs() {
 		if c, err := remote.ParseCustomURL(raw); err == nil && !c.Local && strings.EqualFold(c.Address, host) {
 			return true
 		}

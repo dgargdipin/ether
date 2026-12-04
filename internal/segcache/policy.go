@@ -70,6 +70,9 @@ func (c *Cache) Metrics() Metrics  { c.mu.Lock(); defer c.mu.Unlock(); return c.
 func (c *Cache) Directory() string { return c.dir }
 
 func (c *Cache) SetPolicy(p Policy) {
+	if c.passThrough {
+		return
+	}
 	c.mu.Lock()
 	c.policy = p
 	c.mu.Unlock()
@@ -90,7 +93,7 @@ func (c *Cache) Describe(id, title string, size int64) {
 // RecordProvenance merges observed reasons into the release's metadata. A
 // write failure is logged and never blocks byte admission.
 func (c *Cache) RecordProvenance(p core.CacheProvenance) {
-	if p.ReleaseID == "" {
+	if c.passThrough || p.ReleaseID == "" {
 		return
 	}
 	if c.shared != nil {
@@ -254,6 +257,9 @@ func (c *Cache) Sweep() {
 
 // Run expires idle bytes even when no new streams arrive.
 func (c *Cache) Run(ctx context.Context) {
+	if c.passThrough {
+		return
+	}
 	if c.shared == nil {
 		if err := c.indexDisk(ctx); err != nil && ctx.Err() == nil {
 			c.logger.Warn("cache accounting directory", "err", err)

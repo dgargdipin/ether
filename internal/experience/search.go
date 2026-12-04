@@ -536,7 +536,8 @@ func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query
 		ctrl.CancelDescribeSearch(viewer, prevQuery)
 	}
 
-	if ctrl == nil || !ctrl.DescribeCached(viewer, query) {
+	localResponse := core.LocalResponse(ctx)
+	if !localResponse && (ctrl == nil || !ctrl.DescribeCached(viewer, query)) {
 		settle := s.SettleDelay
 		if settle == 0 {
 			settle = DescriptiveSearchSettleDelay
@@ -561,18 +562,26 @@ func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query
 		return nil, nil, false, err
 	}
 
-	bound := s.WaitBound
-	if bound <= 0 {
-		bound = DescriptiveSearchWaitBound
-	}
 	baseCtx := core.WithCatalogViewer(fullSearch(ctx), viewer)
-	waitCtx, cancelWait := context.WithTimeout(baseCtx, bound)
-	stop := context.AfterFunc(slotCtx, cancelWait)
-	result, _ := ds.DescribeSearch(waitCtx, viewer, query, true)
-	stop()
-	waitExpired := waitCtx.Err() != nil
-	cancelWait()
-
+	var result core.DescriptiveResult
+	if localResponse {
+		result, _ = ds.DescribeSearch(baseCtx, viewer, query, false)
+	} else {
+		bound := s.WaitBound
+		if bound <= 0 {
+			bound = DescriptiveSearchWaitBound
+		}
+		waitCtx, cancelWait := context.WithTimeout(baseCtx, bound)
+		stop := context.AfterFunc(slotCtx, cancelWait)
+		result, _ = ds.DescribeSearch(waitCtx, viewer, query, true)
+		stop()
+		waitExpired := waitCtx.Err() != nil
+		cancelWait()
+		if waitExpired && slotCtx.Err() == nil && ctx.Err() == nil {
+			// Read any partial answer. The job can finish in the background.
+			result, _ = ds.DescribeSearch(baseCtx, viewer, query, false)
+		}
+	}
 	if slotCtx.Err() != nil {
 		if ctrl != nil {
 			ctrl.CancelDescribeSearch(viewer, query)
@@ -581,11 +590,6 @@ func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, false, err
-	}
-	if waitExpired {
-		// Wait bound passed: read any partial (or just-completed) items without
-		// waiting; the background job finishes and caches for the next query.
-		result, _ = ds.DescribeSearch(baseCtx, viewer, query, false)
 	}
 
 	allowed := make(map[core.MediaType]bool, len(types))

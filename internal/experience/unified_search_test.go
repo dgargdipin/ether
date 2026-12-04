@@ -20,6 +20,7 @@ func TestUnifiedSearchOneListAIOnlyForDescriptions(t *testing.T) {
 	vis := Visibility{SectionFor: func(core.MediaType) (int, bool) { return 1, true }}
 	calls := &vibeCalls{}
 	var catHits []core.Title
+	var providerPending bool
 	s := &Service{d: ServiceDeps{
 		Protocol:   "vela",
 		Active:     func(context.Context, int64) (*core.User, error) { return v, nil },
@@ -27,8 +28,13 @@ func TestUnifiedSearchOneListAIOnlyForDescriptions(t *testing.T) {
 		Visibility: vis,
 		Search: Search{
 			Visibility: vis,
-			Catalog:    func(context.Context, string, []core.MediaType, int) ([]core.Title, error) { return catHits, nil },
-			Vibe:       VibeSearch{Source: calls, Visibility: vis, Unrestricted: func(*core.User) bool { return true }},
+			Catalog: func(ctx context.Context, _ string, _ []core.MediaType, _ int) ([]core.Title, error) {
+				if providerPending {
+					core.SearchPendingFrom(ctx).Mark()
+				}
+				return catHits, nil
+			},
+			Vibe: VibeSearch{Source: calls, Visibility: vis, Unrestricted: func(*core.User) bool { return true }},
 		},
 	}}
 	dev := core.Device{ID: "unified-1"}
@@ -39,6 +45,14 @@ func TestUnifiedSearchOneListAIOnlyForDescriptions(t *testing.T) {
 	if err != nil || calls.describe != 0 || page.Pending || page.Match != frontend.SearchMatchTitle || len(page.Page.Items) != 1 {
 		t.Fatalf("title query: %+v describe=%d err=%v", page, calls.describe, err)
 	}
+
+	providerPending = true
+	catHits = []core.Title{{Key: core.MovieKey(3), Type: core.TypeMovie, Title: "Spider-Man", SearchScore: 1}}
+	page, err = s.UnifiedSearch(ctx, v, dev, "Spiderman", frontend.ItemQuery{})
+	if err != nil || page.Pending || page.RetryAfterSeconds != 0 || calls.describe != 0 {
+		t.Fatalf("exact title with a detached provider: %+v describe=%d err=%v", page, calls.describe, err)
+	}
+	providerPending = false
 
 	// A description: the first ask only reports pending, starting nothing.
 	catHits = []core.Title{{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Rainy Afternoon", SearchScore: 0.42}}

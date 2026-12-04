@@ -111,7 +111,7 @@ func TestProviderCapacityPolicy(t *testing.T) {
 		if err := p.sem.Acquire(ctx, core.PriorityLive); err != nil {
 			t.Fatal(err)
 		}
-		_, err = p.dialNew(ctx, false)
+		_, err = p.dialNew(ctx, 0)
 		p.sem.Release(core.PriorityLive)
 		if !errors.Is(err, errAtLimit) || errors.Is(err, ErrAuthFailed) {
 			t.Fatalf("capacity dial: %v", err)

@@ -158,6 +158,39 @@ func TestQualitySyncUpdatesProfileAndDefinitionsExactly(t *testing.T) {
 	}
 }
 
+func TestQualitySyncPreservesProfileLanguage(t *testing.T) {
+	for _, tc := range []struct {
+		name, saved, guide string
+	}{
+		{name: "original", saved: core.ProfileLanguageOriginal, guide: "Any"},
+		{name: "any", saved: core.ProfileLanguageAny, guide: "Original"},
+		{name: "named language", saved: "en", guide: "Original"},
+		{name: "viewer preference", guide: "Original"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := map[string]string{
+				"radarr/quality-profiles/hd.json": fmt.Sprintf(`{"trash_id":"hd","name":"HD","language":%q,
+					"items":[{"name":"WEBDL-1080p","allowed":true}]}`, tc.guide),
+			}
+			profile := trashImported("My HD", "hd")
+			profile.Language = tc.saved
+			f := newSyncFixture(t, tree, config.Config{Quality: config.Quality{Profiles: []core.QualityProfile{profile}}})
+
+			report, err := f.syncer.Sync(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := f.cfg.Quality.Profiles[0]
+			if report.ProfilesUpdated != 1 || len(report.Warnings) != 0 || !slices.Equal(got.AllowedQualities, []string{"webdl-1080"}) {
+				t.Fatalf("guide update did not apply: report %+v, qualities %v", report, got.AllowedQualities)
+			}
+			if got.Language != tc.saved {
+				t.Errorf("language after sync = %q, want %q", got.Language, tc.saved)
+			}
+		})
+	}
+}
+
 func TestQualitySyncSkipsFailedAndUnusableProfiles(t *testing.T) {
 	tree := trashTree()
 	tree["radarr/quality-profiles/impossible.json"] = `{"trash_id":"p9","name":"Impossible","minFormatScore":999999,

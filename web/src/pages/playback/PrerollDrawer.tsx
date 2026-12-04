@@ -17,6 +17,7 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import { Info, Play, Save, Server, Trash2, UploadCloud, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useAppOptional } from "../../app-context";
 import { Drawer } from "../../components/Drawer";
 import { ChipGroup, Field, NumberInput, Segmented } from "../../components/fields";
 import { Section } from "../../components/layout";
@@ -467,16 +468,19 @@ function VideoSection({
   uploading: boolean;
   progress: number;
 }) {
+  const videoEncode = useAppOptional()?.boot.capabilities?.["video-encode"] !== false;
   const state = entry ? videoState(entry) : "none";
   const [replacing, setReplacing] = useState(false);
   const [usePath, setUsePath] = useState(false);
-  const showDrop = !file && !serverPath.trim() && (state === "none" || replacing);
+  const showDrop = videoEncode && !file && !serverPath.trim() && (state === "none" || replacing);
   return (
     <Section
       title={t("Video")}
-      description={t("Up to 3 minutes. Ether converts it so every app can play it.")}
+      description={
+        videoEncode ? t("Up to 3 minutes. Ether converts it so every app can play it.") : undefined
+      }
       actions={
-        state !== "none" && !showDrop && !file ? (
+        videoEncode && state !== "none" && !showDrop && !file ? (
           <Button type="button" variant="outline" size="sm" onClick={() => setReplacing(true)}>
             <UploadCloud size={14} aria-hidden /> {t("Replace video")}
           </Button>
@@ -555,7 +559,7 @@ function VideoSection({
         />
       ) : null}
 
-      {!file ? (
+      {videoEncode && !file ? (
         usePath || serverPath ? (
           <Field
             label={t("Use a file on the server")}

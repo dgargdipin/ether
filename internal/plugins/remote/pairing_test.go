@@ -143,3 +143,13 @@ func TestPlainStremioThroughManagerAndURLRuntime(t *testing.T) {
 		t.Fatalf("response %d %s: %v", response.Status, response.Body, err)
 	}
 }
+
+func TestPairingWithoutNextAnswersClaimedRequests(t *testing.T) {
+	p := NewPairing(nil, nil, nil, func(context.Context, string) bool { return false }, nil)
+	h := p.WrapOwner(nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/unknown/pair", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("claimed request = %d", w.Code)
+	}
+}

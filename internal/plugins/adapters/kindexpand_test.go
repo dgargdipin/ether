@@ -341,7 +341,7 @@ func TestKindCatalogFacetAndPersonExpansion(t *testing.T) {
 		if req.Facet != "developers" || req.Value != "Nintendo" || req.ValueID != 0 {
 			t.Fatalf("unexpected expand req: %+v", req)
 		}
-	case <-time.After(3 * time.Second):
+	case <-t.Context().Done():
 		t.Fatal("timed out waiting for background /expand call")
 	}
 
@@ -415,7 +415,7 @@ func TestKindCatalogFacetAndPersonExpansion(t *testing.T) {
 		if req.Facet != "voiceCast" || req.Value != "Charles Martinet" || req.ValueID != personID {
 			t.Fatalf("unexpected person expand req: %+v (want valueId=%d)", req, personID)
 		}
-	case <-time.After(3 * time.Second):
+	case <-t.Context().Done():
 		t.Fatal("timed out waiting for person /expand call")
 	}
 	for time.Now().Before(time.Now().Add(5 * time.Second)) {

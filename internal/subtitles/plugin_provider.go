@@ -2,6 +2,7 @@ package subtitles
 
 import (
 	"context"
+
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -25,4 +26,17 @@ func (s *Service) UnregisterPluginProvider(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.pluginProviders, id)
+}
+
+func (s *Service) pickPluginSubtitle(ctx context.Context, title *core.Title, c Candidate) (context.Context, error) {
+	if c.PluginID == "" {
+		return ctx, nil
+	}
+	s.mu.Lock()
+	p := s.pluginProviders[c.PluginID]
+	s.mu.Unlock()
+	if p == nil {
+		return ctx, core.ErrNotFound
+	}
+	return p.Pick(ctx, title, c)
 }

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/retryafter"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -67,7 +68,7 @@ func (c *Client) rateLimitUntil(ctx context.Context) (time.Time, error) {
 				// upsert would otherwise keep at its larger value.
 				stored = limit
 				if _, uerr := c.db.ExecContext(ctx, `UPDATE newznab_rate_limit SET retry_at=? WHERE indexer_id=? AND retry_at>?`, stored.Unix(), c.indexerID(), stored.Unix()); uerr != nil {
-					c.log.Warn("could not bound stored indexer pause", "indexer", c.Name(), "err", uerr)
+					c.log.Warn("could not bound stored indexer pause", "outcome", logredact.ErrorKind(uerr))
 				}
 			}
 			if stored.After(c.rate.until) {
@@ -113,10 +114,10 @@ func (c *Client) recordRateLimit(ctx context.Context, retryAfter string, cause e
 		_, err := c.db.ExecContext(ctx, `INSERT INTO newznab_rate_limit(indexer_id, retry_at) VALUES (?,?)
 ON CONFLICT(indexer_id) DO UPDATE SET retry_at=CASE WHEN excluded.retry_at > newznab_rate_limit.retry_at THEN excluded.retry_at ELSE newznab_rate_limit.retry_at END`, c.indexerID(), until.Unix())
 		if err != nil {
-			c.log.Warn("could not persist indexer pause", "indexer", c.Name(), "err", err)
+			c.log.Warn("could not persist indexer pause", "outcome", logredact.ErrorKind(err))
 		}
 	}
-	c.log.Info("indexer paused by service; will retry automatically", "indexer", c.Name(), "retryAt", until.UTC())
+	c.log.Info("indexer paused by service; will retry automatically", "retryAt", until.UTC())
 	c.emitRateLimited(until, cause)
 	return cause
 }

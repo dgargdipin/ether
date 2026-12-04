@@ -9,6 +9,7 @@ import { pluginHealthLevel, type PluginDetail, type PluginFeedOverview } from ".
  * from here, so they can never disagree. Plain words only; the raw error
  * lives in Activity.
  */
+export const operatorPolicyReason = "operator_policy";
 export const settingsQuarantineReason = "settings_quarantined";
 
 export interface HealthSummary {
@@ -50,6 +51,9 @@ export function healthHeadline(p: {
   word: string;
   slow: boolean;
 } {
+  if (p.healthReason === operatorPolicyReason) {
+    return { level: "off", word: t("Disabled by operator policy"), slow: false };
+  }
   if (p.healthReason === settingsQuarantineReason) {
     return { level: "error", word: t("Settings paused"), slow: false };
   }
@@ -85,6 +89,7 @@ export function healthSummary(
     healthSidecar: h.sidecar,
     enabled: detail.enabled,
   });
+  if (h.reason === operatorPolicyReason) return { level, word, tile: word };
   if (h.reason === settingsQuarantineReason) {
     return {
       level,

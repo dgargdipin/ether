@@ -64,6 +64,75 @@ func TestSectionHubsMatchPlannedDrawableRows(t *testing.T) {
 	}
 }
 
+type cardWindowSectionRecommender struct {
+	*fakeRecommender
+	counts []int
+}
+
+func (r *cardWindowSectionRecommender) SectionCandidatesFor(_ context.Context, _ *core.User, typ core.MediaType, _ core.HubContext, count int) ([]core.Hub, error) {
+	r.counts = append(r.counts, count)
+	rows := []core.Hub{
+		{ID: "movie.trending", Title: "Trending Now", Type: core.TypeMovie, Items: []core.Title{fightClub}},
+		{ID: "movie.top10", Title: "Top 10 for You", Type: core.TypeMovie, Items: []core.Title{alien}},
+		{ID: "movie.newthisweek", Title: "New & Noteworthy", Type: core.TypeMovie, Items: []core.Title{fightClub}},
+	}
+	if typ != core.TypeMovie {
+		return nil, nil
+	}
+	if count > 12 {
+		return []core.Hub{{ID: "movie.world", Title: "World Cinema for You", Type: core.TypeMovie, Items: []core.Title{fightClub}}}, nil
+	}
+	return rows, nil
+}
+
+func TestSectionHubsUseTheVisibleCardWindow(t *testing.T) {
+	rec := &cardWindowSectionRecommender{fakeRecommender: &fakeRecommender{}}
+	f := newFixture()
+	defer f.srv.Close()
+	f.srv.setRecommender(rec)
+
+	read := func(path string) []string {
+		t.Helper()
+		res := f.get(t, path, "Accept", "application/json", "X-Plex-Product", "Plex Web", "X-Plex-Platform", "Chrome")
+		if res.Code != 200 {
+			t.Fatalf("%s: status %d: %s", path, res.Code, res.Body.String())
+		}
+		var body struct {
+			MediaContainer struct {
+				Hub []model.Hub
+			}
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		var titles []string
+		for _, hub := range body.MediaContainer.Hub {
+			switch hub.Title {
+			case "Trending Now", "Top 10 for You", "New & Noteworthy":
+				titles = append(titles, hub.Title)
+			}
+		}
+		return titles
+	}
+
+	want := []string{"Trending Now", "Top 10 for You", "New & Noteworthy"}
+	for _, path := range []string{
+		"/hubs/sections/1?count=12&excludeContinueWatching=1",
+		"/hubs/sections/1?count=12&excludeContinueWatching=1",
+		"/hubs/promoted?contentDirectoryID=1&pinnedContentDirectoryID=1&count=12&excludeContinueWatching=1",
+		"/hubs/promoted?contentDirectoryID=1&pinnedContentDirectoryID=1&count=12&excludeContinueWatching=1",
+	} {
+		if got := read(path); !slices.Equal(got, want) {
+			t.Errorf("%s rows = %v, want %v", path, got, want)
+		}
+	}
+	for _, count := range rec.counts {
+		if count != 12 {
+			t.Errorf("section recommender count = %d, want visible card window 12", count)
+		}
+	}
+}
+
 // A library section keeps Plex's conventions (Continue Watching, then
 // Recently Added) above the section's own recommended rows, whose hub ids
 // keep the movie.<kind> / tv.<kind> scheme, and mixed discovery rows show

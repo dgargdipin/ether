@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/atomicfile"
 	"github.com/braedonsaunders/ether/internal/dburl"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -302,7 +303,7 @@ func OpenWith(ctx context.Context, o Options) (*sql.DB, Dialect, error) {
 		if o.DataDir == "" {
 			return nil, d, errors.New("store: sqlite requires a data directory")
 		}
-		db, err := openSQLite(ctx, filepath.Join(o.DataDir, "ether.db"), o.SnapshotFiles, o.Progress)
+		db, err := openSQLiteWithLog(ctx, filepath.Join(o.DataDir, "ether.db"), log, o.SnapshotFiles, o.Progress)
 		return db, d, err
 	}
 }
@@ -323,6 +324,13 @@ func OpenPath(ctx context.Context, path string) (*sql.DB, error) {
 }
 
 func openSQLite(ctx context.Context, path string, files []SnapshotFile, progress func(Progress)) (*sql.DB, error) {
+	return openSQLiteWithLog(ctx, path, nil, files, progress)
+}
+
+func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files []SnapshotFile, progress func(Progress)) (*sql.DB, error) {
+	if log == nil {
+		log = storeLog()
+	}
 	// journal_size_limit trims retained WAL on writer reuse after a full
 	// checkpoint. It does not cap pinned/active frames or bound truncate I/O.
 	// Without it a large transaction can leave its allocation indefinitely.
@@ -333,7 +341,7 @@ func openSQLite(ctx context.Context, path string, files []SnapshotFile, progress
 	// WAL + synchronous=NORMAL the checkpoint is the fsync; a request must
 	// not wait on it. RunCheckpointer does that work in the background.
 	cacheKiB, mmapBytes := sqliteCachePragmas(path)
-	slog.Info("store: sqlite page cache sized from host memory",
+	log.Info("store: sqlite page cache sized from host memory",
 		"cache_kib_per_conn", cacheKiB, "warm_conns", sqliteIdleConns, "mmap_bytes", mmapBytes)
 	dsn := "file:" + path + "?_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(0)&_pragma=temp_store(MEMORY)" +
 		fmt.Sprintf("&_pragma=cache_size(%d)&_pragma=mmap_size(%d)&_pragma=journal_size_limit(%d)", -cacheKiB, mmapBytes, journalSizeLimit)
@@ -369,25 +377,25 @@ func openSQLite(ctx context.Context, path string, files []SnapshotFile, progress
 	} else if ok, err := snapshotBeforeMigrate(ctx, db, path, registered(), files, progress); err != nil {
 		// Best effort: a full disk or read-only directory must not stop
 		// the server from starting.
-		slog.Warn("store: could not snapshot the database before migrating", "path", path+PreMigrateSuffix, "err", err)
+		log.Warn("store: could not snapshot the database before migrating", "path", path+PreMigrateSuffix, "err", err)
 	} else if ok {
-		slog.Info("store: snapshot taken before applying database migrations", "path", path+PreMigrateSuffix)
+		log.Info("store: snapshot taken before applying database migrations", "path", path+PreMigrateSuffix)
 	}
-	if err := migrateSQLite(ctx, db, progress); err != nil {
+	if err := migrateSQLiteWithLog(ctx, db, log, progress); err != nil {
 		db.Close()
 		return nil, err
 	}
 	if path != ":memory:" {
 		finishPreMigrate(path)
-		warnSchemaAhead(ctx, db, slog.Default(), path+PreMigrateSuffix)
+		warnSchemaAhead(ctx, db, log, path+PreMigrateSuffix)
 		sweepPreMigrate(ctx, db, path, time.Now())
 	}
 	// Analyse tables whose statistics are missing or stale before the first
 	// request, from every row (RefreshStatistics). Best effort: stale
 	// statistics must not stop the server from starting.
 	WorkProgress(ctx, "optimizing", 0, 0)
-	if _, err := RefreshStatistics(ctx, db); err != nil {
-		slog.Warn("store: could not refresh planner statistics", "err", err)
+	if _, err := refreshStatistics(ctx, db, true); err != nil {
+		log.Warn("store: could not refresh planner statistics", "err", err)
 	}
 	if path != ":memory:" {
 		// Opening SQLite re-reads the whole schema. The default idle pool
@@ -528,6 +536,13 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 }
 
 func migrateSQLite(ctx context.Context, db *sql.DB, progress func(Progress)) error {
+	return migrateSQLiteWithLog(ctx, db, nil, progress)
+}
+
+func migrateSQLiteWithLog(ctx context.Context, db *sql.DB, log *slog.Logger, progress func(Progress)) error {
+	if log == nil {
+		log = storeLog()
+	}
 	// Migration steps are startup's longest writers (a full ANALYZE, a
 	// table rebuild). Hold the write gate in maintenance mode for the
 	// whole run, refreshed per step, so any writer already running
@@ -563,6 +578,12 @@ func migrateSQLite(ctx context.Context, db *sql.DB, progress func(Progress)) err
 			continue
 		}
 		report(progress, Progress{Stage: StageMigrate, Name: fmt.Sprintf("%s/%d", m.component, m.version), Done: i, Total: len(pending)})
+		debug := debuggate.Enabled(ctx, log)
+		var stepStart time.Time
+		if debug {
+			log.Debug("store: applying migration", "dialect", "sqlite", "component", m.component, "version", m.version, "step", i+1, "total", len(pending))
+			stepStart = time.Now()
+		}
 		gate.extendMaintenance(time.Now().Add(maintenanceHold))
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
@@ -593,6 +614,9 @@ func migrateSQLite(ctx context.Context, db *sql.DB, progress func(Progress)) err
 		}
 		if err := tx.Commit(); err != nil {
 			return err
+		}
+		if debug {
+			log.Debug("store: applied migration", "dialect", "sqlite", "component", m.component, "version", m.version, "duration", time.Since(stepStart))
 		}
 	}
 	return nil

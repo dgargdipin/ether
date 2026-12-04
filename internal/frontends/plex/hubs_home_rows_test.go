@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,6 +14,97 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/personalize"
 )
+
+func TestPlexHomeCollectionKeepsSourceOrderAfterVerification(t *testing.T) {
+	verified := false
+	f := newFixture(func(d *testServerDeps) {
+		d.PrioritizeAvailable = func(_ context.Context, items []core.Title) []core.Title {
+			if !verified {
+				return items
+			}
+			items = slices.Clone(items)
+			slices.SortStableFunc(items, func(a, b core.Title) int {
+				if a.Key == alien.Key && b.Key != alien.Key {
+					return -1
+				}
+				if b.Key == alien.Key && a.Key != alien.Key {
+					return 1
+				}
+				return 0
+			})
+			return items
+		}
+	})
+	defer f.srv.Close()
+	second := alien
+	second.BackdropPath = "/alien-backdrop.jpg"
+	f.catalog.titles[second.Key] = second
+	const title = "Fixed movie order"
+	f.srv.setRecommender(&fakeRecommender{home: []core.Hub{{
+		ID: "home.rsdfzf4yp", Title: title, Context: "hub.home.collection",
+		Promoted: true, Type: core.TypeMovie, Items: []core.Title{fightClub, second},
+	}}})
+	headers := []string{"Accept", "application/json", "X-Plex-Product", "Plex for Android (TV)", "X-Plex-Platform", "Android"}
+	type item struct {
+		RatingKey string `json:"ratingKey"`
+		ViewCount int    `json:"viewCount"`
+	}
+	read := func(path string) []item {
+		t.Helper()
+		res := f.get(t, path, headers...)
+		if res.Code != http.StatusOK {
+			t.Fatalf("%s: HTTP %d: %s", path, res.Code, res.Body)
+		}
+		var body struct {
+			MediaContainer struct {
+				Metadata []item `json:"Metadata"`
+				Hub      []struct {
+					Title    string `json:"title"`
+					Key      string `json:"key"`
+					Metadata []item `json:"Metadata"`
+				} `json:"Hub"`
+			} `json:"MediaContainer"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		for _, hub := range body.MediaContainer.Hub {
+			if hub.Title == title {
+				path = hub.Key
+				more := f.get(t, path, headers...)
+				if more.Code != http.StatusOK {
+					t.Fatalf("%s: HTTP %d: %s", path, more.Code, more.Body)
+				}
+				if err := json.Unmarshal(more.Body.Bytes(), &body); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(hub.Metadata, body.MediaContainer.Metadata) {
+					t.Fatalf("%s: continued row differs from hub: %+v vs %+v", path, body.MediaContainer.Metadata, hub.Metadata)
+				}
+				return hub.Metadata
+			}
+		}
+		t.Fatalf("%s: missing %q hub", path, title)
+		return nil
+	}
+	paths := []string{"/hubs", "/hubs/promoted"}
+	want := []item{{RatingKey: fightClub.Key.String()}, {RatingKey: alien.Key.String()}}
+	for _, path := range paths {
+		if got := read(path); !slices.Equal(got, want) {
+			t.Fatalf("%s before scrobble: got %+v, want %+v", path, got, want)
+		}
+	}
+	verified = true // Movie details verified a playable source before the scrobble.
+	if res := f.request(t, "PUT", "/:/scrobble?identifier=com.plexapp.plugins.library&key="+alien.Key.String(), nil); res.Code != http.StatusOK {
+		t.Fatalf("scrobble: HTTP %d: %s", res.Code, res.Body)
+	}
+	want[1].ViewCount = 1
+	for _, path := range paths {
+		if got := read(path); !slices.Equal(got, want) {
+			t.Fatalf("%s after scrobble: got %+v, want %+v", path, got, want)
+		}
+	}
+}
 
 func hubRows(t *testing.T, body []byte) []struct {
 	ID   string `json:"hubIdentifier"`
@@ -164,7 +257,7 @@ func TestHomeRowOrderStableAcrossSessionAndCount(t *testing.T) {
 	}
 }
 
-func TestIOSHomeOmitsColdAndArtlessHero(t *testing.T) {
+func TestIOSHomeKeepsArtlessRowsInDesignerOrder(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()
 	f.srv.setRecommender(&fakeRecommender{home: []core.Hub{
@@ -175,19 +268,13 @@ func TestIOSHomeOmitsColdAndArtlessHero(t *testing.T) {
 
 	for _, path := range []string{"/hubs", "/hubs/promoted"} {
 		rows := paintedHomeHubs(t, f.get(t, path, iosHomeHeaders()...).Body.Bytes())
-		if len(rows) == 0 || rows[0].ID != "home.because" || rows[0].Style != "hero" || rows[0].Size == 0 {
-			t.Fatalf("%s: cold/artless lead = %+v", path, rows)
+		if len(rows) != 3 || rows[0].ID != "home.trending" || rows[1].ID != "home.because" || rows[2].ID != "home.shortontime" {
+			t.Fatalf("%s: rows moved or omitted: %+v", path, rows)
 		}
 		for _, row := range rows {
-			if row.ID == "home.continue" || row.ID == "home.trending" || row.Style == "hero" && row.ID != "home.because" {
-				t.Fatalf("%s: reserved empty hero: %+v", path, rows)
+			if row.Size != 1 || row.Style != "shelf" {
+				t.Fatalf("%s: shelf lost a card or was made a hero: %+v", path, rows)
 			}
-			if row.Size == 0 {
-				t.Fatalf("%s: empty hub %s", path, row.ID)
-			}
-		}
-		if rows[0].Art[0] == "" {
-			t.Fatalf("%s: promoted hero has no art: %+v", path, rows[0])
 		}
 	}
 }

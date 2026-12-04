@@ -9,6 +9,7 @@ import { AlertTriangle, RefreshCw } from "lucide-react";
 import { apiFetch } from "../../../lib/api";
 import { relativeTime } from "../../../lib/format";
 import { t } from "../../../i18n";
+import { useLocale } from "../../../i18n/react";
 
 export interface ActionJob {
   path: string;
@@ -25,6 +26,7 @@ export interface ActionJob {
 }
 
 export function ActionJobs({ id }: { id: string }) {
+  const { locale } = useLocale();
   const [jobs, setJobs] = useState<ActionJob[]>([]);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -33,7 +35,9 @@ export function ActionJobs({ id }: { id: string }) {
     setJobs([]);
     async function load() {
       try {
-        const next = await apiFetch<ActionJob[]>(`/plugins/${encodeURIComponent(id)}/jobs`);
+        const next = await apiFetch<ActionJob[]>(
+          `/plugins/${encodeURIComponent(id)}/jobs?locale=${encodeURIComponent(locale)}`,
+        );
         if (live) {
           setJobs(next);
           setError("");
@@ -48,7 +52,7 @@ export function ActionJobs({ id }: { id: string }) {
       live = false;
       clearTimeout(timer);
     };
-  }, [id]);
+  }, [id, locale]);
   if (!jobs.length && !error) return null;
   return (
     <div className="space-y-3 rounded-xl border border-border bg-surface p-4">
@@ -67,7 +71,7 @@ export function ActionJobs({ id }: { id: string }) {
           const timestamp = job.finished || job.started;
           return (
             <div
-              key={job.path}
+              key={`${job.path}|${job.started ?? ""}`}
               className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border/60 bg-surface-muted/30 px-3 py-2.5 text-sm"
             >
               <div className="min-w-0 flex-1 space-y-1">

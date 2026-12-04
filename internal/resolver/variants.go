@@ -41,6 +41,7 @@ func (s *Service) Variants(ctx context.Context, req core.ResolveRequest, max int
 }
 
 func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int) ([]core.ReleaseVariant, error) {
+	ctx = withAlternateTVDBLookupBudget(ctx)
 	if req.Title == nil {
 		return nil, fmt.Errorf("resolver: nil title")
 	}
@@ -58,6 +59,9 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	ownerPin, hasOwnerPin := s.PinFor(req.Title.Key)
 	if req.Client.Download {
 		hasOwnerPin = false
+	}
+	if hasOwnerPin && ownerPin.Fallback && !s.preferenceEligible(req.Title.Key, ownerPin.Release) {
+		hasOwnerPin = false // inside its failure memory: Auto is the normal pick
 	}
 	if !ok || len(results) == 0 {
 		playedRel, hasPlayed := s.playedReleaseForSlots(req)
@@ -88,7 +92,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 		results = withRelease(results, playedRel)
 	}
 	// Auto uses the same preferences and hard rules as normal resolution.
-	strict, _, err := s.rankCandidatesLocal(ctx, req, sreq, profile, results, nil, pinID, true)
+	strict, _, err := s.rankCandidatesLocal(forVersionMenu(ctx), req, sreq, profile, results, nil, pinID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +108,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	allowTaller := s.resolverCfg().OfferHigherVersions
 	if allowTaller {
 		if relaxed, ok := relaxedVariantProfile(profile, req.Client); ok {
-			pool, _, err = s.rankCandidatesLocal(ctx, req, sreq, relaxed, results, nil, pinID, false)
+			pool, _, err = s.rankCandidatesLocal(forVersionMenu(ctx), req, sreq, relaxed, results, nil, pinID, false)
 			if err != nil {
 				return nil, err
 			}
@@ -112,13 +116,22 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	}
 	strict = acceptableVariantAudio(clearIdentityVariants(strict))
 	pool = acceptableVariantAudio(clearIdentityVariants(pool))
+	if len(strict) == 0 {
+		return nil, nil
+	}
+	autoStrict := s.autoVersionCandidates(req.Client, strict)
 	autoRel := strict[0].rel
+	if len(autoStrict) > 0 {
+		autoRel = autoStrict[0].rel
+	}
 	autoRemembered := false
 	if titleVC != nil || showVC != nil {
-		if picked, remembered := s.slotAutoWithSource(req, strict, pool, titleVC, showVC); remembered && picked.ID != "" {
+		autoPool := s.autoVersionCandidates(req.Client, pool)
+		if picked, remembered := s.slotAutoWithSource(req, autoStrict, autoPool, titleVC, showVC); remembered && picked.ID != "" {
 			autoRel, autoRemembered = picked, true
 		}
 	}
+
 	var vs []core.ReleaseVariant
 	rcfg := s.resolverCfg()
 	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
@@ -131,11 +144,15 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	// and an explicit non-Auto version pick stays on its own entry rather than
 	// relabelling Auto.
 	played := req.PlayedRelease
-	if autoRemembered || !core.IsAutoVersionSelector(req.PlayedSelector) {
+	if autoRemembered || velaHDRSourcePreference(req.Client, profile) || !core.IsAutoVersionSelector(req.PlayedSelector) {
 		played = ""
 	}
-	if played != "" && strict[0].trackPreference > 0 && !slices.ContainsFunc(pool, func(c candidate) bool {
-		return c.rel.ID == played && c.trackPreference >= strict[0].trackPreference
+	if hasOwnerPin && ownerPin.Fallback && len(vs) > 0 && vs[0].Release.ID == ownerPin.Release.ID {
+		played = "" // an eligible preference won Auto; a past play does not relabel it
+	}
+	lead := strict[0]
+	if played != "" && (lead.trackPreference > 0 || lead.subtitlePriority) && !slices.ContainsFunc(pool, func(c candidate) bool {
+		return c.rel.ID == played && !weakerTrackPreference(c, lead)
 	}) {
 		played = ""
 	}
@@ -154,14 +171,18 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 			}
 		}
 	}
-	labelPlayedAuto(req.Title, vs, played, results, s.LookupRelease, wanted)
+	videoOff, _ := s.transcodeSettingsFor(req.Client)
+	if !videoOff || slotCandidate(autoStrict, nil, played) {
+		labelPlayedAuto(req.Title, vs, played, results, s.LookupRelease, wanted)
+	}
 	// Every client version picker gets the same honest preference shortfall.
 	for i := range vs {
 		if info, ok := s.probedMediaFor(vs[i].Release); ok {
 			vs[i].Info = info
 		}
 		vs[i].Remembered = i == 0 && autoRemembered
-		vs[i].Pinned = hasOwnerPin && vs[i].Release.ID == ownerPin.Release.ID
+		// A preferred pin is marked only as the eligible Auto winner.
+		vs[i].Pinned = hasOwnerPin && vs[i].Release.ID == ownerPin.Release.ID && (!ownerPin.Fallback || (i == 0 && vs[i].Auto))
 		vs[i].Availability, vs[i].AvailabilityNote = s.classifyVariantAvailability(ctx, req.Title.Key, vs[i].Release, vs[i].Info, false, ok)
 		for _, c := range pool {
 			if c.rel.ID != vs[i].Release.ID {
@@ -175,7 +196,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 			break
 		}
 	}
-	return vs, nil
+	return s.includeVideoCopyVersion(ctx, req, pool, vs, wanted, max), nil
 }
 
 // acceptableVariantAudio keeps unwanted single-language dubs as a last resort,
@@ -538,118 +559,30 @@ func bestCompat(pool []candidate, caps core.ClientCaps, used map[string]bool) (c
 	return best, found
 }
 
-// variantLabel is the viewer-facing version name (Plex Media@title,
-// Jellyfin and Emby MediaSources[].Name, Silo and Stremio version names):
-// what the release is, with its source and group when the name says, e.g.
-// "Auto · 1080p WEB-DL · DD+ 5.1 · FLUX", "4K Dolby Vision Remux ·
-// FraMeSToR" or "Director's Cut — 1080p Blu-ray · AMIABLE".
+// variantLabel describes the edition and playback facts for a viewer.
 func variantLabel(rel core.Release, kind string) string {
-	group := strings.TrimSpace(rel.Info.Group)
-	withGroup := func(s string) string {
-		if group == "" {
-			return s
-		}
-		return s + " · " + group
-	}
+	quality := releaseparse.VersionQualityLabel(rel)
+	edition := releaseparse.VersionEditionLabel(rel.Info.Edition)
 	switch kind {
 	case "auto":
 		return autoLabel(rel)
 	case "compat":
-		return withGroup(qualityPhrase(rel.Info)) + " (High Compatibility)"
+		return quality + " (High Compatibility)"
 	case "edition":
-		return rel.Info.Edition + " — " + withGroup(qualityPhrase(rel.Info))
+		if edition != "" {
+			return edition + " — " + quality
+		}
 	case "alt":
-		return alternativeLabel(rel)
+		return releaseparse.VersionLabel(rel, rel.Size)
 	}
-	q := qualityPhrase(rel.Info)
-	if rel.Info.Edition != "" {
-		q += " · " + rel.Info.Edition
+	if edition != "" {
+		return quality + " · " + edition
 	}
-	return withGroup(q)
+	return quality
 }
 
-// autoLabel names the release Auto plays, kept short (no size):
-// "Auto · 1080p WEB-DL · DD+ 5.1 · FLUX".
 func autoLabel(rel core.Release) string {
-	parts := []string{"Auto", qualityPhrase(rel.Info)}
-	if a := audioPhrase(rel.Info); a != "" {
-		parts = append(parts, a)
-	}
-	if g := strings.TrimSpace(rel.Info.Group); g != "" {
-		parts = append(parts, g)
-	}
-	return strings.Join(parts, " · ")
-}
-
-// alternativeLabel tells same-quality releases apart: quality, audio, size
-// and release group, e.g. "1080p WEB-DL · DD+ 5.1 · 2.3 GB · FLUX".
-// Anything the release name does not say is left out.
-func alternativeLabel(rel core.Release) string {
-	parts := []string{qualityPhrase(rel.Info)}
-	if a := audioPhrase(rel.Info); a != "" {
-		parts = append(parts, a)
-	}
-	if rel.Size > 0 {
-		parts = append(parts, sizePhrase(rel.Size))
-	}
-	if g := strings.TrimSpace(rel.Info.Group); g != "" {
-		parts = append(parts, g)
-	}
-	return strings.Join(parts, " · ")
-}
-
-func audioPhrase(info core.ReleaseInfo) string {
-	codec := map[string]string{
-		"aac": "AAC", "ac3": "DD", "eac3": "DD+", "truehd": "TrueHD",
-		"dts": "DTS", "dtshd": "DTS-HD", "flac": "FLAC", "opus": "Opus", "mp3": "MP3",
-	}[info.AudioCodec]
-	if codec == "" {
-		codec = strings.ToUpper(info.AudioCodec)
-	}
-	parts := []string{}
-	if codec != "" {
-		parts = append(parts, codec)
-	}
-	if info.Atmos {
-		parts = append(parts, "Atmos")
-	}
-	if info.Channels != "" {
-		parts = append(parts, info.Channels)
-	}
-	return strings.Join(parts, " ")
-}
-
-func sizePhrase(size int64) string {
-	const gb = 1 << 30
-	if size >= gb {
-		return strconv.FormatFloat(float64(size)/gb, 'f', 1, 64) + " GB"
-	}
-	return strconv.FormatInt((size+(1<<20)/2)>>20, 10) + " MB"
-}
-
-func qualityPhrase(info core.ReleaseInfo) string {
-	res := "SD"
-	switch {
-	case info.Height >= 1800:
-		res = "4K"
-	case info.Height >= 1000:
-		res = "1080p"
-	case info.Height >= 700:
-		res = "720p"
-	case info.Height > 0:
-		res = strconv.Itoa(info.Height) + "p"
-	}
-	parts := []string{res}
-	switch {
-	case info.DolbyVision:
-		parts = append(parts, "Dolby Vision")
-	case info.HDR10:
-		parts = append(parts, "HDR10")
-	}
-	if src := core.SourceLabel(info.Source); src != "" {
-		parts = append(parts, src)
-	}
-	return strings.Join(parts, " ")
+	return "Auto · " + releaseparse.VersionLabel(rel, 0)
 }
 
 // EstimateReleaseMedia returns the resolver's playback estimate for a ranked release.

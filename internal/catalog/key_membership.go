@@ -55,11 +55,3 @@ func keySetDigest(keys []core.RatingKey) string {
 	}
 	return strconv.Itoa(len(keys)) + ":" + hex.EncodeToString(h.Sum(nil))
 }
-
-// excludedKey is the cache-key suffix for a large exclusion set.
-func excludedKey(f core.Filter) string {
-	if len(f.ExcludeKeys) > inlineKeyLimit {
-		return "|excluded:" + keySetDigest(f.ExcludeKeys)
-	}
-	return ""
-}

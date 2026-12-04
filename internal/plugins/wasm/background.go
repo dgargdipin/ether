@@ -29,6 +29,10 @@ func OptionalCallPath(path string) bool {
 	return p == "/ether/debrid/hints"
 }
 
+// CacheHintSearchDeadline bounds a search-time /ether/debrid/hints ask, within
+// the plugin's granted deadline and the caller's remaining time.
+const CacheHintSearchDeadline = 2 * time.Second
+
 // IsSourceSearchPath identifies a stream_source plugin's category search
 // (/ether/search) and release file listing (/ether/files/{id}) routes (#792).
 func IsSourceSearchPath(path string) bool {
@@ -140,7 +144,8 @@ func DeadlineFor(path string) time.Duration {
 	case p == "/ether/debrid/hints":
 		// Asked while a viewer waits on Play. Ether's own 500 ms deadline
 		// starts before the call, so it ends first; a timeout here has no
-		// health effect (OptionalCallPath).
+		// health effect (OptionalCallPath). A search-time ask may take up
+		// to CacheHintSearchDeadline (Request.CacheHintSearch).
 		return 500 * time.Millisecond
 	case strings.HasPrefix(p, "/ether/open"), strings.HasPrefix(p, "/stream/"):
 		return 3 * time.Second

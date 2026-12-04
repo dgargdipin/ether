@@ -117,6 +117,9 @@ func TestLockedStartupPreservesConfig(t *testing.T) {
 	if !errors.Is(err, errAnotherInstanceRunning) {
 		t.Fatalf("got %v", err)
 	}
+	// Config.Open exposes the effective port while the override is set.
+	// Reopen without it to check that startup never changed the saved port.
+	t.Setenv("ETHER_PORT", "")
 	reopened, err := config.Open(dir)
 	if err != nil {
 		t.Fatal(err)

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -15,9 +16,10 @@ import (
 // source needs conversion and the channel's screens ask for Steady.
 func (s *Service) relayPlan(ss *session, info core.MediaInfo) (dec core.Decision, cut time.Duration, steady bool) {
 	caps := relayCaps(ss.caps)
-	dec = s.transcoder().Decide(info, caps, core.DecideOptions{DirectStream: !ss.info.Channel.Transcode, AudioStream: -1, SubtitleStream: -1})
+	videoEncode := s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode)
+	dec = s.transcoder().Decide(info, caps, core.DecideOptions{DirectStream: !ss.info.Channel.Transcode || !videoEncode, AudioStream: -1, SubtitleStream: -1})
 	canSteady := ss.steadyRefused == "" || ss.steadyRefused == steadyRefusedCopy
-	steady = canSteady && s.screenStyle(ss.info.Channel, false) != "error" && !dec.VideoCopy && s.canEscalateSteady(info)
+	steady = videoEncode && canSteady && s.screenStyle(ss.info.Channel, false) != "error" && !dec.VideoCopy && s.canEscalateSteady(info)
 	if relayTSOnly(ss.caps) {
 		dec.Container = "mpegts"
 	} else if broadcastUsesFMP4(ss.caps) {

@@ -109,7 +109,7 @@ func sweepPreMigrate(ctx context.Context, db *sql.DB, path string, now time.Time
 		return
 	}
 	_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
-	slog.Info("store: retired pre-migrate snapshot", "path", dst, "age", now.Sub(st.ModTime()).Round(time.Hour))
+	storeLog().Info("store: retired pre-migrate snapshot", "path", dst, "age", now.Sub(st.ModTime()).Round(time.Hour))
 }
 
 // pendingMigrations counts the migrations in ms a SQLite database has not

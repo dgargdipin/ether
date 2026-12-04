@@ -63,6 +63,19 @@ func namesTitle(query string, items []core.Title) bool {
 	return false
 }
 
+func namesExactTitle(query string, items []core.Title) bool {
+	name := strings.Join(foldWords(query), "")
+	if name == "" {
+		return false
+	}
+	for _, t := range items {
+		if name == strings.Join(foldWords(t.Title), "") || name == strings.Join(foldWords(t.OriginalTitle), "") {
+			return true
+		}
+	}
+	return false
+}
+
 func foldWords(s string) []string { return core.FoldSearchWords(s) }
 
 func holdsWords(title, words []string) bool {
@@ -145,10 +158,15 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 		return frontend.UnifiedSearchPage{SearchPage: page, Match: frontend.SearchMatchNone}, nil
 	}
 	out := frontend.UnifiedSearchPage{SearchPage: page, Match: frontend.SearchMatchTitle}
+	if confident && page.Pending && namesExactTitle(query, page.Page.Items) {
+		// The completed local answer is sufficient. Supplemental catalogue
+		// lookups can finish in the background without replacing this list.
+		out.Pending = false
+	}
 	if len(page.Page.Items) == 0 {
 		out.Match = frontend.SearchMatchNone
 	}
-	if page.Pending {
+	if out.Pending {
 		out.RetryAfterSeconds = unifiedRetrySeconds
 	}
 	source := s.descriptiveSource()

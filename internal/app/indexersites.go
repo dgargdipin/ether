@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
@@ -13,16 +14,26 @@ import (
 
 // validateExtra is the app-level config validation.
 func (a *App) validateExtra(c config.Config) []admin.FieldError {
-	errs := append(validatePlaybackConfig(c), a.validateIndexerSites(c)...)
-	errs = append(errs, a.validateQualityRuleRefs(c)...)
-	if a.resolver != nil {
+	return a.validateExtraScoped(c, nil)
+}
+
+func (a *App) validateExtraScoped(c config.Config, sections []string) []admin.FieldError {
+	check := func(section string) bool { return sections == nil || slices.Contains(sections, section) }
+	errs := playbackConfigProblems(c, sections)
+	if check("indexers") {
+		errs = append(errs, a.validateIndexerSites(c)...)
+	}
+	if check("quality") {
+		errs = append(errs, a.validateQualityRuleRefs(c)...)
+	}
+	if check("quality") && a.resolver != nil {
 		for i, p := range c.Quality.Profiles {
 			for step, msg := range a.resolver.ValidateRankingConfig(p) {
 				errs = append(errs, admin.FieldError{Field: fmt.Sprintf("quality.profiles[%d].pluginScores.%s", i, step), Message: msg})
 			}
 		}
 	}
-	if c.Cache.Storage == "shared" {
+	if check("cache") && c.Cache.Storage == "shared" {
 		if err := segcache.ValidateSharedMount(c.Cache.Dir, a.db); err != nil {
 			errs = append(errs, admin.FieldError{Field: "cache.dir", Message: err.Error()})
 		}

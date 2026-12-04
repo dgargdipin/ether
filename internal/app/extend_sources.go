@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
@@ -63,7 +64,7 @@ func (a *App) invalidatePluginSourceCaches() {
 	if a.resolver == nil || a.cfg == nil {
 		return
 	}
-	cfg := a.cfg.Get()
+	cfg := a.withAddonIndexers(admin.RuntimeSourceConfig(a.cfg.Get()))
 	bump := cfg
 	bump.Debrid.CachedOnly = !cfg.Debrid.CachedOnly
 	a.resolver.UpdateConfig(bump)

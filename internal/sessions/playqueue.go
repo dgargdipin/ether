@@ -694,16 +694,18 @@ func (s *PlayQueues) FollowingPlayable(userID int64, key core.RatingKey, playabl
 
 // ActiveQueueRole reports the selected item (1) or its immediate successor
 // (2) in a recent queue owned by this viewer and client. The latter returns
-// the selected item so the caller can check its playback session.
-func (s *PlayQueues) ActiveQueueRole(userID int64, clientID string, key core.RatingKey, maxAge time.Duration) (int, core.RatingKey) {
+// the selected item so the caller can check its playback session. Both roles
+// return the matching queue item ID.
+func (s *PlayQueues) ActiveQueueRole(userID int64, clientID string, key core.RatingKey, maxAge time.Duration) (int, core.RatingKey, int64) {
 	if userID <= 0 || key == 0 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var previous core.RatingKey
 	var updated time.Time
+	var itemID int64
 	for _, q := range s.queues {
 		if q.UserID != userID || q.ClientID != clientID || q.Selected < 0 || q.Selected >= len(q.Items) {
 			continue
@@ -712,16 +714,16 @@ func (s *PlayQueues) ActiveQueueRole(userID int64, clientID string, key core.Rat
 			continue
 		}
 		if q.Items[q.Selected].Key == key {
-			return 1, 0
+			return 1, 0, q.Items[q.Selected].ID
 		}
 		if q.Selected+1 < len(q.Items) && q.Items[q.Selected+1].Key == key && (previous == 0 || q.UpdatedAt.After(updated)) {
-			previous, updated = q.Items[q.Selected].Key, q.UpdatedAt
+			previous, updated, itemID = q.Items[q.Selected].Key, q.UpdatedAt, q.Items[q.Selected+1].ID
 		}
 	}
 	if previous != 0 {
-		return 2, previous
+		return 2, previous, itemID
 	}
-	return 0, 0
+	return 0, 0, 0
 }
 
 var errQueueConflict = errors.New("plex: play queue changed concurrently")

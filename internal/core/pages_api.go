@@ -233,8 +233,14 @@ type ViewerAccess struct {
 // RowPreview is the response: the titles per row (one per library for a
 // one-row-per-library row) and the total across them.
 type RowPreview struct {
-	Rows  []HomeRow `json:"rows"`
-	Total int       `json:"total"`
+	Rows           []HomeRow              `json:"rows"`
+	Total          int                    `json:"total"`
+	CollectionPage *CollectionPagePreview `json:"collectionPage,omitempty"`
+}
+
+type CollectionPagePreview struct {
+	Name string
+	Rows []HomeRow
 }
 
 // PageImpact is POST /pages/{key}/impact: who a draft changes.
@@ -246,11 +252,12 @@ type PageImpact struct {
 // RowPreviewRequest is POST /pages/{key}/rows/preview: one draft row's
 // titles for the drawer's Content tab (a fan-out returns one per library).
 type RowPreviewRequest struct {
-	Row    Row       `json:"row"`
-	Viewer int64     `json:"viewer,omitempty"`
-	Device string    `json:"device"`
-	At     time.Time `json:"at"`
-	Count  int       `json:"count,omitempty"`
+	CollectionPage bool      `json:"collectionPage,omitempty"`
+	Row            Row       `json:"row"`
+	Viewer         int64     `json:"viewer,omitempty"`
+	Device         string    `json:"device"`
+	At             time.Time `json:"at"`
+	Count          int       `json:"count,omitempty"`
 }
 
 // PageUsage is one place a collection is used (GET /collections/{id}/usage

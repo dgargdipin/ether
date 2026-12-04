@@ -28,6 +28,9 @@ const slateCacheLimit = 32 << 20
 // slate caches a four-second loop, independent of slot length and join offset.
 // The caller keeps its own session copy so cache eviction cannot break seeks.
 func (m *Manager) slate(ctx context.Context, info core.MediaInfo, lines []string) ([]byte, error) {
+	if m.videoEncodeBlocked() {
+		return nil, ErrVideoTranscodingDisabled
+	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	m.slateMu.Lock()

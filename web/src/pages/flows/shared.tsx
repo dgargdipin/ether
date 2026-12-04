@@ -25,7 +25,9 @@ import {
   Zap,
   type LucideIcon,
 } from "lucide-react";
+import { useMemo } from "react";
 import { t } from "../../i18n";
+import { useLocale } from "../../i18n/react";
 import { flowsApi } from "../../lib/flowsApi";
 import { useAsync } from "../../lib/hooks";
 import type { ActionSpec, EventSchema, FlowSummary, NodeKind, RunStatus } from "./types";
@@ -138,7 +140,8 @@ let catalogueCache: Catalogue | null = null;
 
 /** Event + action catalogue from the API, cached for the session. */
 export function useCatalogue() {
-  return useAsync<Catalogue>(async () => {
+  const { locale } = useLocale();
+  const state = useAsync<Catalogue>(async () => {
     if (catalogueCache) return catalogueCache;
     const [events, actions] = await Promise.all([
       flowsApi.eventCatalogue(),
@@ -152,6 +155,33 @@ export function useCatalogue() {
     };
     return catalogueCache;
   }, []);
+  const data = useMemo(() => {
+    if (!state.data) return undefined;
+    const event = state.data.eventsByType.get("playback.release.outcome");
+    if (!event) return state.data;
+    const fieldLabels: Record<string, string> = {
+      keys: t("Release digests"),
+      host: t("Host"),
+      outcome: t("Outcome"),
+      msgids: t("Segment message IDs"),
+    };
+    const translated = {
+      ...event,
+      label: t("Release play outcome"),
+      fields: event.fields.map((field) => ({
+        ...field,
+        label: fieldLabels[field.name] ?? field.label,
+      })),
+    };
+    const eventsByType = new Map(state.data.eventsByType);
+    eventsByType.set(event.type, translated);
+    return {
+      ...state.data,
+      eventsByType,
+      events: state.data.events.map((item) => (item.type === event.type ? translated : item)),
+    };
+  }, [state.data, locale]);
+  return { ...state, data };
 }
 
 /** Readable rendering of any trace value (never a raw JSON dump for scalars). */

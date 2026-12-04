@@ -22,7 +22,7 @@ func (a *App) buildLoudness() {
 	svc := loudness.New(loudness.Options{
 		DB:     a.db,
 		FFmpeg: a.transcoder.FFmpegPath,
-		Logger: a.log,
+		Logger: a.log.With("component", "loudness"),
 		Open: func(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (*frontend.KindMedia, error) {
 			return resolver.OpenKind(ctx, viewer, key, nil)
 		},

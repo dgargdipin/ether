@@ -22,7 +22,7 @@ func (h *Handler) presentConnectURLs(r *http.Request, info FrontendInfo) Fronten
 	info.Status.ConnectURLs = consoleConnectURLs(r, id, info.Status.ConnectURLs, cfg, h.proxyPrefixes())
 	if len(info.Status.PublishedAddresses) == 0 {
 		if consoleFrontendPolicy(id).MainListener {
-			for _, raw := range cfg.Plex.CustomURLs {
+			for _, raw := range cfg.Plex.EffectiveCustomURLs() {
 				if c, err := remote.ParseCustomURL(strings.TrimSpace(raw)); err == nil {
 					info.Status.PublishedAddresses = append(info.Status.PublishedAddresses, strings.TrimRight(c.URI, "/"))
 				}
@@ -123,6 +123,9 @@ func (h *Handler) frontendToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSON(r, &body); err != nil || body.Enabled == nil {
 		writeError(w, 400, "invalid_json", "Enabled is required")
+		return
+	}
+	if *body.Enabled && !h.deps.Config.OperatorPolicy().AdmitHTTP(w, "frontend:"+r.PathValue("id")) {
 		return
 	}
 	if err := h.deps.Frontends.Toggle(r.Context(), frontend.Protocol(r.PathValue("id")), *body.Enabled); err != nil {

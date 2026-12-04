@@ -108,6 +108,16 @@ func (m *Manager) OpenOriginalDownload(ctx context.Context, viewer *core.Viewer,
 	return media, nil
 }
 
+// ReleaseBlocked asks the resolver's blocklist directly. Unlike releaseBlocked,
+// a failed lookup is returned, so it never moves a download to another file.
+func (m *Manager) ReleaseBlocked(ctx context.Context, id string) (bool, error) {
+	checker, ok := m.deps.Resolver.(core.ReleaseBlockChecker)
+	if !ok || id == "" {
+		return false, nil
+	}
+	return checker.ReleaseBlocked(ctx, id)
+}
+
 type offlineGeneration struct {
 	manager    *Manager
 	generation *generation
@@ -128,6 +138,14 @@ func (m *Manager) downloadReadFailure(g *generation, offset int64, cause error) 
 			m.markBad(g.releaseID(), "download source read failed")
 		}
 	})
+	// A kind session read in download-range mode has no failover: its bytes
+	// are the failed release's, so after a permanent failure (article missing
+	// that repair could not fix, a lost original) every retry would fail the
+	// same way until the session times out. End it now. Transient failures
+	// keep the session and the retryable 503.
+	if g.sess.isKind() && permanentSourceFailure(cause) {
+		m.Stop(g.sess.id)
+	}
 }
 
 func (m *Manager) serveDownloadRange(w http.ResponseWriter, r *http.Request, s *session) {
@@ -148,7 +166,32 @@ func (m *Manager) serveDownloadRange(w http.ResponseWriter, r *http.Request, s *
 	name, size := g.src.Name(), g.src.Size()
 	w.Header().Set("Content-Type", contentTypeForInfo(g.infoSnapshot(), name, sourceMIME(g.src)))
 	w.Header().Set("ETag", etag)
-	rangefile.ServeChecked(newStallWriter(w, m.opts.WriteStallTimeout), r, name, "", size, modified, g.src, func(offset int64, cause error) {
+	w = &downloadDeliveryWriter{ResponseWriter: newStallWriter(w, m.opts.WriteStallTimeout), session: s, now: m.now}
+	rangefile.ServeChecked(w, r, name, "", size, modified, g.src, func(offset int64, cause error) {
 		m.downloadReadFailure(g, offset, cause)
+		if s.isKind() && permanentSourceFailure(cause) {
+			// Tell the caller the session ended on its source, so a ranged
+			// retry is refused instead of preparing another release.
+			if ended := core.DownloadSourceEnded(r.Context()); ended != nil {
+				ended()
+			}
+		}
 	})
 }
+
+// downloadDeliveryWriter records bytes accepted by the client connection.
+// Some part clients use download=1 for whole-file playback, so
+// those writes are playback-delivery evidence just like ordinary ranges.
+type downloadDeliveryWriter struct {
+	http.ResponseWriter
+	session *session
+	now     func() time.Time
+}
+
+func (w *downloadDeliveryWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.session.addBytes(n, w.now())
+	return n, err
+}
+
+func (w *downloadDeliveryWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }

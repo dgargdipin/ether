@@ -47,7 +47,9 @@ func (s *Studio) OpenStorage(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("Studio storage must open before creating projects")
 	}
 	s.db = db
-	s.projects = restored
+	for _, p := range restored {
+		s.setProjectLocked(p)
+	}
 	return nil
 }
 func (s *Studio) persistLocked(ctx context.Context, p *Project) error {

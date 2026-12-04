@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -243,6 +242,6 @@ func vacuumIncremental(ctx context.Context, db *sql.DB, until time.Time) error {
 	// while it runs: 34 s for 1 GB); the background checkpointer truncates
 	// the WAL at its next idle moment.
 	_, _, _, err = walCheckpoint(ctx, conn, "PASSIVE")
-	slog.Info("store: database compacted", "vacuum", vacuumed.Sub(start).Round(time.Millisecond), "checkpoint", time.Since(vacuumed).Round(time.Millisecond), "err", err)
+	storeLog().Info("store: database compacted", "vacuum", vacuumed.Sub(start).Round(time.Millisecond), "checkpoint", time.Since(vacuumed).Round(time.Millisecond), "err", err)
 	return err
 }

@@ -684,8 +684,21 @@ func (m *Manager) fill(ctx context.Context, owner *core.User, title *core.Title,
 	m.state("resolving", "Selecting a release using the owner's quality rules")
 	resolveCtx, cancel := context.WithTimeout(core.WithIndexerPurpose(ctx, core.IndexerPurposeWarmup), 90*time.Second)
 	caps := core.ClientCaps{ClientID: "ether-managed-cache", Product: "Ether Managed Cache"}
+	req := core.ResolveRequest{Title: title, User: owner, Client: caps, Prefer: previous.ReleaseID}
+	// A retry keeps its earlier release so cached segments are reused. That
+	// explicit pick would skip the owner's preference, so resolve through Auto
+	// when the preference may be tried now or names the earlier release.
+	if pins, ok := m.deps.Resolver.(interface {
+		PreferredRelease(core.ResolveRequest) (string, bool)
+	}); ok && previous.ReleaseID != "" {
+		auto := req
+		auto.Prefer = ""
+		if id, eligible := pins.PreferredRelease(auto); eligible || id == previous.ReleaseID {
+			req = auto
+		}
+	}
 	// Nobody waits on a preload: fallback queries go one at a time.
-	res, err := m.deps.Resolver.Resolve(core.WithSpeculativeGrabs(core.WithUnattendedSearch(resolveCtx)), core.ResolveRequest{Title: title, User: owner, Client: caps, Prefer: previous.ReleaseID})
+	res, err := m.deps.Resolver.Resolve(core.WithSpeculativeGrabs(core.WithUnattendedSearch(resolveCtx)), req)
 	cancel()
 	if err != nil {
 		return err

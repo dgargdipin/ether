@@ -10,13 +10,16 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
-func (i *instance) importSource() (frontend.PlaylistImports, bool) {
+func (i *instance) importSource(settings map[string]any) (frontend.PlaylistImports, bool) {
+	if !offersPlaylists(settings) {
+		return nil, false
+	}
 	source, ok := i.host.Experience.(frontend.PlaylistImports)
 	return source, ok
 }
 
-func (i *instance) playlistImportFeature(ctx context.Context) object {
-	source, ok := i.importSource()
+func (i *instance) playlistImportFeature(ctx context.Context, settings map[string]any) object {
+	source, ok := i.importSource(settings)
 	if !ok {
 		return object{"available": false}
 	}
@@ -37,7 +40,8 @@ func (i *instance) startPlaylistImport(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	source, ok := i.importSource()
+	settings, _ := i.velaSettings()
+	source, ok := i.importSource(settings)
 	if !ok {
 		i.unavailable(w, r)
 		return
@@ -91,7 +95,8 @@ func (i *instance) playlistImport(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	source, ok := i.importSource()
+	settings, _ := i.velaSettings()
+	source, ok := i.importSource(settings)
 	if !ok {
 		i.unavailable(w, r)
 		return
@@ -166,7 +171,8 @@ func (i *instance) savePlaylistImport(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	source, ok := i.importSource()
+	settings, _ := i.velaSettings()
+	source, ok := i.importSource(settings)
 	if !ok {
 		i.unavailable(w, r)
 		return

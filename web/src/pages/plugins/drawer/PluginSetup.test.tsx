@@ -1,11 +1,11 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { PluginDetail } from "../types";
 import { PluginSetup } from "./PluginSetup";
 
 const apiFetch = vi.hoisted(() => vi.fn());
-vi.mock("../../../lib/api", () => ({
-  ApiError: class ApiError extends Error {},
+vi.mock(import("../../../lib/api"), async (original) => ({
+  ...(await original()),
   apiFetch,
   errorMessage: String,
   isAbort: (e: unknown) => e instanceof DOMException && e.name === "AbortError",
@@ -50,6 +50,41 @@ const detail: PluginDetail = {
     restarts: 0,
   },
 };
+
+it("only lets owners revoke saved address approvals after an update drops operator access", async () => {
+  apiFetch.mockResolvedValue({});
+  const onChanged = vi.fn();
+  render(
+    <PluginSetup
+      detail={{
+        ...detail,
+        version: "2.0.0",
+        permissions: {
+          ...detail.permissions,
+          declared: { network: ["api.example.com"] },
+          lines: ["Connects to api.example.com"],
+          grants: { operatorHosts: ["api.example.com"], viewers: [7] },
+        },
+      }}
+      onDetail={async () => {}}
+      onChanged={onChanged}
+      onError={() => {}}
+    />,
+  );
+
+  expect(await screen.findByText("Nothing to set up. It works as installed.")).toBeInTheDocument();
+  expect(screen.queryByRole("textbox", { name: "Server address" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Approve address" })).toBeNull();
+  const unused = screen.getByRole("list", { name: "Unused address approvals" });
+  expect(within(unused).getByText("api.example.com")).toBeInTheDocument();
+  fireEvent.click(within(unused).getByRole("button", { name: "Revoke api.example.com" }));
+
+  await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
+  expect(apiFetch).toHaveBeenCalledWith("/plugins/sports/grants", {
+    method: "PUT",
+    body: JSON.stringify({ operatorHosts: [], viewers: [7] }),
+  });
+});
 
 it("draws multiSelect chips from static, runtime, and search options and saves string lists", async () => {
   const schema = {

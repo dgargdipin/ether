@@ -117,6 +117,7 @@ func (a *App) wireSystemEvents() {
 		return
 	}
 	a.ensureSystemEvents()
+	a.wirePlexWebhooks()
 
 	if a.users != nil {
 		a.users.SetOnViewerEvent(a.onAuthViewerEvent)

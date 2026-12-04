@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -493,6 +494,26 @@ func TestSectionPatchPreservesUnsetAndSecrets(t *testing.T) {
 	}
 	if got.Catalog.Language != "en-US" {
 		t.Fatal("unspecified field was blanked by patch")
+	}
+}
+
+func TestSubtitleTranslationSectionPreservesProviderOrder(t *testing.T) {
+	store := newStore(t, func(c *config.Config) {
+		c.Subtitles.Providers = []config.SubtitleProvider{{ID: "opensubtitles", Kind: "opensubtitles", Enabled: true}}
+	})
+	h := admin.NewHandler(admin.Deps{Config: store})
+	before := serve(h, req(http.MethodGet, "/ether/api/config/subtitles", ""))
+	if before.Code != http.StatusOK || !strings.Contains(before.Body.String(), `"translateMissing":false`) {
+		t.Fatalf("default: %d %s", before.Code, before.Body)
+	}
+	put := serve(h, req(http.MethodPut, "/ether/api/config/subtitles", `{"translateMissing":true}`))
+	reopened, err := config.Open(filepath.Dir(store.Path()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := reopened.Get().Subtitles
+	if put.Code != http.StatusOK || !got.TranslateMissing || len(got.Providers) != 1 || got.Providers[0].ID != "opensubtitles" {
+		t.Fatalf("save: %d %s, stored %+v", put.Code, put.Body, got)
 	}
 }
 
@@ -1283,5 +1304,22 @@ func TestWidgetStatusWithoutProvider(t *testing.T) {
 	rec := serve(h, req(http.MethodGet, "/ether/api/status", ""))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("widget status: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestLiveTVOfferToAppsConfig(t *testing.T) {
+	store := newStore(t, seededConfig)
+	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store)})
+	if !store.Get().LiveTV.AppsOffered() {
+		t.Fatal("legacy config should offer Live TV")
+	}
+	const section = "/ether/api/config/livetv"
+	rec := serve(h, req(http.MethodPut, section, `{"offerToApps":false}`))
+	if rec.Code != http.StatusOK || store.Get().LiveTV.AppsOffered() {
+		t.Fatalf("disabling Live TV failed: %d %s", rec.Code, rec.Body)
+	}
+	rec = serve(h, req(http.MethodPut, section, `{"offerToApps":"true"}`))
+	if rec.Code != http.StatusBadRequest || store.Get().LiveTV.AppsOffered() {
+		t.Fatalf("invalid value changed config: %d %s", rec.Code, rec.Body)
 	}
 }

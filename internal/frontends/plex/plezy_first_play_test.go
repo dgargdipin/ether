@@ -841,7 +841,7 @@ func TestPlezyPlayVersionProbesNonAutoAndKeepsPlayedVersionInOwnSlot(t *testing.
 	var media4K *xmlMedia
 	for i := range mc1.Video[0].Media {
 		m := &mc1.Video[0].Media[i]
-		if m.ID != int64(fightClub.Key) && strings.Contains(m.Title, "FOURK1") {
+		if m.ID != int64(fightClub.Key) && strings.HasPrefix(m.Title, "4K ") && strings.HasSuffix(m.Title, " · 10.0 GB") {
 			media4K = m
 			break
 		}
@@ -921,8 +921,8 @@ func TestPlezyPlayVersionProbesNonAutoAndKeepsPlayedVersionInOwnSlot(t *testing.
 		t.Fatalf("4K Media lost stored probe after stop: codec=%s res=%s title=%q\n%s",
 			post4K.VideoCodec, post4K.VideoResolution, post4K.Title, r2.Body.String())
 	}
-	if !strings.Contains(post4K.Title, "FOURK1") || strings.Contains(post4K.Title, "FOURK2") {
-		t.Fatalf("4K Media was refilled with another release: title=%q", post4K.Title)
+	if !strings.HasSuffix(post4K.Title, " · 10.0 GB") || strings.Contains(post4K.Title, "FOURK") {
+		t.Fatalf("4K Media must describe the 10 GB release without its group: title=%q", post4K.Title)
 	}
 }
 
@@ -1174,7 +1174,7 @@ func TestPlezyFirstPlayProbesAutoAndVersionsConcurrentlyAsSlotsFill(t *testing.T
 	var media4K *xmlMedia
 	for i := range mc.Video[0].Media {
 		m := &mc.Video[0].Media[i]
-		if m.ID != int64(fightClub.Key) && strings.Contains(m.Title, "FOURK1") {
+		if m.ID != int64(fightClub.Key) && strings.HasPrefix(m.Title, "4K ") && strings.HasSuffix(m.Title, " · 10.0 GB") {
 			media4K = m
 			break
 		}

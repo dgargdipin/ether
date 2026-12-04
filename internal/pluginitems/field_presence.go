@@ -175,56 +175,17 @@ func (s *Service) probeBrowsePresence(ctx context.Context, q BrowseQuery, parent
 		return tally, err
 	}
 	fields := browsePresenceFields(rec.Decl)
-	args := []any{int64(q.LibraryID), ""}
+	var fieldKeys []string
 	for _, key := range keys {
 		if field, ok := fields[key]; ok {
-			args = append(args, field.key)
+			fieldKeys = append(fieldKeys, field.key)
 		}
 	}
-	if len(args) == 2 {
+	if len(fieldKeys) == 0 {
 		return tally, nil
 	}
-
-	where := "library_id = ? AND field IN (" + store.Placeholders(len(args)-1) + ")"
-	switch {
-	case len(q.Levels) > 0:
-		where += " AND level IN (" + store.Placeholders(len(q.Levels)) + ")"
-		for _, lv := range q.Levels {
-			args = append(args, strings.TrimSpace(lv))
-		}
-	case level != "":
-		where += " AND level = ?"
-		args = append(args, level)
-	case !q.AnyLevel && q.PersonID <= 0:
-		where += " AND is_root = 1"
-	}
-	args = append(args, int64(q.LibraryID))
-	rows, err := s.db.QueryContext(ctx, `
-WITH counts AS (
-	SELECT field, SUM(n) AS n, SUM(text_n) AS text_n FROM plugin_item_field_presence
-	WHERE `+where+` GROUP BY field
-), coverage AS (
-	SELECT NOT EXISTS (SELECT 1 FROM plugin_items WHERE library_id = ? AND presence_counted = 0) AS complete
-)
-SELECT counts.field, counts.n, counts.text_n, coverage.complete
-FROM coverage LEFT JOIN counts ON 1 = 1`, args...)
+	counts, complete, err := s.browsePresenceCounts(ctx, q, level, fieldKeys)
 	if err != nil {
-		return tally, err
-	}
-	defer rows.Close()
-	counts := make(map[string]fieldPresenceCount, len(args))
-	var complete bool
-	for rows.Next() {
-		var field sql.NullString
-		var n, textN sql.NullInt64
-		if err := rows.Scan(&field, &n, &textN, &complete); err != nil {
-			return tally, err
-		}
-		if field.Valid {
-			counts[field.String] = fieldPresenceCount{n.Int64, textN.Int64}
-		}
-	}
-	if err := rows.Err(); err != nil {
 		return tally, err
 	}
 
@@ -258,4 +219,55 @@ FROM coverage LEFT JOIN counts ON 1 = 1`, args...)
 		}
 	}
 	return tally, nil
+}
+
+// browsePresenceCounts reads coverage and field counts for the browse scope.
+func (s *Service) browsePresenceCounts(ctx context.Context, q BrowseQuery, level string, keys []string) (map[string]fieldPresenceCount, bool, error) {
+	args := []any{int64(q.LibraryID), ""}
+	for _, key := range keys {
+		args = append(args, key)
+	}
+	where := "library_id = ? AND field IN (" + store.Placeholders(len(args)-1) + ")"
+	switch {
+	case len(q.Levels) > 0:
+		where += " AND level IN (" + store.Placeholders(len(q.Levels)) + ")"
+		for _, lv := range q.Levels {
+			args = append(args, strings.TrimSpace(lv))
+		}
+	case level != "":
+		where += " AND level = ?"
+		args = append(args, level)
+	case !q.AnyLevel && q.PersonID <= 0:
+		where += " AND is_root = 1"
+	}
+	args = append(args, int64(q.LibraryID))
+	rows, err := s.db.QueryContext(ctx, `
+WITH counts AS (
+	SELECT field, SUM(n) AS n, SUM(text_n) AS text_n FROM plugin_item_field_presence
+	WHERE `+where+` GROUP BY field
+), coverage AS (
+	SELECT NOT EXISTS (SELECT 1 FROM plugin_items WHERE library_id = ? AND presence_counted = 0) AS complete
+)
+SELECT counts.field, counts.n, counts.text_n, coverage.complete
+FROM coverage LEFT JOIN counts ON 1 = 1`, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	counts := make(map[string]fieldPresenceCount, len(args))
+	var complete bool
+	for rows.Next() {
+		var field sql.NullString
+		var n, textN sql.NullInt64
+		if err := rows.Scan(&field, &n, &textN, &complete); err != nil {
+			return nil, false, err
+		}
+		if field.Valid {
+			counts[field.String] = fieldPresenceCount{n.Int64, textN.Int64}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return counts, complete, nil
 }

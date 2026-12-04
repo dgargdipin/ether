@@ -172,8 +172,23 @@ func (a Source) UploadRequest(w http.ResponseWriter, r *http.Request, req fronte
 }
 
 func (a Source) OwnerArtwork(ctx context.Context, req frontend.ArtworkRequest, kind string) ([]byte, string, error) {
-	t, err := a.title(ctx, req.Item)
-	if err != nil || req.Viewer == nil || t == nil || !t.IsReleased(a.now()) || !a.visible(ctx, req.Viewer, t) {
+	if req.Viewer == nil {
+		return nil, "", core.ErrNotFound
+	}
+	var t *core.Title
+	var err error
+	if req.Item.IsPluginKey() {
+		if a.PluginItem == nil {
+			return nil, "", core.ErrNotFound
+		}
+		t, _, err = a.PluginItem(ctx, req.Viewer, req.Device, req.Item)
+	} else {
+		t, err = a.title(ctx, req.Item)
+		if t != nil && !a.visible(ctx, req.Viewer, t) {
+			return nil, "", core.ErrNotFound
+		}
+	}
+	if err != nil || t == nil || t.Key != req.Item || !t.IsReleased(a.now()) {
 		return nil, "", core.ErrNotFound
 	}
 	if !manualArtworkKind(kind) {

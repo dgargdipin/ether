@@ -8,7 +8,9 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/flight"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -231,7 +233,9 @@ func (s *Service) prepareReleaseTitlesBound(ctx context.Context, t *core.Title, 
 		lookups++
 		ids, err := s.fetchReleaseTitle(ctx, key, rel.Info.Title, req.IDs)
 		if err != nil {
-			s.log.Debug("release title metadata lookup failed; keeping title check", "title", rel.Info.Title, "err", err)
+			if debuggate.Enabled(ctx, s.log) {
+				s.log.Debug("release title metadata lookup failed; keeping title check", "outcome", logredact.ErrorKind(err))
+			}
 			continue
 		}
 		if releaseTitleMatchesExpected(ids, req.IDs) {
@@ -649,7 +653,9 @@ func (s *Service) runReleaseTitleWarmJob(job releaseTitleWarmJob) {
 	if err != nil {
 		if s.bgCtx.Err() == nil {
 			s.noteReleaseTitleWarmError(job.key)
-			s.log.Debug("background release title verification failed", "title", job.title, "err", err)
+			if debuggate.Enabled(lctx, s.log) {
+				s.log.Debug("background release title verification failed", "outcome", logredact.ErrorKind(err))
+			}
 		}
 		return
 	}

@@ -64,6 +64,11 @@ func TestPersonalViewersIsolated(t *testing.T) {
 		if err != nil || len(ps) != 1 || ps[0].Item.Title != u.Title+" pick" || ps[0].Reason != u.Title+" reason" {
 			t.Fatalf("rundown leak for %s: %#v %v", u.Title, ps, err)
 		}
+		logos := map[string]bool{}
+		exportedChannels, exported, err := s.ExportGuide(ctx, u, now, now.Add(time.Hour), logos)
+		if err != nil || !reflect.DeepEqual(cs, exportedChannels) || !reflect.DeepEqual(ps, exported) || logos[c.ID] {
+			t.Fatalf("personal export for %s differs from the guide: channels=%d, programmes=%d, logo=%t, err=%v", u.Title, len(exportedChannels), len(exported), logos[c.ID], err)
+		}
 	}
 	disabled := false
 	if err := s.SavePolicy(ctx, Policy{UserID: 2, Personal: &PersonalPolicy{Enabled: &disabled}}); err != nil {

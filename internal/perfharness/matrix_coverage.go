@@ -182,6 +182,8 @@ func addMatrixConsoleCoverage(c *Client, availabilityMonitor bool) {
 		{Name: "fixture reset series episode preference", Method: http.MethodDelete, Path: "/metadata/shows/{consoleKey}/users/{viewerId}"},
 		{Name: "fixture choose preroll shuffle", Method: http.MethodPut, Path: "/admin/prerolls/selection", Body: `{"selection":"shuffle"}`},
 		{Name: "fixture restore preroll priority", Method: http.MethodPut, Path: "/admin/prerolls/selection", Body: `{"selection":"priority"}`},
+		{Name: "fixture read indexer search order", Path: "/indexer-order"},
+		{Name: "fixture save indexer search order", Method: http.MethodPut, Path: "/indexer-order", Body: `{"order":[]}`},
 		{Name: "fixture read config before save", Path: "/config", Discover: discoverMatrixConsoleConfig},
 		{Name: "fixture save current config", Method: http.MethodPut, Path: "/config", Body: "{consoleConfig}"},
 		{Name: "fixture update server name", Method: http.MethodPut, Path: "/config/server", Body: `{"friendlyName":"Matrix fixture Ether"}`},

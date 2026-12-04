@@ -590,3 +590,71 @@ func TestBrowseStoredChildrenRespectLibraryScoping(t *testing.T) {
 		t.Fatalf("collection episodes after rebuild = %+v (%v)", colEpEmpty, err)
 	}
 }
+
+func TestStoredEpisodeWalkKeepsKeySeek(t *testing.T) {
+	for _, boundary := range []string{"clock and gate publication", "page cache eviction", "different client", "different filter"} {
+		t.Run(boundary, func(t *testing.T) {
+			ctx := core.WithBrowseScope(context.Background(), "tracearr|/library/sections/2/allLeaves|")
+			c := newChunkTestCatalog(t)
+			now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+			c.SetNow(func() time.Time { return now })
+			past := now.Add(-30 * 24 * time.Hour)
+			show := core.ShowKey(1)
+			if err := c.UpsertTitle(ctx, core.Title{Key: show, Type: core.TypeShow, Title: "Show", Released: past}, true); err != nil {
+				t.Fatal(err)
+			}
+			for e := 1; e <= 6; e++ {
+				if err := c.UpsertTitle(ctx, core.Title{Key: core.EpisodeKey(1, 1, e), Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: e, Title: "Episode", Released: past}, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			q := core.BrowseQuery{
+				Filter: core.Filter{Type: core.TypeEpisode, GatePolicy: "policy", GateNow: now.Unix(), GateRev: 1},
+				Limit:  2, NoTotal: true,
+			}
+			checkPage := func(ctx context.Context, first int, wantOffset bool) {
+				t.Helper()
+				ctx, stats := store.WithQueryStats(ctx)
+				page, err := c.Browse(ctx, q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(page.Items) != 2 || page.Items[0].Key != core.EpisodeKey(1, 1, first) || page.Items[1].Key != core.EpisodeKey(1, 1, first+1) {
+					t.Fatalf("page at offset %d: %+v", q.Offset, page.Items)
+				}
+				for _, st := range stats.Statements() {
+					if strings.HasPrefix(st.SQL, "SELECT e.key,e.type,") {
+						if usedOffset := strings.Contains(st.SQL, "LIMIT ? OFFSET ?"); usedOffset != wantOffset {
+							t.Fatalf("page at offset %d used OFFSET = %v, want %v", q.Offset, usedOffset, wantOffset)
+						}
+						return
+					}
+				}
+				t.Fatal("episode page query was not recorded")
+			}
+			checkPage(ctx, 1, false)
+
+			q.Offset = 2
+			switch boundary {
+			case "clock and gate publication":
+				now = now.Add(time.Minute)
+				q.Filter.GateNow = now.Unix()
+				q.Filter.GateRev++
+				c.writeGen.Add(1)
+			case "page cache eviction":
+				c.cacheMu.Lock()
+				clear(c.browseCache)
+				c.cacheMu.Unlock()
+			case "different client":
+				ctx = core.WithBrowseScope(ctx, "other|/library/sections/2/allLeaves|")
+			case "different filter":
+				q.Filter.ExcludeKeys = []core.RatingKey{core.EpisodeKey(1, 1, 1)}
+			}
+			if boundary == "different filter" {
+				checkPage(ctx, 4, true)
+			} else {
+				checkPage(ctx, 3, boundary == "different client")
+			}
+		})
+	}
+}

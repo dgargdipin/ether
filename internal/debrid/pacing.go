@@ -12,14 +12,23 @@ import (
 	"github.com/braedonsaunders/ether/internal/lru"
 )
 
-const blockedHashTTL = 7 * 24 * time.Hour
+const (
+	blockedHashTTL           = 7 * 24 * time.Hour
+	defaultRDAddSpacing      = 20 * time.Second
+	rdAddDeclineRecentWindow = 2 * time.Hour
+	rdAddDeclineRecords      = 32
+	rdAddDeclineRecordsMax   = 256
+)
+
+var defaultRDAddHoldSteps = [...]time.Duration{5 * time.Minute, 15 * time.Minute, time.Hour}
 
 type accountPaces struct {
-	mu       sync.Mutex
-	accounts map[[32]byte]*accountPacer
-	onPause  func(*accountPacer, time.Time)
-	share    func(int) int
-	answers  *answerStore
+	mu         sync.Mutex
+	accounts   map[[32]byte]*accountPacer
+	onPause    func(*accountPacer, time.Time)
+	onAddPause func()
+	share      func(int) int
+	answers    *answerStore
 }
 
 func (r *accountPaces) forAccount(kind, key string, now func() time.Time) *accountPacer {
@@ -37,26 +46,30 @@ func (r *accountPaces) forAccount(kind, key string, now func() time.Time) *accou
 		r.accounts = make(map[[32]byte]*accountPacer)
 	}
 	if r.accounts[id] == nil {
-		r.accounts[id] = &accountPacer{identity: identity, kind: kind, now: now, answers: r.answers, onPause: r.onPause, share: r.share}
+		r.accounts[id] = &accountPacer{identity: identity, kind: kind, now: now, answers: r.answers, onPause: r.onPause, onAddPause: r.onAddPause, share: r.share}
 	}
 	return r.accounts[id]
 }
 
 type accountPacer struct {
-	mu                              sync.Mutex
-	adds, other                     []time.Time
-	waiting, foreground, background int
-	until, lastLimited              time.Time
-	strikes                         int
-	generation                      uint64
-	identity, kind                  string
-	now                             func() time.Time
-	answers                         *answerStore
-	learned                         *lru.Cache[answerKey, learnedAnswer]
-	acquiring                       map[string]chan struct{}
-	api                             APICallStats
-	onPause                         func(*accountPacer, time.Time)
-	share                           func(int) int
+	mu                                              sync.Mutex
+	adds, other                                     []time.Time
+	waiting, spacingWaiters, foreground, background int
+	until, lastLimited                              time.Time
+	rdAdds                                          rdAddState
+	addSpacing                                      time.Duration
+	addHoldSteps                                    []time.Duration
+	strikes                                         int
+	generation                                      uint64
+	identity, kind                                  string
+	now                                             func() time.Time
+	answers                                         *answerStore
+	learned                                         *lru.Cache[answerKey, learnedAnswer]
+	acquiring                                       map[string]chan struct{}
+	api                                             APICallStats
+	onPause                                         func(*accountPacer, time.Time)
+	onAddPause                                      func()
+	share                                           func(int) int
 }
 
 type pacedProvider interface {
@@ -84,7 +97,19 @@ func (p *accountPacer) reserve(ctx context.Context, add bool) (uint64, func(), e
 		if err := ctx.Err(); err != nil {
 			return 0, nil, err
 		}
-		if p.waiting > 0 || p.foreground > 0 || p.background > 0 || time.Now().Before(p.until) || !p.window(time.Now(), add, true).IsZero() {
+		now := time.Now()
+		waiting := p.waiting
+		if !add {
+			waiting -= p.spacingWaiters
+		}
+		if waiting > 0 || p.foreground > 0 || p.background > 0 || now.Before(p.until) {
+			return 0, nil, core.ErrBudgetExhausted
+		}
+		next, err := p.reserveSlot(ctx, now, add, true)
+		if err != nil {
+			return 0, nil, err
+		}
+		if !next.IsZero() {
 			return 0, nil, core.ErrBudgetExhausted
 		}
 		p.background++
@@ -105,8 +130,16 @@ func (p *accountPacer) reserve(ctx context.Context, add bool) (uint64, func(), e
 		}
 		now := time.Now()
 		next := p.until
+		var deferred error
 		if !now.Before(next) {
-			next = p.window(now, add, false)
+			if add && p.pacesRDAdds() {
+				deferred = core.ErrDebridAddPaced
+			}
+			var err error
+			next, err = p.reserveSlot(ctx, now, add, false)
+			if err != nil {
+				return 0, nil, err
+			}
 			if next.IsZero() {
 				p.foreground++
 				return p.generation, func() {
@@ -116,14 +149,24 @@ func (p *accountPacer) reserve(ctx context.Context, add bool) (uint64, func(), e
 				}, nil
 			}
 		}
+		if deferred == nil {
+			deferred = p.throttleError()
+		}
 		if deadline, ok := core.DebridPlaybackDeadline(ctx); ok && !next.Before(deadline) {
-			return 0, nil, p.throttleError()
+			return 0, nil, deferred
+		}
+		spacingWait := deferred == core.ErrDebridAddPaced
+		if spacingWait {
+			p.spacingWaiters++
 		}
 		p.mu.Unlock()
 		err := sleep(ctx, time.Until(next))
 		p.mu.Lock()
+		if spacingWait {
+			p.spacingWaiters--
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			return 0, nil, p.throttleError()
+			return 0, nil, deferred
 		}
 		if err != nil {
 			return 0, nil, err
@@ -142,6 +185,10 @@ func (p *accountPacer) window(now time.Time, add, background bool) time.Time {
 	if p.share != nil {
 		limit = p.share(limit)
 	}
+	return reserveMinuteWindow(times, now, limit, background)
+}
+
+func reserveMinuteWindow(times *[]time.Time, now time.Time, limit int, background bool) time.Time {
 	if background {
 		limit /= 3
 		if limit == 0 {
@@ -156,6 +203,17 @@ func (p *accountPacer) window(now time.Time, add, background bool) time.Time {
 	}
 	*times = append(*times, now)
 	return time.Time{}
+}
+
+// configureRDAdds applies the Real-Debrid add-only policy to this account.
+// Tests may supply short hold steps; production uses the fixed escalation.
+func (p *accountPacer) configureRDAdds(spacing time.Duration, holdSteps []time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.addSpacing = max(time.Duration(0), spacing)
+	if holdSteps != nil {
+		p.addHoldSteps = append(p.addHoldSteps[:0], holdSteps...)
+	}
 }
 
 func (p *accountPacer) throttle(generation uint64, delay time.Duration) time.Time {
@@ -207,7 +265,7 @@ func (p *accountPacer) cooldownFor(ctx context.Context) error {
 }
 
 func (p *accountPacer) throttleError() error {
-	label := kindLabels[p.kind]
+	label, _ := kindLabel(p.kind)
 	if label == "" {
 		label = "The debrid provider"
 	}
@@ -228,6 +286,9 @@ func pacedCall[T any](ctx context.Context, p *accountPacer, r apiRequest, add bo
 		}
 		generation, release, err := p.reserve(ctx, add)
 		if err != nil {
+			if r.retry && errors.Is(err, core.ErrDebridAddPaced) {
+				return zero, p.throttleError() // this call already received a provider 429
+			}
 			return zero, err
 		}
 		var delay time.Duration

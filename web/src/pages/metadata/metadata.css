@@ -5,6 +5,13 @@
   gap: 16px;
   min-width: 0;
 }
+.metadata-artwork-controls {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  flex-direction: column;
+  gap: 16px;
+}
 .metadata-enable {
   display: flex;
   align-items: center;
@@ -34,16 +41,22 @@
 }
 .metadata-presets {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 7px;
 }
 .metadata-preset {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  column-gap: 10px;
+  align-items: center;
   text-align: left;
   border-radius: 6px;
-  padding: 5px;
+  padding: 7px;
   border: 1px solid rgb(var(--ch-border));
   transition: border-color 0.15s;
   min-width: 0;
+  width: 100%;
 }
 .metadata-preset:hover {
   border-color: rgb(var(--ch-fg-muted));
@@ -56,21 +69,24 @@
   display: block;
   font-size: 11px;
   font-weight: 600;
-  margin: 6px 2px 2px;
+  margin: 0 2px 1px;
+  align-self: end;
 }
 .metadata-preset small {
   font-size: 9px;
   color: rgb(var(--ch-fg-muted));
   display: block;
-  margin: 0 2px 3px;
+  margin: 0 2px;
   line-height: 1.4;
+  align-self: start;
 }
 .metadata-preset-art {
-  height: 32px;
+  height: 42px;
   display: block;
   position: relative;
   border-radius: 3px;
   overflow: hidden;
+  grid-row: 1 / span 2;
   background:
     radial-gradient(ellipse at 60% 35%, #d4b38e 0, transparent 33%),
     linear-gradient(155deg, #b1c8c3 2%, #485d5d 45%, #16252a 46%, #50605b 65%, #1d2827);
@@ -124,7 +140,7 @@
 }
 .metadata-field-row {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
 }
 .metadata-swatches {

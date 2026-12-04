@@ -31,6 +31,14 @@ func (s *Server) serveCollectionArtwork(w http.ResponseWriter, r *http.Request, 
 	if _, err := s.collection(r.Context(), FromContext(r.Context()).User, key); err != nil {
 		return false
 	}
+	if width == 0 {
+		_, height := photoDimensions(r)
+		if height > 0 {
+			width = photoCanvasWidth(r, element == "art" || element == "background")
+		} else if pr := FromContext(r.Context()); frontend.ClassifyDevice(pr.Product, pr.Platform, pr.Device) == "tv" {
+			width = unsizedImageWidth(r, element, 0)
+		}
+	}
 	data, ct, ok, err := art.CollectionArtwork(r.Context(), FromContext(r.Context()).User, key, element, width)
 	if err != nil || !ok || len(data) == 0 {
 		return false

@@ -4,6 +4,7 @@ import { OverflowTabs } from "./OverflowTabs";
 import { useNavigate, useParams } from "react-router-dom";
 import { t } from "../i18n";
 import { useFallbackDocumentTitle } from "../lib/document-title";
+import { SavedConfigWarnings } from "./ConfigProblems";
 
 export interface PageTab {
   key: string;
@@ -87,6 +88,7 @@ export function DomainPage({
           ) : null}
         </header>
       </div>
+      <SavedConfigWarnings />
       {status}
       {tabs && tabs.length > 1 ? (
         <div

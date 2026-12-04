@@ -240,6 +240,9 @@ export function settingsIndex(): SettingHit[] {
       ],
       "daily-budgets",
     ),
+    ...rows("/sources/indexers", t("Indexers"), [
+      ["check-preferred-pins", t("Check preferred pins")],
+    ]),
     ...rows(
       "/sources/indexers",
       t("Site definitions"),
@@ -297,6 +300,7 @@ export function settingsIndex(): SettingHit[] {
     ),
     ...groupHits(S.STREAM_LIMITS, "/playback/transcoding", playback),
     ...groupHits(S.TRANSCODE, "/playback/transcoding", playback),
+    ...groupHits(S.DEVICE_PLAYBACK, "/playback/transcoding", playback),
     ...groupHits(S.EXTRAS, "/playback/prerolls", playback),
     ...rows("/playback/extras", `${playback} › ${t("Skip buttons")}`, [
       ["skip-intro", t("Skip intro")],

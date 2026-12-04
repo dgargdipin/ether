@@ -37,12 +37,33 @@ func sourceDecodeKey(hw core.HWAccel, v *core.StreamInfo) decodeKey {
 
 func (s runSpec) canGPUDecode() bool {
 	switch s.Accel.Name {
-	case AccelVAAPI, AccelQSV, AccelNVENC, AccelVideoToolbox:
+	case AccelVAAPI, AccelQSV, AccelNVENC, AccelVideoToolbox, AccelAMF:
 	default:
 		return false
 	}
 	v := s.Info.Video()
 	return !s.SoftwareDecode && v != nil && s.Features.decode != nil && s.Features.decode.supports(s.Accel, v)
+}
+
+// gpuDecodeRoute returns the API proven by the per-source decode probe. Older
+// test doubles implement only decodeCapabilities, so established accelerators
+// retain their canonical route.
+func (s runSpec) gpuDecodeRoute(v *core.StreamInfo) string {
+	if r, ok := s.Features.decode.(interface {
+		route(core.HWAccel, *core.StreamInfo) string
+	}); ok {
+		if route := r.route(s.Accel, v); route != "" {
+			return route
+		}
+	}
+	switch s.Accel.Name {
+	case AccelAMF:
+		return "d3d11va"
+	case AccelNVENC:
+		return "cuda"
+	default:
+		return s.Accel.Name
+	}
 }
 
 // A cache owns at most one short-lived worker. No work or processes are created
@@ -158,6 +179,28 @@ func (c *decodeProbeCache) reject(hw core.HWAccel, v *core.StreamInfo) {
 			c.wg.Add(1)
 			go c.work()
 		}
+	}
+}
+
+func (c *decodeProbeCache) route(hw core.HWAccel, v *core.StreamInfo) string {
+	k := sourceDecodeKey(hw, v)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.results[k] {
+		return ""
+	}
+	reason := c.reasons[k]
+	const marker = "hardware decode/download probe passed: "
+	if i := strings.Index(reason, marker); i >= 0 {
+		return strings.TrimSpace(reason[i+len(marker):])
+	}
+	switch hw.Name {
+	case AccelAMF:
+		return "d3d11va"
+	case AccelNVENC:
+		return "cuda"
+	default:
+		return hw.Name
 	}
 }
 
@@ -396,6 +439,26 @@ func (c *decodeProbeCache) probe(k decodeKey) (bool, string) {
 	case AccelVideoToolbox:
 		frame = "videotoolbox_vld"
 	case AccelVAAPI, AccelQSV:
+	case AccelAMF:
+		// Prefer D3D11 surfaces because the AMF encoder and Jellyfin's D3D11
+		// VPP filters can consume them without a download. DXVA2 remains a
+		// useful decode-only route when that codec/profile is rejected by
+		// D3D11VA; filtering then deliberately stays in software.
+		for _, route := range []struct{ accel, frame string }{{"d3d11va", "d3d11"}, {"dxva2", "dxva2_vld"}} {
+			probeArgs := []string{"-hwaccel", route.accel, "-hwaccel_output_format", route.frame}
+			if k.device != "" {
+				probeArgs = append(probeArgs, "-hwaccel_device", k.device)
+			}
+			download := "nv12"
+			if pixel == "yuv420p10le" {
+				download = "p010le"
+			}
+			probeArgs = append(probeArgs, "-i", sample, "-frames:v", "2", "-an", "-vf", "hwdownload,format="+download, "-f", "null", "-")
+			if run(probeArgs) {
+				return true, "hardware decode/download probe passed: " + route.accel
+			}
+		}
+		return false, "hardware decode/download probe failed: " + detail
 	default:
 		return false, "sample encode or profile verification failed"
 	}

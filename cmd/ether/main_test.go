@@ -64,6 +64,7 @@ func TestDataDirExplicit(t *testing.T) {
 }
 
 func TestLogLevelForOnlyReadsConfig(t *testing.T) {
+	t.Setenv("ETHER_LOG_LEVEL", "")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	doc := []byte(`{"server":{"logLevel":"debug"}}`)
@@ -85,5 +86,30 @@ func TestLogLevelForOnlyReadsConfig(t *testing.T) {
 	}
 	if _, err := os.Stat(missing); !os.IsNotExist(err) {
 		t.Fatal("data dir created while resolving the log level")
+	}
+}
+
+func TestLogLevelForEnvPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"server":{"logLevel":"debug"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// ETHER_LOG_LEVEL overrides config.json.
+	t.Setenv("ETHER_LOG_LEVEL", "warn")
+	if got := logLevelFor("", dir); got != slog.LevelWarn {
+		t.Fatalf("env over config: got %v, want warn", got)
+	}
+
+	// --log-level flag overrides ETHER_LOG_LEVEL and config.json.
+	if got := logLevelFor("error", dir); got != slog.LevelError {
+		t.Fatalf("flag over env: got %v, want error", got)
+	}
+
+	// Invalid ETHER_LOG_LEVEL falls back to info (does not crash or panic).
+	t.Setenv("ETHER_LOG_LEVEL", "not-a-level")
+	if got := logLevelFor("", dir); got != slog.LevelInfo {
+		t.Fatalf("invalid env: got %v, want info", got)
 	}
 }

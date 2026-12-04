@@ -101,6 +101,21 @@ func sourceProbeIdentity(pluginID string, src core.PlayableSource, defaultMIME s
 		if err != nil {
 			return keys
 		}
+		// Usenet's default release ID may contain the original locator.
+		// Canonicalize opaque references across nzbRef and nzbUrl and hash
+		// raw locators before persisting any selector-scoped probe keys.
+		if rel.Protocol == core.ProtocolUsenet {
+			locator := candidateNZBKey(core.SourceCandidate{NZBRef: rel.NZBRef, NZBURL: rel.NZBURL})
+			if locator == "" {
+				return keys
+			}
+			key := rel.ScopedContentID("nzb-locator:" + hashNZBBytes([]byte(locator)))
+			if suffix := containerSelectorSuffix(src.Container); suffix != "" {
+				key += "|ctr:" + suffix
+			}
+			add(key)
+			return keys
+		}
 		if ctrSuffix := containerSelectorSuffix(src.Container); ctrSuffix != "" {
 			for _, k := range rel.ProbeContentKeys() {
 				add(k + "|ctr:" + ctrSuffix)

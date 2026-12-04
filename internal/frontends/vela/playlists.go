@@ -10,7 +10,20 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
+func offersPlaylists(settings map[string]any) bool {
+	enabled, set := settings["offerPlaylists"].(bool)
+	return !set || enabled
+}
+
 func (i *instance) viewerPlaylists() (frontend.ViewerPlaylists, bool) {
+	settings, _ := i.velaSettings()
+	return i.offeredViewerPlaylists(settings)
+}
+
+func (i *instance) offeredViewerPlaylists(settings map[string]any) (frontend.ViewerPlaylists, bool) {
+	if !offersPlaylists(settings) {
+		return nil, false
+	}
 	vp, ok := i.host.Experience.(frontend.ViewerPlaylists)
 	if !ok {
 		return nil, false
@@ -19,11 +32,6 @@ func (i *instance) viewerPlaylists() (frontend.ViewerPlaylists, bool) {
 		return nil, false
 	}
 	return vp, true
-}
-
-func (i *instance) playlistsAvailable() bool {
-	_, ok := i.viewerPlaylists()
-	return ok
 }
 
 func playlistKey(r *http.Request) (frontend.RatingKey, error) {

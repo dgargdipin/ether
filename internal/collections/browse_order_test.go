@@ -36,7 +36,7 @@ func TestIndexedBrowseOrderTracksGroupAnchorAndCursor(t *testing.T) {
 	check := func(after core.RatingKey, want ...string) {
 		t.Helper()
 		var got []string
-		_, err := s.visitOwnedSpecs(ctx, nil, core.TypeMovie, "", 2, after, func(row *specRow) (bool, error) {
+		_, err := s.visitCollectionSpecs(ctx, nil, core.TypeMovie, "", 2, after, false, func(row *specRow) (bool, error) {
 			got = append(got, row.spec.Name)
 			return false, nil
 		})

@@ -1,6 +1,15 @@
 package debrid
 
-import "testing"
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/lru"
+)
 
 // The depth/parallelism decision must retain time-based headroom independently
 // of single-connection throughput, while obeying memory, disk and host limits.
@@ -59,5 +68,66 @@ func TestSustainPolicyBitrateFloor(t *testing.T) {
 				t.Fatalf("got depth=%d runs=%d; want depth=%d runs=%d", window, runs, tt.window, tt.runs)
 			}
 		})
+	}
+}
+
+func TestConsumptionContinuesAcrossEncoderRangesAndGaps(t *testing.T) {
+	now := time.Unix(1, 0)
+	e := &Engine{now: func() time.Time { return now }, block: 512 << 10, limit: newConnCap(4),
+		log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	f := &remoteFile{e: e, size: 1 << 30, mem: lru.New(lru.Options[int64, []byte]{MaxEntries: memBlocksPerFile})}
+	old := context.WithValue(t.Context(), concurrentRangeKey{}, false)
+	current := context.WithValue(t.Context(), concurrentRangeKey{}, true)
+	s := &httpSource{f: f, raCtx: current}
+	s.SetPlaybackRate(4_000_000)
+	s.SetPlaybackDuration(500 * time.Second)
+	if got := f.bitrateFloor.Load(); got != 4_000_000 {
+		t.Fatalf("duration replaced the peak floor: %d", got)
+	}
+	s.beginConsumption(now)
+	s.recordConsumption(2_000_000, 0, current)
+	now = now.Add(12 * time.Second)
+	s.beginConsumption(now)
+	s.recordConsumption(10_000_000, 20_000_000, old)
+	if !s.sustain.measured || s.sustain.rate != 1_000_000 || s.sustain.playhead != 2_000_000 {
+		t.Fatalf("lost valid range bytes across an idle gap/epoch change: %+v", s.sustain)
+	}
+	window, _ := sustainPolicy(s.sustain.rate, float64(f.bitrateFloor.Load()), 15_000_000, 128<<20, 0, 4, true)
+	if window != 50_000_000 {
+		t.Fatalf("window = %d, want 50MB", window)
+	}
+}
+
+func TestLowReserveRefillsWhileForegroundRangeIsActive(t *testing.T) {
+	rig := newEngineRig(t, 16<<20, -1)
+	rig.eng.hc = &http.Client{Transport: deliveryTransport(func(req *http.Request) (*http.Response, error) {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})}
+	src, err := rig.eng.Open(t.Context(), rig.rel.ID, rig.pl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := src.(*httpSource)
+	defer s.Close()
+	epoch := s.raCtx
+	defer func() {
+		s.raCancel()
+		epoch.Value(seekRunsKey{}).(*seekRuns).wait()
+	}()
+	f := s.f
+	f.bmu.Lock()
+	f.tput = 12_500_000 // 100 Mbps while a body is transferring
+	f.bmu.Unlock()
+	s.sustain = sourceSustain{measured: true, rate: 1_250_000}
+	s.SetPlaybackRate(4_000_000)
+	if _, started := f.startRun(epoch, 0, 1, fetchUrgent, false); !started {
+		t.Fatal("foreground range did not start")
+	}
+	s.readAhead(t.Context(), 0)
+	f.bmu.Lock()
+	defer f.bmu.Unlock()
+	if f.runCount != 2 || f.flights[1] == nil || f.flights[1].mode != fetchReadAhead {
+		t.Fatalf("near-empty reserve failed to refill alongside foreground, active runs=%d", f.runCount)
 	}
 }

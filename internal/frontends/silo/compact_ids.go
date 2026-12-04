@@ -23,12 +23,16 @@ func (i *instance) wireID(ctx context.Context, kind, ref string) (string, error)
 	if n <= 0 || int64(n) >= compactSplit {
 		return "", errors.New("silo: compact ID capacity exhausted")
 	}
-	return strconv.FormatInt(compactSplit+int64(n), 10), nil
+	wire := strconv.FormatInt(compactSplit+int64(n), 10)
+	if kind == "library" && isCatchUpLibrary(wire) {
+		return "", errors.New("silo: compact library ID capacity exhausted")
+	}
+	return wire, nil
 }
 
 func (i *instance) nativeID(ctx context.Context, kind, wire string) (string, error) {
 	n, err := ids.ParseDecimal(wire)
-	if err != nil || n <= 0 || n > 1<<31-1 || n == compactSplit {
+	if err != nil || n <= 0 || n > 1<<31-1 || n == compactSplit || (kind == "library" && isCatchUpLibrary(wire)) {
 		return "", ids.ErrInvalid
 	}
 	if n < compactSplit {

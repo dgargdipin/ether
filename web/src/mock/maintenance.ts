@@ -5,7 +5,7 @@
 
 type Result = { status: number; body: unknown };
 
-export function createMaintenance() {
+export function createMaintenance(hostedHealth = false) {
   const day = 86_400_000;
   const now = Date.now();
   const channels = [
@@ -93,12 +93,19 @@ export function createMaintenance() {
         detail: "Plex couldn't reach 203.0.113.7:32400 from outside.",
         action: "Forward TCP 32400 on your router to this computer, or turn on UPnP.",
       },
-      {
-        name: "Secure connections",
-        state: "ok",
-        detail: "plex.direct certificate valid for 81 more days.",
-        action: "",
-      },
+      hostedHealth
+        ? {
+            name: "plex.direct certificate",
+            state: "ok",
+            detail: "Not needed. The HTTPS public URL provides TLS.",
+            action: "",
+          }
+        : {
+            name: "Secure connections",
+            state: "ok",
+            detail: "plex.direct certificate valid for 81 more days.",
+            action: "",
+          },
     ],
   };
 

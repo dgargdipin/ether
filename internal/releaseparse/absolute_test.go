@@ -151,3 +151,17 @@ func TestEpisodeMatchesAbsolute(t *testing.T) {
 		t.Error("unknown absolute number matched")
 	}
 }
+
+func TestAnimeLaterSeasonBareEpisodeUsesAbsoluteNumber(t *testing.T) {
+	req := core.SearchRequest{Type: core.TypeEpisode, Season: 5, Episode: 1, AbsoluteEpisode: 89, Anime: true}
+	if EpisodeMatchesRequest(core.ReleaseInfo{Episodes: []int{1}}, req) {
+		t.Fatal("anime S05E01 absolute 89 matched season-less E001")
+	}
+	if !EpisodeMatchesRequest(core.ReleaseInfo{Episodes: []int{89}}, req) {
+		t.Fatal("anime S05E01 absolute 89 rejected season-less E089")
+	}
+	req.Anime = false
+	if !EpisodeMatchesRequest(core.ReleaseInfo{Episodes: []int{1}}, req) {
+		t.Fatal("non-anime later season lost ordinary season-less episode matching")
+	}
+}

@@ -36,6 +36,10 @@ func Shell() http.Handler {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "same-origin")
+		if r.URL.Query().Has("setup") {
+			h.Set("Referrer-Policy", "no-referrer")
+			h.Set("Cache-Control", "no-store")
+		}
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'; "+consoleScriptPolicy())
 		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
@@ -88,6 +92,8 @@ func serveIndex(w http.ResponseWriter, r *http.Request, sub fs.FS) {
 		}
 		return
 	}
-	w.Header().Set("Cache-Control", "no-cache")
+	if w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
 	http.ServeFileFS(w, r, sub, "index.html")
 }

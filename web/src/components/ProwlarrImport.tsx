@@ -5,7 +5,6 @@ import {
   AlertTitle,
   Badge,
   Button,
-  Input,
   MultiSelect,
   SettingsSection,
   toast,
@@ -14,7 +13,7 @@ import { useEffect, useState } from "react";
 import { t, tn } from "../i18n";
 import { apiFetch, errorMessage } from "../lib/api";
 import { Drawer } from "./Drawer";
-import { PasswordInput } from "./fields";
+import { SchemaField } from "../pages/settings/SchemaForm";
 import { SettingsRow } from "./SettingsRow";
 
 type Result = {
@@ -195,36 +194,28 @@ function ProwlarrFields({ s }: { s: ProwlarrState }) {
         />
       </label>
       <SettingsSection title="Prowlarr">
-        <SettingsRow
-          title={t("Prowlarr URL")}
-          control={
-            <Input
-              aria-label={t("Prowlarr URL")}
-              type="url"
-              className="sm:w-72"
-              placeholder="http://localhost:9696"
-              value={s.url}
-              onChange={(e) => {
-                s.setURL(e.target.value);
-                s.setResult(null);
-              }}
-            />
-          }
+        <SchemaField
+          def={{
+            key: "url",
+            label: t("Prowlarr URL"),
+            kind: "url",
+            placeholder: "http://localhost:9696",
+          }}
+          value={s.url}
+          path="prowlarr.url"
+          onChange={(value) => {
+            s.setURL(String(value));
+            s.setResult(null);
+          }}
         />
-        <SettingsRow
-          title={t("API key")}
-          control={
-            <PasswordInput
-              aria-label={t("Prowlarr API key")}
-              autoComplete="off"
-              className="sm:w-72"
-              value={s.key}
-              onChange={(e) => {
-                s.setKey(e.target.value);
-                s.setResult(null);
-              }}
-            />
-          }
+        <SchemaField
+          def={{ key: "apiKey", label: t("Prowlarr API key"), kind: "secret" }}
+          value={s.key}
+          path="prowlarr.apiKey"
+          onChange={(value) => {
+            s.setKey(String(value));
+            s.setResult(null);
+          }}
         />
         <SettingsRow
           title={t("Tags")}

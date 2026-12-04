@@ -160,7 +160,7 @@ func New(o Options) (*Client, error) {
 		o.AuthAppURL = DefaultAuthAppURL
 	}
 	if o.HTTPClient == nil {
-		o.HTTPClient = egress.Client(egress.CapDirect, 30*time.Second)
+		o.HTTPClient = egress.Client(egress.CapPlexTV, 30*time.Second)
 	}
 	if o.Logger == nil {
 		o.Logger = slog.Default()

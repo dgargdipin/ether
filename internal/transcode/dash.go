@@ -150,10 +150,6 @@ func renderMPD(duration, segDur time.Duration, initURL, mediaURL string, reps []
 	return renderMPDWithPlan(duration, segDur, segDur, nil, initURL, mediaURL, reps)
 }
 
-func renderMPDWithBuffer(duration, segDur, minBuffer time.Duration, initURL, mediaURL string, reps []dashRep) []byte {
-	return renderMPDWithPlan(duration, segDur, minBuffer, nil, initURL, mediaURL, reps)
-}
-
 func renderMPDWithPlan(duration, segDur, minBuffer time.Duration, plan *Timeline, initURL, mediaURL string, reps []dashRep) []byte {
 	if segDur <= 0 {
 		segDur = DefaultDASHSegmentDuration

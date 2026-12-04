@@ -30,6 +30,14 @@ type ManualEpisodeInput struct {
 	Source         *core.ManualTitleSource `json:"source,omitempty"`
 }
 
+// Manual schedules can carry a precise source instant as well as a date.
+func manualEpisodeAirDate(raw string) time.Time {
+	if stamp, err := time.Parse(time.RFC3339, raw); err == nil {
+		return stamp.UTC()
+	}
+	return metadataDate(raw)
+}
+
 func (in ManualTitleInput) validateSeasons(t *core.Title) error {
 	if in.Type != "show" && len(in.Seasons) != 0 || len(in.Seasons) > 100 {
 		return core.ErrUnsupported
@@ -47,7 +55,7 @@ func (in ManualTitleInput) validateSeasons(t *core.Title) error {
 		}
 		numbers := map[int]bool{}
 		for _, episode := range season.Episodes {
-			date := metadataDate(episode.AirDate)
+			date := manualEpisodeAirDate(episode.AirDate)
 			if episode.Number < 1 || episode.Number > 99999 || numbers[episode.Number] ||
 				strings.TrimSpace(episode.Title) == "" || len(episode.Title) > 300 || len(episode.Summary) > 16000 ||
 				episode.IDs.TMDB < 0 || episode.IDs.TVDB < 0 || episode.IDs.IMDB != "" && !validProviderIMDbID(episode.IDs.IMDB) ||
@@ -86,7 +94,7 @@ func writeManualShow(ctx context.Context, tx *sql.Tx, show *core.Title, seasons 
 			}
 			row := core.EpisodeDetail{Season: season.Number, Episode: episode.Number, Title: strings.TrimSpace(episode.Title), AirDate: episode.AirDate, Summary: episode.Summary, RuntimeMinutes: episode.RuntimeMinutes}
 			t := core.Title{Key: key, Type: core.TypeEpisode, ManualType: "episode", IDs: episode.IDs, ShowKey: show.Key, ShowIDs: show.IDs, ShowTitle: show.Title,
-				SeasonTitle: season.Title, Season: row.Season, Episode: row.Episode, Title: row.Title, Summary: row.Summary, Released: metadataDate(row.AirDate),
+				SeasonTitle: season.Title, Season: row.Season, Episode: row.Episode, Title: row.Title, Summary: row.Summary, Released: manualEpisodeAirDate(row.AirDate),
 				Runtime: time.Duration(row.RuntimeMinutes) * time.Minute}
 			if err := upsertOne(ctx, tx, t, upsertOpts{detail: true, ownerWrite: true}, now); err != nil {
 				return err

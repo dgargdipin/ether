@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -33,6 +35,12 @@ type articleCheckSet struct {
 // instead of a negative verdict so callers do not cache transient outages as
 // missing articles.
 func (e *Engine) CheckArticles(ctx context.Context, releaseID string, nzbData []byte) (core.UsenetCheckResult, error) {
+	return e.CheckFileArticles(ctx, releaseID, nzbData, nil)
+}
+
+// CheckFileArticles checks the selected posted file or its RAR volume set.
+// A nil target uses the whole-release sampling policy.
+func (e *Engine) CheckFileArticles(ctx context.Context, releaseID string, nzbData []byte, target *core.ReleaseTarget) (core.UsenetCheckResult, error) {
 	if err := e.ctx.Err(); err != nil {
 		return core.UsenetCheckResult{}, ErrClosed
 	}
@@ -52,7 +60,21 @@ func (e *Engine) CheckArticles(ctx context.Context, releaseID string, nzbData []
 	}
 	defer e.release(rel)
 
-	files, archSets, missingVols := e.selectArticleCheckFiles(ctx, rel)
+	var files []*postedFile
+	var archSets []articleCheckSet
+	var missingVols int
+	if target == nil {
+		files, archSets, missingVols = e.selectArticleCheckFiles(ctx, rel)
+	} else {
+		pf := rel.articleCheckFile(target)
+		if pf == nil {
+			return core.UsenetCheckResult{}, core.ErrWrongContent
+		}
+		files = []*postedFile{pf}
+		if set := rel.checkArchives[pf]; set != nil {
+			files, archSets, missingVols = set.files, []articleCheckSet{set.articleCheckSet}, set.missing
+		}
+	}
 	if missingVols > 0 {
 		capped := min(missingVols, MaxArticleCheckSamples)
 		return core.UsenetCheckResult{
@@ -73,17 +95,24 @@ func (e *Engine) CheckArticles(ctx context.Context, releaseID string, nzbData []
 
 	// Structurally incomplete NZBs (gaps in XML segment numbering) are already
 	// known incomplete without spending any NNTP round trips, matching planFor.
-	xmlMissing := 0
+	var xmlMissing int
+	var missingFiles []core.UsenetMissingFile
 	for _, pf := range files {
-		xmlMissing += len(pf.file.Missing())
+		missing := min(pf.file.SegmentCount()-len(pf.file.Segments), MaxArticleCheckSamples-xmlMissing)
+		if missing > 0 {
+			xmlMissing += missing
+			missingFiles = append(missingFiles, rel.missingArticleFile(pf, missing))
+			if xmlMissing == MaxArticleCheckSamples {
+				break
+			}
+		}
 	}
 	if xmlMissing > 0 {
-		capped := min(xmlMissing, MaxArticleCheckSamples)
 		return core.UsenetCheckResult{
-			Available: false,
-			Checked:   capped,
-			Missing:   capped,
-			Reason:    "segment_absent_from_nzb",
+			Checked:      xmlMissing,
+			Missing:      xmlMissing,
+			MissingFiles: missingFiles,
+			Reason:       "segment_absent_from_nzb",
 		}, nil
 	}
 
@@ -109,16 +138,21 @@ func (e *Engine) CheckArticles(ctx context.Context, releaseID string, nzbData []
 
 	out := e.statSampleBounded(ctx, files, remaining)
 	if out.missing > 0 {
+		var missingFiles []core.UsenetMissingFile
+		if out.missingFile != nil {
+			missingFiles = []core.UsenetMissingFile{rel.missingArticleFile(out.missingFile, out.missing)}
+		}
 		reason := "articles_missing"
 		if out.missingFromNZB {
 			reason = "segment_absent_from_nzb"
 		}
 		checked := max(min(headerCalls+out.checked, MaxArticleCheckSamples), out.missing)
 		return core.UsenetCheckResult{
-			Available: false,
-			Checked:   checked,
-			Missing:   out.missing,
-			Reason:    reason,
+			Available:    false,
+			Checked:      checked,
+			Missing:      out.missing,
+			MissingFiles: missingFiles,
+			Reason:       reason,
 		}, nil
 	}
 	if out.err != nil {
@@ -185,6 +219,10 @@ func (e *Engine) checkArchiveHeaders(ctx context.Context, rel *release, releaseI
 					return headerCalls, nil, &v, nil
 				case isMissing(err):
 					v := core.UsenetCheckResult{Available: false, Checked: max(headerCalls, 1), Missing: 1, Reason: "articles_missing"}
+					var miss *rarArticleMiss
+					if errors.As(err, &miss) {
+						v.MissingFiles = []core.UsenetMissingFile{rel.missingArticleFile(miss.file, 1)}
+					}
 					return headerCalls, nil, &v, nil
 				case errors.Is(err, archive.ErrEncrypted), errors.Is(err, archive.ErrPasswordRequired):
 					// Header-encrypted RAR without password in the NZB: a
@@ -227,7 +265,7 @@ func (e *Engine) checkArchiveHeaders(ctx context.Context, rel *release, releaseI
 	seg, err := e.segment(ctx, rel, largestUnknown, 0, b.prio, b.fo)
 	if err != nil {
 		if isMissing(err) {
-			v := core.UsenetCheckResult{Available: false, Checked: 1, Missing: 1, Reason: "articles_missing"}
+			v := core.UsenetCheckResult{Available: false, Checked: 1, Missing: 1, Reason: "articles_missing", MissingFiles: []core.UsenetMissingFile{rel.missingArticleFile(largestUnknown, 1)}}
 			return 1, nil, &v, nil
 		}
 		return 1, nil, nil, err
@@ -332,4 +370,82 @@ func archiveCheckSets(rel *release, files []*postedFile) ([]articleCheckSet, int
 		}
 	}
 	return out, missing
+}
+
+type articleCheckArchive struct {
+	articleCheckSet
+	missing int
+}
+
+// Build selectors when the NZB is parsed so selecting a file never searches
+// unrelated postings. Use the descriptor's names and volume numbers.
+func (r *release) indexArticleCheckFiles() {
+	r.checkNames = make(map[string]*postedFile, len(r.files))
+	var volumes []*nzb.File
+	byFile := make(map[*nzb.File]*postedFile)
+	for _, pf := range r.files {
+		for _, name := range [...]string{pf.file.Name, pf.file.OriginalName()} {
+			name = articleCheckBasename(name)
+			if name == "" {
+				continue
+			}
+			if previous, ok := r.checkNames[name]; !ok {
+				r.checkNames[name] = pf
+			} else if previous != pf {
+				r.checkNames[name] = nil // ambiguous basename
+			}
+		}
+		if kind := pf.file.Info.Kind; kind == nzb.KindRAR || kind == nzb.KindSplit {
+			volumes = append(volumes, pf.file)
+			byFile[pf.file] = pf
+		}
+	}
+	if len(volumes) == 0 {
+		return
+	}
+	r.checkArchives = make(map[*postedFile]*articleCheckArchive, len(volumes))
+	for _, set := range nzb.GroupSets(volumes) {
+		entry := &articleCheckArchive{
+			articleCheckSet: articleCheckSet{kind: set.Kind, files: make([]*postedFile, 0, len(set.Volumes))},
+			missing:         len(set.Missing),
+		}
+		for _, file := range set.Volumes {
+			pf := byFile[file]
+			entry.files = append(entry.files, pf)
+			r.checkArchives[pf] = entry
+		}
+		for _, file := range set.Duplicates {
+			r.checkArchives[byFile[file]] = entry
+		}
+	}
+}
+
+func articleCheckBasename(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	return path.Base(strings.ReplaceAll(name, `\`, "/"))
+}
+
+func (r *release) articleCheckFile(target *core.ReleaseTarget) *postedFile {
+	name := articleCheckBasename(target.ExactFile)
+	if target.FileIndex == nil {
+		return r.checkNames[name]
+	}
+	i := *target.FileIndex
+	if i < 0 || i >= len(r.files) {
+		return nil
+	}
+	pf := r.files[i]
+	r.infoMu.RLock()
+	defer r.infoMu.RUnlock()
+	if name != "" && name != articleCheckBasename(pf.file.Name) && name != articleCheckBasename(pf.file.OriginalName()) {
+		return nil
+	}
+	return pf
+}
+
+func (r *release) missingArticleFile(pf *postedFile, missing int) core.UsenetMissingFile {
+	return core.UsenetMissingFile{Index: pf.idx, Path: r.stableFileName(pf), Missing: missing}
 }

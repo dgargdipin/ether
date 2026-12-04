@@ -155,6 +155,12 @@ func TestRouterAllCapabilities(t *testing.T) {
 		},
 		Host: host,
 		Routes: Routes{
+			FileCoverage: func(_ *Context, req FileCoverageRequest) (FileCoverageResponse, error) {
+				if req.Root != "/media" || len(req.Paths) != 2 {
+					t.Fatalf("unexpected file coverage request: %+v", req)
+				}
+				return FileCoverageResponse{Covered: req.Paths[:1]}, nil
+			},
 			Options: func(_ *Context, field string) ([]FieldOption, error) {
 				if field == "prefix" {
 					return []FieldOption{{Value: "Ether", Label: "Ether"}}, nil
@@ -306,6 +312,12 @@ func TestRouterAllCapabilities(t *testing.T) {
 	status, streamRes, err := h.Stream("movie", "tt0133093", nil)
 	if err != nil || status != http.StatusOK || len(streamRes.Streams) != 1 {
 		t.Fatalf("unexpected stream: %d %+v %v", status, streamRes, err)
+	}
+
+	coverage := h.Request(RawRequest{Method: http.MethodPost, Path: "/ether/source/file-coverage", Body: json.RawMessage(`{"root":"/media","paths":["Matched","Unmatched"]}`)})
+	var covered FileCoverageResponse
+	if err := json.Unmarshal(coverage.Body, &covered); err != nil || coverage.Status != http.StatusOK || len(covered.Covered) != 1 || covered.Covered[0] != "Matched" {
+		t.Fatalf("unexpected file coverage: %d %+v %v", coverage.Status, covered, err)
 	}
 
 	// Listing needs no token; download does.

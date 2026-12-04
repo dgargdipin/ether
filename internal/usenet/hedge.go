@@ -17,7 +17,7 @@ import (
 // A viewer-blocking BODY whose provider stalls would otherwise hold the
 // player until the idle read deadline (seconds) fails it over. Once a live
 // fetch has gone unanswered for max(500ms, 2×p50) of its provider's recent
-// live fetches, or max(250ms, p50) once a later live fetch of the same
+// live fetches, or max(250ms, 1.5×p50) once a later live fetch of the same
 // playback stream (core.StreamKey) has already completed, one duplicate goes out on a separate, never-coalesced
 // connection: to another provider with spare capacity first, else to a fresh
 // connection of the same provider while it has spare slots, else nowhere.
@@ -126,10 +126,11 @@ func (h *liveHedger) threshold(p *pool, overtaken bool) time.Duration {
 	}
 	pol := h.policy
 	if overtaken {
-		if n < pol.minSamples {
-			p50 = 0
-		}
-		return max(pol.overtakenFloor, p50)
+		// Leave headroom above p50 so siblings finishing within normal jitter
+		// in a parallel batch do not launch doomed hedges right as the primary
+		// is completing. Any observed sample on this pool reflects its latency
+		// better than zero even before minSamples is reached.
+		return max(pol.overtakenFloor, p50+p50/2)
 	}
 	if n < pol.minSamples {
 		return max(pol.floor, pol.cold)
@@ -325,6 +326,7 @@ func (f *Fetcher) startHedge(ctx context.Context, id string, groups []string, pr
 			if hint != nil {
 				hint.Hit(target.key)
 			}
+			core.ReleaseEvidenceFrom(hctx).NoteHost(target.cfg.Host)
 			target.hedgeWins.Add(1)
 			out <- hedgeResult{part: part}
 			return
@@ -368,15 +370,16 @@ func (f *Fetcher) hedgeTarget(id string, primary *pool, hint *core.ProviderMissH
 	known := f.misses.get(id)
 	backfill := primary != nil && primary.cfg.Backfill
 	pools, balanced := f.orderSnapshot()
+	minSamples := f.live.policy.minSamples
 	for _, p := range demoteMissed(hint, pools, balanced) {
 		if p == primary || (p.cfg.Backfill && !backfill) || slices.Contains(known, p.key) {
 			continue
 		}
-		if p.reserveHedge() {
+		if p.reserveHedge(minSamples) {
 			return p
 		}
 	}
-	if primary != nil && !slices.Contains(known, primary.key) && primary.reserveHedge() {
+	if primary != nil && !slices.Contains(known, primary.key) && primary.reserveHedge(minSamples) {
 		return primary
 	}
 	return nil
@@ -384,30 +387,46 @@ func (f *Fetcher) hedgeTarget(id string, primary *pool, hint *core.ProviderMissH
 
 // reserveHedge takes a spare live slot and registers the hedge with the
 // pool's body work so an aborting close joins it. Recovery probes are never
-// spent on hedges.
-func (p *pool) reserveHedge() bool {
+// spent on hedges. Hedges never dial past the pool's effective connection
+// limit (counting sockets still in server teardown grace) or while dials are
+// paused, and a cold pool runs at most one hedge at a time until its latency
+// is measured.
+func (p *pool) reserveHedge(minSamples int) bool {
 	if p.brk.allow() != nil {
 		return false
 	}
+	p.latMu.Lock()
+	samples := p.liveLat.n
+	p.latMu.Unlock()
 	p.bodyMu.Lock()
 	queued := len(p.bodyQueue[core.PriorityLive])
 	p.bodyMu.Unlock()
 	if queued > 0 || !p.sem.tryAcquireSpare() {
 		return false
 	}
-	if probe, err := p.brk.admit(); err != nil || probe {
-		if probe {
-			p.brk.releaseProbe()
-		}
+	if probe, err := p.brk.admit(); err != nil || probe != 0 {
+		p.brk.releaseProbe(probe)
 		p.sem.Release(core.PriorityLive)
 		return false
 	}
+	now := time.Now()
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || (samples < minSamples && p.limit.activeHedges >= 1) {
 		p.mu.Unlock()
 		p.sem.Release(core.PriorityLive)
 		return false
 	}
+	neededDials := max(0, p.limit.hedgeReserved+1-len(p.idle))
+	if neededDials > 0 {
+		if now.Before(p.limit.dialAfter) || now.Before(p.limit.hedgeDialAfter) ||
+			p.live+p.closingLocked(now)+neededDials > p.effectiveLocked() {
+			p.mu.Unlock()
+			p.sem.Release(core.PriorityLive)
+			return false
+		}
+	}
+	p.limit.hedgeReserved++
+	p.limit.activeHedges++
 	p.bodyWG.Add(1) // under mu: closeMode sets closed under mu before it Waits
 	p.mu.Unlock()
 	return true
@@ -417,9 +436,18 @@ func (p *pool) reserveHedge() bool {
 // reserveHedge took. It never joins or feeds the coalesced body flights. It
 // also reports the bytes read off the wire, for waste accounting.
 func (p *pool) hedgeBody(ctx context.Context, id string, groups []string) (*yenc.Part, int64, error) {
+	defer func() {
+		p.mu.Lock()
+		p.limit.activeHedges--
+		p.mu.Unlock()
+	}()
 	c, err := p.takeIdle()
-	if err == nil && c == nil {
-		c, err = p.dialNew(ctx, false)
+	if err != nil || c != nil {
+		p.mu.Lock()
+		p.limit.hedgeReserved--
+		p.mu.Unlock()
+	} else {
+		c, err = p.dialHedge(ctx)
 	}
 	if err != nil {
 		p.sem.Release(core.PriorityLive)

@@ -9,7 +9,7 @@ import type {
   UsenetProvider,
 } from "../../../lib/types";
 import { tv, type Source } from "../../livetv/model";
-import { DEBRID_KINDS } from "../cards";
+import { debridKindsFrom, kindLabel } from "../debrid-kinds";
 import type { UsageReport } from "../IndexerUsage";
 
 /** GET /stats/sources: daily rows per source over a window of UTC days. */
@@ -493,7 +493,7 @@ export function sourceRows(data: StatsData, plugins: PluginSourceSummary[]): Sou
       kind: "debrid",
       id: p.id,
       name: p.name || p.kind,
-      detail: DEBRID_KINDS.find((k) => k.value === p.kind)?.label ?? p.kind,
+      detail: kindLabel(debridKindsFrom(debrid?.kinds), p.kind),
       health,
       healthLabel,
       // Data streamed is what an account is for; days before per-account

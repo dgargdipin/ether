@@ -230,6 +230,12 @@ func (h *Handler) handleProviderImportPreview(w http.ResponseWriter, r *http.Req
 	case len(rows) == 0:
 		writeError(w, http.StatusBadRequest, "import_empty", "no accounts found in the configuration")
 	default:
+		policy := h.deps.Config.OperatorPolicy()
+		for i := range rows {
+			if d := rows[i].debrid; d != nil && !policy.AllowsDebridKind(d.Kind) {
+				rows[i].problem = "operator_policy"
+			}
+		}
 		slices.SortStableFunc(rows, func(a, b importProvider) int {
 			if (a.debrid != nil) != (b.debrid != nil) {
 				if a.debrid != nil {

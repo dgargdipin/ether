@@ -8,7 +8,6 @@ import (
 	"io"
 	"math"
 	"net"
-	"os"
 	"reflect"
 	"sort"
 	"strconv"
@@ -107,6 +106,9 @@ func (f *frontendControl) List(ctx context.Context) ([]admin.FrontendInfo, error
 	}
 	out := make([]admin.FrontendInfo, 0)
 	for _, d := range f.registry.Descriptors() {
+		if !f.config.OperatorPolicy().Allows("frontend:" + string(d.ID)) {
+			continue
+		}
 		enabled := frontendDesired(cfg, d.ID)
 		status := f.listeners.status(ctx, d.ID)
 		if f.sharedStatus != nil {
@@ -119,7 +121,7 @@ func (f *frontendControl) List(ctx context.Context) ([]admin.FrontendInfo, error
 			status.LiveStreams, status.LiveStreamsKnown = counts[d.ID], true
 		}
 		if frontendHostPolicy(d.ID).MainListener {
-			status.PublishedAddresses = validPlexCustomURLs(cfg.Plex.CustomURLs)
+			status.PublishedAddresses = validPlexCustomURLs(cfg.Plex.EffectiveCustomURLs())
 		} else if frontendHostPolicy(d.ID).PublicURL {
 			status.PublishedAddresses = validPublishedAddresses(cfg.Frontends[string(d.ID)].EffectivePublishedAddresses())
 		}
@@ -165,6 +167,19 @@ func (f *frontendControl) Settings(_ context.Context, id frontend.Protocol) (fro
 	settings := frontend.Settings{}
 	for k, v := range cfg.Frontends[string(id)].Settings {
 		settings[k] = v
+	}
+	if id == "jellyfin" || id == "emby" {
+		// Return only supported adapter settings so the console can round-trip
+		// the current schema after a setting is removed.
+		current := frontend.Settings{}
+		for _, section := range frontend.MediaBrowserSchema(id == "jellyfin").Sections {
+			for _, field := range section.Fields {
+				if value, exists := settings[field.Key]; exists {
+					current[field.Key] = value
+				}
+			}
+		}
+		settings = current
 	}
 	if id == "vela" {
 		settings = vela.NormalizeSettings(settings)
@@ -256,8 +271,11 @@ func (f *frontendControl) PutSettings(ctx context.Context, id frontend.Protocol,
 				return fmt.Errorf("unsupported Plex setting %s", key)
 			}
 		}
-		if os.Getenv("ETHER_PORT") != "" {
-			return errors.New("ETHER_PORT controls the listening port")
+		if f.config.EnvironmentLock("server.port") != "" {
+			if port, supplied := s["port"]; supplied && port != float64(f.config.Read().Server.Port) {
+				return errors.New("ETHER_PORT controls the listening port")
+			}
+			return nil
 		}
 		oldPort := f.config.Get().Server.Port
 		if port, ok := s["port"].(float64); ok && int(port) != oldPort {
@@ -302,7 +320,9 @@ func (f *frontendControl) PutSettings(ctx context.Context, id frontend.Protocol,
 		// A present empty list clears it.
 		if hasPublishedAddresses {
 			v.PublishedAddresses = publishedAddresses
-			v.PublicURL = ""
+			if f.config.EnvironmentLock("frontends."+string(id)+".publishedAddresses") == "" {
+				v.PublicURL = ""
+			}
 		}
 		_, hasPort := s["port"].(float64)
 		v.Settings = make(map[string]any, len(s))
@@ -333,6 +353,11 @@ func (f *frontendControl) PutSettings(ctx context.Context, id frontend.Protocol,
 	return err
 }
 func (f *frontendControl) Toggle(_ context.Context, id frontend.Protocol, enabled bool) error {
+	if enabled {
+		if err := f.config.OperatorPolicy().Require("frontend:" + string(id)); err != nil {
+			return err
+		}
+	}
 	if _, ok := f.descriptor(id); !ok {
 		return frontend.ErrNotRegistered
 	}

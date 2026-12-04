@@ -232,12 +232,14 @@ function PresentationsEditor({
   name,
   resolved,
   switches,
+  setupBlocked,
   onChange,
 }: {
   library: Library;
   name: string;
   resolved: ResolvedPresentations;
   switches: AppSwitchPatch;
+  setupBlocked: boolean;
   onChange: (value: AppSwitchPatch) => void;
 }) {
   const adapterOnly = Boolean(switches.adapterOnly);
@@ -259,13 +261,28 @@ function PresentationsEditor({
     <SettingsSection
       title={t("Show in apps")}
       description={
-        adapterOnly
-          ? t("This library is served only through the plugin’s own app.")
-          : t("Each app shows {name} as its own library. Pick which apps show it.", {
-              name: name.trim() || library.name,
-            })
+        setupBlocked
+          ? t("This library stays hidden in apps until you finish plugin setup.")
+          : adapterOnly
+            ? t("This library is served only through the plugin’s own app.")
+            : t("Each app shows {name} as its own library. Pick which apps show it.", {
+                name: name.trim() || library.name,
+              })
       }
     >
+      {setupBlocked && library.pluginId ? (
+        <SettingsRow
+          title={t("Plugin setup")}
+          control={
+            <Link
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+              to={`/plugins/installed?plugin=${encodeURIComponent(library.pluginId)}&tab=setup`}
+            >
+              {t("Open plugin settings")}
+            </Link>
+          }
+        />
+      ) : null}
       <SettingsRow
         title={t("Kind")}
         description={t("What this library holds.")}
@@ -563,6 +580,15 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
       library.source === "plugin" ? librariesApi.cache(library.id, signal) : Promise.resolve(null),
     [library.id, library.source],
   );
+  const setup = useAsync(
+    (signal) =>
+      library.source === "plugin"
+        ? librariesApi.librarySetup(library.id, signal)
+        : Promise.resolve(null),
+    [library.id, library.source],
+  );
+  const setupBlocked =
+    setup.data?.pluginId === library.pluginId && Boolean(setup.data?.blockers.length);
   const storedCardShape: "" | LibraryCardShape =
     library.source === "plugin"
       ? library.cardShape || ""
@@ -742,6 +768,7 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
               name={draft.name}
               resolved={resolvedPresentations}
               switches={draft.presentApps}
+              setupBlocked={setupBlocked}
               onChange={(presentApps) => setDraft({ ...draft, presentApps })}
             />
           )}
@@ -766,7 +793,8 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
           {cache.error ? (
             <ErrorPanel error={cache.error} onRetry={() => void cache.reload()} />
           ) : null}
-          {library.source === "catalogue" ||
+          {library.source === "builtin" ||
+          library.source === "catalogue" ||
           library.source === "collection" ||
           library.source === "plugin" ? (
             <SettingsSection title={t("Remove")}>
@@ -865,24 +893,26 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
           <p className="mt-3 text-sm text-fg-muted">
             {draft.hidden
               ? t("Hidden from apps")
-              : publishedTo(summaryLibrary).length
-                ? t("In apps: {apps}", {
-                    apps: publishedTo(summaryLibrary)
-                      .map(
-                        (app) =>
-                          ({
-                            vela: "Vela",
-                            mediaBrowser: t("Jellyfin & Emby"),
-                            plex: "Plex",
-                            stremio: "Stremio",
-                            xtream: "Xtream",
-                            silo: "Silo",
-                            adapter: t("Its own app"),
-                          })[app] ?? app,
-                      )
-                      .join(", "),
-                  })
-                : t("Not shown in any app yet")}
+              : setupBlocked
+                ? t("Waiting for plugin setup")
+                : publishedTo(summaryLibrary).length
+                  ? t("In apps: {apps}", {
+                      apps: publishedTo(summaryLibrary)
+                        .map(
+                          (app) =>
+                            ({
+                              vela: "Vela",
+                              mediaBrowser: t("Jellyfin & Emby"),
+                              plex: "Plex",
+                              stremio: "Stremio",
+                              xtream: "Xtream",
+                              silo: "Silo",
+                              adapter: t("Its own app"),
+                            })[app] ?? app,
+                        )
+                        .join(", "),
+                    })
+                  : t("Not shown in any app yet")}
           </p>
         </aside>
       </div>

@@ -95,7 +95,7 @@ func TestAudioSearchKeepsOneReadyTorrentAndCleansRejectedTrials(t *testing.T) {
 	h.resolver.candidates = candidates
 	account := &audioTrialAccount{torrents: map[string]bool{unrelated: true}}
 	svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{
-		{ID: "fixture", Kind: config.DebridRealDebrid, Enabled: true},
+		{ID: "fixture", Kind: config.DebridRealDebrid, APIKey: "fixture-key", Enabled: true},
 	}}, debrid.Options{NewProvider: func(config.DebridProvider, debrid.ProviderOptions) (debrid.Provider, error) {
 		return account, nil
 	}})

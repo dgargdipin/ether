@@ -61,6 +61,7 @@ import type {
   IdentityRule,
   IdentityTestResult,
   Indexer,
+  IndexerOrder,
   IndexerPreviewRequest,
   LLMModel,
   LLMProvider,
@@ -198,6 +199,8 @@ export const MAX_BULK_COLLECTIONS = 500;
 export type CollectionBulkResult =
   { id: string; ok: true } | { id: string; ok: false; reason: string };
 
+export const CONFIG_SAVE_FAILURE = "ether:config-save-failure";
+
 export class ApiError extends Error {
   status: number;
   code: string;
@@ -285,11 +288,23 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     const fields = errObj?.fields?.map((field) =>
       field.field === "server.trustedProxyCIDRs"
         ? { ...field, message: t("Enter a specific proxy IP address, subnet, or host name.") }
-        : field,
+        : field.field === "server.homeNetworks"
+          ? {
+              ...field,
+              message: t("Enter a specific IP address, subnet, or fully qualified host name."),
+            }
+          : field,
     );
     const error = new ApiError(res.status, errCode, errMsg, fields);
     error.phase = errObj?.phase;
     error.body = data;
+    if (
+      fields?.length &&
+      /^(PUT|PATCH)$/.test(init.method ?? "") &&
+      /^\/config(?:\/|$)/.test(path)
+    ) {
+      window.dispatchEvent(new CustomEvent(CONFIG_SAVE_FAILURE, { detail: error }));
+    }
     throw error;
   }
   return data as T;
@@ -370,9 +385,15 @@ export type TestFn = () => Promise<TestResult>;
 
 export const api = {
   // ---- Bootstrap, sign-in, setup -----------------------------------------
+  redeemSetupCode: (code: string) => post<{ ok: boolean }>("/setup/code", { code }),
   bootstrap: () => apiFetch<Bootstrap>("/bootstrap"),
   localSignIn: (username: string, password: string) =>
     post<{ token: string }>("/auth/local", { username, password }),
+  requestOwnerReset: () => post<{ ok: boolean }>("/auth/owner-reset/request"),
+  verifyOwnerReset: (code: string) =>
+    post<{ token: string; username: string }>("/auth/owner-reset/verify", { code }),
+  completeOwnerReset: (token: string, username: string, password: string) =>
+    post<{ token: string }>("/auth/owner-reset/complete", { token, username, password }),
   localSetup: (username: string, password: string) =>
     post<{ token: string }>("/setup/local", { username, password }),
   signInStart: () => post<{ handle: string; code: string; authUrl: string }>("/auth/pin"),
@@ -403,7 +424,8 @@ export const api = {
   pinStart: () => post<{ id: string; code: string; authUrl: string }>("/plex/pin"),
   pinPoll: (id: string) =>
     apiFetch<{ done: boolean }>(`/plex/pin/${encodeURIComponent(id)}`, { method: "POST" }),
-  claim: () => post<{ ok: boolean }>("/plex/claim"),
+  claim: (code?: string) =>
+    post<{ ok: boolean }>("/plex/claim", code === undefined ? undefined : { code }),
   syncPlexFriends: () => post<{ ok: boolean }>("/plex/friends/sync"),
 
   // ---- Config ---------------------------------------------------------------
@@ -411,7 +433,23 @@ export const api = {
   putConfig: async (config: EtherConfig) =>
     (await put<{ config: EtherConfig }>("/config", config)).config,
   getSection: <T>(section: string) =>
-    apiFetch<{ section: string; value: T; defaultUserAgent?: string }>(`/config/${section}`),
+    apiFetch<{
+      section: string;
+      value: T;
+      defaultUserAgent?: string;
+      warnings?: FieldError[];
+      environment?: {
+        releaseBlocklistUrls?: boolean;
+        operatorReleaseBlocklistUrls?: string[] | null;
+        releaseHealthHubUrl?: boolean;
+        operatorReleaseHealthHubUrl?: string;
+        operatorReleaseHealthDefaults?: {
+          lookup: boolean;
+          report: boolean;
+          playEvents: boolean;
+        } | null;
+      };
+    }>(`/config/${section}`),
   putSection: (section: string, value: unknown) =>
     put<{ section: string; value: unknown }>(`/config/${section}`, value),
 
@@ -449,7 +487,12 @@ export const api = {
   testProviderSpeed: (kind: "usenet" | "debrid", id: string, signal?: AbortSignal) =>
     post<ProviderSpeedResult>(`/test/${kind}/${encodeURIComponent(id)}/speed`, {}, signal),
   testUsenet: (p: UsenetProvider) => post<TestResult>("/test/usenet", p),
+  setupPreset: (id: string) =>
+    apiFetch<{ name: string; url: string }>(`/setup/presets/${encodeURIComponent(id)}`),
   testIndexer: (ix: Indexer) => post<TestResult>("/test/indexer", ix),
+  /** The one indexer search order: owner indexers and plugin sources together. */
+  indexerOrder: (signal?: AbortSignal) => apiFetch<IndexerOrder>("/indexer-order", { signal }),
+  saveIndexerOrder: (order: string[]) => put<IndexerOrder>("/indexer-order", { order }),
   previewIndexer: (req: IndexerPreviewRequest) => post<RequestPreview>("/indexer/preview", req),
   testIndexerIdentity: (indexerId: string, rules?: IdentityRule[]) =>
     post<IdentityTestResult>("/test/indexer-identity", {
@@ -471,6 +514,16 @@ export const api = {
   llmModels: (cfg: EtherConfig["llm"], signal?: AbortSignal) =>
     post<{ models: LLMModel[]; error?: string }>("/llm/models", cfg, signal),
   testTrakt: (cfg: EtherConfig["trakt"]) => post<TestResult>("/test/trakt", cfg),
+  outboundConnection: (
+    target: { host: string; route: string; scheme: string; port: string },
+    signal?: AbortSignal,
+  ) =>
+    apiFetch<{ proxy: string; rule: string; locked: string; unavailable: boolean }>(
+      `/outbound/connection?${new URLSearchParams(target)}`,
+      { signal },
+    ),
+  saveProxyRule: async (edit: import("./types").ProxyRuleEdit) =>
+    (await put<{ config: EtherConfig }>("/outbound/rules", edit)).config,
   checkOutbound: (cfg: EtherConfig["outbound"]) =>
     post<{
       sourceIp?: string;
@@ -479,6 +532,8 @@ export const api = {
       publishedError?: string;
       remoteAccess?: boolean;
       proxyEnabled?: boolean;
+      plexTvIp?: string;
+      plexTvError?: string;
     }>("/outbound/check", cfg),
 
   // ---- Built-in indexer sites ------------------------------------------------------
@@ -544,6 +599,8 @@ export const api = {
   updateNotes: (version: string, signal?: AbortSignal) =>
     apiFetch<UpdateNotes>(`/updates/notes${qs({ version })}`, { signal }),
   dismissUpdateNotes: (version: string) => post<void>("/updates/notes/dismiss", { version }),
+  velaNotes: (version: string, signal?: AbortSignal) =>
+    post<UpdateNotes>("/vela/notes", { version }, signal),
 
   // ---- Cluster ---------------------------------------------------------------------
   clusterSetupStatus: (signal?: AbortSignal) =>
@@ -735,6 +792,8 @@ export const api = {
       headers: { "If-Match": String(page.revision) },
     }),
   resetPage: (key: PageKey) => apiFetch<PageDoc>(`${pagePath(key)}`, { method: "DELETE" }),
+  /** The page's default rows (Reset to default); nothing is saved. */
+  pageTemplate: (key: PageKey) => apiFetch<RowPage>(`${pagePath(key)}/template`),
   pageSources: (key: PageKey, signal?: AbortSignal) =>
     apiFetch<SourcesDoc>(`${pagePath(key)}/sources`, { signal }).then((doc) => ({
       ...doc,
@@ -765,7 +824,7 @@ export const api = {
     post<PagePreview>(`${pagePath(key)}/preview`, body, signal),
   previewPageRow: (
     key: PageKey,
-    body: Omit<PreviewRequest, "page"> & { row: PageRow },
+    body: Omit<PreviewRequest, "page"> & { row: PageRow; collectionPage?: boolean },
     signal?: AbortSignal,
   ) => post<RowPreview>(`${pagePath(key)}/rows/preview`, body, signal),
   pageImpact: (key: PageKey, page: RowPage, signal?: AbortSignal) =>
@@ -814,6 +873,7 @@ export function newId(prefix: string): string {
 export function errorMessage(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.status === 401) return t("Your session has expired. Sign in again.");
+    if (err.code === "operator_policy") return t("Disabled by operator policy");
     if (err.code === "plex_required")
       return t("Create an owner account, or connect Plex, before finishing.");
     return err.message;

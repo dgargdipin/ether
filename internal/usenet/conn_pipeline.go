@@ -47,7 +47,7 @@ func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.
 	c.bodyStarted = false
 	start := time.Now()
 	for _, id := range normalized {
-		if c.onCommand != nil {
+		if c.onCommand != nil && (c.traceEnabled == nil || c.traceEnabled()) {
 			c.onCommand("BODY " + id)
 		}
 		if _, err = c.w.WriteString("BODY " + id + "\r\n"); err != nil {

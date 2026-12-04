@@ -413,7 +413,7 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 // validateRanked validates candidates in rank order with a sliding window
 // powered by RunRankedWindow.
 func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Trace) (int, []byte, error) {
-	ctx, cancelBudget := context.WithTimeout(ctx, validationBudget)
+	ctx, cancelBudget := validationContext(ctx, cands)
 	defer cancelBudget()
 	attempts := &atomic.Int64{}
 	ctx = context.WithValue(ctx, healthAttemptsKey{}, attempts)
@@ -431,22 +431,7 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 	// An unattended search stops at the first on-demand candidate.
 	foregroundOnly := false
 
-	// addonHedge reports whether cands[next] may start beside a lead add-on
-	// stream still being checked: Play is waiting, the lead is the only check
-	// running and its add-on marks it debrid-cached, it has run
-	// onDemandHedgeDelay, and next is native or another cached add-on stream.
-	addonHedge := func(lead, next, inflight int, leadStarted time.Time, leadDone bool) (bool, time.Time) {
-		if lead >= next || leadDone || inflight != 1 || !core.OnDemandStreamsAllowed(ctx) || !core.OnDemandCached(cands[lead].rel) {
-			return false, time.Time{}
-		}
-		if c := cands[next].rel; c.OpensOnDemand() && !core.OnDemandCached(c) {
-			return false, time.Time{}
-		}
-		if at := leadStarted.Add(onDemandHedgeDelay); time.Now().Before(at) {
-			return false, at
-		}
-		return true, time.Time{}
-	}
+	pending := false
 
 	isBudgetSkip := func(v validation) bool {
 		return errors.Is(v.err, errHealthBudget) && !v.healthChecked && len(v.nzb) == 0 && v.promoted == nil && len(v.fallbacks) == 0
@@ -500,10 +485,8 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			// A verified or on-demand lead runs alone: reusing a known working
 			// release must not start speculative downloads, and each on-demand
 			// open makes an add-on fetch a release.
-			if next > lead && lead < limit && (cands[lead].verified || cands[lead].rel.OpensOnDemand()) && !leadDone {
-				if ok, at := addonHedge(lead, next, inflight, leadStarted, leadDone); !ok {
-					return LaunchHold, at
-				}
+			if pending || next > lead && lead < limit && (cands[lead].verified || cands[lead].rel.OpensOnDemand() || cands[lead].keys.addonOrder > 0) && !leadDone {
+				return LaunchHold, time.Time{}
 			}
 			if cands[next].rel.OpensOnDemand() {
 				if !core.OnDemandAllowedAt(ctx, cands[next].rel, next) {
@@ -511,9 +494,7 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 					return LaunchHold, time.Time{}
 				}
 				if inflight > 0 {
-					if ok, at := addonHedge(lead, next, inflight, leadStarted, leadDone); !ok {
-						return LaunchHold, at
-					}
+					return LaunchHold, time.Time{}
 				}
 			}
 			if core.IsSpeculative(ctx) && next >= speculativeHealthAttempts {
@@ -530,6 +511,9 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			return LaunchAllow, time.Time{}
 		},
 		OnResult: func(i int, v validation) {
+			if cands[i].rel.OpensOnDemand() && (errors.Is(v.err, core.ErrPreparing) || errors.Is(v.err, context.Canceled)) {
+				pending = true
+			}
 			if v.budgetExhausted {
 				budgetHit = true
 			}

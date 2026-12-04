@@ -425,31 +425,37 @@ func (s *Server) serveExtraPlayback(w http.ResponseWriter, r *http.Request, pr *
 	}
 }
 
-// prepareExtra resolves, probes (when possible) and decides an extra,
-// recording the session for the start endpoints and transcode stop.
-func (s *Server) prepareExtra(ctx context.Context, pr *Request, p *playRequest, e frontend.ExtraClip) (*extraSession, error) {
+// prepareExtra records the decision for the start endpoints and transcode stop.
+// Streamable extras can use their advertised tracks for a decision. A client
+// requesting conversion still gets a resolved, probed input at transcode start.
+func (s *Server) prepareExtra(ctx context.Context, pr *Request, p *playRequest, e frontend.ExtraClip, decisionOnly bool) (*extraSession, error) {
 	if !s.transcodes.claim(p.sessionID, pr.User.ID, pr.ClientID, s.now()) {
 		return nil, frontend.ErrUnauthorized
 	}
-	resolved, err := s.resolveExtra(ctx, e)
-	if err != nil {
-		return nil, err
-	}
 	info := extraEstimateInfo(e)
-	if resolved.Container != "" {
-		info.Container = resolved.Container
-	}
-	var remoteProxy *url.URL
-	if resolved.LocalPath == "" && resolved.URL != "" {
-		var perr error
-		remoteProxy, perr = s.extraRemoteProxy(resolved.URL)
-		if perr != nil {
-			return nil, perr
+	var resolved frontend.ResolvedExtra
+	progressive, ok := s.extrasSource().(frontend.ProgressiveExtraStreams)
+	if !decisionOnly || !ok || e.Source == prerollSource || !progressive.CanStreamExtra(e) {
+		var err error
+		resolved, err = s.resolveExtra(ctx, e)
+		if err != nil {
+			return nil, err
 		}
-	}
-	if s.transcoder() != nil && remoteProxy == nil {
-		if pi, perr := s.transcoder().Probe(ctx, resolved.Input()); perr == nil && pi != nil && pi.Video() != nil {
-			info = *pi
+		if resolved.Container != "" {
+			info.Container = resolved.Container
+		}
+		var remoteProxy *url.URL
+		if resolved.LocalPath == "" && resolved.URL != "" {
+			var perr error
+			remoteProxy, perr = s.extraRemoteProxy(resolved.URL)
+			if perr != nil {
+				return nil, perr
+			}
+		}
+		if s.transcoder() != nil && remoteProxy == nil {
+			if pi, perr := s.transcoder().Probe(ctx, resolved.Input()); perr == nil && pi != nil && pi.Video() != nil {
+				info = *pi
+			}
 		}
 	}
 	if info.Duration == 0 {
@@ -534,22 +540,22 @@ func (s *Server) resolveExtra(ctx context.Context, e frontend.ExtraClip) (fronte
 func (s *Server) extraSessionFor(ctx context.Context, pr *Request, p *playRequest, e frontend.ExtraClip) (*extraSession, error) {
 	if s.extraPlay != nil {
 		if sess, ok := s.extraPlay.get(p.sessionID); ok && sess.extra.Key == e.Key && sess.userID == pr.User.ID {
-			if sess.resolved.Expires.IsZero() || s.now().Before(sess.resolved.Expires) {
+			if sess.resolved.Input() != "" && (sess.resolved.Expires.IsZero() || s.now().Before(sess.resolved.Expires)) {
 				if sess.resolved.LocalPath != "" {
 					if _, err := os.Stat(sess.resolved.LocalPath); err != nil {
-						return s.prepareExtra(ctx, pr, p, e)
+						return s.prepareExtra(ctx, pr, p, e, false)
 					}
 				}
 				return sess, nil
 			}
 		}
 	}
-	return s.prepareExtra(ctx, pr, p, e)
+	return s.prepareExtra(ctx, pr, p, e, false)
 }
 
 func (s *Server) extraDecision(w http.ResponseWriter, r *http.Request, pr *Request, p playRequest, e frontend.ExtraClip, parent *frontend.Title) {
 	ctx := r.Context()
-	sess, err := s.prepareExtra(ctx, pr, &p, e)
+	sess, err := s.prepareExtra(ctx, pr, &p, e, true)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
@@ -741,6 +747,16 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	s.prewarmFeature(ctx, pr, s.featureForExtra(pr, e), s.clientCaps(pr))
+	if streams, ok := s.extrasSource().(frontend.ProgressiveExtraStreams); ok && streams.CanStreamExtra(e) {
+		err := rangefile.ServeExtra(w, r, streams, key, "")
+		if err == nil {
+			return true
+		}
+		if !errors.Is(err, frontend.ErrNotAvailable) {
+			writeHTTPError(w, http.StatusNotFound)
+			return true
+		}
+	}
 	resolved, err := s.extrasResolve(ctx, e)
 	if err != nil {
 		// The extras service logs shared fill failures once per cooldown.

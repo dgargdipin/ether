@@ -18,7 +18,7 @@ type sustainSlotKey struct{}
 // the existing four host connections permits ten seconds at those rates,
 // without enlarging the 12 MiB memory LRU: completed excess lives on disk.
 // Cache capacity (or the memory-only allowance) always wins over that target.
-// Depth and parallelism floor demand at the known average media bitrate.
+// Depth and parallelism floor demand at the known peak media bitrate.
 // Parallelism uses the existing per-run throughput EWMA with the same headroom.
 func sustainPolicy(consumption, bitrateFloor, tput float64, budget, fixed int64, capRuns int, measured bool) (window int64, parallel int) {
 	// Foreground delivery can be supply-limited, so it cannot disprove the
@@ -63,7 +63,7 @@ func (s *httpSource) aheadBudget() int64 {
 
 // readAheadDialUrgent exempts refill from spacing below 2.5 seconds of
 // contiguous downloaded media. In-flight bytes are not a playback reserve.
-// Open/seek epochs remain urgent until their first consumption measurement.
+// Startup remains urgent until the first consumption measurement.
 // The scan never exceeds the existing bounded read-ahead horizon.
 func (s *httpSource) readAheadDialUrgent(epoch context.Context) bool {
 	s.mu.Lock()
@@ -95,30 +95,23 @@ func (s *httpSource) readAheadDialUrgent(epoch context.Context) bool {
 }
 
 type sourceSustain struct {
-	measured            bool // a complete consumption interval in this seek epoch
+	measured            bool // a complete consumption interval
 	rate                float64
-	rateAt, lastRead    time.Time
+	rateAt              time.Time
 	rateBytes           int64
 	logAt               time.Time
 	logBytes, delivered int64
 	playhead            int64 // completed forward bytes within the current seek epoch
 }
 
-func (m *sourceSustain) resetRate(now time.Time) {
-	m.rate, m.rateBytes, m.rateAt, m.measured = 0, 0, now, false
-}
-
 func (s *httpSource) beginConsumption(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m := &s.sustain
-	if m.rateAt.IsZero() || now.Sub(m.lastRead) >= readAheadSeconds*time.Second {
-		m.resetRate(now)
-	}
-	if m.logAt.IsZero() {
+	if m.rateAt.IsZero() {
+		m.rateAt = now
 		m.logAt = now
 	}
-	m.lastRead = now
 }
 
 // recordConsumption is called once when a foreground read returns. There is no
@@ -136,15 +129,17 @@ func (s *httpSource) recordConsumption(n int, off int64, epoch context.Context) 
 	m := &s.sustain
 	if epoch == s.raCtx {
 		m.playhead = max(m.playhead, off+int64(n))
-		m.rateBytes += int64(n)
 	}
+	// HLS and DASH pull in bursts and can overlap byte ranges. Keep the
+	// byte counter across range epochs and idle gaps, and use epochs only
+	// to identify which read can advance the contiguous buffer playhead.
+	m.rateBytes += int64(n)
 	m.delivered += int64(n)
 	m.logBytes += int64(n)
-	if elapsed := now.Sub(m.rateAt); epoch == s.raCtx && elapsed >= time.Second {
+	if elapsed := now.Sub(m.rateAt); elapsed >= time.Second {
 		m.rate = ewma(m.rate, float64(m.rateBytes)/elapsed.Seconds(), m.rate == 0)
 		m.rateAt, m.rateBytes, m.measured = now, 0, true
 	}
-	m.lastRead = now
 	elapsed := now.Sub(m.logAt)
 	if elapsed < 10*time.Second {
 		s.mu.Unlock()

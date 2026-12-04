@@ -26,6 +26,16 @@ export function formatSeconds(ms: number | null | undefined): string {
   }).format(s);
 }
 
+/**
+ * A play's viewing time: "42 min", "<1 min" for a real play shorter than a
+ * minute, "—" when no viewing was observed (so it never reads as 0 min).
+ */
+export function formatViewingTime(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return DASH;
+  if (ms < 60_000) return t("{minutes} min", { minutes: "<1" });
+  return t("{minutes} min", { minutes: fixed(ms / 60_000, 0) });
+}
+
 /** Buffering events per hour of playback, "—" when nothing was measured. */
 export function formatPerHour(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v)) return DASH;

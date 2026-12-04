@@ -49,7 +49,7 @@ func (m *Manager) emitEvent(e Event) {
 		func() {
 			defer func() {
 				if v := recover(); v != nil {
-					m.log.Warn("indexer subscriber panicked", "recover", v)
+					m.log.Warn("indexer subscriber panicked")
 				}
 			}()
 			fn(e)

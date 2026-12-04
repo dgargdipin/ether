@@ -139,6 +139,12 @@ func (m Manifest) AddonRoles() []Capability {
 	return m.derivedEther().Capabilities
 }
 
+// AddonSource is the source declaration of the plugin's streams role,
+// whether or not the owner switched the role off. Nil when it declares none.
+func (m Manifest) AddonSource() *SourceMeta {
+	return m.derivedEther().Contributes.Source
+}
+
 func (m Manifest) derivedEther() *EtherBlock {
 	if m.Ether != nil {
 		return m.Ether

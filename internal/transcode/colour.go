@@ -38,7 +38,7 @@ func canToneMap(f features) bool {
 	if _, ok := cpuToneMap(f); ok {
 		return true
 	}
-	return f.hasFilter("tonemap_vaapi") || f.hasFilter("tonemap_videotoolbox") || f.hasFilter("scale_vt") || f.hasFilter("tonemap_cuda") || f.vppQSVTonemap
+	return f.hasFilter("tonemap_vaapi") || f.hasFilter("tonemap_videotoolbox") || f.hasFilter("scale_vt") || f.hasFilter("tonemap_cuda") || f.hasFilter("tonemap_d3d11") || f.vppQSVTonemap
 }
 
 // canConvertColour reports whether v can be encoded under c's colours.
@@ -152,6 +152,9 @@ func toneMapPaths(f features, hw core.HWAccel) []string {
 	}
 	if qsvHardwareToneMapAvailable(f, hw) {
 		out = append(out, "qsv")
+	}
+	if hw.Name == AccelAMF && hw.AMFToneMap != "" {
+		out = append(out, "d3d11")
 	}
 	return out
 }

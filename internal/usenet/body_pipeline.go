@@ -209,7 +209,7 @@ func (p *pool) bodyWorker(prio core.Priority) {
 		}
 		batch := []*bodyFlight{f}
 		depth := p.o.BodyPipelineDepth
-		if prio == core.PriorityPrefetch || c.recoveryProbe || f.retrySolo {
+		if prio == core.PriorityPrefetch || c.recoveryProbe != 0 || f.retrySolo {
 			depth = 1
 		}
 		// Never add speculative work to an occupied socket while more urgent work
@@ -274,7 +274,7 @@ func (p *pool) runBodyBatch(c *Conn, batch []*bodyFlight, prio core.Priority) {
 	start := time.Now()
 	if group := batch[0].key.group; group != "" && c.CurrentGroup() != group {
 		if err := c.Group(ctx, group); err != nil && !errors.Is(err, ErrNoSuchGroup) {
-			err = p.failed(err, reused, ctx)
+			err = p.commandFailed(c, err, reused, ctx)
 			p.put(c, prio)
 			if p.requeueStale(batch, err, prio) {
 				return
@@ -342,7 +342,7 @@ func (p *pool) runBodyBatch(c *Conn, batch []*bodyFlight, prio core.Priority) {
 			if !network || !networkRecorded {
 				// A mid-body drop says nothing about idle siblings. Only the
 				// first reply on a reused socket can expose a stale idle pool.
-				err = p.failed(err, reused && i == 0 && !bodyStarted, ctx)
+				err = p.commandFailed(c, err, reused && i == 0 && !bodyStarted, ctx)
 				if network {
 					networkRecorded = true
 				}
@@ -354,7 +354,8 @@ func (p *pool) runBodyBatch(c *Conn, batch []*bodyFlight, prio core.Priority) {
 				return
 			}
 		} else {
-			p.brk.success()
+			p.brk.bodyOK(c.recoveryProbe)
+			c.recoveryProbe = 0
 			p.articles.Add(1)
 			p.latMu.Lock()
 			p.latency.add(c.lastRTT)

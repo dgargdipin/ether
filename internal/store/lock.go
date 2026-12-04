@@ -26,11 +26,15 @@ func LockKey(ctx context.Context, d Dialect, tx *sql.Tx, key string) error {
 	return err
 }
 
-// lockHash maps key to a signed 64-bit advisory lock id.
-func lockHash(key string) int64 {
+// LockHash maps key to a signed 64-bit advisory lock id.
+func LockHash(key string) int64 {
 	h := fnv.New64a()
 	h.Write([]byte("ether:" + key))
 	return int64(h.Sum64())
+}
+
+func lockHash(key string) int64 {
+	return LockHash(key)
 }
 
 // SessionLock holds the lock for key across every node sharing a

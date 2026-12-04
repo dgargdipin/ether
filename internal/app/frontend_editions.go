@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 // surfaceEditions exposes probed local copies and release variants.
@@ -186,6 +187,7 @@ func (s surfaceEditions) VersionSlots(ctx context.Context, req core.ResolveReque
 		if vs, ok := labMediaVariants(s.app.opts.DataDir, req.Title); ok {
 			for i := range vs {
 				vs[i].Availability = core.VersionInstant
+				vs[i].Label = releaseparse.VersionLabelFromMedia(vs[i].Release, vs[i].Info)
 			}
 			return vs, nil
 		}

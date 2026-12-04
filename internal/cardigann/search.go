@@ -538,6 +538,10 @@ func (r *Runner) search(ctx context.Context, q query, reserve Reserver) ([]core.
 		if err != nil {
 			return nil, err
 		}
+		// Every private row counts before the filters below drop any.
+		for _, f := range got {
+			core.NotePrivate(ctx, []core.Release{f.rel})
+		}
 		rows = append(rows, got...)
 	}
 	if !ran {

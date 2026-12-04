@@ -121,6 +121,10 @@ func TestOverviewTranslationRunsOnDetailNotOnAList(t *testing.T) {
 	if calls.Load() != 0 || listed.Summary == "Bonjour" {
 		t.Fatalf("list row called translation %d %q", calls.Load(), listed.Summary)
 	}
+	playing := f.srv.metadata(context.Background(), pr, &title, renderOpts{detail: true, playbackResponse: true})
+	if calls.Load() != 0 || playing.Summary == "Bonjour" {
+		t.Fatalf("playback response called translation %d %q", calls.Load(), playing.Summary)
+	}
 	opened := f.srv.metadata(context.Background(), pr, &title, renderOpts{detail: true})
 	if calls.Load() != 1 || opened.Summary != "Bonjour" || opened.Tagline != "Slogan" {
 		t.Fatalf("detail %d %q %q", calls.Load(), opened.Summary, opened.Tagline)

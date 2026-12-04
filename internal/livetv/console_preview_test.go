@@ -176,8 +176,9 @@ func TestConsolePreviewBroadcast(t *testing.T) {
 				s.mu.Lock()
 				ss := s.sessions[session.ID]
 				s.mu.Unlock()
+				var index transcode.SegmentIndex
 				if ss.broadcast != nil {
-					index, err := ss.broadcast.output()
+					index, err = ss.broadcast.output()
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -233,9 +234,10 @@ func TestConsolePreviewBroadcast(t *testing.T) {
 				if count == 0 {
 					t.Fatal("empty window")
 				}
-				// Independently demux the live playlist with the fetched owner
-				// segments. Only URI locations change; tags and timing are exact.
+				// Demux the captured window as a finite playlist. The on-disk
+				// copy cannot reload when ffprobe needs more media for probing.
 				manifest := filepath.Join(dir, "parsed.m3u8")
+				parserLines = append(parserLines, "#EXT-X-ENDLIST", "")
 				if err := os.WriteFile(manifest, []byte(strings.Join(parserLines, "\n")), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -244,6 +246,39 @@ func TestConsolePreviewBroadcast(t *testing.T) {
 				parseCancel()
 				if err != nil || !strings.Contains(string(parsed), "h264") || !strings.Contains(string(parsed), "aac") {
 					t.Fatalf("HLS parser: %v %s", err, parsed)
+				}
+				if c.ID == "outage" {
+					// The upstream keeps returning 503. Check the live route
+					// again after publication has moved past the opening cuts.
+					if index == nil {
+						t.Fatal("outage preview has no broadcast output")
+					}
+					_, initial := parseOwned(t, body)
+					after := max(initial[len(initial)-1].seq, browserOpeningSegments-1)
+					wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+					_, err := index.Wait(wait, after)
+					cancel()
+					if err != nil {
+						t.Fatalf("outage broadcast stopped advancing after sequence %d: %v", after, err)
+					}
+					res, updated := request("GET", path)
+					_, segments := parseOwned(t, updated)
+					if res.StatusCode != 200 || strings.Contains(string(updated), "#EXT-X-ENDLIST") ||
+						len(segments) == 0 || segments[len(segments)-1].seq <= after {
+						t.Fatalf("outage playlist did not advance beyond sequence %d: %d %s", after, res.StatusCode, updated)
+					}
+					ref, err := url.Parse(segments[len(segments)-1].uri)
+					if err != nil {
+						t.Fatal(err)
+					}
+					uri := base.ResolveReference(ref)
+					if uri.Host != "" || !strings.HasPrefix(uri.Path, "/ether/api/livetv/sessions/"+session.ID+"/") {
+						t.Fatalf("outage segment escaped owner API: %s", uri)
+					}
+					res, data := request("GET", uri.String())
+					if res.StatusCode != 200 || !strings.Contains(res.Header.Get("Content-Type"), "video/mp2t") || len(data) == 0 {
+						t.Fatalf("advanced outage segment unavailable: %d %s", res.StatusCode, res.Header.Get("Content-Type"))
+					}
 				}
 				res, _ = request("DELETE", "/ether/api/livetv/sessions/"+session.ID)
 				if res.StatusCode != 200 {

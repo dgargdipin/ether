@@ -50,6 +50,21 @@ it("offers only the sign-in methods this server configured", async () => {
   expect(screen.queryByLabelText("Username")).not.toBeInTheDocument();
 });
 
+it("keeps owner-only Plex sign-in out of the viewer portal", async () => {
+  vi.stubGlobal(
+    "fetch",
+    portalFetch((url) => {
+      if (url.endsWith("/bootstrap"))
+        return new Response(
+          JSON.stringify({ signInMethods: ["local", "plex"], viewerSignInMethods: ["local"] }),
+        );
+    }),
+  );
+  render(<Me />);
+  expect(await screen.findByLabelText("Username")).toBeInTheDocument();
+  expect(screen.queryByText("Sign in with Plex")).not.toBeInTheDocument();
+});
+
 it("uses a separate portal credential to approve a device", async () => {
   const fetchMock = portalFetch((url, init) => {
     if (url.endsWith("/quickconnect")) {

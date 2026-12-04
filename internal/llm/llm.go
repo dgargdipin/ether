@@ -59,13 +59,18 @@ func NewClient(opts ClientOptions) *Client {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	return &Client{cfg: opts.Config, http: opts.HTTPClient, log: opts.Logger}
+	cfg := opts.Config
+	if !cfg.BuiltIn {
+		cfg = cfg.Effective()
+	}
+	return &Client{cfg: cfg, http: opts.HTTPClient, log: opts.Logger}
 }
 
 // UpdateConfig swaps the LLM settings.
 func (c *Client) UpdateConfig(cfg config.LLM) {
+	eff := cfg.Effective()
 	c.mu.Lock()
-	c.cfg = cfg
+	c.cfg = eff
 	c.mu.Unlock()
 }
 
@@ -123,6 +128,9 @@ const temperature = 0.4
 // chat-completions shape.
 func (c *Client) Chat(ctx context.Context, msgs []Message, jsonMode bool) (string, error) {
 	cfg := c.config()
+	if cfg.BuiltIn {
+		ctx = egress.WithOperatorCredential(ctx)
+	}
 	if !cfg.Enabled {
 		return "", fmt.Errorf("llm disabled")
 	}
@@ -151,6 +159,9 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, jsonMode bool) (strin
 // honoring caller-specified MaxTokens and optional Temperature.
 func (c *Client) Complete(ctx context.Context, opts CompleteOptions) (string, error) {
 	cfg := c.config()
+	if cfg.BuiltIn {
+		ctx = egress.WithOperatorCredential(ctx)
+	}
 	p, base := cfg.Endpoint()
 	if !cfg.Enabled || base == "" || cfg.Model == "" {
 		return "", ErrNotConfigured

@@ -1,3 +1,4 @@
+import { ConfigFieldList, useInlineConfigError } from "./ConfigProblems";
 import {
   Alert,
   AlertDescription,
@@ -79,25 +80,16 @@ export function ErrorPanel({
 
 /** Inline banner for mutation errors, with validation field messages listed. */
 export function MutationError({ error }: { error: unknown }) {
+  const fields = error instanceof ApiError ? error.fields : undefined;
+  useInlineConfigError(error, fields);
   if (!error) return null;
-  const fields = error instanceof ApiError ? (error.fields ?? []) : [];
   return (
     <Alert variant="destructive" role="alert">
       <AlertTitle>
-        {fields.length ? t("Please fix the highlighted fields") : t("Couldn't save")}
+        {fields?.length ? t("Please fix the highlighted fields") : t("Couldn't save")}
       </AlertTitle>
       <AlertDescription>
-        {fields.length ? (
-          <ul className="mt-1 list-disc space-y-0.5 pl-5">
-            {fields.map((f, i) => (
-              <li key={`${f.field}-${i}`}>
-                <code className="text-xs">{f.field}</code> {f.message}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          errorMessage(error)
-        )}
+        {fields?.length ? <ConfigFieldList fields={fields} /> : errorMessage(error)}
       </AlertDescription>
     </Alert>
   );

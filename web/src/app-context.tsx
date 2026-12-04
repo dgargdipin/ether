@@ -98,7 +98,11 @@ export function AppProvider({
 
   const { locale } = useLocale();
   const health = useMemo(
-    () => computeHealth(dashboard?.sections, new Date(), { plexEnabled: dashboard?.plexEnabled }),
+    () =>
+      computeHealth(dashboard?.sections, new Date(), {
+        plexEnabled: dashboard?.plexEnabled,
+        configWarnings: dashboard?.configWarnings,
+      }),
     [dashboard, locale],
   );
   const overall = useMemo<HealthLevel>(() => {

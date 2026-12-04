@@ -34,7 +34,7 @@ func TestAppMediaEventsRegistryCompletedAndTerminated(t *testing.T) {
 		}
 	})
 
-	// 1. Registry contains all 61 built-in media & delivery schemas.
+	// 1. Registry contains all 62 built-in media & delivery schemas.
 	reg := a.EventRegistry()
 	if reg == nil {
 		t.Fatal("EventRegistry() is nil")
@@ -53,8 +53,11 @@ func TestAppMediaEventsRegistryCompletedAndTerminated(t *testing.T) {
 			mediaDomains[s.Domain]++
 		}
 	}
+	if _, ok := reg.Get(events.EventReleasePlayOutcome); !ok {
+		t.Error("release outcome schema is missing")
+	}
 	wantCounts := map[string]int{
-		"playback": 17,
+		"playback": 18,
 		"livetv":   12,
 		"resolver": 8,
 		"indexer":  6,

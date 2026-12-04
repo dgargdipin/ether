@@ -29,7 +29,10 @@ func init() {
 	// a Go scheduler thread retiring must not kill a healthy encoder.
 	// This branch always exits the process below, so it never unlocks.
 	runtime.LockOSThread()
-	if os.Getenv(guardianPriorityEnv) == "background" {
+	switch os.Getenv(guardianPriorityEnv) {
+	case "preview":
+		lowerPreviewPriority()
+	case "background":
 		// Set on this locked thread before the fork: the encoder and every
 		// thread it creates inherit it.
 		lowerEncoderPriority()

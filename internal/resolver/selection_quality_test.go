@@ -20,6 +20,8 @@ func appleTV4K() core.ClientCaps {
 func rankFor(t *testing.T, title *core.Title, user *core.User, releases ...core.Release) ([]string, Trace) {
 	t.Helper()
 	cfg := testCfg()
+	// Compare the profile's source and quality ordering in isolation.
+	cfg.Resolver.PreferDirectVersions = "off"
 	s := New(&fakeIndexer{}, fakeHealth{}, nil, cfg, Options{})
 	t.Cleanup(func() { s.Close() })
 	caps := appleTV4K()

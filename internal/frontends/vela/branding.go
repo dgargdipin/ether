@@ -174,7 +174,10 @@ func SignInMethodsFromSettings(s map[string]any) SignInMethods {
 // advertised capabilities.
 func CapabilitiesChanged(before, after map[string]any) bool {
 	return SignInMethodsFromSettings(before) != SignInMethodsFromSettings(after) ||
-		trailerPlaybackMode(before) != trailerPlaybackMode(after)
+		trailerPlaybackMode(before) != trailerPlaybackMode(after) ||
+		offersPlaylists(before) != offersPlaylists(after) ||
+		offersFavorites(before) != offersFavorites(after) ||
+		offersCalendar(before) != offersCalendar(after)
 }
 
 // NormalizeSettings trims appName, omits unset branding keys, and clones wordmark/icon maps.

@@ -528,6 +528,8 @@ func movieFiles(size int64) []File {
 
 func newHarness(t testing.TB, size int, kinds ...string) *harness {
 	t.Helper()
+	core.ForgetPrivateHashes() // a fresh process has seen no private copy
+	t.Cleanup(core.ForgetPrivateHashes)
 	db, err := store.OpenMemory(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -547,6 +549,7 @@ func newHarness(t testing.TB, size int, kinds ...string) *harness {
 		}
 		return nil, fmt.Errorf("unknown %s", c.ID)
 	}})
+	t.Cleanup(h.svc.Close)
 	return h
 }
 

@@ -174,7 +174,7 @@ func TestVelaProtocolInvariants(t *testing.T) {
 
 		for _, available := range []bool{true, false} {
 			source.available = available
-			if got := i.capabilities()["features"].(object)["descriptiveSearch"].(object)["available"]; got != available {
+			if got := i.capabilitiesForLive(false)["features"].(object)["descriptiveSearch"].(object)["available"]; got != available {
 				t.Fatal("descriptive capability does not match source availability")
 			}
 		}
@@ -215,7 +215,7 @@ func TestVelaProtocolInvariants(t *testing.T) {
 			t.Fatalf("build %q: got %v, want %v", version, got, want)
 		}
 	}
-	advertised := (&instance{}).capabilities()
+	advertised := (&instance{}).capabilitiesForLive(false)
 	if advertised["compatibleClientBuilds"].(object)["minInclusive"] != "0.1.0" {
 		t.Fatal("missing compatibility interval")
 	}

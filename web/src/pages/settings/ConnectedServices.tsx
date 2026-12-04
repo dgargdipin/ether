@@ -9,27 +9,19 @@ import {
 import { useStreamEvent } from "../../lib/stream";
 import { isPluginDescriptor, setPluginEnabled, textOf, useRegistry } from "../../lib/extend";
 import { InstalledPluginDrawer } from "../plugins/InstalledPluginDrawer";
+import { ArrIntegrations } from "./ArrIntegrations";
 import { AddSubtitleProvider } from "./AddSubtitleProvider";
 import { SubtitleCheck } from "./SubtitleCheck";
 import { IntegrationSetupFooter } from "../../components/IntegrationSetupFooter";
 import { Badge, Button, SettingsSection, Spinner, toast } from "@braedonsaunders/appkit-ui";
-import {
-  Children,
-  Fragment,
-  isValidElement,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useApp } from "../../app-context";
 import { IntegrationTab } from "../../components/IntegrationTab";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, MutationError } from "../../components/feedback";
 import { TestButton, type TestState } from "../../components/fields";
+import { IntegrationGroup } from "../../components/IntegrationGroup";
 import { IntegrationAppCard } from "../../components/IntegrationAppCard";
 import { secretConfigured } from "../../components/IntegrationAccount";
 import { MDBListMark, SimklMark, TraktMark } from "../../components/integration-brands";
@@ -41,7 +33,11 @@ import { api, apiFetch, ApiError, errorMessage, type TestFn } from "../../lib/ap
 import { useAsync } from "../../lib/hooks";
 import type { EtherConfig } from "../../lib/types";
 import { MetadataCatalogue } from "./MetadataCatalogue";
-import { builtinMetadataSources, metadataSources } from "../../lib/metadataSources";
+import {
+  builtinMetadataSources,
+  metadataSourcesOverview,
+  type MetadataEndpoints,
+} from "../../lib/metadataSources";
 import { TmdbCatalogueSettings } from "./TmdbCatalogueSettings";
 import { NewReleasesSettings } from "../libraries/browser/NewReleasesSettings";
 import type { AvailabilityConfig } from "../../lib/types";
@@ -53,7 +49,13 @@ import { MDBListSettings } from "./MDBListIntegration";
 import { PlexServers, PlexServersCard } from "./PlexServers";
 import { LanguageFeatures } from "./LanguageFeatures";
 import { LanguageModelSettings } from "./LanguageModel";
-import { asObj, GenericFields, SchemaField, type FieldGroup } from "./SchemaForm";
+import {
+  asObj,
+  environmentLockNote,
+  GenericFields,
+  SchemaField,
+  type FieldGroup,
+} from "./SchemaForm";
 import * as S from "./schema";
 
 type Obj = Record<string, unknown>;
@@ -150,6 +152,7 @@ interface Service {
     onChange: (next: Obj) => void;
     errors: Record<string, string>;
     footer: ReactNode;
+    endpoints?: MetadataEndpoints;
   }) => ReactNode;
   testLabel?: string;
   test?: (value: Obj) => ReturnType<TestFn>;
@@ -200,7 +203,9 @@ const SERVICES: Service[] = localized(() => [
     flag: "enabled",
     label: "MDBList",
     groups: [],
-    form: ({ footer }) => <MDBListSettings footer={footer} />,
+    form: ({ footer, endpoints }) => (
+      <MDBListSettings footer={footer} customEndpoint={endpoints?.mdblist} />
+    ),
   },
   {
     tab: "llm",
@@ -220,7 +225,8 @@ const SERVICES: Service[] = localized(() => [
     ),
     testLabel: t("Test endpoint"),
     test: (v) => api.testLLM(v as EtherConfig["llm"]),
-    blockEnable: (v) => (String(v.model ?? "").trim() ? null : t("Needs a model")),
+    blockEnable: (v) =>
+      v.builtIn === true || String(v.model ?? "").trim() ? null : t("Needs a model"),
     requiredField: "model",
   },
   {
@@ -341,6 +347,7 @@ function textField(section: Obj, key: string, fallback: string): string {
 /** A saved language model can translate and answer search. */
 function languageModelReady(section: Obj | undefined): boolean {
   if (!section || section.enabled !== true) return false;
+  if (section.builtIn === true) return true;
   const model = textField(section, "model", "").trim();
   if (!model) return false;
   const provider = textField(section, "provider", "");
@@ -403,7 +410,8 @@ function mergeSection(
         ...base,
         mdblist: { enabled: boolField(section, "enabled", base.mdblist?.enabled ?? false) },
       };
-    case "llm":
+    case "llm": {
+      const builtIn = section.builtIn === true;
       return {
         ...base,
         llm: {
@@ -412,11 +420,13 @@ function mergeSection(
           baseUrl: textField(section, "baseUrl", base.llm.baseUrl),
           apiKey: textField(section, "apiKey", base.llm.apiKey),
           model: textField(section, "model", base.llm.model),
+          ...(builtIn ? { builtIn: true } : {}),
           speechBaseUrl: textField(section, "speechBaseUrl", base.llm.speechBaseUrl ?? ""),
           speechApiKey: textField(section, "speechApiKey", base.llm.speechApiKey ?? ""),
           speechModel: textField(section, "speechModel", base.llm.speechModel ?? ""),
         },
       };
+    }
     case "openSubtitles":
       return {
         ...base,
@@ -500,15 +510,19 @@ export function ConnectedServices({
   /** Enabled flags only. The page derives translated labels while rendering. */
   onEnabled: (enabled: Partial<Record<ServiceTab, boolean>>) => void;
 }) {
-  const { refreshDashboard } = useApp();
+  const { boot, refreshDashboard } = useApp();
   const navigate = useNavigate();
   const ownerPath = useOwnerViewerPath();
   const { tab: requested } = useParams();
   const config = useAsync(() => api.getConfig(), []);
   const ratings = useAsync(() => apiFetch<RatingSettings>("/discovery/ratings/settings"), []);
   const cfg = config.data;
-  const sources = useAsync(metadataSources, []);
-  const tmdb = sources.data?.find((source) => source.id === "tmdb");
+  const sources = useAsync(metadataSourcesOverview, []);
+  const metadataList = sources.data?.sources;
+  const metadataEndpoints = sources.data?.endpoints;
+  const tmdb = metadataList?.find((source) => source.id === "tmdb");
+  const tvdb = metadataList?.find((source) => source.id === "tvdb");
+  const tvdbFromEnvironment = tvdb?.keySource === "environment";
   // i18n: memo holds no copy — only stable config keys and stored values.
   const stored = useMemo(() => {
     if (!cfg) return null;
@@ -682,7 +696,9 @@ export function ConnectedServices({
           const res = await api.putSection(s.endpoint, sent);
           const latest = model.current.draft ?? draftNow;
           const storedLatest = model.current.stored ?? storedNow;
-          const section = { ...asObj(storedLatest[s.configKey]), ...asObj(res.value) };
+          const resVal = asObj(res.value);
+          const section = { ...asObj(storedLatest[s.configKey]), ...resVal };
+          if (s.configKey === "llm" && resVal.builtIn !== true) delete section.builtIn;
           const editedSinceSend = JSON.stringify(latest[s.configKey]) !== JSON.stringify(sent);
           // The server accepted this body. Adopt its normalized document when
           // the user has not typed over it; otherwise keep the newer draft dirty.
@@ -708,6 +724,7 @@ export function ConnectedServices({
 
   const toggleService = (service: Service, next: boolean) =>
     enqueue(async () => {
+      if (boot.environmentLocks?.[`${service.configKey}.${service.flag}`]) return;
       const draftNow = model.current.draft;
       const storedNow = model.current.stored;
       if (!draftNow || !storedNow) return;
@@ -728,7 +745,9 @@ export function ConnectedServices({
         const res = await api.putSection(service.endpoint, sent);
         const storedLatest = model.current.stored ?? storedNow;
         const draftLatest = model.current.draft ?? draftNow;
-        const section = { ...asObj(storedLatest[service.configKey]), ...asObj(res.value) };
+        const resVal = asObj(res.value);
+        const section = { ...asObj(storedLatest[service.configKey]), ...resVal };
+        if (service.configKey === "llm" && resVal.builtIn !== true) delete section.builtIn;
         section[service.flag] = next;
         const baseline = enablingDraft ? current : saved;
         const unchanged =
@@ -794,10 +813,12 @@ export function ConnectedServices({
         const res = await api.putSection(setup.service.endpoint, body);
         const storedLatest = model.current.stored ?? {};
         const draftLatest = model.current.draft ?? {};
+        const resVal = asObj(res.value);
         const section = {
           ...asObj(storedLatest[setup.service.configKey]),
-          ...asObj(res.value),
+          ...resVal,
         };
+        if (setup.service.configKey === "llm" && resVal.builtIn !== true) delete section.builtIn;
         section[setup.service.flag] = true;
         applySection(setup.service.configKey, section, {
           ...draftLatest,
@@ -932,6 +953,8 @@ export function ConnectedServices({
               active={tab === "tmdb"}
               configured={Boolean(tmdb?.configured)}
               bundled={tmdb?.keySource === "built-in"}
+              fromEnvironment={tmdb?.keySource === "environment"}
+              customEndpoint={metadataEndpoints?.tmdb}
               disabled={locked || saving}
               draft={draft.catalog ?? {}}
               onChange={(catalog) => setDraft({ ...draft, catalog })}
@@ -967,6 +990,11 @@ export function ConnectedServices({
               posterCards={posterCards}
               posterSavedNote={posterSavedNote}
               tmdbBundled={tmdb?.keySource === "built-in"}
+              tmdbFromEnvironment={tmdb?.keySource === "environment"}
+              tvdbFromEnvironment={tvdbFromEnvironment}
+              tvdbBundled={tvdb?.keySource === "built-in"}
+              tvdbHasDefault={tvdb?.hasDefault === true}
+              metadataEndpoints={metadataEndpoints}
               onMetadataSave={(patch) =>
                 enqueue(async () => {
                   const res = await api.putSection("catalog", patch);
@@ -1001,6 +1029,7 @@ export function ConnectedServices({
       {SERVICES.map((s) => {
         if (s.tab === "plexservers" || (tab !== s.tab && !visited.has(s.tab))) return null;
         const value = draft[s.configKey] ?? {};
+        const flagEnv = boot.environmentLocks?.[`${s.configKey}.${s.flag}`];
         const set = (next: Obj) => setDraft({ ...draft, [s.configKey]: next });
         const testButton =
           s.test && s.testLabel ? (
@@ -1017,8 +1046,12 @@ export function ConnectedServices({
               name={s.label}
               enabled={flagOf(stored?.[s.configKey], s.flag)}
               ready={!s.blockEnable?.(stored?.[s.configKey] ?? {})}
+              statusLabel={
+                s.tab === "llm" && stored?.llm?.builtIn === true ? t("Built in") : undefined
+              }
               onToggle={(next) => void toggleService(s, next)}
-              disabled={locked}
+              disabled={locked || !!flagEnv}
+              toggleHelp={flagEnv ? environmentLockNote(flagEnv) : undefined}
               test={testButton}
               href={
                 s.tab === "introdb"
@@ -1054,6 +1087,7 @@ export function ConnectedServices({
                   onChange={set}
                   errors={errors}
                   footer={null}
+                  endpoints={metadataEndpoints}
                 />
               ) : (
                 <SchemaGroups service={s} value={value} set={set} errors={errors} footer={null} />
@@ -1093,6 +1127,7 @@ export function ConnectedServices({
           >
             <RatingSources
               keysOnly
+              mdblistEndpoint={metadataEndpoints?.mdblist}
               saved={ratings.data ?? null}
               disabled={locked}
               persist={enqueue}
@@ -1180,10 +1215,22 @@ function ServiceOverview({
   posterCards,
   posterSavedNote,
   tmdbBundled,
+  tmdbFromEnvironment,
+  tvdbFromEnvironment = false,
+  tvdbBundled,
+  tvdbHasDefault,
+  metadataEndpoints,
   onMetadataSave,
   onRatingsSetup,
 }: {
   tmdbBundled: boolean;
+  tmdbFromEnvironment: boolean;
+  /** ETHER_TVDB_API_KEY sets the TheTVDB key. */
+  tvdbFromEnvironment?: boolean;
+  tvdbBundled: boolean;
+  tvdbHasDefault: boolean;
+  /** Active environment base URL overrides for metadata services. */
+  metadataEndpoints?: MetadataEndpoints;
   onMetadataSave: (patch: Record<string, string | boolean>) => Promise<void>;
   onRatingsSetup: (next: boolean) => void;
   posterCards: ReactNode;
@@ -1215,6 +1262,7 @@ function ServiceOverview({
   const saved = (tab: Service["tab"]) => stored?.[service(tab).configKey] ?? {};
   const on = (tab: Service["tab"]) => flagOf(saved(tab), service(tab).flag);
   const switchesHeld = locked || busyId !== null;
+  const envLocks = useApp().boot?.environmentLocks;
   async function toggleCatalogue(id: string, enabled: boolean) {
     setTogglingCatalogue(id);
     try {
@@ -1231,10 +1279,20 @@ function ServiceOverview({
       <IntegrationGroup
         title={t("Catalogues")}
         footer={
-          <Button variant="secondary" onClick={() => setAddingSource(true)}>
-            <Plus size={14} />
-            {t("Add catalogue source")}
-          </Button>
+          <div className="space-y-2">
+            <Button variant="secondary" onClick={() => setAddingSource(true)}>
+              <Plus size={14} />
+              {t("Add catalogue source")}
+            </Button>
+            {metadataEndpoints?.cinemeta ? (
+              <p className="[overflow-wrap:anywhere] text-xs text-fg-muted">
+                {t("Cinemeta uses a custom endpoint ({variable}): {url}", {
+                  variable: metadataEndpoints.cinemeta.variable,
+                  url: metadataEndpoints.cinemeta.url,
+                })}
+              </p>
+            ) : null}
+          </div>
         }
       >
         {(["tmdb", "tvdb"] as const).map((source) => (
@@ -1243,11 +1301,14 @@ function ServiceOverview({
             identity={{ id: source, name: builtinMetadataSources[source].name }}
             source={source}
             storedKey={String(stored?.catalog?.[builtinMetadataSources[source].key] ?? "")}
-            bundled={source === "tmdb" && tmdbBundled}
+            bundled={source === "tmdb" ? tmdbBundled : tvdbBundled}
+            hasDefault={source === "tvdb" && tvdbHasDefault}
+            fromEnvironment={source === "tmdb" ? tmdbFromEnvironment : tvdbFromEnvironment}
+            customEndpoint={metadataEndpoints?.[source]}
             enabled={
               source === "tmdb"
                 ? stored?.catalog?.tmdbDisabled !== true
-                : secretConfigured(stored?.catalog?.tvdbKey)
+                : tvdbFromEnvironment || tvdbBundled || secretConfigured(stored?.catalog?.tvdbKey)
             }
             onSetEnabled={async (enabled) => {
               await onMetadataSave(
@@ -1355,7 +1416,14 @@ function ServiceOverview({
           )}
           enabled={on("trakt")}
           busy={locked || busyId === "trakt"}
-          disabled={switchesHeld}
+          disabled={switchesHeld || !!envLocks?.["trakt.enabled"]}
+          details={
+            envLocks?.["trakt.enabled"] ? (
+              <p className="text-xs text-fg-muted">
+                {environmentLockNote(envLocks["trakt.enabled"])}
+              </p>
+            ) : null
+          }
           onToggle={(next) => onToggle(service("trakt"), next)}
           configureHref="/services/trakt"
           configureLabel={on("trakt") ? t("Manage Trakt") : t("Set up Trakt")}
@@ -1373,7 +1441,14 @@ function ServiceOverview({
           )}
           enabled={on("simkl")}
           busy={locked || busyId === "simkl"}
-          disabled={switchesHeld}
+          disabled={switchesHeld || !!envLocks?.["simkl.enabled"]}
+          details={
+            envLocks?.["simkl.enabled"] ? (
+              <p className="text-xs text-fg-muted">
+                {environmentLockNote(envLocks["simkl.enabled"])}
+              </p>
+            ) : null
+          }
           onToggle={(next) => onToggle(service("simkl"), next)}
           configureHref="/services/simkl"
           configureLabel={on("simkl") ? t("Manage Simkl") : t("Set up Simkl")}
@@ -1389,6 +1464,16 @@ function ServiceOverview({
           onToggle={(next) => onToggle(service("mdblist"), next)}
           configureHref="/services/mdblist"
           configureLabel={on("mdblist") ? t("Manage MDBList") : t("Set up MDBList")}
+          details={
+            metadataEndpoints?.mdblist ? (
+              <p className="[overflow-wrap:anywhere] text-xs text-fg-muted">
+                {t("Using custom endpoint ({variable}): {url}", {
+                  variable: metadataEndpoints.mdblist.variable,
+                  url: metadataEndpoints.mdblist.url,
+                })}
+              </p>
+            ) : null
+          }
         />
         <PlexServersCard
           enabled={on("plexservers")}
@@ -1425,6 +1510,16 @@ function ServiceOverview({
             configureLabel={t(secretConfigured(ratings?.apiKey) ? "Manage {app}" : "Set up {app}", {
               app: t("OMDb and MDBList"),
             })}
+            details={
+              metadataEndpoints?.mdblist ? (
+                <p className="[overflow-wrap:anywhere] text-xs text-fg-muted">
+                  {t("MDBList uses a custom endpoint ({variable}): {url}", {
+                    variable: metadataEndpoints.mdblist.variable,
+                    url: metadataEndpoints.mdblist.url,
+                  })}
+                </p>
+              ) : null
+            }
           />
         </IntegrationGroup>
       </>
@@ -1542,6 +1637,7 @@ function ServiceOverview({
       {checkingSubtitles ? (
         <SubtitleCheck provider={checkingSubtitles} onClose={() => setCheckingSubtitles(null)} />
       ) : null}
+      <ArrIntegrations />
       <IntegrationGroup title={t("Playback extras")}>
         <IntegrationAppCard
           identity={{ id: "introdb", name: "TheIntroDB" }}
@@ -1560,7 +1656,7 @@ function ServiceOverview({
           description={t(
             "Describe-it collections, themed Home rows, natural-language search and recaps.",
           )}
-          status={switchStatus(on("llm"), Boolean(saved("llm").model), t("Needs a model"))}
+          status={llmStatus(on("llm"), saved("llm"))}
           enabled={on("llm")}
           busy={locked || busyId === "llm"}
           disabled={switchesHeld}
@@ -1575,6 +1671,12 @@ function ServiceOverview({
   );
 }
 
+function llmStatus(enabled: boolean, saved: Obj) {
+  if (!enabled) return <Badge variant="secondary">{t("Off")}</Badge>;
+  if (saved.builtIn === true) return <Badge variant="success">{t("Built in")}</Badge>;
+  return switchStatus(enabled, Boolean(saved.model), t("Needs a model"));
+}
+
 function introStatus(enabled: boolean, apiKey: unknown) {
   if (!enabled) return <Badge variant="secondary">{t("Off")}</Badge>;
   if (secretConfigured(apiKey)) return <Badge variant="success">{t("Key saved")}</Badge>;
@@ -1586,51 +1688,4 @@ function ratingsStatus(ratings: RatingSettings | undefined) {
   if (!ratings.enabled) return <Badge variant="secondary">{t("Off")}</Badge>;
   if (!ratings.apiKey.trim()) return <Badge variant="warning">{t("Needs an API key")}</Badge>;
   return <Badge variant="success">{t("Configured")}</Badge>;
-}
-
-function flattenCards(children: ReactNode): ReactNode[] {
-  const out: ReactNode[] = [];
-  Children.forEach(children, (child) => {
-    if (isValidElement<{ children?: ReactNode }>(child) && child.type === Fragment)
-      out.push(...flattenCards(child.props.children));
-    else out.push(child);
-  });
-  return out;
-}
-
-function IntegrationGroup({
-  title,
-  children,
-  footer,
-  setting,
-}: {
-  title: string;
-  children: ReactNode;
-  footer?: ReactNode;
-  /** Stable key a link elsewhere in the console can point at (`settingHref`). */
-  setting?: string;
-}) {
-  const cards = flattenCards(children).filter(isValidElement);
-  return (
-    <section aria-label={title} data-setting={setting} className="space-y-3 pt-6 first:pt-0">
-      <h2 className="text-sm font-semibold text-fg">{title}</h2>
-      <ul className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-        {cards.map((child, index) => {
-          const name = isValidElement<{ identity?: { name?: string } }>(child)
-            ? child.props.identity?.name
-            : undefined;
-          return (
-            <li
-              key={isValidElement(child) ? (child.key ?? name ?? index) : index}
-              aria-label={name}
-              className="h-full"
-            >
-              {child}
-            </li>
-          );
-        })}
-      </ul>
-      {footer}
-    </section>
-  );
 }

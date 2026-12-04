@@ -390,7 +390,7 @@ func (h *Handler) handleCatalogSearch(w http.ResponseWriter, r *http.Request) {
 	if withOrder {
 		limit = min(limit, 15)
 	}
-	ctx := core.WithExplicitSearch(r.Context())
+	ctx := core.WithLocalResponse(core.WithExplicitSearch(r.Context()))
 	var (
 		items []core.Title
 		err   error

@@ -63,8 +63,12 @@ func webSigninPage(w http.ResponseWriter, r *http.Request) {
  try { const back=new URL(args.get('console')); if(['http:','https:'].includes(back.protocol)&&!back.username&&!back.password) document.getElementById('back').href=back.href; }catch{}
  try{
  const base=location.origin+location.pathname.replace(/\/web\/ether-signin$/,'');
- let browser=localStorage.getItem('_deviceId2');
- if(!browser){ const bytes=new Uint8Array(24);crypto.getRandomValues(bytes);browser=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');localStorage.setItem('_deviceId2',browser); }
+ // Jellyfin Web's own _deviceId2 (base64 of the user agent and a timestamp)
+ // can be longer than the 128 characters RedeemWebCode accepts; replace it.
+ let browser=localStorage.getItem('_deviceId2')||'';
+ const browserBytes=new TextEncoder().encode(browser).length;
+ const replaceBrowser=browserBytes<16||browserBytes>128;
+ if(replaceBrowser){ const bytes=new Uint8Array(24);crypto.getRandomValues(bytes);browser=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join(''); }
  let credentials;try{credentials=JSON.parse(localStorage.getItem('jellyfin_credentials')||'{}');}catch{credentials={};}
  const servers=Array.isArray(credentials.Servers)?credentials.Servers:[];
  const old=servers.find(s=>s.ManualAddress===base||s.LocalAddress===base);
@@ -73,6 +77,7 @@ func webSigninPage(w http.ResponseWriter, r *http.Request) {
  const entry=await res.json();
  entry.ManualAddress=base;entry.LocalAddress=base;entry.DateLastAccessed=Date.now();
  credentials.Servers=[...servers.filter(s=>s.Id!==entry.Id),entry];
+ if(replaceBrowser)localStorage.setItem('_deviceId2',browser);
  localStorage.setItem('jellyfin_credentials',JSON.stringify(credentials));
  localStorage.setItem('enableAutoLogin','true');
  location.replace(base+'/web/#/home.html');

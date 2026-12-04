@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/cluster"
+	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/updater"
 )
@@ -219,6 +220,37 @@ WHERE table_schema = current_schema() AND table_name = 'cluster_nodes' AND colum
 		}
 		return nil
 	}
+}
+
+// ownerAPIUnderstood reports whether every live node serving this
+// database runs a binary that knows owner API tokens (it heartbeats the
+// identity_grants migration that came with them). An older node lists
+// them with the console sign-ins and revokes them on sign-out everywhere,
+// so the console creates none until every live node has been updated.
+func (a *App) ownerAPIUnderstood(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, leaseOpTimeout)
+	defer cancel()
+	nodes, err := a.cluster.AllNodes(ctx)
+	if err != nil {
+		return err
+	}
+	return ownerAPINodesReady(nodes)
+}
+
+// ErrOwnerAPINodesOld means a live node does not know owner API tokens yet.
+var ErrOwnerAPINodesOld = errors.New("a cluster node runs a release without owner API tokens")
+
+func ownerAPINodesReady(nodes []cluster.Node) error {
+	var older []string
+	for _, n := range nodes {
+		if n.Live && n.Migrations["identity_grants"] < identity.OwnerAPISchema {
+			older = append(older, fmt.Sprintf("%s (%s)", n.Name, n.Version))
+		}
+	}
+	if len(older) > 0 {
+		return fmt.Errorf("%w: update %s first", ErrOwnerAPINodesOld, strings.Join(older, ", "))
+	}
+	return nil
 }
 
 // versionWarning names the releases running in the cluster when they

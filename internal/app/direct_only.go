@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -22,3 +23,5 @@ func (directOnly) StartHLS(context.Context, core.HLSRequest) (core.HLSSession, e
 func (directOnly) Session(string) (core.HLSSession, bool) { return nil, false }
 func (directOnly) Stop(string)                            {}
 func (directOnly) HWAccel() core.HWAccel                  { return core.HWAccel{} }
+
+func (directOnly) VideoTranscodingOff() bool { return true }

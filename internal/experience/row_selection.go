@@ -2,8 +2,9 @@ package experience
 
 import (
 	"context"
-	"github.com/braedonsaunders/ether/internal/core"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Apply source suitability to discovery, including mixed Home shelves. Personal
@@ -27,7 +28,9 @@ type RowSelection struct {
 func (s RowSelection) Items(ctx context.Context, viewer *core.User, row core.Hub) []core.Title {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	items := s.Visibility.TitlesAllowed(viewer, row.Items)
-	if s.PrioritizeAvailable != nil && DiscoveryAvailabilityRow(row.ID) {
+	// Page placements can replace a collection's ID with home.<rowID> or
+	// movie.<rowID>. The context still identifies its source-ordered items.
+	if s.PrioritizeAvailable != nil && !strings.HasSuffix(row.Context, ".collection") && DiscoveryAvailabilityRow(row.ID) {
 		items = s.PrioritizeAvailable(ctx, items)
 	}
 	if s.SameDayUnavailable != nil && (strings.HasSuffix(row.ID, ".ondeck") || row.ID == "tv.upnext") {

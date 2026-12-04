@@ -27,6 +27,13 @@ type EncoderInputLease interface {
 	InputErr() error
 }
 
+// PausableEncoderInput can cancel and drain an encoder's current producers
+// while preserving the authorization for future runs on the same source.
+type PausableEncoderInput interface {
+	PauseInput() <-chan struct{}
+	ResumeInput()
+}
+
 type PlaybackEncoderInputs interface {
 	ReserveEncoderInput(context.Context, string, SourceRetirement) (EncoderInputLease, error)
 }

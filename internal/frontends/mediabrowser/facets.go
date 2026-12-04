@@ -45,6 +45,11 @@ func (i *instance) facets(kind string) http.HandlerFunc {
 				return
 			}
 		}
+		// Ether keeps no favorites for people, genres or studios.
+		if favoritesRequested(r) {
+			jsonReply(w, i.queryResult([]any{}, 0, queryInt(r, "StartIndex", 0)))
+			return
+		}
 		queryKind := kind
 		if kind == "musicgenre" {
 			queryKind = "genre"
@@ -93,7 +98,13 @@ func (i *instance) facets(kind string) http.HandlerFunc {
 		items := make([]any, 0, len(page))
 		typeName := map[string]string{"genre": "Genre", "musicgenre": "MusicGenre", "studio": "Studio", "person": "Person"}[kind]
 		for _, facet := range page {
-			items = append(items, map[string]any{"Id": facet.ID, "Name": facet.Title, "Type": typeName, "ServerId": i.info.ID})
+			id := facet.ID
+			if kind != "person" && i.protocol == "emby" {
+				if compact, err := i.embyFacetNumber(r.Context(), kind, facet.Key); err == nil && compact > 0 {
+					id = ids.Decimal(int64(compact))
+				}
+			}
+			items = append(items, map[string]any{"Id": id, "Name": facet.Title, "Type": typeName, "ServerId": i.info.ID})
 		}
 		jsonReply(w, i.queryResult(items, total, offset))
 	}
@@ -163,11 +174,7 @@ func (i *instance) resolveFilters(r *http.Request, v *frontend.Viewer, q *fronte
 						continue
 					}
 				}
-				id, err := i.resolveNamedFacetWireID(r.Context(), field.kind, id)
-				if err != nil {
-					return err
-				}
-				facet, e := i.host.Experience.ResolveFacet(r.Context(), v, device(r), view, field.kind, id)
+				facet, e := i.resolveFacetFilter(r, v, view, field.kind, id)
 				if e != nil {
 					return e
 				}
@@ -211,4 +218,95 @@ func (i *instance) resolveFilters(r *http.Request, v *frontend.Viewer, q *fronte
 		}
 	}
 	return nil
+}
+
+func (i *instance) resolveFacetFilter(r *http.Request, viewer *frontend.Viewer, view, kind, id string) (frontend.FacetValue, error) {
+	ctx := r.Context()
+	if _, err := strconv.ParseInt(id, 10, 32); err != nil || i.protocol != "emby" || kind == "person" {
+		return i.host.Experience.ResolveFacet(ctx, viewer, device(r), view, kind, id)
+	}
+	refKind, name, err := i.embyFacetRef(ctx, id)
+	if err != nil || (refKind != kind && !(kind == "genre" && refKind == "musicgenre")) {
+		return frontend.FacetValue{}, strconv.ErrSyntax
+	}
+	reader, ok := i.host.Experience.(frontend.NamedFacetLookup)
+	if !ok {
+		return frontend.FacetValue{}, frontend.ErrNotFound
+	}
+	return reader.LookupNamedFacet(ctx, viewer, view, refKind, name)
+}
+
+// writeFacetItem answers detail requests for Emby's compact named facet IDs.
+func (i *instance) writeFacetItem(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, id string) {
+	kind, name, err := i.embyFacetRef(r.Context(), id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	title, ok := i.lookupFacetName(r, v, kind, name)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	i.writeFacetDetail(w, id, title, kind)
+}
+
+func (i *instance) lookupFacetName(r *http.Request, viewer *frontend.Viewer, kind, name string) (string, bool) {
+	reader, ok := i.host.Experience.(frontend.NamedFacetLookup)
+	if !ok || name == "" || len(name) > 1024 {
+		return "", false
+	}
+	facet, err := reader.LookupNamedFacet(r.Context(), viewer, facetView(r), kind, name)
+	return facet.Title, err == nil && facet.Title != ""
+}
+
+func (i *instance) facetByName(kind string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		v, _, err := i.viewer(r)
+		if err != nil || v == nil {
+			http.Error(w, "Unauthorized", 401)
+			return
+		}
+		title, ok := i.lookupFacetName(r, v, kind, r.PathValue("name"))
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		id, err := i.embyFacetNumber(r.Context(), kind, title)
+		if err != nil || id <= 0 {
+			http.Error(w, "Unavailable", 503)
+			return
+		}
+		i.writeFacetDetail(w, ids.Decimal(int64(id)), title, kind)
+	}
+}
+
+func (i *instance) writeFacetDetail(w http.ResponseWriter, id, title, kind string) {
+	typeName := map[string]string{"genre": "Genre", "musicgenre": "MusicGenre", "studio": "Studio"}[kind]
+	jsonReply(w, map[string]any{"Id": id, "Name": title, "Type": typeName, "ServerId": i.info.ID, "IsFolder": true,
+		"UserData": i.userDataDTO(id, frontend.WatchStatus{})})
+}
+
+// favoriteFilter reads both MediaBrowser forms of the favorite filter.
+func favoriteFilter(r *http.Request) *bool {
+	query := r.URL.Query()
+	for _, raw := range route.Query(query, "Filters") {
+		for _, filter := range strings.Split(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(filter), "IsFavorite") {
+				value := true
+				return &value
+			}
+		}
+	}
+	for _, raw := range route.Query(query, "IsFavorite") {
+		if value, err := strconv.ParseBool(strings.TrimSpace(raw)); err == nil {
+			return &value
+		}
+	}
+	return nil
+}
+
+func favoritesRequested(r *http.Request) bool {
+	filter := favoriteFilter(r)
+	return filter != nil && *filter
 }

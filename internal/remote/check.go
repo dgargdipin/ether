@@ -14,6 +14,8 @@ type EgressCheck struct {
 	SourceError    string `json:"sourceError,omitempty"`
 	PublishedIP    string `json:"publishedIp,omitempty"`
 	PublishedError string `json:"publishedError,omitempty"`
+	PlexTVIP       string `json:"plexTvIp,omitempty"`
+	PlexTVError    string `json:"plexTvError,omitempty"`
 	RemoteAccess   bool   `json:"remoteAccess"`
 	ProxyEnabled   bool   `json:"proxyEnabled"`
 }
@@ -32,6 +34,17 @@ func CheckEgress(ctx context.Context, p egress.Policy, endpoints []string) Egres
 		res.SourceError = safeErr(err)
 	} else {
 		res.SourceIP = ip.String()
+	}
+	if ctx.Err() != nil {
+		return res
+	}
+	if p.Enabled && p.PlexTV {
+		plexTV := NewWANDetector(p.SnapshotClient(egress.CapPlexTV, 10*time.Second), nil, endpoints...)
+		if ip, err := plexTV.Detect(ctx); err != nil {
+			res.PlexTVError = safeErr(err)
+		} else {
+			res.PlexTVIP = ip.String()
+		}
 	}
 	if ctx.Err() != nil {
 		return res

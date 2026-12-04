@@ -84,6 +84,7 @@ func ParseASS(text string) ([]Cue, error) {
 				body = parts[i]
 			}
 		}
+		body = stripASSDrawings(body)
 		body = tagRe.ReplaceAllString(body, "")
 		body = strings.NewReplacer(`\N`, "\n", `\n`, "\n", `\h`, " ").Replace(body)
 		body = CleanCueText(body)

@@ -20,6 +20,7 @@ type TrickplaySource struct {
 	// Generators must only fill intervals at or before this point and may
 	// advance it on later calls as playback progresses.
 	AvailableUntil time.Duration
+	Request        *TrickplayRequest
 }
 
 // TrickplayProvider supplies on-the-fly preview thumbnails (Plex "BIF"
@@ -89,4 +90,24 @@ type TrickplaySheetSnapshot struct {
 type TrickplayInspector interface {
 	TrickplayState(releaseID string, duration time.Duration) (TrickplayState, bool)
 	TrickplaySheetSnapshot(releaseID string, duration time.Duration, startSlot, slotCount int) (TrickplaySheetSnapshot, bool)
+}
+
+const (
+	TrickplayPreviewHeight  = 180
+	TrickplayCoarseInterval = time.Minute
+	TrickplayMaxJPEGBytes   = 32 << 10
+)
+
+// TrickplayRequest selects either the whole-title coarse index or a bounded
+// set of fine slots in a requested sheet or around a scrub position.
+type TrickplayRequest struct {
+	Coarse bool
+	Start  time.Duration
+	Slots  int
+}
+
+// TrickplayDemand distinguishes live capability advertisement from readiness.
+type TrickplayDemand interface {
+	TrickplayEnabled() bool
+	RequestTrickplay(context.Context, TrickplaySource)
 }

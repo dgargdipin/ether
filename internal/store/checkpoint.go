@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -64,6 +65,37 @@ func walCheckpoint(ctx context.Context, conn *sql.Conn, mode string) (busy, logF
 		err = fmt.Errorf("wal checkpoint %s: %w", mode, err)
 	}
 	return busy, logFrames, checkpointed, err
+}
+
+// ErrCheckpointBusy means SQLite reported that the TRUNCATE checkpoint
+// could not finish.
+var ErrCheckpointBusy = errors.New("store: WAL truncate checkpoint did not finish")
+
+// CheckpointFull copies every WAL frame into the database file with a
+// TRUNCATE checkpoint, waiting up to the connection's busy_timeout for
+// readers and writers. Under synchronous=NORMAL, which every pool
+// connection uses, SQLite syncs the WAL before the copy and the database
+// file after it, so on nil everything committed before the call is in the
+// synced database file, frames that came with a restored WAL included.
+// A checkpoint that cannot finish returns ErrCheckpointBusy or SQLite's
+// error. PostgreSQL returns nil at once.
+func CheckpointFull(ctx context.Context, db *sql.DB) error {
+	if db == nil || DialectOf(db) == Postgres {
+		return nil
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	busy, _, _, err := walCheckpoint(ctx, conn, "TRUNCATE")
+	if err != nil {
+		return err
+	}
+	if busy != 0 {
+		return ErrCheckpointBusy
+	}
+	return nil
 }
 
 // RunCheckpointer PASSIVE-checkpoints until ctx ends. The former truncate

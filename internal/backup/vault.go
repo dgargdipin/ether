@@ -28,7 +28,7 @@ const packIndex = "vault-index.json"
 const packOverhead = 28 // AES-GCM tag and random nonce
 const packDigest = "ether.vault.sha256"
 
-var packName = regexp.MustCompile("^[0-9]{6}/[0-9a-f]{32}\\.pack$")
+var packName = regexp.MustCompile(`^[0-9]{6}/[0-9a-f]{32}\.pack$`)
 var errMissingVaultPack = errors.New("incomplete backup bundle")
 
 func packRoot(conf []byte, dataDir string) (string, error) {

@@ -26,10 +26,10 @@ export function CacheOverview({
   name: string;
   freeBytes?: number;
   busy: boolean;
-  onProfile: () => void;
-  onPreloading: () => void;
-  onExplore: () => void;
-  onWarm: () => void;
+  onProfile?: () => void;
+  onPreloading?: () => void;
+  onExplore?: () => void;
+  onWarm?: () => void;
 }) {
   const vault = useAsync(
     (signal) =>
@@ -126,13 +126,15 @@ export function CacheOverview({
           className="lg:col-span-5 cockpit:min-h-0"
           bodyClassName="flex flex-col gap-4 cockpit:overflow-y-auto"
           actions={
-            <button
-              type="button"
-              onClick={onExplore}
-              className="text-xs font-medium text-primary hover:underline"
-            >
-              {t("Open explorer")}
-            </button>
+            onExplore && (
+              <button
+                type="button"
+                onClick={onExplore}
+                className="text-xs font-medium text-primary hover:underline"
+              >
+                {t("Open explorer")}
+              </button>
+            )
           }
         >
           <div className="flex flex-wrap items-center justify-center gap-6 py-2">
@@ -295,15 +297,17 @@ export function CacheOverview({
             <span>{tn(s?.prefetch.failed ?? 0, "{count} failed", "{count} failed")}</span>
             <span>{tn(s?.prefetch.dropped ?? 0, "{count} dropped", "{count} dropped")}</span>
           </div>
-          <Button
-            variant="secondary"
-            size="sm"
-            className="mt-auto w-full"
-            disabled={busy || !warming || !p.keepInProgressWarm}
-            onClick={onWarm}
-          >
-            {t("Warm resumes")} <ArrowUpRight size={13} />
-          </Button>
+          {onWarm && (
+            <Button
+              variant="secondary"
+              size="sm"
+              className="mt-auto w-full"
+              disabled={busy || !warming || !p.keepInProgressWarm}
+              onClick={onWarm}
+            >
+              {t("Warm resumes")} <ArrowUpRight size={13} />
+            </Button>
+          )}
         </DashboardPanel>
         <DashboardPanel
           title={t("Policy")}
@@ -341,16 +345,20 @@ export function CacheOverview({
               </dd>
             </div>
           </dl>
-          <button
-            type="button"
-            onClick={onPreloading}
-            className="flex items-center gap-1.5 text-left text-xs text-primary hover:underline"
-          >
-            <Sparkles size={13} /> {t("View preloading")} <ArrowUpRight size={12} />
-          </button>
-          <Button variant="secondary" size="sm" className="mt-auto w-full" onClick={onProfile}>
-            {t("Choose a cache profile")}
-          </Button>
+          {onPreloading && (
+            <button
+              type="button"
+              onClick={onPreloading}
+              className="flex items-center gap-1.5 text-left text-xs text-primary hover:underline"
+            >
+              <Sparkles size={13} /> {t("View preloading")} <ArrowUpRight size={12} />
+            </button>
+          )}
+          {onProfile && (
+            <Button variant="secondary" size="sm" className="mt-auto w-full" onClick={onProfile}>
+              {t("Choose a cache profile")}
+            </Button>
+          )}
         </DashboardPanel>
       </div>
       <p className="shrink-0 text-[10px] text-fg-subtle">

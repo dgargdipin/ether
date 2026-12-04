@@ -219,10 +219,11 @@ func (p *pool) readSpeedArticles(ctx context.Context, articles []speedArticle, w
 					if n > 0 {
 						local.hits++
 					}
-					p.brk.success()
+					p.brk.bodyOK(c.recoveryProbe)
+					c.recoveryProbe = 0
 				case errors.Is(err, ErrNoSuchArticle):
 					local.misses++
-					p.failed(err, !fresh, worker)
+					p.commandFailed(c, err, !fresh, worker)
 					if local.misses == missLimit {
 						return
 					}
@@ -233,7 +234,7 @@ func (p *pool) readSpeedArticles(ctx context.Context, articles []speedArticle, w
 					if ctxErr(worker) == nil {
 						local.failedReaders++
 					}
-					p.failed(err, !fresh, worker)
+					p.commandFailed(c, err, !fresh, worker)
 					return
 				}
 				fresh = false

@@ -73,7 +73,7 @@ type warmEntry struct {
 	res           *core.Resolution
 	sourceReady   bool // mu; a warm source is resolved before its probe completes
 	// sourced is closed when sourceReady is first set, so a play-intent
-	// wait can tell a source search (never waited on) from a probe of a
+	// wait can tell a source search from a probe of a
 	// known source (bounded wait). nil on entries made elsewhere.
 	sourced  chan struct{}
 	sourceDo sync.Once
@@ -295,22 +295,14 @@ func (m *Manager) ProbeMetadata(ctx context.Context, user *core.User, key core.R
 // deadline of its own.
 const defaultProbeMetadataWait = 1500 * time.Millisecond
 
-// maxProbeMetadataWait caps a caller-declared deadline: the Bedrock detail
-// allowance is 4 s, and no caller may hold a response longer for a probe.
+// maxProbeMetadataWait caps browsing probes even if the caller allows more.
 const maxProbeMetadataWait = 4 * time.Second
 
-// maxPlayProbeMetadataWait caps the bounded wait for explicit play-intent
-// metadata reads (POST /playQueues, pre-play /library/metadata, Plezy's
-// first play) once the source is known: only its probe remains. It matches
-// the browsing cap; no client request is held longer for a probe.
+// maxPlayProbeMetadataWait caps play-intent waits outside a queue deadline.
 const maxPlayProbeMetadataWait = maxProbeMetadataWait
 
-// playProbeSearchWait is the longest a play-intent metadata read waits while
-// the source is still being searched. A search can take tens of seconds on
-// slow indexers; the queue or metadata response goes out with estimated
-// tracks instead, and the playback decision and stream requests, which wait
-// on the same flight, carry the probed ones. A search answered from cache
-// finds its source well inside this bound.
+// playProbeSearchWait is the shorter source-pick cap for play-intent reads
+// outside a queue deadline. The flight can still finish in the background.
 const playProbeSearchWait = time.Second
 
 // probeMetadataWait is how long ProbeMetadata holds the caller for the probe.
@@ -337,8 +329,8 @@ var _ core.PlayMetadataProber = (*Manager)(nil)
 
 // ProbePlayMetadata joins or starts the shared resolve+probe flight for a
 // play-time metadata read (POST /playQueues, pre-play /library/metadata, or
-// Plezy's first play) and waits bounded by ctx (capped at
-// maxPlayProbeMetadataWait) until probed tracks are ready.
+// Plezy's first play). It waits until tracks are ready, the context ends,
+// or the applicable play-probe deadline expires.
 //
 // Unlike browsing ProbeMetadata, this carries explicit play intent:
 //   - LocalResponse, speculation/detail-warmup settings, DetailBurst, and a
@@ -369,6 +361,12 @@ func (m *Manager) ProbePlayMetadata(ctx context.Context, user *core.User, key co
 	budget := playProbeMetadataWait(ctx)
 	deadline := time.Now().Add(budget)
 	searchDeadline := time.Now().Add(min(budget, playProbeSearchWait))
+	if dl, ok := ctx.Deadline(); ok && core.QueuePlayProbe(ctx) {
+		if !time.Now().Before(dl) {
+			return core.ErrPrepareSlow
+		}
+		deadline, searchDeadline = dl, dl
+	}
 
 	for attempt := 0; attempt < 2; attempt++ {
 		now := m.now()
@@ -474,8 +472,8 @@ func (m *Manager) HasActivePrepare(user *core.User, key core.RatingKey, caps cor
 }
 
 // waitActivePrepare joins a foreground Prepare. Prepare does not report
-// when its search ends, so the wait is the search bound unless this
-// viewer's warm entry already holds the source.
+// when its search ends, so outside a queue deadline the wait is the search
+// bound unless this viewer's warm entry already holds the source.
 func (m *Manager) waitActivePrepare(ctx context.Context, pf *flight, searchDeadline, deadline time.Time, id identity, user *core.User, key core.RatingKey, caps core.ClientCaps) error {
 	m.mu.Lock()
 	e := m.warm[id]
@@ -832,9 +830,15 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			e.originalAudio = true
 			e.originalLanguage = strings.TrimSpace(title.Language)
 		}
+		u = m.effectiveResolveUser(ctx, u)
+		session := newSession(randomID(16), id, &u, caps, title, e.profileKey, m.now())
+		defer session.stopCancel()
+		defer session.sources.seal()
 		fromResume := false
 		detailOnly := false
-		if res != nil && m.rememberedReleaseMatchesTitle(ctx, res.Release, title) && payloadMatchesTitle(res.NZB, title) {
+		// Warm an eligible preference before reusing a different resume release.
+		if res != nil && m.rememberedReleaseMatchesTitle(ctx, res.Release, title) && payloadMatchesTitle(res.NZB, title) &&
+			m.preferenceAllows(session, res.Release.ID, nil) {
 			fromResume = true
 			if reason == core.PrewarmDetail && !cachedMetadata {
 				// Reusing the remembered source skips Resolve/search. Recover only
@@ -849,10 +853,6 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				return
 			}
 		}
-		u = m.effectiveResolveUser(ctx, u)
-		session := newSession(randomID(16), id, &u, caps, title, e.profileKey, m.now())
-		defer session.stopCancel()
-		defer session.sources.seal()
 		maxAttempts := m.opts.MaxAttempts
 		if maxAttempts <= 0 {
 			maxAttempts = 4
@@ -918,13 +918,16 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 						}
 					}
 				} else if playProbe {
-					res, err = m.nextResolutionTracking(ctx, session, &tried, audioRejected, alternates)
+					res, err = m.nextResolutionTracking(ctx, session, &tried, audioRejected, alternates, searchAllAlternates)
 				} else {
 					res, err = m.nextWarmResolution(ctx, session, &tried, audioRejected, alternates)
 				}
 				if err != nil || res == nil {
 					lastErr = err
 					break
+				}
+				if id := res.PreferenceFailed; id != "" && !slices.Contains(tried, id) {
+					tried = append(tried, id) // the warm-up does not return to a failed preference
 				}
 			}
 			m.mu.Lock()
@@ -954,7 +957,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				}
 			}
 			needsAudioProbe := false
-			if !cachedMetadata && !detailOnly && m.ownerPinAllows(session, "") {
+			if !cachedMetadata && !detailOnly && !m.ownerChoiceCovers(session, res.Release.ID) {
 				if langs, unverified := candidateNeedsAudioVerification(profile, title, res.Release); unverified {
 					if unknownAudioProbes >= maxUnknownAudioProbes {
 						lastRel, lastErr = res.Release, fmt.Errorf("audio is not in the profile's language (%s)", langs[0])
@@ -1237,8 +1240,9 @@ func (m *Manager) nextWarmResolution(ctx context.Context, s *session, tried *[]s
 		}
 	}
 	m.mu.Unlock()
+	gate := m.preferenceGate(s, exclude)
 	for i, alt := range alternates {
-		if alt.ID == "" || !m.ownerPinAllows(s, alt.ID) || !m.channelSourceAllowed(s, alt) || m.titleReleaseRejected(ctx, s.ident.key, alt) || m.releaseNamesakeRejected(ctx, s, alt) || slices.Contains(exclude, alt.ID) || audioExcluded(audioRejected, alt) || !releaseMatchesTitle(alt, s.title) {
+		if alt.ID == "" || !m.ownerPinAllows(s, alt.ID) || gate.blocks(alt.ID) || !m.channelSourceAllowed(s, alt) || m.titleReleaseRejected(ctx, s.ident.key, alt) || m.releaseNamesakeRejected(ctx, s, alt) || slices.Contains(exclude, alt.ID) || audioExcluded(audioRejected, alt) || !releaseMatchesTitle(alt, s.title) {
 			continue
 		}
 		vk := vault.KeyOf(alt)
@@ -1291,7 +1295,7 @@ func (m *Manager) lastPlayedResolution(ctx context.Context, userID int64, title 
 	if pol, err := releasepolicy.Compile(profile.ReleaseRules); err != nil || pol.Evaluate(rp.Release, releasepolicy.Context{OriginalLanguage: lang}).Rejected {
 		return nil
 	}
-	res := &core.Resolution{Title: title.Key, Release: rp.Release, NZB: rp.NZB, ResolvedAt: rp.UpdatedAt}
+	res := &core.Resolution{Title: title.Key, Release: rp.Release, NZB: rp.NZB, HealthVerified: rp.HealthVerified, ResolvedAt: rp.UpdatedAt}
 	if !warmAcceptable(&warmEntry{res: res, profileObj: profile, runtime: title.Runtime}, profile, caps, lang) {
 		return nil
 	}
@@ -1627,17 +1631,22 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 		m.mu.Unlock()
 		return nil
 	}
+	// Only promote a flight with the same decoder and bandwidth inputs.
+	// A different device's finished facts may still be re-ranked below.
+	sameSelection := e.profileKey == profileKey(profile) && slices.Equal(e.caps.VideoCodecs, caps.VideoCodecs) &&
+		e.caps.MaxHeight == caps.MaxHeight && e.caps.MaxBitrateKbps == caps.MaxBitrateKbps &&
+		e.caps.HDR10 == caps.HDR10 && e.caps.DolbyVision == caps.DolbyVision
 	m.mu.Unlock()
 	// Once Play is waiting, this is foreground preparation. Keep its
 	// existing resolve/open/probe work instead of cancelling it at the
 	// speculative deadline and repeating it on Play's critical path.
-	if e.foreground != nil {
+	if sameSelection && e.foreground != nil {
 		select {
 		case e.foreground <- ctx:
 		default:
 		}
 	}
-	if !e.nextEpisode && (e.playProbe || e.isPromoted()) && prefer == "" {
+	if sameSelection && !e.nextEpisode && (e.playProbe || e.isPromoted()) && isAutoVersionSelector(prefer) {
 		select {
 		case <-e.done:
 		case <-ctx.Done():

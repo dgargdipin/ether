@@ -73,7 +73,7 @@ func grantLastUsed(t *testing.T, db *sql.DB, hash string) int64 {
 func TestOwnerAPITokenEndsWhenOwnerDisabled(t *testing.T) {
 	ctx := context.Background()
 	db, g, _ := ownerAPIFixture(t)
-	token, rec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead)
+	token, rec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestOwnerAPITokenEndsWhenOwnerDisabled(t *testing.T) {
 	if !grantRevoked(t, db, rec.ID) {
 		t.Fatal("token row not revoked")
 	}
-	if _, fresh, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead); err != nil || grantRevoked(t, db, fresh.ID) {
+	if _, fresh, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead, time.Time{}); err != nil || grantRevoked(t, db, fresh.ID) {
 		t.Fatalf("a new token after re-enabling: %v", err)
 	}
 }
@@ -117,7 +117,7 @@ func TestOwnerAPITokenEndsOnOwnershipTransfer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, rec, err := g.IssueOwnerAPI(ctx, ownerID, "deploy", ScopeFull)
+	token, rec, err := g.IssueOwnerAPI(ctx, ownerID, "deploy", ScopeFull, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func testDBWithOwnerAPITrigger(t *testing.T) *sql.DB {
 func TestOwnerAPITokenDeletedWithViewer(t *testing.T) {
 	ctx := context.Background()
 	db, g, _ := ownerAPIFixture(t)
-	if _, _, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead); err != nil {
+	if _, _, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `DELETE FROM auth_users WHERE id=1`); err != nil {
@@ -202,7 +202,7 @@ func TestResolveOwnerAPIRechecksOwnerAfterLookup(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			token, rec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeFull)
+			token, rec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeFull, time.Time{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -247,7 +247,7 @@ func TestViewerMergeDropsSourceOwnerAPIGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	loginHash, _ := grantHash(sourceLogin)
-	targetToken, target, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead)
+	targetToken, target, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +316,7 @@ func TestOwnerAPIBookkeepingOnlyAfterAuthorization(t *testing.T) {
 func TestOwnerAPIUseRecordsNoViewerActivity(t *testing.T) {
 	ctx := context.Background()
 	db, g, now := ownerAPIFixture(t)
-	token, rec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead)
+	token, rec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +339,7 @@ func TestOwnerAPITouchNeedsActiveOwner(t *testing.T) {
 	ctx := context.Background()
 	db, g, _ := ownerAPIFixture(t)
 	dropOwnerAPITrigger(t, db)
-	token, rec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead)
+	token, rec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeRead, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +398,7 @@ func TestCapabilityServicesRefuseOwnerAPI(t *testing.T) {
 func TestOwnerAPIListedIDRefusedAsTicketSource(t *testing.T) {
 	ctx := context.Background()
 	db, g, now := ownerAPIFixture(t)
-	_, rec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeFull)
+	_, rec, err := g.IssueOwnerAPI(ctx, 1, "monitor", ScopeFull, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}

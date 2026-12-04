@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraries"
@@ -52,7 +53,9 @@ func TestLibrariesConsolePluginSyncFeedbackAndDeleteGuardChoice(t *testing.T) {
 		t.Fatalf("UpsertPluginLibrary: %v", err)
 	}
 
-	c := &librariesConsole{app: a}
+	// Exercise the direct response even when writing the fixture takes longer
+	// than the console's normal brief wait for a background sync.
+	c := &librariesConsole{app: a, syncResponseWait: 30 * time.Second}
 	itemsSvc, _, err := c.services()
 	if err != nil {
 		t.Fatalf("services: %v", err)

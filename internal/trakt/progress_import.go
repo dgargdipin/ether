@@ -396,10 +396,15 @@ func (imp *progressImport) fetchSection(ctx context.Context, section progressSec
 			return progressSnapshot{}, errors.New("trakt: invalid progress snapshot page")
 		}
 		if n, err := strconv.Atoi(h.Get("X-Pagination-Item-Count")); err == nil {
-			if page > 1 && total >= 0 && n != total {
-				return progressSnapshot{}, errors.New("trakt: progress snapshot changed during pagination")
+			if total >= 0 && n != total {
+				if section.playback {
+					return progressSnapshot{}, errors.New("trakt: progress snapshot changed during pagination")
+				}
+				// History pages can report stale lower totals. A conflicting
+				// count cannot establish that the change was append-only.
+				tryAppend = false
 			}
-			total = n
+			total = max(total, n)
 		}
 		var overlapMatched bool
 		for _, item := range batch {
@@ -433,7 +438,7 @@ func (imp *progressImport) fetchSection(ctx context.Context, section progressSec
 			}
 		}
 		last, _ := strconv.Atoi(h.Get("X-Pagination-Page-Count"))
-		if total >= 0 && count > total || len(batch) == 0 && page < last {
+		if section.playback && total >= 0 && count > total || len(batch) == 0 && page < last {
 			return progressSnapshot{}, errors.New("trakt: progress snapshot changed during pagination")
 		}
 		if len(batch) == 0 || last > 0 && page >= last || last == 0 && (len(batch) < progressPageSize || count == total) {
@@ -443,7 +448,7 @@ func (imp *progressImport) fetchSection(ctx context.Context, section progressSec
 			snapshot.full, snapshot.total = true, count
 			break
 		}
-		if overlapMatched {
+		if overlapMatched && count <= total {
 			snapshot.total = total
 			break
 		}

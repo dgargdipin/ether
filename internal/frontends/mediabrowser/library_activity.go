@@ -120,7 +120,10 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 			// IsPlayed hides played items. An explicit query value wins.
 			played = false
 		}
-		r = r.WithContext(frontend.WithLatestPlayed(r.Context(), played))
+		ctx := frontend.WithLatestPlayed(r.Context(), played)
+		query := frontend.ItemQuery{MediaBrowserTypes: true}
+		parseIncludedItemTypes(r, &query)
+		r = r.WithContext(frontend.WithLatestTypes(ctx, query))
 	}
 	if view != "" {
 		if n, e := strconv.ParseInt(view, 10, 64); e == nil && ids.PersonalView(n) {

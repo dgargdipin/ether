@@ -116,6 +116,7 @@ func LayoutRows(ctx context.Context, source core.NeutralHomeLayoutSource, _ []Li
 		}
 		row := rows[index]
 		rank := len(out)
+		row.Title = arranged.Title
 		row.Rank = rank
 		row.Layout.Order = rank
 		row.Layout.Style = row.Style

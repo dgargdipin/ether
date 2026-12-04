@@ -573,13 +573,14 @@ func TestKindCatalogProjectSummaryResolvesPluginStrings(t *testing.T) {
 							map[string]any{"key": "authors", "type": "people", "label": "$t:field.authors", "indexed": true},
 							map[string]any{"key": "language", "type": "string", "label": "$t:field.language", "indexed": false, "fact": true},
 							map[string]any{"key": "publisher", "type": "string", "label": "$t:field.missing", "indexed": true, "fact": true},
+							map[string]any{"key": "externalID", "type": "string", "label": "External ID", "indexed": true, "rules": false},
 						},
 						"present": map[string]any{
 							"vela": map[string]any{"type": "movies"},
 						},
 						"browse": map[string]any{
 							"sorts":  []string{"title"},
-							"facets": []string{"authors", "publisher"},
+							"facets": []string{"authors", "publisher", "externalID"},
 						},
 						"sync": map[string]any{"mode": "push"},
 					},
@@ -669,15 +670,10 @@ func TestKindCatalogProjectSummaryResolvesPluginStrings(t *testing.T) {
 	if !ok {
 		t.Fatal("Presentation returned ok=false")
 	}
-	for _, f := range pres.Facets {
-		if strings.Contains(f.Label, "$t:") {
-			t.Fatalf("Presentation facet %q leaked $t: label %q", f.ID, f.Label)
-		}
-		if f.ID == "authors" && f.Label != "Authors" {
-			t.Fatalf("authors facet label = %q, want Authors", f.Label)
-		}
-		if f.ID == "publisher" && f.Label != "publisher" {
-			t.Fatalf("missing $t: facet label = %q, want field key publisher", f.Label)
-		}
+	if len(pres.Facets) != 3 ||
+		pres.Facets[0].ID != "authors" || pres.Facets[0].Label != "Authors" ||
+		pres.Facets[1].ID != "publisher" || pres.Facets[1].Label != "publisher" ||
+		pres.Facets[2].ID != "externalID" || len(pres.HiddenFacets) != 1 || !pres.HiddenFacets["externalID"] {
+		t.Fatalf("want all declared facets with only externalID hidden, got %+v (hidden: %v)", pres.Facets, pres.HiddenFacets)
 	}
 }

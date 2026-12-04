@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rangefile"
 	"github.com/braedonsaunders/ether/internal/kindstream"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
@@ -43,16 +44,19 @@ type MediaDeps struct {
 	// OpenSource opens a named resolver source (and optional zero-based part)
 	// for a source-scoped ticket. The grant controls whether other sources can play.
 	OpenSource func(ctx context.Context, viewer *core.Viewer, itemRef string, partIndex *int, source string, fallback bool, accept []string) (*frontend.KindMedia, error)
+	// PrepareTicket prepares shared range playback for a redeemed ticket.
+	// A nil handler and nil error leave the ticket on the raw byte path.
+	PrepareTicket func(ctx context.Context, viewer *core.Viewer, grant StreamGrant, token string, accept []string) (http.Handler, error)
 	// TrackWait adds an active preparation wait to plugin diagnostics.
 	TrackWait func(pluginID string, budget time.Duration, cancel context.CancelFunc) func()
-	// Log records each refused request with its cause (optional).
+	// Log records refusals and stream read failures (optional).
 	Log *slog.Logger
 }
 
 // MediaHandler serves /ether/v1/kind-media/{ticket}: it redeems the ticket,
-// loads the viewer, opens the item (or one part of it) through KindStreams
-// and streams the bytes with Range support. The ticket is the only
-// credential the request needs.
+// loads the viewer, and serves the item or part with Range support. Eligible
+// playback tickets use a shared session. The ticket is the only credential
+// the request needs.
 type MediaHandler struct {
 	deps MediaDeps
 }
@@ -77,14 +81,18 @@ func (h *MediaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.refuse(w, http.StatusNotFound, "ticket_invalid", "The media ticket is unknown, expired or out of scope.", err, "")
 		return
 	}
-	h.ServeGrant(w, r, grant)
+	h.serveGrant(w, r, grant, token)
 }
 
-// ServeGrant serves the item a grant authorizes, exactly as a redeemed ticket
-// would. Callers that authenticated the viewer themselves (a frontend adapter
-// answering with a FrontendMedia descriptor) use it after re-checking that the
-// item belongs to the plugin and that its library is visible to the viewer.
+// ServeGrant serves raw bytes for a grant without a ticket. Callers that
+// authenticated the viewer themselves (a frontend adapter answering with a
+// FrontendMedia descriptor) use it after re-checking plugin ownership and
+// library visibility.
 func (h *MediaHandler) ServeGrant(w http.ResponseWriter, r *http.Request, grant StreamGrant) {
+	h.serveGrant(w, r, grant, "")
+}
+
+func (h *MediaHandler) serveGrant(w http.ResponseWriter, r *http.Request, grant StreamGrant, token string) {
 	var err error
 	var partIdx *int
 	if rawPart := strings.TrimSpace(r.URL.Query().Get("part")); rawPart != "" {
@@ -109,6 +117,31 @@ func (h *MediaHandler) ServeGrant(w http.ResponseWriter, r *http.Request, grant 
 		return
 	}
 	accept := parseAccept(r.Header.Get("Accept"))
+	// Downloads and strict source picks keep their original byte contract.
+	if token != "" && h.deps.PrepareTicket != nil && grant.Wait == 0 && (grant.Source == "" || grant.Fallback) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		grant.PartIndex = partIdx
+		play, err := h.deps.PrepareTicket(r.Context(), viewer, grant, token, accept)
+		if r.Context().Err() != nil {
+			return
+		}
+		if err != nil {
+			h.refuseOpen(w, r, err, grant.ItemID)
+			return
+		}
+		if play != nil {
+			SetSandboxHeaders(w.Header())
+			policy := core.RangeResponse{FilterContentType: func(ct string) string {
+				return safeMediaType(w.Header(), ct)
+			}}
+			play.ServeHTTP(w, r.WithContext(core.WithRangeResponse(r.Context(), policy)))
+			return
+		}
+	}
 	var open func(context.Context) (*frontend.KindMedia, error)
 	switch {
 	case grant.Source != "":
@@ -151,20 +184,24 @@ func (h *MediaHandler) ServeGrant(w http.ResponseWriter, r *http.Request, grant 
 		return
 	}
 	if err != nil || media == nil {
-		if frontend.WritePlaybackPending(w, err, r.Header.Get("Accept-Language")) {
-			return
-		}
-		if errors.Is(err, core.ErrJobsBusy) {
-			w.Header().Set("Retry-After", strconv.Itoa(core.JobsBusyRetrySeconds(err, 5)))
-		} else if errors.Is(err, plugins.ErrBusy) {
-			w.Header().Set("Retry-After", "5")
-		}
-		status, code, message := openFailure(err)
-		h.refuse(w, status, code, message, err, grant.ItemID)
+		h.refuseOpen(w, r, err, grant.ItemID)
 		return
 	}
 	defer media.Closer.Close()
-	h.serve(w, r, media)
+	h.serve(w, r, media, grant.ItemID)
+}
+
+func (h *MediaHandler) refuseOpen(w http.ResponseWriter, r *http.Request, err error, item string) {
+	if frontend.WritePlaybackPending(w, err, r.Header.Get("Accept-Language")) {
+		return
+	}
+	if errors.Is(err, core.ErrJobsBusy) {
+		w.Header().Set("Retry-After", strconv.Itoa(core.JobsBusyRetrySeconds(err, 5)))
+	} else if errors.Is(err, plugins.ErrBusy) {
+		w.Header().Set("Retry-After", "5")
+	}
+	status, code, message := openFailure(err)
+	h.refuse(w, status, code, message, err, item)
 }
 
 // refuse answers a failed kind-media request in the API's error shape, with
@@ -191,6 +228,8 @@ func (h *MediaHandler) refuse(w http.ResponseWriter, status int, code, message s
 // openFailure classifies why an authorized item could not be opened.
 func openFailure(err error) (int, string, string) {
 	switch {
+	case errors.Is(err, core.ErrStreamLimit):
+		return http.StatusTooManyRequests, "stream_limit", "The viewer has reached their simultaneous stream limit."
 	case errors.Is(err, core.ErrJobsBusy):
 		return http.StatusServiceUnavailable, "jobs_busy", core.JobsBusyMessage(err)
 	case err == nil, errors.Is(err, core.ErrNotAvailable):
@@ -211,20 +250,9 @@ func openFailure(err error) (int, string, string) {
 // serve streams the media with Range support. ServeContent needs an
 // io.ReadSeeker, so the ReaderAt is wrapped in a SectionReader over the
 // whole object.
-func (h *MediaHandler) serve(w http.ResponseWriter, r *http.Request, media *frontend.KindMedia) {
+func (h *MediaHandler) serve(w http.ResponseWriter, r *http.Request, media *frontend.KindMedia, item string) {
 	SetSandboxHeaders(w.Header())
-	mimeType := strings.TrimSpace(media.MIME)
-	base, _, err := mime.ParseMediaType(mimeType)
-	if err != nil {
-		mimeType = "application/octet-stream"
-	}
-	switch base {
-	case "text/html", "application/xhtml+xml", "image/svg+xml",
-		"application/javascript", "text/javascript", "application/ecmascript", "text/ecmascript":
-		mimeType = "application/octet-stream"
-		w.Header().Set("Content-Disposition", "attachment")
-	}
-	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("Content-Type", safeMediaType(w.Header(), media.MIME))
 	if media.Size <= 0 {
 		// Unknown size: stream once, no Range.
 		w.WriteHeader(http.StatusOK)
@@ -239,7 +267,43 @@ func (h *MediaHandler) serve(w http.ResponseWriter, r *http.Request, media *fron
 	// time, and a range source would otherwise make one upstream request
 	// per copy (#666).
 	ra := kindstream.ReadAhead(r.Context(), media.ReaderAt, media.Size)
+	if h.deps.Log != nil {
+		ra = mediaReadLogger{ReaderAt: ra, ctx: r.Context(), log: h.deps.Log, item: item}
+	}
 	rangefile.Serve(w, r, name, cmp.Or(media.Release.ID, name), media.Size, media.Release.PubDate, io.NewSectionReader(ra, 0, media.Size))
+}
+
+func safeMediaType(headers http.Header, contentType string) string {
+	mimeType := strings.TrimSpace(contentType)
+	base, _, err := mime.ParseMediaType(mimeType)
+	if err != nil {
+		mimeType = "application/octet-stream"
+	}
+	switch base {
+	case "text/html", "application/xhtml+xml", "image/svg+xml",
+		"application/javascript", "text/javascript", "application/ecmascript", "text/ecmascript":
+		mimeType = "application/octet-stream"
+		headers.Set("Content-Disposition", "attachment")
+	}
+	return mimeType
+}
+
+// ServeContent discards copy errors. Observe source read failures while
+// preserving the response's range and conditional request semantics.
+type mediaReadLogger struct {
+	io.ReaderAt
+	ctx  context.Context
+	log  *slog.Logger
+	item string
+}
+
+func (r mediaReadLogger) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.ReaderAt.ReadAt(p, off)
+	if err != nil && r.ctx.Err() == nil {
+		r.log.WarnContext(r.ctx, "kind media read failed", "item", logredact.Source(r.item),
+			"offset", off+int64(n), "err", logredact.SourceError(err))
+	}
+	return n, err
 }
 
 // parseAccept splits an Accept header into media types, lowercased and

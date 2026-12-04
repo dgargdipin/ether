@@ -327,6 +327,9 @@ func (s *Service) seedShowcase(ctx context.Context) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return err
+	}
 	var added [][2]string
 	for _, r := range missing {
 		number := r.number
@@ -730,21 +733,6 @@ func (s *Service) writeShowcase(ctx context.Context, row showcaseRow, raw string
 	if err != nil {
 		return err
 	}
-	if string(data) != raw {
-		res, err := s.o.DB.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, string(data), c.ID, raw)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return fmt.Errorf("channel changed during refresh")
-		}
-		s.invalidate(c.ID, "")
-		if err := s.refreshVirtualGuideIfWarm(ctx); err != nil {
-			return err
-		}
-		s.bumpLineup()
-		s.RefreshGraphics(ctx)
-	}
 	hash := row.hash
 	if untouched && version != row.version {
 		hash = showcaseRecipeHash(c)
@@ -752,6 +740,36 @@ func (s *Service) writeShowcase(ctx context.Context, row showcaseRow, raw string
 	refreshedMS := row.refreshed
 	if refreshed {
 		refreshedMS = s.o.Now().UnixMilli()
+	}
+	if string(data) != raw {
+		tx, err := s.o.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := s.lockChannelWriter(ctx, tx); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE livetv_channels SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, string(data), c.ID, raw)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return fmt.Errorf("channel changed during refresh")
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE livetv_showcase SET version=?,recipe_hash=?,state=?,refreshed_ms=? WHERE id=?`, version, hash, state, refreshedMS, row.id); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		s.invalidate(c.ID, "")
+		if err := s.refreshVirtualGuideIfWarm(ctx); err != nil {
+			return err
+		}
+		s.bumpLineup()
+		s.RefreshGraphics(ctx)
+		return nil
 	}
 	_, err = s.o.DB.ExecContext(ctx, `UPDATE livetv_showcase SET version=?,recipe_hash=?,state=?,refreshed_ms=? WHERE id=?`, version, hash, state, refreshedMS, row.id)
 	return err

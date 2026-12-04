@@ -36,6 +36,7 @@ type postedFile struct {
 	fixedSlots   bool  // slot count is fixed to listed NZB segments (byte-split chunk)
 	assumed      int64 // size assumed by a volume layout until known
 	name         string
+	discName     string
 
 	// misses tells the fetcher which providers keep lacking this file's
 	// articles, so a tier peer is asked first (usenet/misshint.go).
@@ -466,6 +467,26 @@ func (pf *postedFile) learnedPartSize() int64 {
 	pf.mu.RLock()
 	defer pf.mu.RUnlock()
 	return pf.partSize
+}
+
+func (pf *postedFile) rememberDiscName(name string) bool {
+	_, member := discPath(name)
+	if member == "" {
+		return false
+	}
+	pf.mu.Lock()
+	pf.discName = name
+	pf.mu.Unlock()
+	return true
+}
+
+func (pf *postedFile) discMemberName() string {
+	pf.mu.RLock()
+	defer pf.mu.RUnlock()
+	if pf.discName != "" {
+		return pf.discName
+	}
+	return pf.name
 }
 
 func (pf *postedFile) setName(n string) {

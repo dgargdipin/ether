@@ -1,11 +1,9 @@
 package vela
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -137,50 +135,6 @@ type bridgeStream struct {
 
 func (s *bridgeStream) Alerts() <-chan frontend.LiveEventAlert { return s.sub.Alerts() }
 func (s *bridgeStream) Close()                                 { s.sub.Close() }
-
-type sseFrame struct {
-	Event string
-	Data  string
-}
-
-func readSSEFrame(t *testing.T, frames <-chan sseFrame) sseFrame {
-	t.Helper()
-	select {
-	case f, ok := <-frames:
-		if !ok {
-			t.Fatal("SSE stream closed before expected frame")
-		}
-		return f
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for SSE frame")
-		return sseFrame{}
-	}
-}
-
-func startSSEReader(r io.Reader) <-chan sseFrame {
-	out := make(chan sseFrame, 32)
-	go func() {
-		defer close(out)
-		sc := bufio.NewScanner(r)
-		var cur sseFrame
-		for sc.Scan() {
-			line := sc.Text()
-			if line == "" {
-				if cur.Event != "" || cur.Data != "" {
-					out <- cur
-					cur = sseFrame{}
-				}
-				continue
-			}
-			if ev, ok := strings.CutPrefix(line, "event: "); ok {
-				cur.Event = ev
-			} else if data, ok := strings.CutPrefix(line, "data: "); ok {
-				cur.Data = data
-			}
-		}
-	}()
-	return out
-}
 
 type cachedLiveTestExperience struct {
 	frontendtest.Experience

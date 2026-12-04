@@ -6,29 +6,36 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
-	_ "image/jpeg"
 	_ "image/png"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
+	"github.com/braedonsaunders/ether/internal/atomicfile"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-const libraryCollageSize = 640
+const (
+	libraryCollageSize     = 640
+	maxLibraryCollageFiles = 1024
+)
 
 // LibraryCollageCache stores generated library-view JPEGs. The file name is
 // the identity of the view and the child posters, so a content change stops
 // serving the previous image.
 type LibraryCollageCache struct {
-	Dir string
-	mu  sync.Mutex
+	Dir    string
+	mu     sync.Mutex
+	pruned bool
 }
 
 type libraryCollageMeta struct {
@@ -57,6 +64,12 @@ func (a Source) LibraryCollage(ctx context.Context, viewer *core.User, _ core.De
 	ref := frontend.LibraryCollagePrefix + id
 	a.Collages.mu.Lock()
 	defer a.Collages.mu.Unlock()
+	if !a.Collages.pruned {
+		if err := a.Collages.prune(id, maxLibraryCollageFiles-1); err != nil {
+			return frontend.Image{}, err
+		}
+		a.Collages.pruned = true
+	}
 	if img, ok := a.Collages.cached(ref); ok {
 		img.Subject = viewID
 		return img, nil
@@ -81,10 +94,20 @@ func (a Source) LibraryCollage(ctx context.Context, viewer *core.User, _ core.De
 }
 
 func (a Source) libraryPosters(ctx context.Context, viewer *core.User, children []core.Title) []libraryPoster {
+	ctx = core.WithCatalogViewer(ctx, viewer)
 	out := make([]libraryPoster, 0, 4)
 	for i := range children {
-		title := children[i]
-		if !validRemoteArtwork(title.PosterPath) || !a.visible(ctx, viewer, &title) {
+		title := &children[i]
+		if a.Catalog != nil {
+			// The catalogue's poster index returns only the key, type and path.
+			// Load the rating and other policy facts before selecting a poster.
+			full, err := a.title(ctx, title.Key)
+			if err != nil || full == nil || full.Key != title.Key {
+				continue
+			}
+			title = full
+		}
+		if !validRemoteArtwork(title.PosterPath) || !a.visible(ctx, viewer, title) {
 			continue
 		}
 		out = append(out, libraryPoster{key: title.Key, path: title.PosterPath})
@@ -139,23 +162,80 @@ func (c *LibraryCollageCache) store(id string, tile image.Image, hash string) er
 		return err
 	}
 	file := filepath.Join(c.Dir, id)
-	jpegFile, err := os.OpenFile(file+".jpg", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
+	if err := c.prune(id, maxLibraryCollageFiles-1); err != nil {
 		return err
 	}
-	err = jpeg.Encode(jpegFile, tile, &jpeg.Options{Quality: 85})
-	closeErr := jpegFile.Close()
-	if err != nil {
+	var jpegData bytes.Buffer
+	if err := jpeg.Encode(&jpegData, tile, &jpeg.Options{Quality: 85}); err != nil {
 		return err
 	}
-	if closeErr != nil {
-		return closeErr
+	if err := atomicfile.Write(file+".jpg", jpegData.Bytes(), 0o600); err != nil {
+		return err
 	}
 	meta, err := json.Marshal(libraryCollageMeta{Width: libraryCollageSize, Height: libraryCollageSize, BlurHash: hash})
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(file+".json", meta, 0o600)
+	return atomicfile.Write(file+".json", meta, 0o600)
+}
+
+// prune bounds generated files, including incomplete pairs left by an
+// interrupted write. Keep the requested identity and remove the oldest pairs.
+func (c *LibraryCollageCache) prune(keep string, limit int) error {
+	entries, err := os.ReadDir(c.Dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	updated := make(map[string]time.Time)
+	for _, entry := range entries {
+		name := entry.Name()
+		ext := filepath.Ext(name)
+		id := strings.TrimSuffix(name, ext)
+		if entry.IsDir() || id == keep || (ext != ".jpg" && ext != ".json") {
+			continue
+		}
+		if _, ok := libraryCollageFile(c.Dir, id); !ok {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if t, seen := updated[id]; !seen || info.ModTime().After(t) {
+			updated[id] = info.ModTime()
+		}
+	}
+	if len(updated) <= limit {
+		return nil
+	}
+	ids := make([]string, 0, len(updated))
+	for id := range updated {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return updated[ids[i]].Before(updated[ids[j]]) })
+	for _, id := range ids[:len(ids)-limit] {
+		for _, ext := range []string{".json", ".jpg"} {
+			if err := os.Remove(filepath.Join(c.Dir, id+ext)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (a Source) HasLibraryCollage(ref string) bool {
+	if a.Collages == nil || a.Collages.Dir == "" {
+		return false
+	}
+	file, ok := libraryCollageFile(a.Collages.Dir, ref)
+	if !ok {
+		return false
+	}
+	_, err := os.Stat(file + ".jpg")
+	return err == nil
 }
 
 func (a Source) readLibraryCollage(ref string) ([]byte, error) {

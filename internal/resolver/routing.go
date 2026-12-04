@@ -471,7 +471,9 @@ func (s *Service) sourceAlwaysFirst(cands []candidate, want string, trace *Trace
 	out := slices.Clone(cands)
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
-		if !samePreferenceTier(a, b) {
+		// The explicit source override spans quality groups. Preserve their
+		// order, including subtitle priority, within each source preference.
+		if !sameProfilePreferenceTier(a, b) {
 			return compareCandidates(a, b)
 		}
 		if a.policy.Fallback != b.policy.Fallback {

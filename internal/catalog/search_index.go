@@ -437,8 +437,8 @@ func personCreditKeysSQL(person int64, types []core.MediaType, limit int) (strin
 		args = append(args, string(t))
 	}
 	args = append(args, limit)
-	q := `SELECT DISTINCT t.key, t.popularity FROM catalog_credits cr JOIN catalog_titles t ON t.key=cr.key
-		WHERE cr.person_tmdb=? AND t.adult=0 AND t.type IN (` + strings.Join(in, ",") + `)
+	q := `SELECT DISTINCT t.key, t.popularity FROM catalog_credits cr CROSS JOIN catalog_titles t
+		WHERE t.key=cr.key AND cr.person_tmdb=? AND t.adult=0 AND t.type IN (` + strings.Join(in, ",") + `)
 		ORDER BY t.popularity DESC, t.key LIMIT ?`
 	return q, args
 }

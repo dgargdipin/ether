@@ -1522,6 +1522,15 @@ function ViewerAccess({
           const disabled = off(user.id);
           const on = !disabled && isOn(user.id);
           const name = user.title || user.username;
+          let reason = "";
+          if (disabled) {
+            reason = t("Live TV is off");
+          } else if (!on) {
+            reason =
+              isPrivate && !policies.get(user.id)?.restricted
+                ? t("Private channel without a grant")
+                : t("Outside this viewer’s allowed channels");
+          }
           return (
             <label
               key={user.id}
@@ -1536,9 +1545,7 @@ function ViewerAccess({
               <Avatar src={user.thumb} name={name} size={30} />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-sm font-medium text-fg">{name}</span>
-                {disabled ? (
-                  <span className="block text-xs text-fg-muted">{t("Live TV is off")}</span>
-                ) : null}
+                {reason ? <span className="block text-xs text-fg-muted">{reason}</span> : null}
               </span>
               <Switch
                 aria-label={name}

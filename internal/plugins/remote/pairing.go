@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/identity"
 )
 
@@ -57,116 +58,167 @@ func pairError(w http.ResponseWriter, status int) {
 	pairJSON(w, status, map[string]string{"error": http.StatusText(status)})
 }
 
-// WrapOwner is mounted under the already authenticated owner API.
+// WrapOwner is mounted under the already authenticated owner API. It
+// claims {id}/pair and {id}/pairings with anything below them; the plugin
+// must exist and pairing be available before the method is considered.
 func (p *Pairing) WrapOwner(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimPrefix(r.URL.Path, "/api/plugins/")
-		path = strings.TrimPrefix(path, "/")
-		parts := strings.Split(path, "/")
-		if len(parts) < 2 || (parts[1] != "pair" && parts[1] != "pairings") {
-			next.ServeHTTP(w, r)
+	s := route.NewSwitch(pairingSegments, next)
+	s.HandleFunc(http.MethodPost, "/{id}/pair", p.serveIssue)
+	s.HandleFunc("*", "/{id}/pair", p.serveNotFound)
+	s.HandleFunc("*", "/{id}/pair/{rest...}", p.serveNotFound)
+	s.HandleFunc(http.MethodGet, "/{id}/pairings", p.serveList)
+	s.HandleFunc("*", "/{id}/pairings", p.serveNotFound)
+	s.HandleFunc(http.MethodDelete, "/{id}/pairings/{hash}", p.serveRevoke)
+	s.HandleFunc("*", "/{id}/pairings/{rest...}", p.serveNotFound)
+	return s
+}
+
+// pairingSegments splits the path the way pairing always has.
+func pairingSegments(r *http.Request) []string {
+	return pairingParts(r.URL.Path)
+}
+
+// OwnerPath reports which plugin ID the pairing routes claim for path.
+func OwnerPath(path string) (id string, ok bool) {
+	parts := pairingParts(path)
+	return parts[0], len(parts) >= 2 && (parts[1] == "pair" || parts[1] == "pairings")
+}
+
+func pairingParts(path string) []string {
+	path = strings.TrimPrefix(path, "/api/plugins/")
+	return strings.Split(strings.TrimPrefix(path, "/"), "/")
+}
+
+// claimed answers for a plugin that does not exist or while pairing is
+// unavailable, and otherwise returns the plugin id.
+func (p *Pairing) claimed(w http.ResponseWriter, r *http.Request) (string, bool) {
+	id := r.PathValue("id")
+	exists := p.enabled
+	if p.Exists != nil {
+		exists = p.Exists
+	}
+	if id == "" || !exists(r.Context(), id) {
+		pairError(w, http.StatusNotFound)
+		return "", false
+	}
+	if p.grants == nil || p.db == nil || p.owner == nil {
+		pairError(w, http.StatusServiceUnavailable)
+		return "", false
+	}
+	return id, true
+}
+
+func (p *Pairing) serveNotFound(w http.ResponseWriter, r *http.Request) {
+	if _, ok := p.claimed(w, r); ok {
+		pairError(w, 404)
+	}
+}
+
+func (p *Pairing) serveIssue(w http.ResponseWriter, r *http.Request) {
+	if id, ok := p.claimed(w, r); ok {
+		p.issue(w, r, id)
+	}
+}
+
+func (p *Pairing) serveList(w http.ResponseWriter, r *http.Request) {
+	if id, ok := p.claimed(w, r); ok {
+		p.list(w, r, id)
+	}
+}
+
+func (p *Pairing) serveRevoke(w http.ResponseWriter, r *http.Request) {
+	if id, ok := p.claimed(w, r); ok {
+		p.revoke(w, r, id)
+	}
+}
+
+func (p *Pairing) issue(w http.ResponseWriter, r *http.Request, id string) {
+	if !p.enabled(r.Context(), id) {
+		pairError(w, http.StatusConflict)
+		return
+	}
+	viewer, err := p.owner(r.Context())
+	if err != nil || viewer <= 0 {
+		pairError(w, http.StatusUnauthorized)
+		return
+	}
+	var raw [10]byte
+	if _, err = rand.Read(raw[:]); err != nil {
+		pairError(w, 500)
+		return
+	}
+	code := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:])
+	now := p.now()
+	hash := sha256.Sum256([]byte(code))
+	p.mu.Lock()
+	for k, v := range p.pending {
+		if !v.expires.After(now) {
+			delete(p.pending, k)
+		}
+	}
+	if len(p.pending) >= 256 {
+		p.mu.Unlock()
+		pairError(w, 429)
+		return
+	}
+	p.pending[hash] = pendingPair{id, viewer, now.Add(5 * time.Minute)}
+	p.mu.Unlock()
+	scheme := "ws"
+	if r.TLS != nil {
+		scheme = "wss"
+	}
+	tunnelURL := scheme + "://" + r.Host + TunnelPath
+	if p.TunnelURL != nil {
+		tunnelURL = p.TunnelURL(r)
+	}
+	pairJSON(w, 200, map[string]any{"code": code, "expiresAt": now.Add(5 * time.Minute).UTC(), "tunnelUrl": tunnelURL, "exchangePath": PairExchangePath})
+}
+
+func (p *Pairing) list(w http.ResponseWriter, r *http.Request, id string) {
+	rows, err := p.db.QueryContext(r.Context(), `SELECT hash,created,last_used,expires FROM identity_grants WHERE surface='plugin' AND device_id=? AND revoked=0 AND expires>? ORDER BY created DESC`, id, p.now().UnixMilli())
+	if err != nil {
+		pairError(w, 500)
+		return
+	}
+	defer rows.Close()
+	type item struct {
+		ID       string `json:"id"`
+		Created  int64  `json:"created"`
+		LastUsed int64  `json:"lastUsed"`
+		Expires  int64  `json:"expires"`
+	}
+	list := []item{}
+	for rows.Next() {
+		var x item
+		if rows.Scan(&x.ID, &x.Created, &x.LastUsed, &x.Expires) != nil {
+			pairError(w, 500)
 			return
 		}
-		id := parts[0]
-		exists := p.enabled
-		if p.Exists != nil {
-			exists = p.Exists
-		}
-		if id == "" || !exists(r.Context(), id) {
-			pairError(w, http.StatusNotFound)
-			return
-		}
-		if p.grants == nil || p.db == nil || p.owner == nil {
-			pairError(w, http.StatusServiceUnavailable)
-			return
-		}
-		switch {
-		case r.Method == http.MethodPost && len(parts) == 2 && parts[1] == "pair":
-			if !p.enabled(r.Context(), id) {
-				pairError(w, http.StatusConflict)
-				return
-			}
-			viewer, err := p.owner(r.Context())
-			if err != nil || viewer <= 0 {
-				pairError(w, http.StatusUnauthorized)
-				return
-			}
-			var raw [10]byte
-			if _, err = rand.Read(raw[:]); err != nil {
-				pairError(w, 500)
-				return
-			}
-			code := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:])
-			now := p.now()
-			hash := sha256.Sum256([]byte(code))
-			p.mu.Lock()
-			for k, v := range p.pending {
-				if !v.expires.After(now) {
-					delete(p.pending, k)
-				}
-			}
-			if len(p.pending) >= 256 {
-				p.mu.Unlock()
-				pairError(w, 429)
-				return
-			}
-			p.pending[hash] = pendingPair{id, viewer, now.Add(5 * time.Minute)}
-			p.mu.Unlock()
-			scheme := "ws"
-			if r.TLS != nil {
-				scheme = "wss"
-			}
-			tunnelURL := scheme + "://" + r.Host + TunnelPath
-			if p.TunnelURL != nil {
-				tunnelURL = p.TunnelURL(r)
-			}
-			pairJSON(w, 200, map[string]any{"code": code, "expiresAt": now.Add(5 * time.Minute).UTC(), "tunnelUrl": tunnelURL, "exchangePath": PairExchangePath})
-		case r.Method == http.MethodGet && len(parts) == 2 && parts[1] == "pairings":
-			rows, err := p.db.QueryContext(r.Context(), `SELECT hash,created,last_used,expires FROM identity_grants WHERE surface='plugin' AND device_id=? AND revoked=0 AND expires>? ORDER BY created DESC`, id, p.now().UnixMilli())
-			if err != nil {
-				pairError(w, 500)
-				return
-			}
-			defer rows.Close()
-			type item struct {
-				ID       string `json:"id"`
-				Created  int64  `json:"created"`
-				LastUsed int64  `json:"lastUsed"`
-				Expires  int64  `json:"expires"`
-			}
-			list := []item{}
-			for rows.Next() {
-				var x item
-				if rows.Scan(&x.ID, &x.Created, &x.LastUsed, &x.Expires) != nil {
-					pairError(w, 500)
-					return
-				}
-				list = append(list, x)
-			}
-			if rows.Err() != nil {
-				pairError(w, 500)
-				return
-			}
-			pairJSON(w, 200, map[string]any{"pairings": list})
-		case r.Method == http.MethodDelete && len(parts) == 3 && parts[1] == "pairings":
-			res, err := p.db.ExecContext(r.Context(), `UPDATE identity_grants SET revoked=1 WHERE surface='plugin' AND device_id=? AND hash=? AND revoked=0`, id, parts[2])
-			if err != nil {
-				pairError(w, 500)
-				return
-			}
-			n, _ := res.RowsAffected()
-			if n == 0 {
-				pairError(w, 404)
-				return
-			}
-			if p.tunnel != nil {
-				p.tunnel.Disconnect(id)
-			}
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			pairError(w, 404)
-		}
-	})
+		list = append(list, x)
+	}
+	if rows.Err() != nil {
+		pairError(w, 500)
+		return
+	}
+	pairJSON(w, 200, map[string]any{"pairings": list})
+}
+
+func (p *Pairing) revoke(w http.ResponseWriter, r *http.Request, id string) {
+	hash := r.PathValue("hash")
+	res, err := p.db.ExecContext(r.Context(), `UPDATE identity_grants SET revoked=1 WHERE surface='plugin' AND device_id=? AND hash=? AND revoked=0`, id, hash)
+	if err != nil {
+		pairError(w, 500)
+		return
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		pairError(w, 404)
+		return
+	}
+	if p.tunnel != nil {
+		p.tunnel.Disconnect(id)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // Exchange accepts a code once. A process-wide attempt budget protects even

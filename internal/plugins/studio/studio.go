@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -170,9 +171,10 @@ type Studio struct {
 	now       func() time.Time
 	installed func(ctx context.Context, rec plugins.Record)
 
-	mu       sync.Mutex
-	projects map[string]*Project
-	seq      int
+	mu         sync.Mutex
+	projects   map[string]*Project
+	projectIDs map[string][]string // plugin ID to sorted project IDs
+	seq        int
 }
 
 // New creates a new Studio service.
@@ -192,14 +194,15 @@ func New(deps Deps) *Studio {
 		ownEngine = true
 	}
 	return &Studio{
-		mgr:       deps.Manager,
-		eng:       eng,
-		ownEngine: ownEngine,
-		publish:   deps.Publish,
-		installed: deps.Installed,
-		log:       log,
-		now:       now,
-		projects:  map[string]*Project{},
+		mgr:        deps.Manager,
+		eng:        eng,
+		ownEngine:  ownEngine,
+		publish:    deps.Publish,
+		installed:  deps.Installed,
+		log:        log,
+		now:        now,
+		projects:   map[string]*Project{},
+		projectIDs: map[string][]string{},
 	}
 }
 
@@ -246,11 +249,11 @@ func (s *Studio) freshPluginID(ctx context.Context, name string, tpl Template) s
 	return id
 }
 
-// CreateProject scaffolds a new Studio project from one of the 8 templates.
+// CreateProject scaffolds a new Studio project from a starter template.
 func (s *Studio) CreateProject(ctx context.Context, opts CreateProjectOptions) (*Project, error) {
 	tplID := strings.TrimSpace(opts.Template)
 	if tplID == "" {
-		tplID = "channels"
+		tplID = "list"
 	}
 	tpl, ok := LookupTemplate(tplID)
 	if !ok {
@@ -297,7 +300,7 @@ func (s *Studio) CreateProject(ctx context.Context, opts CreateProjectOptions) (
 	if err := s.persistLocked(ctx, p); err != nil {
 		return nil, err
 	}
-	s.projects[p.ID] = p
+	s.setProjectLocked(p)
 	return cloneProject(p), nil
 }
 
@@ -340,12 +343,36 @@ func (s *Studio) lookupLocked(id string) (*Project, bool) {
 	if p, ok := s.projects[id]; ok {
 		return p, true
 	}
-	for _, p := range s.projects {
-		if p.PluginID == id {
-			return p, true
-		}
+	if ids := s.projectIDs[id]; len(ids) > 0 {
+		return s.projects[ids[0]], true
 	}
 	return nil, false
+}
+
+func (s *Studio) setProjectLocked(p *Project) {
+	previous := s.projects[p.ID]
+	if previous == nil || previous.PluginID != p.PluginID {
+		if previous != nil {
+			s.removeProjectIDLocked(previous)
+		}
+		ids := s.projectIDs[p.PluginID]
+		i, _ := slices.BinarySearch(ids, p.ID)
+		s.projectIDs[p.PluginID] = slices.Insert(ids, i, p.ID)
+	}
+	s.projects[p.ID] = p
+}
+
+func (s *Studio) removeProjectIDLocked(p *Project) {
+	ids := s.projectIDs[p.PluginID]
+	i, found := slices.BinarySearch(ids, p.ID)
+	if found {
+		ids = slices.Delete(ids, i, i+1)
+	}
+	if len(ids) == 0 {
+		delete(s.projectIDs, p.PluginID)
+		return
+	}
+	s.projectIDs[p.PluginID] = ids
 }
 
 // GetProject returns a copy of a Studio project by project ID or plugin ID.
@@ -420,7 +447,7 @@ func (s *Studio) saveFiles(ctx context.Context, id string, files map[string]stri
 		s.mu.Unlock()
 		return nil, CompileResult{}, err
 	}
-	s.projects[p.ID] = p
+	s.setProjectLocked(p)
 	cloned := cloneProject(p)
 	s.mu.Unlock()
 
@@ -449,6 +476,7 @@ func (s *Studio) DeleteProject(ctx context.Context, id string) error {
 		}
 	}
 	delete(s.projects, p.ID)
+	s.removeProjectIDLocked(p)
 	return nil
 }
 

@@ -9,6 +9,26 @@ async function openHealthDetail(status: string): Promise<HTMLElement> {
 }
 
 describe("health reporting", () => {
+  it.each(["/", "/maintenance/health"])(
+    "keeps hosted policy notices out of attention at %s",
+    async (path) => {
+      const notice =
+        "Video encoding is disabled by operator policy. Hardware acceleration probing was skipped.";
+      renderApp(path, { hostedHealth: true, hwaccel: { notice, noticeInformational: true } });
+      const detail = await openHealthDetail("All healthy");
+      expect(within(detail).queryByRole("region", { name: "Needs attention" })).toBeNull();
+      expect(within(detail).getByText(notice)).toBeInTheDocument();
+      expect(within(detail).getByText("Off")).toBeInTheDocument();
+      expect(within(detail).getAllByText("Not needed").length).toBeGreaterThan(0);
+      expect(screen.queryByText("Certificate reissue pending")).toBeNull();
+      if (path === "/") {
+        const health = screen.getByText("Health").closest("section")!;
+        expect(within(health).getByText("All healthy")).toBeInTheDocument();
+        expect(within(health).getByText("Not needed")).toBeInTheDocument();
+      }
+    },
+  );
+
   it("shows a verified plex.direct certificate as valid", async () => {
     renderApp("/");
     const trigger = await screen.findByRole("button", {

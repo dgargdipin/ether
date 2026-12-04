@@ -91,8 +91,8 @@ func (c *Catalog) storedProviderGrandchildren(ctx context.Context, shows []core.
 		scope, args := episodeScope(alternate, chosen)
 		now := c.now()
 		args = append(args, now.Unix(), now.UTC().Format(time.DateOnly))
-		q := scope + `SELECT ` + prefixedCols("t") + ` FROM scoped_episodes e JOIN catalog_titles t ON t.key=e.key
- WHERE t.adult=0 AND ` + scopedAired
+		q := scope + `SELECT ` + prefixedCols("t") + scopedEpisodeTitles + `
+ WHERE t.key=e.key AND t.adult=0 AND ` + scopedAired
 		if full {
 			q += ` AND NOT EXISTS (SELECT 1 FROM chosen_orders o JOIN catalog_order_seasons s
  ON s.show_key=o.show_key AND s.provider=o.provider AND s.order_kind=o.order_kind

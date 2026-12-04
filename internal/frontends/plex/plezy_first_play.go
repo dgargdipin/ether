@@ -207,7 +207,9 @@ func (s *Server) plezyFirstPlay(ctx, reqCtx context.Context, pr *Request, t *fro
 	if !exact {
 		autoProbe = func(c context.Context) error { return s.probePlezyPlay(c, pr, t) }
 	}
-	s.runPlayIntentProbes(reqCtx, pr, t, exact, plezyPlayProbeWait, plezyVersionProbeWait, autoProbe)
+	probeCtx, cancel := context.WithTimeout(reqCtx, plezyPlayProbeWait)
+	defer cancel()
+	s.runPlayIntentProbes(probeCtx, pr, t, exact, plezyPlayProbeWait, plezyVersionProbeWait, autoProbe)
 	if _, _, exactNow := s.mediaInfoWithSource(ctx, pr, t); exactNow {
 		s.plezyReasks.forget(k)
 	}
@@ -215,16 +217,14 @@ func (s *Server) plezyFirstPlay(ctx, reqCtx context.Context, pr *Request, t *fro
 
 // runPlayIntentProbes joins (or starts) the foreground Auto resolve+probe
 // flight (when !exact) and runs bounded header probes on free-source non-Auto
-// offered versions CONCURRENTLY under the single wait budget (#618, #670,
-// #678, #715). Once Auto finishes, any remaining wait for non-Auto version
-// probes is capped at versionTail (still bounded by wait), so first-tap
-// latency never exceeds the serial Auto + versionTail budget while giving
-// non-Auto version probes Auto's full runtime as head start.
-func (s *Server) runPlayIntentProbes(ctx context.Context, pr *Request, t *frontend.Title, exact bool, wait, versionTail time.Duration, autoProbe func(context.Context) error) {
+// offered versions concurrently (#618, #670, #678, #715). The caller's
+// deadline bounds Auto. The version work has its own shorter limit for
+// queue requests and can wait at most versionTail after Auto finishes.
+func (s *Server) runPlayIntentProbes(ctx context.Context, pr *Request, t *frontend.Title, exact bool, versionWait, versionTail time.Duration, autoProbe func(context.Context) error) {
 	if pr == nil || pr.User == nil || t == nil || s.playback() == nil {
 		return
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, wait)
+	versionCtx, cancel := context.WithTimeout(ctx, versionWait)
 	defer cancel()
 
 	vhp, hasVersionProber := s.playback().(frontend.VersionHeaderProber)
@@ -236,14 +236,14 @@ func (s *Server) runPlayIntentProbes(ctx context.Context, pr *Request, t *fronte
 	if exact || autoProbe == nil {
 		pr.playIntentVersionKey = t.Key
 		if hasVersionProber {
-			vCtx, vCancel := context.WithTimeout(probeCtx, versionTail)
+			vCtx, vCancel := context.WithTimeout(versionCtx, versionTail)
 			_ = vhp.ProbeVersionHeaders(vCtx, pr.User, t.Key, caps)
 			vCancel()
 		}
 		return
 	}
 	if !hasVersionProber {
-		if autoProbe(probeCtx) == nil {
+		if autoProbe(ctx) == nil && versionCtx.Err() == nil {
 			pr.playIntentVersionKey = t.Key
 		}
 		return
@@ -251,7 +251,7 @@ func (s *Server) runPlayIntentProbes(ctx context.Context, pr *Request, t *fronte
 
 	autoDone := make(chan struct{})
 	versionsDone := make(chan struct{})
-	vCtx, vCancel := context.WithCancel(frontend.WithVersionProbeSearchWait(probeCtx, autoDone))
+	vCtx, vCancel := context.WithCancel(frontend.WithVersionProbeSearchWait(versionCtx, autoDone))
 	// Cancelling ends the version probes; the response never waits for
 	// them to wind down.
 	defer vCancel()
@@ -264,7 +264,7 @@ func (s *Server) runPlayIntentProbes(ctx context.Context, pr *Request, t *fronte
 	var autoErr error
 	func() {
 		defer close(autoDone)
-		autoErr = autoProbe(probeCtx)
+		autoErr = autoProbe(ctx)
 	}()
 	if autoErr != nil {
 		// Auto's source is still being searched (or failed): the version
@@ -272,12 +272,15 @@ func (s *Server) runPlayIntentProbes(ctx context.Context, pr *Request, t *fronte
 		// decision waits for the flight instead.
 		return
 	}
+	if versionCtx.Err() != nil {
+		return
+	}
 	pr.playIntentVersionKey = t.Key
 
 	select {
 	case <-versionsDone:
 		return
-	case <-probeCtx.Done():
+	case <-versionCtx.Done():
 		return
 	default:
 	}
@@ -285,7 +288,7 @@ func (s *Server) runPlayIntentProbes(ctx context.Context, pr *Request, t *fronte
 	defer timer.Stop()
 	select {
 	case <-versionsDone:
-	case <-probeCtx.Done():
+	case <-versionCtx.Done():
 	case <-timer.C:
 	}
 }

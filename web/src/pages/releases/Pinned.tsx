@@ -14,9 +14,16 @@ import { t } from "../../i18n";
 import { errorMessage } from "../../lib/api";
 import { formatBytes, formatDateTime, relativeTime } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
-import { PIN_STATUS_LABEL, qualityLabel, releaseConsole, type Pin } from "../../lib/releases";
+import {
+  PIN_STATUS_LABEL,
+  PIN_UPKEEP_LABEL,
+  qualityLabel,
+  releaseConsole,
+  type Pin,
+} from "../../lib/releases";
 import { ReleaseSearch } from "./Search";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
+import { pinModeLabel } from "./pinMode";
 
 /** Last outcome of a pin: playing, failing, not playable for an app, or not tried yet. */
 export function PinStatusBadge({ pin }: { pin: Pin }) {
@@ -25,6 +32,26 @@ export function PinStatusBadge({ pin }: { pin: Pin }) {
   const variant =
     s === "healthy" ? "success" : s === "unhealthy" ? "destructive" : ("warning" as const);
   return <Badge variant={variant}>{PIN_STATUS_LABEL[s]}</Badge>;
+}
+
+/** What the daily check last found for a preferred torrent pin on the debrid accounts. */
+export function PinUpkeepStatus({ pin }: { pin: Pin }) {
+  const s = pin.upkeepStatus;
+  const variant =
+    s === "ready" ? "success" : s === "missing" ? "destructive" : ("secondary" as const);
+  return (
+    <span className="mt-2 block">
+      <span className="flex flex-wrap items-center gap-1">
+        <span className="text-xs text-fg-muted">{t("Debrid")}</span>
+        <Badge variant={variant}>{s ? PIN_UPKEEP_LABEL[s] : t("Not checked yet")}</Badge>
+      </span>
+      {s && pin.upkeepCheckedAt ? (
+        <span className="block text-[11px] text-fg-subtle">
+          {relativeTime(pin.upkeepCheckedAt)}
+        </span>
+      ) : null}
+    </span>
+  );
 }
 
 /** The Pinned page with a title's releases already searched. */
@@ -76,7 +103,7 @@ export function PinnedTab() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="max-w-2xl text-sm text-fg-muted">
           {t(
-            "A pinned release plays first for its title, ahead of the automatic ranking. When it fails, Ether falls back to the next best release and keeps the pin so you can see it.",
+            "A pinned release plays first for its title, ahead of the automatic ranking. When a strict pin can't play, Auto playback stops; a pin with fallback lets Ether play the next best release and tries the pin again later. Either way the pin stays so you can see why.",
           )}
         </p>
         <Button variant="outline" size="sm" onClick={() => void state.reload()}>
@@ -144,6 +171,11 @@ export function PinnedTab() {
               ),
             },
             {
+              key: "mode",
+              header: t("Mode"),
+              cell: (p) => <span className="text-fg-muted">{pinModeLabel(p.fallback)}</span>,
+            },
+            {
               key: "pinned",
               header: t("Pinned"),
               sortValue: (p) => p.pinnedAt,
@@ -168,6 +200,7 @@ export function PinnedTab() {
                       {relativeTime(p.lastCheckedAt)}
                     </span>
                   ) : null}
+                  {p.upkeep ? <PinUpkeepStatus pin={p} /> : null}
                 </span>
               ),
             },

@@ -2,22 +2,40 @@ package app
 
 import (
 	"context"
+	"slices"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/langfeat"
+	"github.com/braedonsaunders/ether/internal/langtag"
+	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/subtitles"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 )
 
-// automaticSubtitleWork runs only in the shared broker's bounded post-playing
-// worker. No prepare/detail/prefetch path calls it.
+// automaticSubtitleWork runs in the shared broker's bounded playback worker.
 func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, start sessions.PlayingSubtitleSession) {
-	if a.subtitles == nil || a.playback == nil || a.trackprefs == nil || a.db == nil || !a.cfg.Read().OpenSubtitles.AutomaticPreferred {
+	if a.subtitles == nil || a.playback == nil || a.trackprefs == nil || a.db == nil || a.cfg == nil {
 		return
 	}
-	lease, err := a.playback.LeaseSubtitleSource(ctx, start.SourceID, start.SourceRevision)
+	cfg := a.cfg.Read()
+	lookup := cfg.OpenSubtitles.AutomaticPreferred
+	atStart := start.OnStartTrack != nil
+	// The startup worker only looks for an existing subtitle. Accepted playing
+	// telemetry can translate after reusing the recorded, release-specific miss.
+	translate := !atStart && cfg.Subtitles.TranslateMissing && a.lang != nil
+	if !lookup && !translate {
+		return
+	}
+	leaseSource := a.playback.LeaseSubtitleSource
+	if atStart {
+		leaseSource = a.playback.LeaseStartingSubtitleSource
+	}
+	lease, err := leaseSource(ctx, start.SourceID, start.SourceRevision)
 	if err != nil {
 		return
 	}
@@ -36,10 +54,10 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		return
 	}
 	current := func(ctx context.Context) (subtitles.AutomaticPlayback, error) {
-		if !a.cfg.Read().OpenSubtitles.AutomaticPreferred {
+		if cfg := a.cfg.Read(); !cfg.OpenSubtitles.AutomaticPreferred && !cfg.Subtitles.TranslateMissing {
 			return subtitles.AutomaticPlayback{}, core.ErrNotAvailable
 		}
-		live, err := b.CurrentSubtitleSession(ctx, start.Access, start.ID)
+		live, err := b.RevalidateSubtitleSession(ctx, start)
 		if err != nil {
 			return subtitles.AutomaticPlayback{}, err
 		}
@@ -66,7 +84,7 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		if section, ok := brokerSectionFor(func(core.MediaType) (int, bool) { return 0, false })(title.Type); ok {
 			scope.Library = strconv.Itoa(section)
 		}
-		rules, understood, manual, err := a.trackprefs.AutomaticSubtitleRules(ctx, start.Access.Viewer.ID, start.Item, title.Language, scope)
+		rules, understood, remembered, err := a.trackprefs.AutomaticSubtitleRules(ctx, start.Access.Viewer.ID, start.Item, title.Language, scope)
 		if err != nil {
 			return subtitles.AutomaticPlayback{}, err
 		}
@@ -77,6 +95,8 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		release := ""
 		if source.Resolution != nil {
 			release = source.Resolution.Release.Name
+		} else if translate && source.Source != nil {
+			release = source.Source.Name()
 		}
 		audio := ""
 		for _, stream := range source.Info.Streams {
@@ -85,12 +105,20 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 				break
 			}
 		}
-		return subtitles.AutomaticPlayback{Title: title, Viewer: start.Access.Viewer.ID, Playing: true, Manual: manual, Languages: rules.SubtitleLanguages, UnderstoodAudio: understood, SelectedAudio: audio, Preferences: subtitles.Preferences{Mode: rules.SubtitleMode, Style: rules.SubtitleStyle}, Streams: source.Info.Streams, Release: release}, nil
+		return subtitles.AutomaticPlayback{Title: title, Viewer: start.Access.Viewer.ID, Playing: true, AtStart: atStart, Remembered: remembered, Languages: rules.SubtitleLanguages, UnderstoodAudio: understood, SelectedAudio: audio, Preferences: subtitles.Preferences{Mode: rules.SubtitleMode, Style: rules.SubtitleStyle}, Streams: source.Info.Streams, Release: release}, nil
 	}
-	selection := "server_selection_unsupported"
+	selectionUnavailable := "server_selection_unsupported"
 	var selectTrack func(core.StreamInfo) error
+	var publishTranslation func(core.StreamInfo)
 	if frontendHostPolicy(start.Access.Protocol).AutomaticSubtitleSelection && a.frontends != nil {
 		if inst, ok := a.frontends.registry.Instance(start.Access.Protocol); ok {
+			if publisher, ok := inst.Handler().(interface {
+				PublishPlayingTranslation(frontend.SessionAccess, core.RatingKey, string, core.StreamInfo)
+			}); ok {
+				publishTranslation = func(track core.StreamInfo) {
+					publisher.PublishPlayingTranslation(start.Access, start.Item, start.SourceID, track)
+				}
+			}
 			if selector, ok := inst.Handler().(interface {
 				SelectAutomaticSubtitle(frontend.SessionAccess, core.RatingKey, core.StreamInfo) error
 			}); ok {
@@ -98,19 +126,43 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 					return selector.SelectAutomaticSubtitle(start.Access, start.Item, track)
 				}
 			} else {
-				selection = "frontend_selection_handler_unavailable"
+				selectionUnavailable = "frontend_selection_handler_unavailable"
 			}
 		} else {
-			selection = "frontend_not_mounted"
+			selectionUnavailable = "frontend_not_mounted"
 		}
 	}
 	target := subtitles.AutomaticTarget{Current: current, Attach: func(ctx context.Context, expected subtitles.AutomaticPlayback, track core.StreamInfo) error {
+		cfg := a.cfg.Read()
+		isTranslation := strings.Contains(track.Title, langfeat.TranslatedSubtitleLabel)
+		if (isTranslation && !cfg.Subtitles.TranslateMissing) || (!isTranslation && !cfg.OpenSubtitles.AutomaticPreferred) {
+			return core.ErrNotAvailable
+		}
 		latest, err := current(ctx)
 		if err != nil {
 			return err
 		}
-		if latest.Release != expected.Release || latest.Preferences != expected.Preferences || subtitles.NeededAutomaticLanguage(latest) != subtitles.NeededAutomaticLanguage(expected) {
+		if latest.Release != expected.Release || latest.Preferences != expected.Preferences || !slices.Equal(latest.Languages, expected.Languages) || !slices.Contains(subtitles.NeededAutomaticLanguages(latest), track.Language) {
 			return core.ErrSourceChanged
+		}
+		// Listing additional languages must not replace the viewer's primary
+		// subtitle choice, including an embedded track in that language.
+		primary := ""
+		if latest.Remembered != nil {
+			primary = langtag.Normalize(latest.Remembered.Language)
+		} else {
+			for _, lang := range latest.Languages {
+				if primary = langtag.Normalize(lang); primary != "" {
+					break
+				}
+			}
+		}
+		if isTranslation && preferredTranslationLanguage(latest) != track.Language {
+			return core.ErrSourceChanged
+		}
+		selection := selectionUnavailable
+		if track.Language != primary {
+			selection = "additional_language"
 		}
 		err = lease.WithPublication(ctx, func(attach func(core.StreamInfo) (core.StreamInfo, error)) error {
 			return intents.Publish(ctx, start.Access.Viewer.ID, start.Item, intent, func() error {
@@ -119,7 +171,9 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 				if err != nil {
 					return err
 				}
-				if selectTrack != nil {
+				if isTranslation && publishTranslation != nil {
+					publishTranslation(track)
+				} else if selectTrack != nil && track.Language == primary {
 					if err = selectTrack(track); err != nil {
 						selection = "server_selection_failed"
 					} else {
@@ -132,27 +186,88 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		if err != nil {
 			return err
 		}
-		info := core.CloneMediaInfo(lease.Session.Info)
-		srcKey := lease.Session.Source.ReleaseID()
-		access := subtitles.ReleaseAccess{
-			URL:          lease.InputURL,
-			Duration:     info.Duration,
-			Info:         &info,
-			Release:      latest.Release,
-			Source:       srcKey,
-			EmbeddedCues: a.cachedEmbeddedCues(srcKey, &info),
-			Hold:         lease.Hold,
+		if atStart {
+			start.OnStartTrack(track)
 		}
-		if a.transcoder != nil {
-			access.FFmpeg = a.transcoder.FFmpegPath()
+		if !isTranslation {
+			a.subtitles.StartCorrection(lease.Context, latest.Title, track.ExternalURL, a.subtitleLeaseAccess(lease, latest.Release))
 		}
-		a.subtitles.StartCorrection(lease.Context, latest.Title, track.ExternalURL, access)
 		a.log.Info("automatic subtitle attached", "viewer", start.Access.Viewer.ID, "key", start.Item, "protocol", start.Access.Protocol, "stream", track.Index, "selection", selection)
 		return nil
 	}}
-	if err = a.subtitles.RunAutomatic(ctx, subtitles.NewAutomaticBudget(a.db), target); err != nil && ctx.Err() == nil {
-		// Provider errors can contain upstream response bodies/URLs. Log only a
-		// bounded status; owner details come from the secret-free budget ledger.
-		a.log.Warn("automatic subtitle unavailable", "viewer", start.Access.Viewer.ID, "key", start.Item, "status", "error")
+	var missing []string
+	if lookup && a.subtitles.Enabled() {
+		if translate {
+			target.NoMatch = func(lang string) { missing = append(missing, lang) }
+		}
+		lookupCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		err = a.subtitles.RunAutomatic(lookupCtx, subtitles.NewAutomaticBudget(a.db), target)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			a.log.Warn("automatic subtitle unavailable", "viewer", start.Access.Viewer.ID, "key", start.Item, "status", "error")
+		}
 	}
+	if !translate || !a.cfg.Read().Subtitles.TranslateMissing {
+		return
+	}
+	p, err := current(ctx)
+	if err != nil {
+		return
+	}
+	// A cached manual/provider pick may be absent from older clients' session
+	// snapshots. It still satisfies the normal lookup before we spend on AI.
+	p.Streams = append(slices.Clone(p.Streams), a.subtitles.ManualSidecars(p.Title, p.Streams)...)
+	lang := preferredTranslationLanguage(p)
+	if lang == "" || (lookup && a.subtitles.Enabled() && !slices.Contains(missing, lang)) {
+		return
+	}
+	st, err := a.lang.TranslateForPlay(ctx, p.Title, lang, start.SourceRevision, p.Preferences.Style, func(ctx context.Context) (string, string, error) {
+		if !a.cfg.Read().Subtitles.TranslateMissing {
+			return "", "", core.ErrNotAvailable
+		}
+		latest, err := current(ctx)
+		if err != nil {
+			return "", "", err
+		}
+		latest.Streams = append(slices.Clone(latest.Streams), a.subtitles.ManualSidecars(latest.Title, latest.Streams)...)
+		if preferredTranslationLanguage(latest) != lang {
+			return "", "", core.ErrSourceChanged
+		}
+		return a.playingSubtitleText(ctx, latest.Title, lease, latest.Streams, lang, latest.Preferences.Style)
+	})
+	if err == nil && a.cfg.Read().Subtitles.TranslateMissing {
+		_ = target.Attach(ctx, p, st)
+	}
+}
+
+func (a *App) subtitleLeaseAccess(lease *playback.SubtitleSource, release string) subtitles.ReleaseAccess {
+	info := core.CloneMediaInfo(lease.Session.Info)
+	source := lease.Session.Source.ReleaseID()
+	access := subtitles.ReleaseAccess{
+		URL: lease.InputURL, Duration: info.Duration, Info: &info, Release: release,
+		Source: source, EmbeddedCues: a.cachedEmbeddedCues(source, &info), Hold: lease.Hold,
+	}
+	if a.transcoder != nil {
+		access.FFmpeg = a.transcoder.FFmpegPath()
+	}
+	return access
+}
+
+func preferredTranslationLanguage(p subtitles.AutomaticPlayback) string {
+	wanted := p.Languages
+	if p.Remembered != nil {
+		wanted = []string{p.Remembered.Language}
+	}
+	needed := subtitles.NeededAutomaticLanguages(p)
+	for _, raw := range wanted {
+		lang := subtitles.SupportedLanguage(raw)
+		if lang == "" {
+			continue
+		}
+		if slices.Contains(needed, lang) {
+			return lang
+		}
+		break
+	}
+	return ""
 }

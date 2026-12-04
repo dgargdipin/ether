@@ -617,7 +617,7 @@ func (h *harness) checkIndexer(ctx context.Context, rec plugins.Record) resultCe
 	if !rec.Manifest.HasCapability(plugins.CapStreamSource) {
 		return na("no stream_source role")
 	}
-	rows := adapters.ExpandAddonIndexers(ctx, h.mgr, nil)
+	rows := adapters.ExpandAddonIndexers(ctx, h.mgr, nil, nil)
 	var row *config.Indexer
 	for i := range rows {
 		if rows[i].Plugin == rec.ID {

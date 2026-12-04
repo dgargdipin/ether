@@ -9,6 +9,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/datafs"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -16,6 +17,12 @@ import (
 // frontend boundary.
 type HostConfig = config.Config
 type HostQualityConfig = config.Quality
+
+// Operator capabilities checked at frontend request boundaries.
+const (
+	OperatorDownloads = operatorpolicy.Downloads
+	OperatorUpdates   = operatorpolicy.Updates
+)
 
 // ServerIdentity describes how this server presents its machine and build
 // identity. Empty fields fall back to HostConfig or runtime defaults.

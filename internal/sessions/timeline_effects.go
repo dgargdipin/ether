@@ -65,7 +65,6 @@ func (b *Broker) runTimelineEffects(ctx context.Context, done chan struct{}) {
 		}
 		workCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		b.applyTimelineEffects(workCtx, &effect.session, &effect.viewer, effect.timeline)
-		b.ensureTrickplay(workCtx, &effect.session, effect.timeline.Position)
 		if effect.timeline.State == "playing" {
 			b.enqueueSubtitleWork(&effect.session)
 		}

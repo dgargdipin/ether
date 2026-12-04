@@ -133,7 +133,7 @@ func ownerReadRegistration(set *token.FileSet, function string, n ast.Node) stri
 			}
 			method, path, explicit := strings.Cut(value, " ")
 			if explicit && method != "GET" && method != "HEAD" && method != "OPTIONS" &&
-				!trackedOwnerAction(function, path) {
+				!trackedOwnerRequest(function, path) {
 				return ""
 			}
 			if explicit {
@@ -177,12 +177,12 @@ func ownerReadRegistration(set *token.FileSet, function string, n ast.Node) stri
 	return ""
 }
 
-func trackedOwnerAction(function, path string) bool {
+func trackedOwnerRequest(function, path string) bool {
 	if function == "manualTitleRoutes" {
 		return true
 	}
 	switch path {
-	case "/api/collections/bulk", "/api/catalog/retier", "/api/catalog/sync":
+	case "/api/pages/{key}/rows/preview", "/api/collections/bulk", "/api/catalog/retier", "/api/catalog/sync":
 		return true
 	}
 	for _, prefix := range []string{"/api/provider-import", "/api/viewers/{id}/trakt", "/api/me/trakt"} {

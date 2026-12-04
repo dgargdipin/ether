@@ -485,6 +485,7 @@ func isMinorSelfOrCameoRole(role string) bool {
 // (0.935..0.956); partial surname/prefix matches score below title matches
 // (< 0.50) so title search is never pushed down.
 func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query string, limit int) ([]core.Title, error) {
+	defer core.MeasureSearch(ctx, "people")()
 	query = strings.TrimSpace(query)
 	if query == "" || limit <= 0 {
 		return nil, nil

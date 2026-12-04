@@ -137,7 +137,9 @@ func TestHEVCHeaderContract(t *testing.T) {
 			return "[hevc_mp4toannexb] No parameter sets in the extradata; Could not write header", true
 		}
 		failed := make(chan string, 16)
-		m := newTestManager(t, fr, config.Transcode{HWAccel: "none"}, WithInputFailureHandler(func(_, input string, _ time.Duration, _ error) { failed <- input }))
+		// The restart cap is counted, not timed: short delays.
+		m := newTestManager(t, fr, config.Transcode{HWAccel: "none"}, WithInputFailureHandler(func(_, input string, _ time.Duration, _ error) { failed <- input }),
+			withRetryBackoff(time.Millisecond, 5*time.Millisecond), withHeaderRecovery(5*time.Millisecond))
 		req := remuxRequest(t, "header-budget", time.Hour)
 		req.Decision.Container = ContainerMatroska
 		s := startSession(t, m, req)

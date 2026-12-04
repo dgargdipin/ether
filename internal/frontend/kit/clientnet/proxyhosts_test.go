@@ -104,8 +104,8 @@ func TestProxyNameFollowsTheContainerToANewAddress(t *testing.T) {
 		proxyHosts.mu.Unlock()
 
 		mu.Lock()
-		_, wait := startProxyHost("npm")
-		_, sharedWait := startProxyHost("npm")
+		_, wait := proxyHosts.start("npm", false)
+		_, sharedWait := proxyHosts.start("npm", false)
 		mu.Unlock()
 		<-entry.ready
 		if (wait != nil) != expired || sharedWait != wait {
@@ -141,9 +141,9 @@ func TestProxyNameTimeoutCannotExtendLastGoodAnswer(t *testing.T) {
 	refresh := func() {
 		t.Helper()
 		entry.ready = make(chan struct{})
-		resolveProxyHost("npm", entry, func(context.Context, string) ([]netip.Addr, error) {
+		proxyHosts.resolve("npm", entry, func(context.Context, string) ([]netip.Addr, error) {
 			return nil, &net.DNSError{IsTimeout: true}
-		})
+		}, false)
 	}
 	lastGoodDeadline := entry.staleUntil
 	refresh()

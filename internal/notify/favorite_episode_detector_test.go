@@ -30,6 +30,14 @@ func TestFavoriteEpisodeScanNoBacklogAndDeduplicated(t *testing.T) {
 	d := FavoriteEpisodeDetector{Preferences: prefs, Now: func() time.Time { return now }, Episodes: func(context.Context, *core.User) ([]core.Title, error) {
 		return []core.Title{{Key: key, Type: core.TypeEpisode, Released: aired, Title: "Episode", ShowTitle: "Show"}}, nil
 	}}
+	published := 0
+	d.OnViewerAlert = func(ctx context.Context, viewerID int64, episode core.RatingKey) {
+		published++
+		alerts, err := prefs.RecentEpisodes(ctx, viewerID, episode)
+		if viewerID != viewer.ID || episode != key || err != nil || len(alerts) != 1 || alerts[0].Episode != key {
+			t.Errorf("committed alert viewer=%d episode=%v alerts=%v err=%v", viewerID, episode, alerts, err)
+		}
+	}
 	if err := d.Scan(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -46,6 +54,15 @@ func TestFavoriteEpisodeScanNoBacklogAndDeduplicated(t *testing.T) {
 	}
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM viewer_episode_alerts`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("dedupe: %d %v", count, err)
+	}
+	if published != 1 {
+		t.Fatalf("published %d alerts, wanted one", published)
+	}
+	if err := prefs.SetEnabled(ctx, viewer, false); err != nil {
+		t.Fatal(err)
+	}
+	if alerts, err := prefs.RecentEpisodes(ctx, viewer.ID, 0); err != nil || len(alerts) != 0 {
+		t.Fatalf("disabled viewer snapshot: %v %v", alerts, err)
 	}
 	active = false
 	if err := d.Scan(ctx); err != nil {

@@ -149,6 +149,9 @@ dockers:
       - LICENSE
       - THIRD_PARTY_NOTICES.md
       - packaging/docker/entrypoint.sh
+      # The Dockerfile builds the pinned, digest-verified BD-J runtime in a
+      # target-architecture stage; no release-workflow artifact is required.
+      - tools/bdj-sidecar
       - dist/ffmpeg/linux-amd64/ffmpeg
       - dist/ffmpeg/linux-amd64/ffprobe
     build_flag_templates:
@@ -168,6 +171,7 @@ dockers:
       - LICENSE
       - THIRD_PARTY_NOTICES.md
       - packaging/docker/entrypoint.sh
+      - tools/bdj-sidecar
       - dist/ffmpeg/linux-arm64/ffmpeg
       - dist/ffmpeg/linux-arm64/ffprobe
     build_flag_templates:

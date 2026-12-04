@@ -67,6 +67,10 @@ func (d *Features) PrepareArtwork(ctx context.Context, viewer *core.User, t *cor
 }
 
 func (d *Features) RenderArtwork(ctx context.Context, viewer *core.User, t *core.Title, kind, lang string) ([]byte, string, error) {
+	return d.RenderArtworkSized(ctx, viewer, t, kind, lang, 0)
+}
+
+func (d *Features) RenderArtworkSized(ctx context.Context, viewer *core.User, t *core.Title, kind, lang string, width int) ([]byte, string, error) {
 	if d == nil || d.Overlays == nil {
 		return nil, "", core.ErrNotFound
 	}
@@ -76,6 +80,6 @@ func (d *Features) RenderArtwork(ctx context.Context, viewer *core.User, t *core
 	case "logo":
 		return d.Overlays.Logo(ctx, t)
 	default:
-		return d.Overlays.Poster(ctx, viewer, t, lang)
+		return d.Overlays.PosterSized(ctx, viewer, t, lang, width)
 	}
 }

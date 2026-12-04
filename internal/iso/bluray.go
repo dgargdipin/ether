@@ -45,6 +45,10 @@ type MainFeaturePlaylist struct {
 // If the cumulative parse budget is exhausted, returns the best playlist
 // found so far.
 func ResolveMainFeature(ctx context.Context, rs io.ReadSeeker, files []isoFileEntry, progress func(done, total int)) *MainFeaturePlaylist {
+	return resolveMainFeature(ctx, rs, files, progress, nil)
+}
+
+func resolveMainFeature(ctx context.Context, rs io.ReadSeeker, files []isoFileEntry, progress func(done, total int), ig *bool) *MainFeaturePlaylist {
 	// Build per-clip indexes. M2TS streams live at BDMV/STREAM/<NNNNN>.M2TS
 	// and carry the 2D version (or the only version on a 2D disc). SSIF
 	// streams live at BDMV/STREAM/SSIF/<NNNNN>.SSIF and carry the
@@ -143,6 +147,10 @@ func ResolveMainFeature(ctx context.Context, rs io.ReadSeeker, files []isoFileEn
 		pl, err := ParseMPLS(data)
 		if err != nil {
 			continue
+		}
+
+		if ig != nil && pl.InteractiveGraphics {
+			*ig = true
 		}
 
 		// Resolve every PlayItem against one source family. Do not mix M2TS

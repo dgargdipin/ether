@@ -1,6 +1,30 @@
 package plex
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
+
+// monitoringOnlyClient identifies tools that should skip the generated
+// catalogue during library sync.
+func monitoringOnlyClient(pr *Request) bool {
+	return pr != nil && strings.EqualFold(strings.TrimSpace(pr.Product), "Tracearr")
+}
+
+func (sec Section) hiddenFrom(pr *Request) bool {
+	return sec.GeneratedCatalogue && monitoringOnlyClient(pr)
+}
+
+// browsableSections applies the tool policy to library listings. Direct item
+// lookups and playback reporting keep using the canonical section identities.
+func (s *Server) browsableSections(pr *Request) []Section {
+	sections := s.userSections(pr.User)
+	if monitoringOnlyClient(pr) {
+		// userSections returns a private slice.
+		sections = slices.DeleteFunc(sections, func(sec Section) bool { return sec.GeneratedCatalogue })
+	}
+	return sections
+}
 
 // libraryToolProducts are X-Plex-Product values sent by monitoring and
 // library-management tools. They read metadata in bulk to mirror or

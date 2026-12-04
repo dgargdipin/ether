@@ -106,10 +106,6 @@ func foldedWordsMatch(label string, terms []string) bool {
 	return true
 }
 
-func appendFoldedWordPrefix(where *strings.Builder, args *[]any, terms []string) {
-	appendFoldedWordPrefixCol(where, args, "f.v_fold", terms)
-}
-
 func appendFoldedWordPrefixDialect(where *strings.Builder, args *[]any, isPG bool, terms []string) {
 	if len(terms) == 0 {
 		return

@@ -105,6 +105,8 @@ type Estimator struct {
 	smoothFloorKbps    int
 	smoothFloorAt      time.Time
 	smoothFloorSession string
+	observedKbps       int
+	observedAt         time.Time
 }
 
 // NewEstimator creates a passive upload capacity estimator.
@@ -143,6 +145,14 @@ func (e *Estimator) Observe(obs Observation) bool {
 	if agg <= 0 {
 		return false
 	}
+
+	// Delivered data proves that the link has carried at least this much.
+	// This observation is diagnostic and never used as a configured ceiling.
+	e.mu.Lock()
+	if !at.Before(e.observedAt) && (agg >= e.observedKbps || at.Sub(e.observedAt) > estimatorSampleMaxAge) {
+		e.observedKbps, e.observedAt = agg, at
+	}
+	e.mu.Unlock()
 
 	mediaKbps := obs.MediaBitrateKbps
 	if mediaKbps <= 0 && obs.SegDuration > 0 {
@@ -553,4 +563,14 @@ func (e *Estimator) activeSmoothKbpsLocked(now time.Time) int {
 		}
 	}
 	return sum
+}
+
+// ObservedKbps is the highest recent aggregate delivery reading.
+func (e *Estimator) ObservedKbps() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.now().Sub(e.observedAt) > estimatorSampleMaxAge {
+		return 0
+	}
+	return e.observedKbps
 }

@@ -51,6 +51,18 @@ func TestRankedVariantsDurableCache(t *testing.T) {
 			}
 		}
 	}
+	large, _, err := s.Ranked(ctx, source.Bytes(), 1, false, 744)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(large))
+	if err != nil || cfg.Width != 780 || cfg.Height != 1170 {
+		t.Fatalf("large rank: %dx%d, %v", cfg.Width, cfg.Height, err)
+	}
+	sameBucket, _, err := s.Ranked(ctx, source.Bytes(), 1, false, 760)
+	if err != nil || !bytes.Equal(large, sameBucket) {
+		t.Fatal("nearby sizes rendered differently", err)
+	}
 	if _, _, err := s.Ranked(ctx, source.Bytes(), 11, false); err == nil {
 		t.Fatal("accepted rank 11")
 	}

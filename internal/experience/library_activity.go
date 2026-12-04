@@ -139,7 +139,11 @@ func (s *Service) latestAdded(ctx context.Context, viewer *core.Viewer, _ core.D
 		if !SectionAllowed(v, library.ID) {
 			continue
 		}
-		if group && s.d.RecentAir != nil && (library.Type == core.TypeMovie || library.Type == core.TypeShow) {
+		accept, libraryGroup := latestCatalogueType(frontend.LatestTypes(ctx), library.Type, group)
+		if !accept {
+			continue
+		}
+		if libraryGroup && s.d.RecentAir != nil && (library.Type == core.TypeMovie || library.Type == core.TypeShow) {
 			found, err := s.latestFromRecent(ctx, v, library, limit)
 			if err != nil {
 				return nil, err
@@ -147,7 +151,7 @@ func (s *Service) latestAdded(ctx context.Context, viewer *core.Viewer, _ core.D
 			result = append(result, found...)
 			continue
 		}
-		found, err := s.latestFromBrowseScan(ctx, v, core.Filter{Type: library.Type, KnownAddedDate: true}, limit, false, library.Type == core.TypeShow && !group)
+		found, err := s.latestFromBrowseScan(ctx, v, core.Filter{Type: library.Type, KnownAddedDate: true}, limit, false, library.Type == core.TypeShow && !libraryGroup)
 		if err != nil {
 			return nil, err
 		}
@@ -156,9 +160,27 @@ func (s *Service) latestAdded(ctx context.Context, viewer *core.Viewer, _ core.D
 	return sortLatestItems(dedupeLatestItems(result), limit), nil
 }
 
+// The catalogue's TV feed can list episodes or series. Explicitly
+// requesting series selects that feed even when GroupItems is false.
+func latestCatalogueType(q frontend.ItemQuery, mt core.MediaType, group bool) (accept, grouped bool) {
+	if len(q.Types) == 0 && len(q.UnservedTypes) == 0 {
+		return true, group
+	}
+	if mt == core.TypeShow {
+		series := containsMediaType(q.Types, core.TypeShow)
+		episodes := containsMediaType(q.Types, core.TypeEpisode)
+		return series || episodes, series && (group || !episodes)
+	}
+	return containsMediaType(q.Types, mt), group
+}
+
 func (s *Service) latestFromLibrary(ctx context.Context, v *core.User, lib core.Library, mt core.MediaType, limit int, group bool) ([]frontend.LatestItem, error) {
 	if lib.Source == core.LibraryPlugin {
 		return s.latestFromPluginLibrary(ctx, v, lib, limit)
+	}
+	accept, group := latestCatalogueType(frontend.LatestTypes(ctx), mt, group)
+	if !accept {
+		return nil, nil
 	}
 	if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
 		return nil, nil
@@ -439,12 +461,9 @@ func sortLatestItems(result []frontend.LatestItem, limit int) []frontend.LatestI
 // latestFromPluginLibrary returns the newest root items in one published plugin
 // library in O(limit) SQL via the plugin item store's added_at index.
 func (s *Service) latestFromPluginLibrary(ctx context.Context, v *core.User, lib core.Library, limit int) ([]frontend.LatestItem, error) {
-	q := frontend.ItemQuery{
-		Sort:    core.SortAdded,
-		Desc:    true,
-		Limit:   limit,
-		NoTotal: true,
-	}
+	q := frontend.LatestTypes(ctx)
+	q.Sort, q.Desc, q.Limit, q.NoTotal = core.SortAdded, true, limit, true
+	q.Recursive = len(q.Types) > 0 || len(q.UnservedTypes) > 0
 	if playedOnly, filterPlayed := frontend.LatestPlayedFilter(ctx); filterPlayed {
 		q.Watched = &playedOnly
 	}

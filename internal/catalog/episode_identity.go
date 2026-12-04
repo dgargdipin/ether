@@ -28,6 +28,7 @@ func (c *Catalog) EpisodeIdentity(ctx context.Context, show core.RatingKey, seas
 	byKey := map[int64][]namesakeRef{}
 	keys := []any{int64(show)}
 	keySeen := map[int64]bool{int64(show): true}
+	now := c.now().Unix()
 	for _, name := range names {
 		variants := namesakeTitleVariants(name)
 		if len(variants) == 0 {
@@ -56,9 +57,9 @@ func (c *Catalog) EpisodeIdentity(ctx context.Context, show core.RatingKey, seas
 			}
 			// The scalar episode lookup uses catalog_titles_show and never fetches
 			// remote metadata. Keeping it in SQL avoids per-match round trips.
-			queryArgs := []any{season, episode}
+			queryArgs := []any{now, season, episode}
 			queryArgs = append(queryArgs, args...)
-			rows, err := c.db.QueryContext(ctx, `SELECT s.key, s.`+column+`, s.year, s.language,
+			rows, err := c.db.QueryContext(ctx, `SELECT s.key, s.`+column+`, s.year, s.language, s.released_ts > ?,
                 COALESCE((SELECT e.title FROM catalog_titles e`+c.indexedBy("catalog_titles_show")+` WHERE e.show_key=s.key AND e.season=? AND e.episode=? AND e.type='episode' LIMIT 1), '')
                 FROM catalog_titles s`+c.indexedBy(index)+` WHERE s.type=? AND LOWER(s.`+column+`) IN (`+strings.TrimSuffix(strings.Repeat("?,", len(variants)), ",")+`) AND s.key<>? LIMIT 16`, queryArgs...)
 			if err != nil {
@@ -68,7 +69,7 @@ func (c *Catalog) EpisodeIdentity(ctx context.Context, show core.RatingKey, seas
 				var key int64
 				var title string
 				var other core.EpisodeNamesake
-				if err = rows.Scan(&key, &title, &other.Year, &other.Language, &other.EpisodeTitle); err != nil {
+				if err = rows.Scan(&key, &title, &other.Year, &other.Language, &other.Upcoming, &other.EpisodeTitle); err != nil {
 					break
 				}
 				if !seen[key] && releaseparse.NormalizeTitle(title) == releaseparse.NormalizeTitle(name) {
@@ -85,17 +86,17 @@ func (c *Catalog) EpisodeIdentity(ctx context.Context, show core.RatingKey, seas
 			}
 		}
 		if norm := releaseparse.NormalizeTitle(name); norm != "" {
-			rows, err := c.db.QueryContext(ctx, `SELECT s.key, s.year, s.language,
+			rows, err := c.db.QueryContext(ctx, `SELECT s.key, s.year, s.language, s.released_ts > ?,
                 COALESCE((SELECT e.title FROM catalog_titles e`+c.indexedBy("catalog_titles_show")+` WHERE e.show_key=s.key AND e.season=? AND e.episode=? AND e.type='episode' LIMIT 1), '')
                 FROM catalog_release_names rn JOIN catalog_titles s ON s.key=rn.key
-                WHERE rn.name=? AND s.type=? AND s.key<>? LIMIT 16`, season, episode, norm, string(core.TypeShow), show)
+                WHERE rn.name=? AND s.type=? AND s.key<>? LIMIT 16`, now, season, episode, norm, string(core.TypeShow), show)
 			if err != nil {
 				return out, err
 			}
 			for rows.Next() {
 				var key int64
 				var other core.EpisodeNamesake
-				if err = rows.Scan(&key, &other.Year, &other.Language, &other.EpisodeTitle); err != nil {
+				if err = rows.Scan(&key, &other.Year, &other.Language, &other.Upcoming, &other.EpisodeTitle); err != nil {
 					break
 				}
 				if !seen[key] {

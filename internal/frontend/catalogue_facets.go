@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"time"
@@ -252,4 +253,16 @@ func appendOrFilterGroup(f *core.Filter, children []core.FilterGroup) {
 		Operator: "and",
 		Children: []core.FilterGroup{*f.Group, orGroup},
 	}
+}
+
+// WithIndexedFacetReads limits catalogue facet reads to maintained indexes
+// and current caches, deferring any cold aggregate.
+func WithIndexedFacetReads(ctx context.Context) context.Context {
+	return core.WithIndexedFacetReads(ctx)
+}
+
+// IndexedSortSeekable reports whether the indexed video library can
+// continue this sort using the last visible title key.
+func IndexedSortSeekable(sort SortOrder) bool {
+	return core.BrowseSeekable(core.BrowseQuery{Filter: core.Filter{Type: core.TypeMovie}, Sort: sort})
 }

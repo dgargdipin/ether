@@ -24,6 +24,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -90,22 +91,23 @@ type CommandRunner func(ctx context.Context, name string, args []string) ([]byte
 
 // Options are the extras service dependencies.
 type Options struct {
-	DB            *sql.DB // optional durable list/item metadata cache
-	ThemeFFmpeg   func() string
-	CacheDir      string
-	CacheHTTP     *http.Client // optional injected transport for trailer downloads
-	Videos        VideoProvider
-	Discover      DiscoverProvider
-	Config        func() config.Extras
-	Logger        *slog.Logger
-	Now           func() time.Time
-	CacheTTL      time.Duration // list cache; default 7d
-	EmptyCacheTTL time.Duration // verified-empty list cache; default 24h (capped at CacheTTL)
-	ColdWait      time.Duration // bounded wait on single-item ColdDetail miss; default 900ms (<0 disables)
-	Runner        CommandRunner
-	LookPath      func(string) (string, error)
-	ToolsDir      string
-	Downloader    *Downloader
+	OperatorPolicy operatorpolicy.Policy
+	DB             *sql.DB // optional durable list/item metadata cache
+	ThemeFFmpeg    func() string
+	CacheDir       string
+	CacheHTTP      *http.Client // optional injected transport for trailer downloads
+	Videos         VideoProvider
+	Discover       DiscoverProvider
+	Config         func() config.Extras
+	Logger         *slog.Logger
+	Now            func() time.Time
+	CacheTTL       time.Duration // list cache; default 7d
+	EmptyCacheTTL  time.Duration // verified-empty list cache; default 24h (capped at CacheTTL)
+	ColdWait       time.Duration // bounded wait on single-item ColdDetail miss; default 900ms (<0 disables)
+	Runner         CommandRunner
+	LookPath       func(string) (string, error)
+	ToolsDir       string
+	Downloader     *Downloader
 }
 
 type listEntry struct {
@@ -120,6 +122,7 @@ type listFlight struct {
 
 // Service lists, registers and resolves extras. Safe for concurrent use.
 type Service struct {
+	policy           operatorpolicy.Policy
 	db               *sql.DB
 	themeCtx         context.Context
 	themeCancel      context.CancelFunc
@@ -139,6 +142,8 @@ type Service struct {
 	cacheFlightsMu   sync.Mutex
 	cacheFlightsWG   sync.WaitGroup
 	cacheFlights     map[string]*trailerFill
+	trailerPictures  map[string]*trailerPicture
+	pictureJobs      int
 	downloadTrailers bool
 	videos           VideoProvider
 	discover         DiscoverProvider
@@ -208,15 +213,17 @@ func New(o Options) *Service {
 	dl := o.Downloader
 	if dl == nil && o.ToolsDir != "" {
 		dl = NewDownloader(DownloaderOptions{
-			ToolsDir: o.ToolsDir,
-			Config:   o.Config,
-			LookPath: o.LookPath,
-			Now:      o.Now,
+			OperatorPolicy: o.OperatorPolicy,
+			ToolsDir:       o.ToolsDir,
+			Config:         o.Config,
+			LookPath:       o.LookPath,
+			Now:            o.Now,
 		})
 	}
 	themeCtx, themeCancel := context.WithCancel(context.Background())
 	return &Service{
-		db: o.DB, themeCtx: themeCtx, themeCancel: themeCancel, downloadTrailers: downloadTrailers,
+		policy: o.OperatorPolicy,
+		db:     o.DB, themeCtx: themeCtx, themeCancel: themeCancel, downloadTrailers: downloadTrailers,
 		themeFFmpeg: o.ThemeFFmpeg, themeWait: themeFirstOpenWait, cacheDir: o.CacheDir, cacheHTTP: o.CacheHTTP,
 		videos: o.Videos, discover: o.Discover, cfgFn: o.Config,
 		log: o.Logger.With("component", "extras"), now: o.Now,
@@ -243,6 +250,9 @@ const DefaultResolverCommand = "yt-dlp"
 // or the yt-dlp default when none is set. The second result reports whether
 // it was found and verified.
 func (s *Service) effectiveCommand(c config.Extras) (string, bool) {
+	if !s.policy.Allows(operatorpolicy.ExternalCommands) {
+		return "", false
+	}
 	cmd := strings.TrimSpace(c.ResolverCommand)
 	if cmd == "" {
 		if s.downloader != nil {
@@ -626,6 +636,9 @@ func (s *Service) resolveDiscover(ctx context.Context, e Extra) (Resolved, error
 }
 
 func (s *Service) resolveCommand(ctx context.Context, e Extra) (Resolved, error) {
+	if err := s.policy.Require(operatorpolicy.ExternalCommands); err != nil {
+		return Resolved{}, err
+	}
 	cfg := s.cfg()
 	if !cfg.Enabled {
 		return Resolved{}, fmt.Errorf("extras disabled")

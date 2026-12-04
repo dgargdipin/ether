@@ -83,6 +83,8 @@ type Options struct {
 	Interval time.Duration
 	// History is how many readings to keep (default 150: five minutes).
 	History int
+	// DisableGPU skips hardware telemetry on nodes without video encoding.
+	DisableGPU bool
 	// GPUInterval spaces GPU readings (default 5s).
 	GPUInterval time.Duration
 	// GPUIdle stops GPU readings this long after the last Snapshot
@@ -198,7 +200,7 @@ func (s *Sampler) derive(a, b Counters, dt float64, now time.Time) Sample {
 // recently and the last reading is stale. Readings may spawn a helper
 // (nvidia-smi, ioreg), so they never block sampling.
 func (s *Sampler) maybeGPULocked(ctx context.Context, now time.Time) {
-	if s.gpuBusy || now.Sub(s.viewedAt) > s.opts.GPUIdle || now.Sub(s.gpuAt) < s.opts.GPUInterval {
+	if s.opts.DisableGPU || s.gpuBusy || now.Sub(s.viewedAt) > s.opts.GPUIdle || now.Sub(s.gpuAt) < s.opts.GPUInterval {
 		return
 	}
 	s.gpuBusy = true

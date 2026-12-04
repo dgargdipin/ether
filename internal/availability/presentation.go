@@ -2,7 +2,9 @@ package availability
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -224,6 +226,24 @@ func (s *Service) verifiedKeys(ctx context.Context) []core.RatingKey {
 	return s.verifiedKeysSnapshot(ctx, s.now(), s.policy())
 }
 
+// HomeRowsRevision tracks the evidence that feeds Newly Available shelves
+// and moves verified titles forward in discovery rows.
+func (s *Service) HomeRowsRevision(ctx context.Context) string {
+	revision, _ := reqmemo.Do(ctx, fmt.Sprintf("availability:home-revision:%p", s), func() (string, error) {
+		input := s.discoverySnapshot()
+		if !input.availability.NewlyAvailable && !input.availability.PreferVerified {
+			return "", nil
+		}
+		keys := s.verifiedKeysSnapshot(ctx, input.now, input.policy)
+		ordered := make([]byte, 0, 8*len(keys))
+		for _, key := range keys {
+			ordered = binary.BigEndian.AppendUint64(ordered, uint64(key))
+		}
+		return fmt.Sprintf("%t.%t.%x", input.availability.NewlyAvailable, input.availability.PreferVerified, sha256.Sum256(ordered)), nil
+	})
+	return revision
+}
+
 // verifiedKeysSnapshot is read once per request: Home prioritizes every
 // row with it, and each read groups the recent verified releases.
 func (s *Service) verifiedKeysSnapshot(ctx context.Context, now time.Time, policy string) []core.RatingKey {
@@ -234,7 +254,7 @@ func (s *Service) verifiedKeysSnapshot(ctx context.Context, now time.Time, polic
 }
 
 func (s *Service) loadVerifiedKeys(ctx context.Context, now time.Time, policy string) []core.RatingKey {
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,MAX(first_verified) AS first_at FROM availability_releases WHERE verified_at>=? AND policy=? AND state='verified' GROUP BY rating_key ORDER BY first_at DESC LIMIT 1000`, now.Add(-6*time.Hour).Unix(), policy)
+	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,MAX(first_verified) AS first_at FROM availability_releases WHERE verified_at>=? AND policy=? AND state='verified' GROUP BY rating_key ORDER BY first_at DESC, rating_key LIMIT 1000`, now.Add(-6*time.Hour).Unix(), policy)
 	if err != nil {
 		return nil
 	}

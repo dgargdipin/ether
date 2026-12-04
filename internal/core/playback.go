@@ -36,6 +36,9 @@ type ArchiveRangeInput struct {
 }
 
 type HLSRequest struct {
+	// ReplaySource is the authorized source file revision for local opening reuse.
+	ReplaySource string `json:"-"`
+
 	// WaitForEncoder gives interactive starts a bounded wait at the local encoder.
 	// EncoderViewer identifies a viewer in owner-only capacity diagnostics.
 	WaitForEncoder bool   `json:"-"`
@@ -58,9 +61,15 @@ type HLSRequest struct {
 	QualityRungs    bool
 	QualityRungIDs  []string
 	QualityVariants []QualityVariant `json:"-"`
+	// SDRFallbackRungID names the quality rung an HDR master also lists as
+	// its VIDEO-RANGE=SDR alternative, for players on an SDR output.
+	SDRFallbackRungID string
 
 	// LazyStart defers the first encoder until the client selects a rendition.
 	LazyStart bool
+	// StartupSegments delays the first media response until this many leading
+	// segments are ready. Zero and one preserve immediate first-segment delivery.
+	StartupSegments int
 	// LadderVideoCodecs restricts optional encoded rungs when non-nil.
 	// An empty list permits only the primary decision.
 	LadderVideoCodecs []string
@@ -105,11 +114,16 @@ type HLSRequest struct {
 	// LiveInput permits playlist demuxers for owner-configured live sources.
 	// Ordinary resolved media must leave this false, even if duration is unknown.
 	LiveInput bool
+	// LiveKeyframeOpening opts an owned MPEG-TS relay into short initial cuts at keyframes.
+	LiveKeyframeOpening bool `json:"-"`
 	// ArchiveInput reads a finite provider range from a sequential HTTP
 	// response. ArchiveTrim discards the provider's rounded leading time.
 	ArchiveInput     bool               `json:"-"`
 	ArchiveTrim      time.Duration      `json:"-"`
 	OpenArchiveRange ArchiveRangeOpener `json:"-"`
+	// MeasuredArchive publishes a growing playlist for eligible archive
+	// remuxes. The caller can seek beyond its prefix by opening a new range.
+	MeasuredArchive bool `json:"-"`
 	// NoVideoTranscode enforces the owner's per-viewer "no video transcoding"
 	// policy on this session (never re-encode video; LiveInput is unaffected).
 	NoVideoTranscode bool `json:",omitempty"`
@@ -299,7 +313,13 @@ type PlaySession struct {
 	// ViewOffset is the client's last reported playhead in milliseconds.
 	// Nil means no timeline has arrived; source bytes do not imply progress.
 	ViewOffset *int64 `json:"viewOffset,omitempty"`
-	Failovers  int    // mid-stream release swaps so far
+	// Watched is how long the viewer watched this session, from its own
+	// timeline reports: the playhead's advance between reports while
+	// playing. PlayedTo is the furthest position it reported while playing
+	// (additive).
+	Watched   time.Duration `json:"watched,omitempty"`
+	PlayedTo  time.Duration `json:"playedTo,omitempty"`
+	Failovers int           // mid-stream release swaps so far
 	// Origin names where the current release streams from: "Usenet" or the
 	// debrid service, such as "Real-Debrid" (additive).
 	Origin        string `json:"origin,omitempty"`

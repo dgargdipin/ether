@@ -404,7 +404,7 @@ func (s *Server) renderKindSectionItems(ctx context.Context, pr *Request, sec Se
 		}
 		return rendered
 	}
-	storedOnly := t == frontend.TypeSeason || t == frontend.TypeEpisode
+	storedOnly := sub != "search" && sub != "autocomplete" || t == frontend.TypeSeason || t == frontend.TypeEpisode
 	sqlAvailability, _ := s.catalog().(frontend.SQLAvailabilityCatalog)
 	rendered := s.renderTitles(ctx, pr, items, renderOpts{
 		media:             true,

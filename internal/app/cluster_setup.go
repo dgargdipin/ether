@@ -97,7 +97,7 @@ func serveWithConstructor(ctx context.Context, opts Options, construct func(cont
 			front.tracker.Fail(f, failures, wait)
 			log.Error("Ether could not start; the console at /ether/ explains why. Retrying", "err", err, "attempt", failures, "retry", wait)
 			if f.Recoverable {
-				rc.prepare()
+				rc.prepare(ctx)
 			}
 			if !rc.wait(ctx, wait) {
 				return nil

@@ -139,6 +139,9 @@ func (s *Session) watch(r *run) {
 	s.mu.Unlock()
 	var watchdog runWatchdog
 	collect := func(exited bool) {
+		if r.previewTap != nil && r.previewTap.collect(exited) {
+			r.previewTap = nil
+		}
 		s.collectTextSubtitles(r)
 		switch {
 		case r.dash != nil:
@@ -211,6 +214,11 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 	if err != nil {
 		return
 	}
+	var openingErr error
+	if s.measuredArchive && !r.archivePrepared && len(p.entries) > 0 {
+		openingErr = trimArchiveAudio(filepath.Join(r.spec.Dir, p.entries[0].name))
+		r.archivePrepared = true
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -222,6 +230,10 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 	if r.edits != nil && r.edits.failed {
 		return
 	}
+	if openingErr != nil {
+		s.failRunOutputLocked(r, fmt.Errorf("transcode: prepare archive opening: %w", openingErr))
+		return
+	}
 	changed := false
 	t := r.track
 	if t < 0 || t >= len(s.done) {
@@ -230,6 +242,13 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 	for i, n := range p.segments {
 		if n < r.startSeg || (n <= r.maxDone && r.produced > 0) {
 			continue
+		}
+		if r.spec.LiveKeyframeOpening && n != r.next() {
+			// A large connect burst can advance the private rolling
+			// playlist before the collector sees all its entries. Retry
+			// with the normal open-ended muxer instead of publishing a hole.
+			s.failRunOutputLocked(r, fmt.Errorf("transcode: missed live segment %d before %d", r.next(), n))
+			break
 		}
 		if ready, err := s.initCodecConfigLocked(r, exited); err != nil {
 			s.failRunOutputLocked(r, err)
@@ -266,6 +285,31 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 				break
 			}
 		}
+		var archiveDuration time.Duration
+		if s.measuredArchive {
+			archiveDuration = p.entries[i].dur
+			if n != len(s.archiveEnds) {
+				s.failRunOutputLocked(r, fmt.Errorf("transcode: missing archive segment before %d", n))
+				break
+			}
+			if s.liveTarget == 0 {
+				// Include every IDR cut that is already on disk when
+				// establishing the immutable EVENT target duration.
+				var longest time.Duration
+				for _, entry := range p.entries {
+					longest = max(longest, entry.dur)
+				}
+				s.establishLiveTargetLocked(longest)
+			}
+			if archiveDuration <= 0 || archiveDuration > s.liveTarget {
+				s.failRunOutputLocked(r, fmt.Errorf("transcode: archive segment %d duration %s outside target %s", n, archiveDuration, s.liveTarget))
+				break
+			}
+			if err := restoreArchiveSEI(path); err != nil {
+				s.failRunOutputLocked(r, fmt.Errorf("transcode: restore archive segment %d SEI: %w", n, err))
+				break
+			}
+		}
 		if s.heldToClock(r) {
 			path := s.trackSegPath(t, n)
 			err := s.moveOntoRetainedLocked(r, t, path)
@@ -287,6 +331,12 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 		r.produced++
 		r.maxDone = n
 		s.done[t][n] = true
+		if s.measuredArchive {
+			if n > 0 {
+				archiveDuration += s.archiveEnds[n-1]
+			}
+			s.archiveEnds = append(s.archiveEnds, archiveDuration)
+		}
 		if s.liveInput && i < len(p.entries) {
 			s.noteLiveDurationLocked(t, n, p.entries[i].dur)
 		}
@@ -512,7 +562,7 @@ func (s *Session) clientNearLocked(seg int) bool {
 	if s.m == nil || s.m.opts.maxAhead <= 0 || s.segDur <= 0 {
 		return true
 	}
-	return seg-s.lastReq <= s.aheadLimit()
+	return seg-s.lastReq <= s.leadLimitLocked(s.wantTrack)
 }
 
 // finish records a run's exit and reacts to failures: a hardware encoder
@@ -533,6 +583,22 @@ func (s *Session) finish(r *run) {
 	defer s.broadcastLocked()
 	if s.closed || r.stopped || s.cur != r {
 		return
+	}
+	if s.measuredArchive {
+		switch {
+		case err == nil && r.produced > 0:
+			s.archiveEOF = true
+			s.endSeg = r.maxDone
+			return
+		case err == nil:
+			err = errors.New("transcode: archive ended without any video segments")
+		case r.produced > 0:
+			// Published numbers refer to measured cuts. Reopening at a
+			// nominal segment offset could replay or skip those pictures.
+			s.failErr = err
+			s.notifyInputFailureLocked(r)
+			return
+		}
 	}
 	var targetErr *liveTargetError
 	if errors.As(err, &targetErr) {
@@ -1049,7 +1115,7 @@ func looksLikeEncoderFailure(stderr string, spec runSpec) bool {
 	l := strings.ToLower(stderr)
 	enc, _ := videoEncoder(spec.Decision.VideoCodec, spec.Accel, spec.Features)
 	for _, k := range []string{strings.ToLower(enc), "encoder", "hwaccel", "hwupload", "hw_frames", "hardware",
-		"device", "vaapi", "cuda", "nvenc", "qsv", "videotoolbox", "scale_vt", "tonemap_vaapi", "impossible to convert",
+		"device", "vaapi", "cuda", "nvenc", "qsv", "videotoolbox", "amf", "d3d11", "dxva2", "scale_vt", "tonemap_vaapi", "tonemap_d3d11", "impossible to convert",
 		"function not implemented", "filter", "pixel format"} {
 		if strings.Contains(l, k) {
 			return true
@@ -1213,7 +1279,7 @@ func (s *Session) recoverHeaderLocked(r *run) bool {
 	// Prevent requests from racing the delayed fallback and starting copies.
 	s.headerRecovering = true
 	s.headerFallbackPending = s.input
-	timer := time.NewTimer(headerRecoveryDelay(len(s.headerRestarts)))
+	timer := time.NewTimer(s.headerRecoveryDelayLocked())
 	cancel := s.encoder.cancel
 	s.mu.Unlock()
 	select {
@@ -1237,6 +1303,13 @@ func (s *Session) recoverHeaderLocked(r *run) bool {
 	return true
 }
 
-func headerRecoveryDelay(attempts int) time.Duration {
-	return 500 * time.Millisecond * time.Duration(1<<min(max(0, attempts-1), 3))
+// headerRecoveryBase is the production headerRecoveryDelayLocked unit.
+const headerRecoveryBase = 500 * time.Millisecond
+
+func (s *Session) headerRecoveryDelayLocked() time.Duration {
+	base := headerRecoveryBase
+	if s.m != nil && s.m.opts.headerRecoveryBase > 0 {
+		base = s.m.opts.headerRecoveryBase
+	}
+	return base * time.Duration(1<<min(max(0, len(s.headerRestarts)-1), 3))
 }

@@ -45,7 +45,7 @@ func addonChannel(sourceID, rawID string, urls ...string) Channel {
 
 func allowTestAddonStreams(t *testing.T, s *Service) {
 	t.Helper()
-	s.SetPluginStreamURLAuthorizer(func(ctx context.Context, id string, _ *url.URL) (context.Context, bool, error) {
+	s.SetPluginStreamURLAuthorizer(func(ctx context.Context, id string, _ *url.URL, _ func() bool) (context.Context, bool, error) {
 		if id != "addon.test" {
 			t.Fatalf("unexpected add-on identity %q", id)
 		}

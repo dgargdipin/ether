@@ -1,14 +1,18 @@
 package tmdb
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/debuggate"
 )
 
 // A transport failure must not echo the v3 api_key, which net/http embeds
@@ -87,5 +91,37 @@ func TestInvalidJSONDoesNotPoisonResponseCache(t *testing.T) {
 	genres, err := c.Genres(context.Background(), "movie")
 	if err != nil || len(genres) != 1 || genres[0].Name != "Action" || hits.Load() != 2 {
 		t.Fatalf("bad response poisoned cache: genres=%+v err=%v hits=%d", genres, err, hits.Load())
+	}
+}
+
+func TestDebugRequestsFollowConfiguredLevelAndUseSafeEndpoint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"status_message":"private-upstream-canary"}`)
+	}))
+	defer srv.Close()
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	c := New("key-canary", logger, WithBaseURL(srv.URL), WithMaxRetries(0))
+	defer c.Close()
+	t.Cleanup(func() { debuggate.Set(nil) })
+	for _, debug := range []bool{false, true} {
+		logs.Reset()
+		debuggate.Set(func(context.Context) bool { return debug })
+		if _, err := c.get(context.Background(), "/find/path-canary", nil); err == nil {
+			t.Fatal("expected upstream HTTP error")
+		}
+		out := logs.String()
+		if strings.Contains(out, "tmdb: request") != debug {
+			t.Errorf("configured debug=%v, logs: %s", debug, out)
+		}
+		if debug && (!strings.Contains(out, "endpoint=find") || !strings.Contains(out, "status=401")) {
+			t.Errorf("missing safe request metadata: %s", out)
+		}
+		for _, secret := range []string{"key-canary", "path-canary", "private-upstream-canary", srv.URL} {
+			if strings.Contains(out, secret) {
+				t.Errorf("log contains %q: %s", secret, out)
+			}
+		}
 	}
 }

@@ -118,7 +118,11 @@ func (c *KindCatalog) expandNamedContainer(ctx context.Context, rec pluginitems.
 		return items, 0, nil
 	}
 	named := *hit
-	c.expandContainer(ctx, rec, lib, named, true)
+	if !core.IsShortSearch(query) && !core.SearchLocalOnly(ctx) {
+		// Search can schedule an artist's discography, while opening the
+		// artist explicitly may still wait for its first page.
+		c.expandContainer(ctx, rec, lib, named, !core.LocalResponse(ctx))
+	}
 	page, err := c.items.Children(ctx, named.Ref, "", 200)
 	if err != nil || len(page.Items) == 0 {
 		return items, 0, nil

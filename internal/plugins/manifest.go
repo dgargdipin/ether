@@ -124,7 +124,8 @@ var capabilityKinds = map[Capability]map[Kind]bool{
 	CapEvents:          nil, CapFlowActions: nil, CapTools: nil, CapUI: nil, CapLiveEvents: nil, CapScreens: nil,
 
 	// Says which torrents a debrid service holds (docs/plugin-debrid.md).
-	CapDebridCacheHints: {KindSource: true, KindIntegration: true},
+	CapDebridCacheHints:       {KindSource: true, KindIntegration: true},
+	CapDebridCacheHintsSearch: {KindSource: true, KindIntegration: true},
 }
 
 var knownKinds = map[Kind]bool{
@@ -134,6 +135,11 @@ var knownKinds = map[Kind]bool{
 
 // IsStremioOnly reports whether m is a plain Stremio add-on (no ether block).
 func (m Manifest) IsStremioOnly() bool { return m.Ether == nil }
+
+// RunsCode identifies plugins with an Ether execution runtime.
+func (m Manifest) RunsCode() bool {
+	return m.Ether != nil && m.RuntimeKind() != "data"
+}
 
 // SpeaksStremio reports whether Ether reads this plugin's catalogues,
 // metadata, subtitles, channels and directories over Stremio routes: a
@@ -634,6 +640,13 @@ func validateContributes(m Manifest, add func(string, string)) {
 	}
 	if c.Source != nil && c.Source.Search != nil {
 		validateSourceSearch(c.Source.Search, m.HasCapability(CapStreamSource), e.Stremio, add)
+	}
+	if c.Source != nil && c.Source.FileCoverage &&
+		(!m.HasCapability(CapStreamSource) || !declaresFolderRead(m)) {
+		add("ether.contributes.source.fileCoverage", "needs a hosted stream_source with folders: read")
+	}
+	if c.Source != nil && c.Source.Season && !m.HasCapability(CapStreamSource) {
+		add("ether.contributes.source.season", "needs a stream_source")
 	}
 	if m.HasCapability(CapDebridProvider) && (c.Source == nil || c.Source.Class != "debrid") {
 		add("ether.contributes.source.class", "must be debrid for debrid_provider")

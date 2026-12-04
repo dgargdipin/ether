@@ -70,6 +70,7 @@ func (c *Catalog) finishCandidates(ctx context.Context, cand *core.SearchCandida
 // its search score: the page its caller shows, as a search without
 // SearchCandidates would have returned it. Other titles are unchanged.
 func (c *Catalog) SearchDetails(ctx context.Context, items []core.Title) ([]core.Title, error) {
+	defer core.MeasureSearch(ctx, "hydration")()
 	cand := core.SearchCandidatesFrom(ctx)
 	out := slices.Clone(items)
 	var at []int

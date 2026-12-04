@@ -77,17 +77,20 @@ func TestSearchPluginPeopleAndTitleRanking(t *testing.T) {
 		SearchScore: 1.0,
 	}
 	peopleTitle1 := core.Title{
-		Key:       core.PluginKey(11),
-		LibraryID: 5,
-		Type:      core.TypeMovie,
-		Title:     "Northern Drift",
-		Cast:      []core.Person{{TMDB: personID, Name: "Elena Vance", ThumbPath: "https://portraits.example.test/elena.png"}},
+		Key:           core.PluginKey(11),
+		LibraryID:     5,
+		Type:          core.TypeMovie,
+		Title:         "Northern Drift",
+		ContentRating: "PG",
+		Cast:          []core.Person{{TMDB: personID, Name: "Elena Vance", ThumbPath: "https://portraits.example.test/elena.png"}},
 	}
 	peopleTitle2 := core.Title{
-		Key:       core.PluginKey(12),
-		LibraryID: 5,
-		Type:      core.TypeMovie,
-		Title:     "Southern Tide",
+		Key:           core.PluginKey(12),
+		LibraryID:     5,
+		Type:          core.TypeMovie,
+		Title:         "Southern Tide",
+		ContentRating: "R",
+		Directors:     []core.Person{{TMDB: personID, Name: "Elena Vance"}},
 		Cast: []core.Person{
 			{TMDB: personID, Name: "Elena Vance", ThumbPath: "https://portraits.example.test/elena.png"},
 			{TMDB: beaconPersonID, Name: "Beacon Mercer"},
@@ -104,6 +107,7 @@ func TestSearchPluginPeopleAndTitleRanking(t *testing.T) {
 				PluginID:  "community.archive",
 				KindKey:   "clip",
 				MediaType: core.TypeMovie,
+				Present:   core.Presentations{MediaBrowser: &core.MediaBrowserPresentation{CollectionType: "movies"}},
 			}},
 		},
 		items: map[core.RatingKey]core.Title{
@@ -121,7 +125,7 @@ func TestSearchPluginPeopleAndTitleRanking(t *testing.T) {
 				CreditCount: 2,
 				ArtworkItem: peopleTitle1.Key,
 				HasThumb:    true,
-				Roles:       map[string]int{"Actor": 2},
+				Roles:       map[string]int{"Actor": 2, "Director": 1},
 				Titles:      []core.Title{peopleTitle1, peopleTitle2},
 			},
 			{
@@ -137,8 +141,8 @@ func TestSearchPluginPeopleAndTitleRanking(t *testing.T) {
 	svc, cat := peopleFixture()
 	cat.titles = map[core.RatingKey]core.Title{}
 	svc.d.PluginLibraries = plug
-	svc.d.LibraryPresentation = func(_ core.Presentations, mt core.MediaType) (core.MediaType, string, bool) {
-		return mt, "movies", true
+	svc.d.LibraryPresentation = func(p core.Presentations, mt core.MediaType) (core.MediaType, string, bool) {
+		return mt, "movies", p.MediaBrowser != nil
 	}
 	svc.d.Search = Search{
 		Visibility: svc.d.Visibility,
@@ -190,5 +194,33 @@ func TestSearchPluginPeopleAndTitleRanking(t *testing.T) {
 	detail, err := svc.Person(ctx, viewer, device, peopleList[0].ID, frontend.PersonReadOptions{})
 	if err != nil || detail.Name != "Elena Vance" || detail.TMDB != personID {
 		t.Fatalf("Person(%s) = (%+v, %v)", peopleList[0].ID, detail, err)
+	}
+	cat.viewer.MaxContentRating = "PG"
+	peopleMatches, matchedTitles, err = svc.SearchPluginPeople(ctx, viewer, "Elena Vance", frontend.ItemQuery{Limit: 10}, 10)
+	if err != nil || len(peopleMatches) != 1 || len(matchedTitles) != 1 ||
+		len(peopleMatches[0].Roles) != 1 || peopleMatches[0].Roles[0] != "Acting" {
+		t.Fatalf("restricted person search returned %+v, %+v, %v", peopleMatches, matchedTitles, err)
+	}
+	for _, reason := range []string{"rating limit", "title policy", "library ACL", "unpublished"} {
+		switch reason {
+		case "title policy":
+			cat.viewer.MaxContentRating = ""
+			svc.d.Visibility.Policy = denyRated{rating: "R"}
+		case "library ACL":
+			svc.d.Visibility.Policy = peopleFixturePolicy{}
+
+			cat.viewer.AllowedLibraries = []core.LibraryID{1}
+		case "unpublished":
+			cat.viewer.AllowedLibraries = nil
+			plug.libs[0].Present = core.Presentations{}
+		}
+		peopleMatches, matchedTitles, err = svc.SearchPluginPeople(ctx, viewer, "Beacon Mercer", frontend.ItemQuery{Limit: 10}, 10)
+		if err != nil || len(peopleMatches) != 0 || len(matchedTitles) != 0 {
+			t.Fatalf("%s person search returned %+v, %+v, %v", reason, peopleMatches, matchedTitles, err)
+		}
+	}
+	page, err := svc.Search(ctx, viewer, device, "Beacon", frontend.ItemQuery{Limit: 10})
+	if err != nil || len(page.Page.Items) != 0 {
+		t.Fatalf("unpublished title search returned %+v, %v", page.Page.Items, err)
 	}
 }

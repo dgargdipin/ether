@@ -1,7 +1,8 @@
+import { useAppOptional } from "../../app-context";
 import { useState } from "react";
 import { MetadataKeyFields } from "../../components/MetadataKeyFields";
 import type { TestState } from "../../components/fields";
-import { builtinMetadataSources } from "../../lib/metadataSources";
+import { builtinMetadataSources, type MetadataEndpointOverride } from "../../lib/metadataSources";
 import { Button, SettingsSection } from "@braedonsaunders/appkit-ui";
 import { MoreOptions } from "../../components/ConfigSection";
 import { Segmented } from "../../components/fields";
@@ -112,6 +113,8 @@ export function TmdbCatalogueSettings({
   onChange,
   errors,
   bundled,
+  fromEnvironment = false,
+  customEndpoint,
   disabled,
   active,
   configured,
@@ -120,10 +123,15 @@ export function TmdbCatalogueSettings({
   onChange: (value: Obj) => void;
   errors: Record<string, string>;
   bundled: boolean;
+  /** The key comes from ETHER_TMDB_API_KEY and overrides the saved key. */
+  fromEnvironment?: boolean;
+  /** Environment base URL override, when active. */
+  customEndpoint?: MetadataEndpointOverride;
   disabled: boolean;
   active: boolean;
   configured: boolean;
 }) {
+  const keyFixed = useAppOptional()?.boot.locked?.includes("catalog.tmdbKey");
   const jobs = useAsync(
     async (signal) => {
       if (!active) return undefined;
@@ -154,13 +162,33 @@ export function TmdbCatalogueSettings({
   return (
     <div className="min-w-0 space-y-5">
       <SettingsSection title={t("API key")}>
-        {bundled ? <p className="text-sm text-fg-muted">{t("Built in")}</p> : null}
+        {fromEnvironment ? (
+          <p className="text-sm text-fg-muted">
+            {t(
+              "Set by the {name} environment variable, which takes precedence over a key saved here.",
+              { name: builtinMetadataSources.tmdb.environment },
+            )}
+          </p>
+        ) : keyFixed ? (
+          <p className="text-sm text-fg-muted">{t("Fixed by operator policy")}</p>
+        ) : bundled ? (
+          <p className="text-sm text-fg-muted">{t("Built in")}</p>
+        ) : null}
+        {customEndpoint ? (
+          <p className="[overflow-wrap:anywhere] text-xs text-fg-muted">
+            {t("Using custom endpoint ({variable}): {url}", {
+              variable: customEndpoint.variable,
+              url: customEndpoint.url,
+            })}
+          </p>
+        ) : null}
         <MetadataKeyFields
           source="tmdb"
           value={key}
           test={test}
           disabled={disabled}
-          allowEmptyTest={bundled}
+          readOnly={fromEnvironment || keyFixed}
+          allowEmptyTest={bundled || fromEnvironment}
           onChange={(value) => {
             setTest({ status: "idle" });
             onChange({ ...draft, tmdbKey: value });
@@ -172,7 +200,7 @@ export function TmdbCatalogueSettings({
               message: t("Could not verify the API key."),
             };
             try {
-              const r = await builtinMetadataSources.tmdb.test(key.trim());
+              const r = await builtinMetadataSources.tmdb.test(fromEnvironment ? "" : key.trim());
               setTest(r.ok ? { status: "ok", durationMs: r.durationMs } : failed);
             } catch {
               setTest(failed);

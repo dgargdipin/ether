@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/logredact"
@@ -36,14 +37,19 @@ func noteKindSourceFailure(ctx context.Context, err error) {
 
 // kindDecisionError keeps History details off the playback error shown to clients.
 type kindDecisionError struct {
-	cause      error
-	reason     string
-	detail     string
-	candidates []resolver.CandidateTrace
+	cause          error
+	reason         string
+	detail         string
+	candidates     []resolver.CandidateTrace
+	playbackReason core.PlaybackRejectionReason
 }
 
 func (e *kindDecisionError) Error() string { return e.cause.Error() }
 func (e *kindDecisionError) Unwrap() error { return e.cause }
+
+func (e *kindDecisionError) PlaybackProblemReason() core.PlaybackRejectionReason {
+	return e.playbackReason
+}
 
 func (s *resolveSearchState) searchError(cause error, reason string) error {
 	var names []string
@@ -58,12 +64,42 @@ func (s *resolveSearchState) searchError(cause error, reason string) error {
 	return &kindDecisionError{cause: cause, reason: reason, detail: strings.Join(slices.Compact(names), ", ")}
 }
 
-func (r *KindResolver) recordKindDecision(ctx context.Context, pluginID string, item core.KindItem, winner core.PlayableSource, sources []core.PlayableSource, failover bool, err error) {
-	if r.resolver == nil || core.IndexerPurpose(ctx) != core.IndexerPurposePlayback ||
-		core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) {
+type kindTraceViewerKey struct{}
+
+func withKindTraceViewer(ctx context.Context, viewer *core.Viewer) context.Context {
+	if viewer == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, kindTraceViewerKey{}, viewer.ID)
+}
+
+func (r *KindResolver) kindTrace(ctx context.Context, item core.KindItem) resolver.Trace {
+	viewerID, _ := ctx.Value(kindTraceViewerKey{}).(int64)
+	return resolver.Trace{PluginKind: true, TitleKey: item.Key, TitleName: logredact.Source(item.Title),
+		UserID: viewerID, ClientID: core.SearchClientFrom(ctx)}
+}
+
+func (r *KindResolver) recordsKindTrace(ctx context.Context) bool {
+	return r.resolver != nil && core.IndexerPurpose(ctx) == core.IndexerPurposePlayback &&
+		!core.SpeculativeIndexerWork(ctx) && !core.IsBackgroundCheck(ctx)
+}
+
+func (r *KindResolver) recordKindSearch(ctx context.Context, pluginID string, item core.KindItem, log *core.SearchLog, elapsed time.Duration) {
+	queries, dropped := log.Queries()
+	if len(queries) == 0 {
 		return
 	}
-	tr := resolver.Trace{PluginKind: true, TitleKey: item.Key, TitleName: item.Title, Failover: failover}
+	tr := r.kindTrace(ctx, item)
+	tr.Queries, tr.QueriesDropped, tr.SearchDuration = queries, dropped, elapsed
+	r.saveKindTrace(ctx, pluginID, tr)
+}
+
+func (r *KindResolver) recordKindDecision(ctx context.Context, pluginID string, item core.KindItem, winner core.PlayableSource, sources []core.PlayableSource, failover bool, err error) {
+	if !r.recordsKindTrace(ctx) {
+		return
+	}
+	tr := r.kindTrace(ctx, item)
+	tr.Failover = failover
 	var decision *kindDecisionError
 	switch {
 	case errors.As(err, &decision):
@@ -75,30 +111,33 @@ func (r *KindResolver) recordKindDecision(ctx context.Context, pluginID string, 
 		tr.Err = kindFailureReason(err)
 	}
 	if len(sources) > 0 || err == nil {
-		candidate := func(src core.PlayableSource) resolver.CandidateTrace {
-			rel := playableSourceRelease(src, item.Title)
+		candidate := func(rel core.Release) resolver.CandidateTrace {
 			// Some source IDs incorporate a download URL. History only needs
 			// an opaque ID to join the winner to its candidate.
 			id := fmt.Sprintf("kind:history:%x", sha256.Sum256([]byte(rel.ID)))
 			return resolver.CandidateTrace{
 				ReleaseID: id, Name: logredact.Source(rel.Name), Size: rel.Size,
+				Indexer: rel.Indexer, IndexerID: rel.IndexerID,
 			}
 		}
 		if err == nil {
-			chosen := candidate(winner)
+			chosen := candidate(r.kindDiagnosticRelease(ctx, winner, item.Title))
 			tr.Winner = chosen.ReleaseID
 			tr.Candidates = append(tr.Candidates, chosen)
 		}
 		seen := map[string]bool{tr.Winner: true}
 		for _, src := range sources {
-			c := candidate(src)
+			c := candidate(playableSourceRelease(src, item.Title))
 			if !seen[c.ReleaseID] {
 				tr.Candidates = append(tr.Candidates, c)
 				seen[c.ReleaseID] = true
 			}
 		}
 	}
-	tr.TitleName = logredact.Source(tr.TitleName)
+	r.saveKindTrace(ctx, pluginID, tr)
+}
+
+func (r *KindResolver) saveKindTrace(ctx context.Context, pluginID string, tr resolver.Trace) {
 	if r.mgr == nil {
 		r.resolver.RecordKindDecision(ctx, tr, nil)
 		return
@@ -196,9 +235,17 @@ func (r *KindResolver) kindRejection(ctx context.Context, pluginID string, reply
 	if detail == "" && len(candidates) == 0 {
 		detail = "plugin_rejection_reason_missing"
 	}
+	// Recognize the existing resolver diagnostic without copying any of its
+	// text or substitutions into the client error.
+	var playbackReason core.PlaybackRejectionReason
+	const sceneDateMismatch = "No indexed release matched this scene's date"
+	if strings.HasPrefix(strings.TrimSpace(reported.Reason), sceneDateMismatch) ||
+		strings.HasPrefix(strings.TrimSpace(reported.Debug.Reason), sceneDateMismatch) {
+		playbackReason = core.PlaybackRejectionSceneDateMismatch
+	}
 	return &kindDecisionError{
 		cause: core.ErrKindCandidatesRejected, reason: core.ErrKindCandidatesRejected.Error(),
-		detail: detail, candidates: candidates,
+		detail: detail, candidates: candidates, playbackReason: playbackReason,
 	}
 }
 

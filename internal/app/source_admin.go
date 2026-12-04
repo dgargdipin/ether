@@ -201,7 +201,8 @@ func (a *App) sourceAdminServices() sourceadmin.Services {
 	}
 	if a.indexers != nil {
 		s.TestIndexer = func(ctx context.Context, id string) error {
-			for _, v := range a.cfg.Get().Indexers {
+			cfg := a.cfg.Read()
+			for _, v := range cfg.Indexers {
 				if id != "" && v.ID == id {
 					if v.IsStremio() {
 						return a.addons.Test(ctx, v)
@@ -212,7 +213,7 @@ func (a *App) sourceAdminServices() sourceadmin.Services {
 						}
 						return nil
 					}
-					return a.indexers.TestIndexer(ctx, v, a.cfg.Get().ClientIdentity)
+					return a.indexers.TestIndexer(ctx, cfg.IndexerWithProwlarrKey(v), cfg.ClientIdentity)
 				}
 			}
 			return sourceadmin.ErrDenied

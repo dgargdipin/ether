@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/extras"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/go-chi/chi/v5"
 	"io"
 	"net/http"
@@ -352,6 +353,10 @@ func body(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 func result(w http.ResponseWriter, v any, e error) {
+	if errors.Is(e, operatorpolicy.ErrDisabled) {
+		operatorpolicy.DenyHTTP(w, e.Error())
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if e != nil {
 		code := 400

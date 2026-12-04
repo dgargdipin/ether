@@ -32,6 +32,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   Undo2,
   User,
   Users,
@@ -52,6 +53,7 @@ import { SubtabNav } from "../../components/layout";
 import { useViewers, viewerName } from "../../components/pickers";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { Workspace } from "../../components/workspace";
+import { RotationSection } from "./RotationSection";
 import { t, tn } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { ApiError, api, errorMessage, isAbort } from "../../lib/api";
@@ -229,44 +231,6 @@ function InsertGap({
   );
 }
 
-function Folded({
-  icon,
-  title,
-  hint,
-  children,
-}: {
-  icon: ReactNode;
-  title: string;
-  hint: string;
-  children: ReactNode;
-}) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="rounded-xl border border-dashed border-border">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen(!open)}
-        className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-surface/60"
-      >
-        <span className="flex items-center gap-2 text-sm text-fg">
-          {icon}
-          <span>
-            <b>{title}</b>
-            <span className="block text-xs text-fg-muted">{hint}</span>
-          </span>
-        </span>
-        {open ? (
-          <ChevronDown size={16} className="text-fg-subtle" />
-        ) : (
-          <ChevronRight size={16} className="text-fg-subtle" />
-        )}
-      </button>
-      {open ? <div className="space-y-1 border-t border-border-subtle p-2">{children}</div> : null}
-    </div>
-  );
-}
-
 // These Home sources have automatic rows that would reappear after deletion.
 const automaticHomeSources = new Set([
   "newly-available-movies",
@@ -276,6 +240,20 @@ const automaticHomeSources = new Set([
   "rediscover",
   "year-in-review",
 ]);
+
+/**
+ * A row removed for everyone: hidden from the whole page, with no viewer
+ * seeing it through their own changes.
+ */
+function removedForEveryone(page: RowPage, rowId: string): boolean {
+  const row = page.rows.find((r) => r.id === rowId);
+  return Boolean(
+    row &&
+    row.placement.mode === "hide" &&
+    row.placement.audience.mode === "everyone" &&
+    !page.variants?.some((v) => v.rows.some((o) => o.row === rowId)),
+  );
+}
 
 function availabilityTitle(kind: string): string | undefined {
   if (kind === "newly-available-movies") return t("Newly available movies");
@@ -307,6 +285,7 @@ function PageRowView({
   onEdit,
   onPin,
   onHide,
+  hideFor,
   onReset,
   onDragStart,
   onDragEnd,
@@ -331,6 +310,8 @@ function PageRowView({
   onEdit: () => void;
   onPin: () => void;
   onHide: () => void;
+  /** Editing for one viewer: the row is hidden just for them, not removed. */
+  hideFor?: string;
   onReset: () => void;
   onDragStart: () => void;
   onDragEnd: () => void;
@@ -500,9 +481,26 @@ function PageRowView({
             size="sm"
             className="h-7 gap-1 px-2 text-xs"
             onClick={onHide}
-            aria-label={t("Hide {row}", { row: r.title })}
+            aria-label={
+              hideFor != null
+                ? t("Hide {row} for {viewer}", { row: r.title, viewer: hideFor })
+                : t("Remove {row}", { row: r.title })
+            }
+            title={
+              hideFor != null
+                ? undefined
+                : t("Takes it out of rotation. Add it again with + or under In rotation.")
+            }
           >
-            <EyeOff size={13} /> {t("Hide")}
+            {hideFor != null ? (
+              <>
+                <EyeOff size={13} /> {t("Hide for {viewer}", { viewer: hideFor })}
+              </>
+            ) : (
+              <>
+                <Trash2 size={13} /> {t("Remove")}
+              </>
+            )}
           </Button>
           <Button
             variant="ghost"
@@ -974,6 +972,7 @@ export default function Recommendations() {
         ? {
             ...row,
             id: keep.id,
+            collectionPage: collectionCards ? keep.collectionPage : undefined,
             look: collectionCards && keep.source.kind !== source.kind ? {} : keep.look,
             placement: keep.placement,
           }
@@ -1051,7 +1050,16 @@ export default function Recommendations() {
       return closeDrawer();
     }
     if (drawer?.kind !== "edit") return;
-    const row = effective(drawer.rowId);
+    removeStoredRow(drawer.rowId);
+    closeDrawer();
+  };
+  /**
+   * Removes a stored row. One of Ether's automatic Home rows would come
+   * straight back without its rule, so it's hidden instead; editing for one
+   * viewer hides it for them.
+   */
+  const removeStoredRow = (rowId: string) => {
+    const row = effective(rowId);
     if (
       row &&
       automaticHomeSources.has(row.source.kind) &&
@@ -1059,9 +1067,8 @@ export default function Recommendations() {
     ) {
       updateRow({ ...row, placement: withMode(row.placement, "hide") });
     } else if (editingFor == null) {
-      update((p) => removeRow(p, drawer.rowId));
+      update((p) => removeRow(p, rowId));
     }
-    closeDrawer();
   };
 
   const pinAt = (rowId: string, position: number) => {
@@ -1110,11 +1117,76 @@ export default function Recommendations() {
     const row = rowForSource(source, {}, { page: draft, position: 1, editingFor: null });
     keepEtherRow({ ...row, placement: withMode(row.placement, "hide") }, null);
   };
-  const addPick = (kind: string) => {
-    const source = sourceByKind.get(kind);
-    if (!source || !draft) return;
-    const row = rowForSource(source, {}, { page: draft, position: 1, editingFor: null });
-    keepEtherRow({ ...row, placement: withMode(row.placement, "show") }, null);
+
+  // ---- in rotation -------------------------------------------------------------------
+  /**
+   * Rows of the page that aren't showing now. A row removed for everyone
+   * isn't listed; one hidden for a viewer is, so it can be edited or shown
+   * again.
+   */
+  const rotationWaiting = (preview?.notShown ?? []).filter(
+    (n) => !(n.row && draft && removedForEveryone(draft, n.row)),
+  );
+  /**
+   * The page still lets Ether add rows of its own. A plugin library's page
+   * is filled from its own shelves, so it keeps them.
+   */
+  const etherFills = Boolean(draft?.picks) && !curated && !pageLibrary?.plugin;
+  /** Same source and settings: a default row the page already has. */
+  const rowKey = (r: PageRow) =>
+    r.source.kind +
+    JSON.stringify(
+      Object.entries(r.source.params ?? {})
+        .filter(([k, v]) => k !== "count" && v !== "")
+        .sort(),
+    );
+  /**
+   * Moves a page off Ether's own rows: Ether adds none, and the hidden rows
+   * that kept its picks away go, since nothing uses them any more. With the
+   * default rows, those the page lacks are added as Auto rows, except row
+   * types it had turned off.
+   */
+  const switchOver = (withDefaults: boolean) => {
+    const off = (p: RowPage) => {
+      let next = p;
+      for (const r of p.rows) {
+        // Kept: a row someone sees, and an automatic Home row's off switch.
+        if (removedForEveryone(p, r.id) && !automaticHomeSources.has(r.source.kind))
+          next = removeRow(next, r.id);
+      }
+      return { ...next, picks: false };
+    };
+    if (!withDefaults) {
+      if (draft && editingFor == null) update(off);
+      return;
+    }
+    void withTemplate((p, tpl) => {
+      const have = new Set(p.rows.map(rowKey));
+      const hidden = new Set(
+        p.rows.filter((r) => r.placement.mode === "hide").map((r) => r.source.kind),
+      );
+      // Only one row can hold a pin: the page's own pins win.
+      const pins = new Set(
+        p.rows.filter((r) => r.placement.mode === "pinned").map((r) => r.placement.position),
+      );
+      const extra = tpl.rows
+        .filter((r) => !have.has(rowKey(r)) && !hidden.has(r.source.kind))
+        .map((r) =>
+          r.placement.mode === "pinned" && pins.has(r.placement.position)
+            ? { ...r, placement: withMode(r.placement, "auto") }
+            : r,
+        );
+      const next = off(p);
+      return { ...next, rows: [...next.rows, ...extra] };
+    });
+  };
+  /**
+   * Remove on a row: a page row leaves the page; one of Ether's own rows
+   * turns its row type off. Editing for one viewer, it's hidden for them.
+   */
+  const removeShownRow = (r: PreviewRow) => {
+    if (editingFor == null && r.rowId && rowOf(r.rowId)) return removeStoredRow(r.rowId);
+    hideRow(r);
   };
 
   // Drag and drop: the dropped order stays put until the next preview arrives.
@@ -1297,13 +1369,10 @@ export default function Recommendations() {
       });
     } else update((p) => ({ ...p, length: clean }));
   };
-  // One choice: Personalized means Ether adds its picks, Curated means it
-  // adds nothing. A viewer's Personalized version needs the page's picks on
-  // (the engine ignores them on a Curated page).
-  const withPicks = (p: RowPage): RowPage => ({
-    ...p,
-    picks: p.mode !== "curated" || (p.variants ?? []).some((v) => v.mode === "personalized"),
-  });
+  // Personalized means Ether arranges the page's Auto rows per viewer;
+  // Curated shows them in order. The mode never turns Ether's own rows
+  // (the page's picks) back on: a page moved off them stays off.
+  const withPicks = (p: RowPage): RowPage => p;
   const setMode = (m: PageMode) => {
     if (editingFor != null) {
       update((p) => {
@@ -1361,18 +1430,53 @@ export default function Recommendations() {
     await doc.reload();
   };
   const [confirmReset, setConfirmReset] = useState(false);
-  const resetPage = async () => {
-    if (!pageKey) return;
+  /** Puts the page's default rows in the draft: Save keeps them, Discard drops them. */
+  // The default rows load from the server. While they do, the buttons that
+  // ask for them wait, and the answer is used only if the draft is still the
+  // one it was asked for: a page change, an edit or Edit for a viewer drops it.
+  const [loadingTemplate, setLoadingTemplate] = useState(false);
+  const templateRequest = useRef(0);
+  const live = useRef({ draft, pageKey, editingFor });
+  useEffect(() => {
+    live.current = { draft, pageKey, editingFor };
+  });
+  /** Drops a pending request for the default rows: its answer won't be used. */
+  const dropTemplateRequest = () => {
+    templateRequest.current++;
+    setLoadingTemplate(false);
+  };
+  useEffect(dropTemplateRequest, [pageKey]);
+  useEffect(() => () => void templateRequest.current++, []);
+  const withTemplate = async (apply: (p: RowPage, tpl: RowPage) => RowPage) => {
+    if (!draft || !pageKey || editingFor != null || loadingTemplate) return false;
+    const asked = { draft, pageKey };
+    const id = ++templateRequest.current;
+    setLoadingTemplate(true);
+    let tpl: RowPage;
     try {
-      if (saved) storeDraft(null, saved.key, saved.revision);
-      const next = await api.resetPage(pageKey);
-      doc.setData(next);
-      void pages.reload();
-      setConfirmReset(false);
-      toast.success(t("Page reset to its default rows"));
+      tpl = await api.pageTemplate(pageKey);
     } catch (e) {
-      toast.error(t("Couldn't reset the page"), { description: errorMessage(e) });
+      if (id === templateRequest.current) {
+        setLoadingTemplate(false);
+        toast.error(t("Couldn't load the default rows"), { description: errorMessage(e) });
+      }
+      return false;
     }
+    if (id !== templateRequest.current) return false;
+    setLoadingTemplate(false);
+    const now = live.current;
+    if (now.pageKey !== asked.pageKey || now.editingFor != null || now.draft !== asked.draft) {
+      toast.error(t("The page changed while the default rows loaded: try again"));
+      return false;
+    }
+    setDraft(normalizePins(apply(asked.draft, tpl)));
+    return true;
+  };
+  const resetPage = async () => {
+    const done = await withTemplate((p, tpl) => ({ ...tpl, key: p.key, revision: p.revision }));
+    if (!done) return;
+    setConfirmReset(false);
+    toast.success(t("Default rows are in the draft: save the page to keep them"));
   };
 
   // ---- pickers -----------------------------------------------------------------------
@@ -1655,17 +1759,29 @@ export default function Recommendations() {
     </div>
   );
   const resetControls =
-    doc.data?.saved && editingFor == null ? (
+    editingFor == null ? (
       <div className="flex flex-wrap items-center gap-2">
         {confirmReset ? (
           <>
             <span className="text-sm text-fg-muted">
               {t("Replace this page with its default rows?")}
             </span>
-            <Button size="sm" variant="destructive" onClick={() => void resetPage()}>
+            <Button
+              size="sm"
+              variant="destructive"
+              disabled={loadingTemplate}
+              onClick={() => void resetPage()}
+            >
               {t("Reset page")}
             </Button>
-            <Button size="sm" variant="ghost" onClick={() => setConfirmReset(false)}>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                dropTemplateRequest();
+                setConfirmReset(false);
+              }}
+            >
               {t("Cancel")}
             </Button>
           </>
@@ -1693,6 +1809,7 @@ export default function Recommendations() {
           ariaLabel={t("Page")}
           value={pageKey}
           onChange={(v) => {
+            if (v === "mode-and-tuning") return openSettings();
             setPending(null);
             setDrawer(null);
             setQuery({ page: v, row: null, add: null });
@@ -1709,11 +1826,16 @@ export default function Recommendations() {
               <span className="truncate">{dirty ? `${pageName} •` : pageName}</span>
             </span>
           }
-          options={
-            pageOptions.length
+          options={[
+            ...(pageOptions.length
               ? pageOptions
-              : [{ value: pageKey, label: pageName, group: "", icon: null, hint: "" }]
-          }
+              : [{ value: pageKey, label: pageName, group: "", icon: null, hint: "" }]),
+            {
+              value: "mode-and-tuning",
+              label: t("Mode and tuning"),
+              icon: <Settings2 size={14} />,
+            },
+          ]}
         />
         <div className="app-scroll order-3 -mx-3 flex w-[calc(100%+1.5rem)] flex-nowrap items-center gap-2 overflow-x-auto whitespace-nowrap px-3 [&_button]:shrink-0 [&>*]:shrink-0 sm:order-2 sm:mx-0 sm:w-auto sm:flex-wrap sm:overflow-visible sm:px-0">
           <ToolbarPicker
@@ -1792,17 +1914,6 @@ export default function Recommendations() {
         <span className="order-2 ml-auto flex items-center sm:order-3">
           {previewing ? <Spinner size={12} label={t("Building the page")} /> : null}
         </span>
-        <Button
-          variant="outline"
-          size="sm"
-          className="order-2 h-8 gap-1.5 sm:order-3"
-          onClick={openSettings}
-          aria-haspopup="dialog"
-        >
-          <Settings2 size={14} />
-          <span className="sm:hidden">{t("Settings")}</span>
-          <span className="hidden sm:inline">{t("Page settings")}</span>
-        </Button>
       </div>
     </div>
   );
@@ -1964,7 +2075,14 @@ export default function Recommendations() {
                   viewers={viewers ?? []}
                   onEdit={() => openRow(d)}
                   onPin={() => pinRow(d)}
-                  onHide={() => hideRow(d.row)}
+                  onHide={() => removeShownRow(d.row)}
+                  hideFor={
+                    editingFor != null
+                      ? editingViewer
+                        ? viewerName(editingViewer)
+                        : ""
+                      : undefined
+                  }
                   onReset={() =>
                     d.row.rowId &&
                     editingFor != null &&
@@ -1997,139 +2115,24 @@ export default function Recommendations() {
               </div>
             );
           })}
-          <div className="mt-3 space-y-2">
-            {!curated && (preview.picks?.length ?? 0) > 0 ? (
-              <Folded
-                icon={<Sparkles size={15} className="text-primary" />}
-                title={t("More rows you can add · {count}", { count: preview.picks!.length })}
-                hint={t(
-                  "Rows that fit this page but aren't on it right now. Add any of them, or hide the ones you never want.",
-                )}
-              >
-                {preview.picks!.map((p) => (
-                  <div
-                    key={p.kind + p.title}
-                    className="flex flex-wrap items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-surface"
-                  >
-                    {sourceByKind.has(p.kind) ? (
-                      <button
-                        type="button"
-                        className="font-medium text-fg hover:underline"
-                        onClick={() =>
-                          openUnstored(p.kind, display.length + 1, null, { show: true })
-                        }
-                      >
-                        {p.title}
-                      </button>
-                    ) : (
-                      <span className="font-medium text-fg">{p.title}</span>
-                    )}
-                    <KindChip personal={p.personal} />
-                    <span className="text-xs text-fg-muted">{p.why}</span>
-                    <span className="ml-auto flex gap-1">
-                      {sourceByKind.has(p.kind) ? (
-                        <>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-7 px-2 text-xs"
-                            onClick={() => addPick(p.kind)}
-                          >
-                            <Plus size={13} /> {t("Add to page")}
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-7 px-2 text-xs"
-                            onClick={() => hideRow({ kind: p.kind } as PreviewRow)}
-                            aria-label={t("Hide {row}", { row: p.title })}
-                          >
-                            <EyeOff size={13} /> {t("Hide")}
-                          </Button>
-                        </>
-                      ) : null}
-                    </span>
-                  </div>
-                ))}
-              </Folded>
-            ) : null}
-            {(preview.notShown?.length ?? 0) > 0 ? (
-              <Folded
-                icon={<EyeOff size={15} className="text-fg-muted" />}
-                title={t("Not shown right now · {count}", { count: preview.notShown!.length })}
-                hint={preview
-                  .notShown!.slice(0, 3)
-                  .map((n) => `${n.title}: ${n.reason}`)
-                  .join(" · ")}
-              >
-                {preview.notShown!.map((n, i) => (
-                  <div
-                    key={`${n.row ?? n.title}-${i}`}
-                    className="flex flex-wrap items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-surface"
-                  >
-                    {n.row && rowOf(n.row) ? (
-                      <button
-                        type="button"
-                        className="font-medium text-fg hover:underline"
-                        onClick={() => {
-                          setPending(null);
-                          setDrawer({ kind: "edit", rowId: n.row! });
-                        }}
-                      >
-                        {n.title}
-                      </button>
-                    ) : (
-                      <span className="font-medium text-fg">{n.title}</span>
-                    )}
-                    <span className="text-xs text-fg-muted">{n.reason}</span>
-                    <span className="ml-auto flex gap-1">
-                      {n.previewAs ? (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 px-2 text-xs"
-                          onClick={() =>
-                            editingFor == null && setQuery({ as: String(n.previewAs) })
-                          }
-                        >
-                          {t("Preview as {viewer} ›", {
-                            viewer: viewerById.get(n.previewAs)
-                              ? viewerName(viewerById.get(n.previewAs)!)
-                              : "",
-                          })}
-                        </Button>
-                      ) : null}
-                      {n.previewAt ? (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 px-2 text-xs"
-                          onClick={() => setAt(new Date(n.previewAt!))}
-                        >
-                          {t("Preview at {when} ›", {
-                            when: formatPreviewAt(new Date(n.previewAt)),
-                          })}
-                        </Button>
-                      ) : null}
-                      {n.row && rowOf(n.row) ? (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 px-2 text-xs"
-                          onClick={() => {
-                            setPending(null);
-                            setDrawer({ kind: "edit", rowId: n.row! });
-                          }}
-                          aria-label={t("Edit {row}", { row: n.title })}
-                        >
-                          <SlidersHorizontal size={13} /> {t("Edit")}
-                        </Button>
-                      ) : null}
-                    </span>
-                  </div>
-                ))}
-              </Folded>
-            ) : null}
+          <div className="mt-3">
+            <RotationSection
+              curated={curated}
+              etherFills={etherFills}
+              canSwitch={editingFor == null}
+              waiting={rotationWaiting}
+              onEditRow={(id) => {
+                setPending(null);
+                setDrawer({ kind: "edit", rowId: id });
+              }}
+              onPreviewAs={(v) => editingFor == null && setQuery({ as: String(v) })}
+              onPreviewAt={(at) => setAt(new Date(at))}
+              previewAsLabel={(v) => (viewerById.get(v) ? viewerName(viewerById.get(v)!) : "")}
+              previewAtLabel={(at) => formatPreviewAt(new Date(at))}
+              busy={loadingTemplate}
+              onUseDefaults={() => switchOver(true)}
+              onKeepMine={() => switchOver(false)}
+            />
           </div>
         </div>
       )}

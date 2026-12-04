@@ -101,6 +101,9 @@ func (s *Service) reuseWarmPick(ctx context.Context, key warmPickKey, ranked []c
 			s.recentlyFailedRelease(c.rel) || s.isBadRelease(c.rel) {
 			continue
 		}
+		if s.checkReleaseChoice(ctx, c.rel, pick.nzb) != nil {
+			continue
+		}
 		if !pick.verified || (i != 0 && !equivalentHedge(lead, c, margin)) {
 			pool.warm = pick
 			return nil

@@ -213,7 +213,8 @@ func (lx *searchLexicon) near(key string, maxDist, limit int) []approxMatch {
 	var scratch []int
 	// Merge the sorted posting lists, counting how many hold each key.
 	heads := make([]int, len(lists))
-	for {
+	// Very common grams can span the vocabulary. Keep typo work bounded.
+	for scanned := 0; scanned < 16_384; scanned++ {
 		cur := -1
 		for li, l := range lists {
 			if heads[li] < len(l) && (cur < 0 || int(l[heads[li]]) < cur) {

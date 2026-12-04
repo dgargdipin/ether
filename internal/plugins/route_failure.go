@@ -49,6 +49,9 @@ func DiagnoseRouteResponse(path string, resp Response, now time.Time, redact fun
 	if resp.Status == 0 || resp.Status >= 200 && resp.Status < 300 {
 		return nil
 	}
+	if isFrontendAdapterRoute(path) && (resp.Status == http.StatusNotModified || FrontendRedirectLocation(resp) != "") {
+		return nil
+	}
 	f := &RouteFailure{Code: "rejected", Route: cleanRoutePath(path, redact), Status: resp.Status}
 	var env struct {
 		Error             json.RawMessage `json:"error"`

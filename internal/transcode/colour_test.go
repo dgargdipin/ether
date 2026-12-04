@@ -6,7 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
 func withoutFilter(f features, names ...string) features {
@@ -165,7 +167,7 @@ func TestMissingFilterName(t *testing.T) {
 func TestProbeFeaturesDegradesWhenFiltersUnreadable(t *testing.T) {
 	fr := newFakeRunner()
 	fr.filters = "Filters:\n"
-	f, err := probeFeatures(context.Background(), fr, "ffmpeg")
+	f, err := probeFeatures(context.Background(), fr, "ffmpeg", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +197,7 @@ func TestProbeFeaturesRetriesFilterRead(t *testing.T) {
 		}
 		return errUnhandled
 	}
-	f, err := probeFeatures(context.Background(), fr, "ffmpeg")
+	f, err := probeFeatures(context.Background(), fr, "ffmpeg", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,5 +226,29 @@ func TestParseRealFFmpeg8FilterLines(t *testing.T) {
 	}
 	if f["zscale"] {
 		t.Fatal("zscale parsed from a build that does not have it")
+	}
+}
+
+func TestOperatorPolicySkipsHardwareProbes(t *testing.T) {
+	t.Setenv(operatorpolicy.DisableEnv, operatorpolicy.VideoEncode)
+	store, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.Get().Transcode
+	cfg.HWAccel = "auto"
+	cfg.RTXVideo.ExecutablePath = "/nvenc"
+	fr := newFakeRunner()
+	fr.filters = " ... scale_vt V->V\n ... vpp_qsv V->V"
+	m := newTestManager(t, fr, cfg)
+	if m.hw.Name != AccelNone || !strings.Contains(m.Capability().Notice, "Hardware acceleration probing was skipped") {
+		t.Fatalf("hardware status: %+v, notice %q", m.hw, m.Capability().Notice)
+	}
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	for _, args := range fr.runCalls {
+		if hasArg(args, "-hwaccels") || hasArg(args, "-h") || hasArg(args, "lavfi") {
+			t.Errorf("hardware probe ran: %v", args)
+		}
 	}
 }

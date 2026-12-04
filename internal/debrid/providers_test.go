@@ -24,7 +24,7 @@ const testKey = "test-key-123"
 var testHash = strings.Repeat("ab", 20)
 
 func fastOpts(base string) ProviderOptions {
-	return ProviderOptions{BaseURL: base, PollInterval: time.Millisecond, ReadyPolls: 3}
+	return ProviderOptions{BaseURL: base, PollInterval: time.Millisecond, ReadyPolls: 3, RealDebridAddSpacing: time.Millisecond}
 }
 
 func acquireReq(cachedOnly bool) AcquireRequest {
@@ -892,7 +892,8 @@ func TestPremiumizeUncached(t *testing.T) {
 
 func TestNewProviderAndErrorsNeverLeakKeys(t *testing.T) {
 	for _, kind := range config.DebridKinds {
-		p, err := NewProvider(config.DebridProvider{Kind: kind, APIKey: "k"}, ProviderOptions{})
+		// BaseURL is only read by kinds with an operator-chosen endpoint.
+		p, err := NewProvider(config.DebridProvider{Kind: kind, APIKey: "k", BaseURL: "https://example.test"}, ProviderOptions{})
 		if err != nil || p.Kind() != kind {
 			t.Fatalf("%s: %v", kind, err)
 		}
@@ -919,27 +920,24 @@ func TestNewProviderAndErrorsNeverLeakKeys(t *testing.T) {
 
 }
 
-// A permanent per-release block must not trip the account-wide add pause.
-func TestRealDebridBlockedReleasesDoNotPauseAdds(t *testing.T) {
+// One isolated permanent release block must not trip the account-wide add pause.
+func TestRealDebridIsolatedBlockedReleaseDoesNotPauseAdds(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
-	h1, h2, h3 := hashN(1), hashN(2), hashN(3)
-	remote, rd := newRefusingRD(t, h1, h2)
+	h1, h3 := hashN(1), hashN(3)
+	remote, rd := newRefusingRD(t, h1)
 	svc := refusalService(t, rd, nil, true, &now)
-	for _, hash := range []string{h1, h2} {
-		rel := core.Release{ID: hash, Name: "Movie.2024.1080p", Protocol: core.ProtocolTorrent, InfoHash: hash}
-		if _, err := svc.Acquire(t.Context(), rel); !errors.Is(err, core.ErrNotCached) {
-			t.Fatalf("blocked release: %v", err)
-		}
+	rd.pace.configureRDAdds(time.Millisecond, nil)
+	blocked := core.Release{ID: h1, Name: "Movie.2024.1080p", Protocol: core.ProtocolTorrent, InfoHash: h1}
+	if _, err := svc.Acquire(t.Context(), blocked); !errors.Is(err, core.ErrNotCached) {
+		t.Fatalf("blocked release: %v", err)
 	}
 	good := core.Release{ID: h3, Name: "Movie.2024.1080p", Protocol: core.ProtocolTorrent, InfoHash: h3}
 	if _, err := svc.Acquire(t.Context(), good); err != nil {
 		t.Fatalf("next release was prevented from playing: %v", err)
 	}
-	blocked := good
-	blocked.ID, blocked.InfoHash = h1, h1
 	_, _ = svc.Acquire(t.Context(), blocked)
 	_, _ = svc.QueueDownload(t.Context(), blocked)
-	if remote.addCount(h1) != 1 || remote.addCount(h2) != 1 || remote.addCount(h3) != 1 {
+	if remote.addCount(h1) != 1 || remote.addCount(h3) != 1 {
 		t.Fatal("a remembered provider refusal was retried")
 	}
 }

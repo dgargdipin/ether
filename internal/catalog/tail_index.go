@@ -318,6 +318,7 @@ type tailState struct {
 	enabled  atomic.Bool // RunTail runs on this node
 	dir      string
 	free     func(string) (int64, error)
+	loadOnce sync.Once
 
 	mu      sync.Mutex
 	builtAt time.Time
@@ -369,6 +370,9 @@ func (c *Catalog) acquireTail() (*tailIndex, func()) {
 
 // installTail makes h current and retires the previous version.
 func (c *Catalog) installTail(h *tailHandle) {
+	if h != nil && h.t.ix.shortHeads == nil {
+		h.t.ix.buildShortHeads()
+	}
 	old := c.tail.cur.Swap(h)
 	if old != nil {
 		old.retired.Store(true)

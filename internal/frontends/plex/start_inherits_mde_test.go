@@ -3,6 +3,7 @@ package plex
 import (
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -64,5 +65,28 @@ func TestStartWithoutHasMDEKeepsDecisionVideoCopy(t *testing.T) {
 	}
 	if d := h.req.Decision; !d.VideoCopy || (d.MaxHeight != 0 && d.MaxHeight < 2160) {
 		t.Fatalf("start.mkv decision = %+v (reason %q), want the /decision video copy at 2160p", d, d.Reason)
+	}
+}
+
+func TestRokuHLSKeepsFullTimelineOnResume(t *testing.T) {
+	for _, dec := range []core.Decision{
+		{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, Container: "mpegts"},
+		{Kind: core.DecisionTranscode, VideoCodec: "h264", AudioCopy: true, Container: "mpegts"},
+	} {
+		t.Run(string(dec.Kind), func(t *testing.T) {
+			f := newFixture()
+			f.trans.decision = dec
+			headers := []string{"X-Plex-Product", "Plex for Roku", "X-Plex-Platform", "Roku"}
+			start := "/video/:/transcode/universal/start.m3u8?path=/library/metadata/" + fightClub.Key.String() +
+				"&session=roku-resume&protocol=hls&offset=30.5&directStream=1"
+			f.get(t, decisionPath(start), headers...)
+			if rec := f.get(t, start, headers...); rec.Code != 200 {
+				t.Fatalf("start: %d %s", rec.Code, rec.Body.String())
+			}
+			h := f.trans.sessions["roku-resume"]
+			if h == nil || h.req.StartOffset != 0 || h.req.FirstSegmentAt != 30500*time.Millisecond {
+				t.Fatalf("Roku HLS resume request: %+v", h)
+			}
+		})
 	}
 }

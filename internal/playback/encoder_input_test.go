@@ -89,7 +89,7 @@ func TestEncoderInputClaimDrainAndReentrancy(t *testing.T) {
 			if err := scope.ClaimInput(func(error) { rejected.Add(1) }); err == nil {
 				t.Fatal("second encoder shared the scope")
 			}
-			finish, ok := scope.begin(g)
+			_, finish, ok := scope.begin(g)
 			if !ok {
 				t.Fatal("producer denied")
 			}
@@ -123,7 +123,7 @@ func TestEncoderInputSealReleaseRacesAndAdmission(t *testing.T) {
 		if err := scope.ClaimInput(func(error) { calls.Add(1) }); err != nil {
 			t.Fatal(err)
 		}
-		finish, ok := scope.begin(g)
+		_, finish, ok := scope.begin(g)
 		if !ok {
 			t.Fatal("producer denied")
 		}
@@ -306,12 +306,12 @@ func TestEncoderInputIndependentSharedSourceOwners(t *testing.T) {
 	if err := two.ClaimInput(func(error) { second.Add(1) }); err != nil {
 		t.Fatal(err)
 	}
-	a, ok := one.begin(g)
+	_, a, ok := one.begin(g)
 	if !ok {
 		t.Fatal("first producer denied")
 	}
 	t.Cleanup(a)
-	b, ok := two.begin(g)
+	_, b, ok := two.begin(g)
 	if !ok {
 		t.Fatal("second producer denied")
 	}
@@ -342,4 +342,46 @@ func TestEncoderInputIndependentSharedSourceOwners(t *testing.T) {
 	if empty.Load() != 1 || zero.InputErr() != nil {
 		t.Fatal("zero-producer drain did not callback exactly once")
 	}
+}
+
+func TestEncoderInputPauseCancelsAndDrainsOnlyItsOwnReads(t *testing.T) {
+	h, ps, outcome := inputHarness(t)
+	g := h.m.lookup(ps.ID).current()
+	lease := inputLease(t, h.m, ps.ID, outcome)
+	other := inputLease(t, h.m, ps.ID, outcome)
+	for _, scope := range []*encoderInputScope{lease, other} {
+		if err := scope.ClaimInput(func(error) {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, finish, ok := lease.begin(g)
+	if !ok {
+		t.Fatal("first read was refused")
+	}
+	defer finish()
+	otherCtx, finishOther, ok := other.begin(g)
+	if !ok {
+		t.Fatal("other owner's read was refused")
+	}
+	defer finishOther()
+
+	drained := lease.PauseInput()
+	waitRetirementTest(t, ctx.Done(), "paused read was canceled")
+	assertRetirementOpen(t, drained, "read is still draining")
+	assertRetirementOpen(t, otherCtx.Done(), "other owner is unaffected")
+	lease.ResumeInput()
+	if _, _, ok := lease.begin(g); ok {
+		t.Fatal("scope reopened before read drained")
+	}
+	finish()
+	waitRetirementTest(t, drained, "paused input drained")
+	if _, _, ok := lease.begin(g); ok {
+		t.Fatal("scope reopened without a resume")
+	}
+	lease.ResumeInput()
+	resumedCtx, finishResumed, ok := lease.begin(g)
+	if !ok || resumedCtx.Err() != nil {
+		t.Fatal("resumed encoder could not read current source")
+	}
+	finishResumed()
 }

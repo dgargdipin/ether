@@ -11,6 +11,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -82,14 +84,18 @@ func (c *Client) recordUsage(ctx context.Context, kind string) {
 ON CONFLICT(at,indexer_id,kind,background) DO UPDATE SET count=newznab_request_usage.count+1`,
 		c.now().Unix(), c.indexerID(), reqKind, store.BoolInt(bg))
 	if err != nil {
-		c.log.Debug("newznab: record rolling usage", "indexer", c.Name(), "err", err)
+		if debuggate.Enabled(context.Background(), c.log) {
+			c.log.Debug("newznab: record rolling usage", "outcome", logredact.ErrorKind(err))
+		}
 	}
 	_, err = db.ExecContext(context.WithoutCancel(ctx),
 		`INSERT INTO newznab_usage(indexer_id, day, purpose, `+col+`) VALUES (?,?,?,1)
 ON CONFLICT(indexer_id, day, purpose) DO UPDATE SET `+col+`=newznab_usage.`+col+`+1`,
 		c.indexerID(), c.today(), usagePurpose(ctx))
 	if err != nil {
-		c.log.Debug("newznab: record usage", "indexer", c.Name(), "err", err)
+		if debuggate.Enabled(context.Background(), c.log) {
+			c.log.Debug("newznab: record usage", "outcome", logredact.ErrorKind(err))
+		}
 	}
 }
 
@@ -341,7 +347,7 @@ func (m *Manager) UsageHandler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		if err != nil {
-			m.log.Warn("newznab: usage report", "err", err)
+			m.log.Warn("newznab: usage report", "outcome", logredact.ErrorKind(err))
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "usage_unavailable", "message": "Indexer usage is unavailable"}})
 			return

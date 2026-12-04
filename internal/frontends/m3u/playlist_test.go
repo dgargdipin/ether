@@ -16,7 +16,7 @@ import (
 
 func TestPlaylistEscapesChannelMetadataAndRejectsUnsafeURLs(t *testing.T) {
 	var out bytes.Buffer
-	err := writePlaylist(&out, []playlistEntry{{ID: "channel\"\n#EXTINF:bad", Name: "News\r\nInjected", Group: "News\"\r\nWeather", StreamURL: "https://ether.example/m3u/scoped"}})
+	err := writePlaylist(&out, "https://ether.example/m3u/grant/guide.xml", []playlistEntry{{ID: "channel\"\n#EXTINF:bad", Name: "News\r\nInjected", Group: "News\"\r\nWeather", StreamURL: "https://ether.example/m3u/scoped"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +29,7 @@ func TestPlaylistEscapesChannelMetadataAndRejectsUnsafeURLs(t *testing.T) {
 	}
 	for _, bad := range []string{"https://ether.example/a\nhttp://evil.example", "https://user:pass@ether.example/a", "file:///tmp/media", "/relative"} {
 		out.Reset()
-		if err := writePlaylist(&out, []playlistEntry{{StreamURL: bad}}); err == nil {
+		if err := writePlaylist(&out, "https://ether.example/m3u/grant/guide.xml", []playlistEntry{{StreamURL: bad}}); err == nil {
 			t.Fatalf("accepted unsafe URL %q", bad)
 		}
 		if out.Len() != 0 {
@@ -82,8 +82,16 @@ func TestPlaylistContainsOnlyViewerChannelsAndScopedMediaURLs(t *testing.T) {
 		if w.Code != tc.status {
 			t.Fatalf("status %d: %s", w.Code, w.Body.String())
 		}
-		if tc.status == 200 && (strings.Contains(w.Body.String(), "grant") || !strings.Contains(w.Body.String(), `tvg-id="allowed"`) || !strings.Contains(w.Body.String(), `group-title="World News"`) || strings.Contains(w.Body.String(), "Provider Raw") || !strings.Contains(w.Body.String(), "https://ether.example/m3u/sessions/lineup/opaque/YWxsb3dlZA/live/index.m3u8")) {
+		if tc.status == 200 && (!strings.HasPrefix(w.Body.String(), `#EXTM3U url-tvg="https://ether.example/m3u/grant/guide.xml" x-tvg-url="https://ether.example/m3u/grant/guide.xml"`+"\n") || !strings.Contains(w.Body.String(), `tvg-id="allowed"`) || !strings.Contains(w.Body.String(), `group-title="World News"`) || strings.Contains(w.Body.String(), "Provider Raw") || !strings.Contains(w.Body.String(), "https://ether.example/m3u/sessions/lineup/opaque/YWxsb3dlZA/live/index.m3u8")) {
 			t.Fatalf("playlist %q", w.Body.String())
+		}
+		if tc.status == 200 {
+			want := "#EXTM3U url-tvg=\"https://ether.example/m3u/grant/guide.xml\" x-tvg-url=\"https://ether.example/m3u/grant/guide.xml\"\n" +
+				"#EXTINF:-1 tvg-id=\"allowed\" tvg-name=\"News\" tvg-logo=\"https://ether.example/m3u/image/image-capability\" group-title=\"World News\",News\n" +
+				"https://ether.example/m3u/sessions/lineup/opaque/YWxsb3dlZA/live/index.m3u8\n"
+			if w.Body.String() != want {
+				t.Fatalf("playlist bytes changed:\n got %q\nwant %q", w.Body.String(), want)
+			}
 		}
 	}
 }

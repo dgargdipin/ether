@@ -18,7 +18,8 @@ vi.mock("../lib/api", async (importOriginal) => {
     apiBlob: () => Promise.reject(new Error("QR unavailable")),
   };
 });
-vi.mock("../app-context", () => ({
+vi.mock("../app-context", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../app-context")>()),
   useApp: () => ({
     dashboard: { sections: { remote: {} } },
     reloadBoot: vi.fn(),

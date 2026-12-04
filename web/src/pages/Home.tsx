@@ -477,7 +477,10 @@ const LEVEL_TONE: Record<HealthItem["level"], string> = {
  */
 function HealthRow({ h, fix = false }: { h: HealthItem; fix?: boolean }) {
   const explain = fix || (h.level !== "ok" && h.level !== "off");
-  const more = [explain ? "" : h.summary, ...h.details].filter(Boolean).join("\n");
+  const showDetails = h.id === "artwork";
+  const more = showDetails
+    ? ""
+    : [explain ? "" : h.summary, ...h.details].filter(Boolean).join("\n");
   return (
     <li className="relative rounded-md px-2 py-1 hover:bg-surface-hover" title={more || undefined}>
       <span className="flex items-center gap-2.5">
@@ -510,8 +513,19 @@ function HealthRow({ h, fix = false }: { h: HealthItem; fix?: boolean }) {
         )}
       </span>
       {explain ? (
-        <span className="block text-pretty pl-5 text-xs text-fg-muted">{h.summary}</span>
+        <span className="block text-pretty pl-5 text-xs text-fg-muted [overflow-wrap:anywhere]">
+          {h.summary}
+        </span>
       ) : null}
+      {showDetails &&
+        h.details.map((detail, i) => (
+          <span
+            key={i}
+            className="mt-1 block text-pretty pl-5 text-xs text-fg-muted [overflow-wrap:anywhere]"
+          >
+            {detail}
+          </span>
+        ))}
     </li>
   );
 }

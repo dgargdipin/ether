@@ -266,7 +266,7 @@ const tailNamesEvery = 30 * 24 * time.Hour
 // while a 30-minute walk pages through it), and rewrites the names file.
 // Records the walk did not see (undated titles read by a lean fetch) are
 // kept.
-func (c *Catalog) namesWalk(ctx context.Context, dir string) error {
+func (c *Catalog) namesWalk(ctx context.Context, dir string, types TMDBDemand) error {
 	path := filepath.Join(dir, tailNamesFile)
 	old, err := loadTailNames(path)
 	if err != nil {
@@ -278,6 +278,9 @@ func (c *Catalog) namesWalk(ctx context.Context, dir string) error {
 	sink := &namesSink{b: b}
 	cfg := c.config()
 	for _, tv := range []bool{false, true} {
+		if !types.of(tv) {
+			continue
+		}
 		spec := walkSpec{tv: tv, pass: "names", video: true, keep: func(t core.Title) bool { return !t.Adult || cfg.IncludeAdult },
 			params: tmdb.DiscoverParams{SortBy: "original_title.asc", IncludeAdult: cfg.IncludeAdult, Extra: url.Values{"include_video": {"true"}}}}
 		if err := c.walkDiscover(ctx, spec, sink); err != nil {
@@ -289,7 +292,15 @@ func (c *Catalog) namesWalk(ctx context.Context, dir string) error {
 		return err
 	}
 	c.log.Info("catalog: tail names walk", "titles", names.len())
-	return c.setMeta(ctx, "tail_names_walked", c.now().UTC().Format(time.RFC3339))
+	stamp := c.now().UTC().Format(time.RFC3339)
+	for _, tv := range []bool{false, true} {
+		if types.of(tv) {
+			if err := c.setMeta(ctx, namesWalkedKey(tv), stamp); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // tailNamesBudget bounds the lean fetches a build makes for ids the names

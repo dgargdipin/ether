@@ -1,6 +1,7 @@
 import type { PluginFailure } from "../../components/PluginFailure";
 import { apiFetch } from "../../lib/api";
-import type { Rule, TitleCard } from "../../lib/contract";
+import type { SourceDescriptor } from "../../lib/rules";
+import type { Rule, Source, TitleCard } from "../../lib/contract";
 import type { VisibilityRule } from "./browser/LibraryVisibility";
 
 /** Owner API shapes for /libraries and /plugins-setup (spec §11). */
@@ -217,6 +218,7 @@ export interface KindField {
   indexed?: boolean;
   enum?: string[];
   values?: string[];
+  rules?: boolean;
 }
 export interface MediaKind {
   key: string;
@@ -297,7 +299,10 @@ export interface CatalogueSource {
   id: string;
   name: string;
   owner: string;
-  group: "builtin" | "plugin" | "stremio";
+  group: "builtin" | "plugin" | "stremio" | "arr" | "list" | "collection";
+  descriptor?: SourceDescriptor;
+  parameters?: Source;
+  integrationId?: string;
   mediaTypes: string[];
   health: string;
   enabled: boolean;
@@ -449,13 +454,18 @@ export const librariesApi = {
         method: "POST",
       },
     ),
-  catalogueSources: (signal?: AbortSignal, options?: { includeDisabled: boolean }) =>
-    apiFetch<{ sources: CatalogueSource[] }>(
-      options?.includeDisabled
-        ? "/libraries/catalogue-sources?includeDisabled=true"
-        : "/libraries/catalogue-sources",
+  catalogueSources: (
+    signal?: AbortSignal,
+    options?: { includeDisabled?: boolean; picker?: boolean },
+  ) => {
+    const query = new URLSearchParams();
+    if (options?.includeDisabled) query.set("includeDisabled", "true");
+    if (options?.picker) query.set("picker", "true");
+    return apiFetch<{ sources: CatalogueSource[] }>(
+      `/libraries/catalogue-sources${query.size ? `?${query}` : ""}`,
       { signal },
-    ).then((r) => r.sources),
+    ).then((r) => r.sources);
+  },
   list: (signal?: AbortSignal) =>
     apiFetch<{ libraries: Library[] }>("/libraries/list", { method: "POST", signal }).then(
       (r) => r.libraries,

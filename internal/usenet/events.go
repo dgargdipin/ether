@@ -11,19 +11,36 @@ import (
 const usenetSaturatedCooldown = 30 * time.Second
 
 func (p *pool) wireEvents() {
-	if p == nil || p.o == nil || p.o.Events == nil {
+	if p == nil {
 		return
 	}
-	bus := p.o.Events
 	provID := p.key
 	provName := providerLabel(p.cfg)
-	corr := events.WithCorrelation(events.Correlation{SourceID: provID})
 
 	p.brk.onTransition = func(prevState, curState string, backoff, outageDur time.Duration, err error) {
 		errText := ""
 		if err != nil {
 			errText = err.Error()
 		}
+		connectFailures := p.brk.connectFailCount()
+		if curState == StateOK {
+			p.log.Info("usenet: provider breaker state changed",
+				"state", curState,
+				"last_error", errText,
+				"connect_failures", connectFailures,
+			)
+		} else {
+			p.log.Warn("usenet: provider breaker state changed",
+				"state", curState,
+				"last_error", errText,
+				"connect_failures", connectFailures,
+			)
+		}
+		if p.o == nil || p.o.Events == nil {
+			return
+		}
+		bus := p.o.Events
+		corr := events.WithCorrelation(events.Correlation{SourceID: provID})
 		switch curState {
 		case StateBackoff:
 			_ = bus.PublishTyped(events.EventProviderServiceOutage, events.ProviderServiceOutagePayload{
@@ -57,6 +74,12 @@ func (p *pool) wireEvents() {
 			}
 		}
 	}
+
+	if p.o == nil || p.o.Events == nil {
+		return
+	}
+	bus := p.o.Events
+	corr := events.WithCorrelation(events.Correlation{SourceID: provID})
 
 	var lastSatNs atomic.Int64
 	p.sem.onSaturated = func(active, maxConns, waiting int) {

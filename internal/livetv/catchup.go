@@ -154,8 +154,9 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 	c.Transcode = c.Transcode || policy.Transcode
 	info.ID = liveSessionID()
 	if caps.Remote && s.o.RemoteUploadCap != nil {
-		if limit, fromBudget := s.o.RemoteUploadCap(ctx, info.ID, true, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
+		if limit, fromBudget := s.o.RemoteUploadCap(ctx, info.ID, caps, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 			caps.MaxBitrateKbps = limit
+			caps.UploadBudgetCapKbps = limit
 		}
 	}
 	if clientSessionID == "" {
@@ -370,9 +371,13 @@ func (s *Service) openCatchUp(ctx context.Context, ss *session, info CatchUpInfo
 		dec.Container = transcode.ContainerFMP4
 		opened.info.Decision = dec
 	}
+	// Plex reloads HLS and can open a fresh range for an unbuffered seek.
+	// Start-over stitches provider ranges, and continuous TS consumers
+	// read a single snapshot, so keep their existing playlist contract.
 	opened.hls, err = tc.StartHLS(ss.ctx, core.HLSRequest{
 		SessionID: info.ID + "-" + info.MediaGeneration, MediaGeneration: info.MediaGeneration, InputURL: input.url,
 		Info: *probe, Decision: dec, SegmentDuration: cut, Protocol: protocol, ArchiveInput: true, OpenArchiveRange: opened.openRange(s, ss), NoVideoTranscode: ss.caps.NoVideoTranscode,
+		MeasuredArchive: !info.StartOver && ss.caps.Protocol == "plex",
 	})
 	if err != nil {
 		if errors.Is(err, frontend.ErrTooManyTranscodes) || errors.Is(err, frontend.ErrTranscodeCapacity) || errors.Is(err, frontend.ErrVideoTranscodingDisabled) {

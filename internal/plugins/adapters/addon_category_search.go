@@ -32,12 +32,12 @@ const sourceSearchRoute = "/ether/search"
 var _ newznab.CategoryBackend = (*addonBackend)(nil)
 
 // AnswersCategories implements newznab.CategoryBackend.
-func (b *addonBackend) AnswersCategories(ctx context.Context, cats []int) bool {
+func (b *addonBackend) AnswersCategories(ctx context.Context, cats []int) (bool, error) {
 	_, rec, err := b.record(ctx)
-	if err != nil || !rec.Enabled {
-		return false
+	if err != nil {
+		return false, err
 	}
-	return rec.Manifest.SourceSearch().AnswersCategories(cats)
+	return rec.Enabled && rec.Manifest.SourceSearch().AnswersCategories(cats), nil
 }
 
 // categorySearch asks the plugin's search route once.
@@ -49,7 +49,7 @@ func (b *addonBackend) categorySearch(ctx context.Context, mgr *plugins.Manager,
 	}
 	cats := decl.MatchCategories(requested)
 	if len(cats) == 0 {
-		return nil, fmt.Errorf("indexer %q does not support category searches", rec.Name)
+		return nil, fmt.Errorf("indexer %q: %w", rec.Name, newznab.ErrCategoryUnsupported)
 	}
 	if err := reserve(ctx, "hit"); err != nil {
 		return nil, err

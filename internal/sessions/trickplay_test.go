@@ -78,7 +78,7 @@ func TestBorrowedTrickplayRevalidatesBeforeTiles(t *testing.T) {
 	}
 	access := frontend.SessionAccess{Viewer: viewer, Device: core.Device{ID: "dev"}, Protocol: "jellyfin"}
 	offer, ok := b.TrickplayOffer(context.Background(), access, item)
-	if !ok || offer.Width != 8 || offer.Height != 4 || offer.Columns != 10 || offer.Count != 2 || offer.Interval != 10*time.Second {
+	if !ok || offer.Width != 8 || offer.Height != 4 || offer.Columns != 5 || offer.Rows != 2 || offer.Count != 2 || offer.Interval != 10*time.Second {
 		t.Fatalf("%+v %v", offer, ok)
 	}
 	sheet, err := b.TrickplaySheet(context.Background(), access, item, 0)

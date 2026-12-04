@@ -16,3 +16,6 @@ func WithBuffering(restartAhead, maxAhead, keepBehind time.Duration) Option {
 		o.restartAhead, o.maxAhead, o.keepBehind = restartAhead, maxAhead, keepBehind
 	}
 }
+
+// WithClock supplies a clock for offline acceptance tests of idle and pause expiry.
+func WithClock(now func() time.Time) Option { return withNow(now) }

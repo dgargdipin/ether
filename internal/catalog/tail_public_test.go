@@ -54,7 +54,7 @@ func TestTailExportsStayDormantWithoutAPIKey(t *testing.T) {
 			if _, ok := c.tailEntry(key); !ok {
 				t.Fatal("configured TMDB did not build the tail index")
 			}
-			if c.getMeta(t.Context(), "tail_names_walked") == "" {
+			if c.getMeta(t.Context(), "tail_names_walked_movie") == "" {
 				t.Fatal("names walk did not resume after configuring TMDB")
 			}
 

@@ -3,6 +3,7 @@ package transcode
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -70,8 +71,16 @@ func (m *Manager) acquirePrioritySlotForGroup(ctx context.Context, p SlotPriorit
 	} else {
 		m.downloadEncodes++
 	}
+	releaseCalibration := vaapiCalibration.beginEncode()
 	var once sync.Once
-	release = func() { once.Do(func() { m.mu.Lock(); m.releaseSlotLocked(holder); m.mu.Unlock() }) }
+	release = func() {
+		once.Do(func() {
+			m.mu.Lock()
+			m.releaseSlotLocked(holder)
+			m.mu.Unlock()
+			releaseCalibration()
+		})
+	}
 	return jobCtx, holder, release, nil
 }
 
@@ -140,20 +149,23 @@ func (m *Manager) waitViewerSlotLocked(ctx context.Context, retired <-chan struc
 			return context.Canceled
 		default:
 		}
-		if m.slotViewers.Front() == turn {
-			if group == "" || m.groupEncodingCountLocked(group) < maxMultiviewGroupEncoders {
-				for m.transcodeFullLocked(group, "") && m.preemptBackgroundLocked() {
-				}
-			}
-			if !m.transcodeFullLocked(group, "") {
-				return nil
-			}
+		if m.slotViewers.Front() == turn && m.viewerSlotAvailableLocked(group, "") {
+			return nil
 		}
 		if !wait {
 			return m.encoderCapacityErrorLocked()
 		}
 		m.waitSlotChangeLocked(ctx, retired)
 	}
+}
+
+// Only the next eligible viewer can preempt background work.
+func (m *Manager) viewerSlotAvailableLocked(group, except string) bool {
+	if group == "" || m.groupEncodingCountLocked(group) < maxMultiviewGroupEncoders {
+		for m.transcodeFullLocked(group, except) && m.preemptBackgroundLocked() {
+		}
+	}
+	return !m.transcodeFullLocked(group, except)
 }
 
 func (m *Manager) setSlotGroup(h *transcodeSlot, multiviewGroup string) {
@@ -228,12 +240,63 @@ func (m *Manager) VideoEncoderBusy(group string) bool {
 	return m.transcodeFullLocked(group, "") || m.slotViewers.Len() > 0
 }
 
+// reserveAdaptiveRunLocked charges an adaptive encode at first media demand.
+// It lets in-flight slot releases complete without blocking session retirement
+// or letting the pending start outlive the request.
+func (s *Session) reserveAdaptiveRunLocked(ctx context.Context, sequence, segment int, wait bool) error {
+	const mediaSlotWait = 2 * time.Second
+	bounded, cancel := context.WithTimeout(ctx, mediaSlotWait)
+	defer cancel()
+	m := s.m
+	group := s.encoder.multiviewGroup
+	waited := false
+	started := time.Now()
+	for {
+		if err := s.startOwnershipLocked(sequence, segment); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return errStartInterrupted
+		}
+		if m.slotViewers.Len() == 0 && m.viewerSlotAvailableLocked(group, s.id) {
+			s.encoder.encoding.Store(true)
+			m.mu.Unlock()
+			if waited {
+				s.log.Debug("adaptive encoder slot acquired", "segment", segment, "wait", time.Since(started))
+			}
+			return nil
+		}
+		if !wait || bounded.Err() != nil {
+			err := fmt.Errorf("adaptive encoder admission (limit=%d, queued viewers=%d): %w",
+				m.cfg.MaxTranscodes, m.slotViewers.Len(), m.encoderCapacityErrorLocked())
+			m.mu.Unlock()
+			return err
+		}
+		waited = true
+		s.mu.Unlock()
+		m.waitSlotChangeLocked(bounded, s.encoder.cancel)
+		m.mu.Unlock()
+		s.mu.Lock()
+	}
+}
+
 // EncoderCapacityError carries a snapshot of the local budget at rejection.
 // Viewers is for owner diagnostics only.
 type EncoderCapacityError struct {
 	Running int
 	Viewers []string
 }
+
+// VideoEncoderCapacityAdvice is shared by admission and media delivery.
+const VideoEncoderCapacityAdvice = "Try again when one frees up, or choose Original if your device can play it."
+
+// VideoEncoderCapacityText is the English refusal when resuming media delivery.
+const VideoEncoderCapacityText = "All video conversion slots are in use. " + VideoEncoderCapacityAdvice
 
 func (*EncoderCapacityError) Error() string { return ErrTooManyTranscodes.Error() }
 func (*EncoderCapacityError) Unwrap() error { return ErrTooManyTranscodes }
@@ -259,7 +322,7 @@ func (m *Manager) admitStartEncoding(ctx context.Context, req core.HLSRequest, l
 		return errors.New("transcode: manager closed")
 	}
 	videoOff := func() bool {
-		return !req.LiveInput && (req.NoVideoTranscode || m.cfg.VideoTranscodingOff())
+		return videoOffForRequest(m.cfg, req)
 	}
 	if !encoding {
 		life.viewer = req.EncoderViewer

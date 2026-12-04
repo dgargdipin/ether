@@ -478,3 +478,27 @@ func TestRepostGroupingOneGrabOneSlotAndQuietFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestRaisingDionLegacyTVDBReleaseIdentity(t *testing.T) {
+	const name = "Raising.Dion.S01E09.ISSUE.109.Storm.Killer.2160p.NF.WEB-DL.DDP5.1.Atmos.H.265-POWER"
+	req := core.SearchRequest{
+		Type: core.TypeEpisode, Title: "Raising Dion", Year: 2019, Season: 1, Episode: 9,
+		EpisodeTitle: "ISSUE #109: Storm Killer",
+		IDs:          core.IDs{TMDB: 93392, IMDB: "tt7826108", TVDB: 473968},
+	}
+	episode := &core.Title{Type: core.TypeEpisode, ShowTitle: req.Title, ShowIDs: req.IDs}
+	rel := parsedEpisodeRel("raising-dion", name, 2400)
+	rel.TitleIDs = core.IDs{TVDB: 335985}
+	if got := rejectIdentity(rel, episode, req, "en-US"); got != "indexer title identifier mismatch" {
+		t.Fatalf("unverified TVDB discrepancy: %q", got)
+	}
+	rel.TitleIDs.IMDB = req.IDs.IMDB
+	rel.TitleIDs.TMDB = req.IDs.TMDB
+	if got := rejectIdentity(rel, episode, req, "en-US"); got != "" {
+		t.Fatalf("corroborated release rejected: %q", got)
+	}
+	req.Episode = 8
+	if got := rejectIdentity(rel, episode, req, "en-US"); got == "" {
+		t.Fatal("S01E09 release also accepted for S01E08")
+	}
+}

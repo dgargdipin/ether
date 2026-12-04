@@ -198,7 +198,7 @@ func parseM3U(r io.Reader, sourceID string) ([]Channel, m3uStats, error) {
 				name = strings.TrimSpace(line[comma+1:])
 			}
 			pendingArchive = m3uArchiveAttrs(attrs, archiveDefaults)
-			pending = &Channel{Name: name, TvgName: attrs["tvg-name"], Number: attrs["tvg-chno"], Logo: attrs["tvg-logo"], GuideID: attrs["tvg-id"], ProviderGuideID: attrs["tvg-id"], Group: attrs["group-title"], SourceID: sourceID, Kind: "iptv", Enabled: true}
+			pending = &Channel{Name: name, TvgName: attrs["tvg-name"], Number: attrs["tvg-chno"], Logo: strings.TrimSpace(attrs["tvg-logo"]), GuideID: attrs["tvg-id"], ProviderGuideID: attrs["tvg-id"], Group: attrs["group-title"], SourceID: sourceID, Kind: "iptv", Enabled: true}
 			continue
 		}
 		if pending != nil && strings.HasPrefix(line, "#EXTVLCOPT:") {
@@ -287,18 +287,25 @@ type xmlEpisodeNum struct {
 	System string `xml:"system,attr"`
 	Value  string `xml:",chardata"`
 }
-type xmlProgramme struct {
-	Channel    string          `xml:"channel,attr"`
-	Start      string          `xml:"start,attr"`
-	Stop       string          `xml:"stop,attr"`
-	Title      []xmlText       `xml:"title"`
-	Desc       []xmlText       `xml:"desc"`
-	SubTitle   []xmlText       `xml:"sub-title,omitempty"`
-	Category   []xmlText       `xml:"category,omitempty"`
+
+// xmlProgrammeFacts retains the source representation for stored uploads.
+type xmlProgrammeFacts struct {
 	Date       string          `xml:"date,omitempty"`
 	EpisodeNum []xmlEpisodeNum `xml:"episode-num,omitempty"`
 	New        *struct{}       `xml:"new,omitempty"`
-	Rating     []struct {
+	Premiere   *xmlText        `xml:"premiere,omitempty"`
+}
+
+type xmlProgramme struct {
+	Channel  string    `xml:"channel,attr"`
+	Start    string    `xml:"start,attr"`
+	Stop     string    `xml:"stop,attr"`
+	Title    []xmlText `xml:"title"`
+	Desc     []xmlText `xml:"desc"`
+	SubTitle []xmlText `xml:"sub-title,omitempty"`
+	Category []xmlText `xml:"category,omitempty"`
+	xmlProgrammeFacts
+	Rating []struct {
 		Value string `xml:"value"`
 	} `xml:"rating"`
 	Icon struct {
@@ -373,10 +380,11 @@ func ParseXMLTV(r io.Reader) (XMLGuide, error) {
 // XMLTV's content model puts every <channel> before the first <programme>, so
 // candidates are found without buffering programmes or reading twice.
 type guideFilter struct {
-	From, Until time.Time
-	ArchiveFrom map[string]time.Time
-	IDs         map[string]struct{}
-	Resolve     func(channels map[string]Channel, names map[string][]string) map[string]struct{}
+	From, Until     time.Time
+	ArchiveFrom     map[string]time.Time
+	keepUploadFacts bool
+	IDs             map[string]struct{}
+	Resolve         func(channels map[string]Channel, names map[string][]string) map[string]struct{}
 }
 
 func (f guideFilter) timed() bool { return !f.From.IsZero() }
@@ -569,9 +577,6 @@ func parseXMLTV(r io.Reader, f guideFilter) (XMLGuide, bool, error) {
 					item.Year = year
 				}
 			}
-			if len(p.SubTitle) > 0 {
-				item.EpisodeTitle = p.SubTitle[0].Value
-			}
 			for _, category := range p.Category {
 				genre := strings.TrimSpace(category.Value)
 				if genre != "" && !slices.Contains(item.Genres, genre) {
@@ -595,7 +600,13 @@ func parseXMLTV(r io.Reader, f guideFilter) (XMLGuide, bool, error) {
 			if len(p.Rating) > 0 {
 				item.Rating = p.Rating[0].Value
 			}
-			g.Programmes = append(g.Programmes, Programme{ID: stableID(p.Channel, p.Start), ChannelID: p.Channel, Start: start, End: end, Item: item})
+			applyXMLTVEpisode(&item, p)
+			programme := Programme{ID: stableID(p.Channel, p.Start), ChannelID: p.Channel, Start: start, End: end, Item: item}
+			if f.keepUploadFacts {
+				facts := p.xmlProgrammeFacts
+				programme.xmltvFacts = &facts
+			}
+			g.Programmes = append(g.Programmes, programme)
 		}
 	}
 	if err := limited.overflow(); err != nil {
@@ -634,6 +645,7 @@ func xmlAttr(el xml.StartElement, name string) string {
 // is the trimmed document rather than the provider's full dump.
 func formatXMLTV(g XMLGuide) (string, error) {
 	var b strings.Builder
+	enc := xml.NewEncoder(&b)
 	b.WriteString(xml.Header)
 	b.WriteString("<tv>")
 	ids := make([]string, 0, len(g.Channels))
@@ -692,8 +704,10 @@ func formatXMLTV(g XMLGuide) (string, error) {
 			}
 			b.WriteString("</desc>")
 		}
-		if p.Item.Year > 0 {
-			fmt.Fprintf(&b, "<date>%d</date>", p.Item.Year)
+		if facts := p.xmltvFacts; facts != nil && facts.Date != "" {
+			if err := enc.EncodeElement(facts.Date, xml.StartElement{Name: xml.Name{Local: "date"}}); err != nil {
+				return "", err
+			}
 		}
 		for _, genre := range p.Item.Genres {
 			b.WriteString("<category>")
@@ -708,6 +722,21 @@ func formatXMLTV(g XMLGuide) (string, error) {
 				return "", err
 			}
 			b.WriteString(`"/>`)
+		}
+		if facts := p.xmltvFacts; facts != nil {
+			for _, number := range facts.EpisodeNum {
+				if err := enc.EncodeElement(number, xml.StartElement{Name: xml.Name{Local: "episode-num"}}); err != nil {
+					return "", err
+				}
+			}
+			if facts.Premiere != nil {
+				if err := enc.EncodeElement(facts.Premiere, xml.StartElement{Name: xml.Name{Local: "premiere"}}); err != nil {
+					return "", err
+				}
+			}
+			if facts.New != nil {
+				b.WriteString("<new/>")
+			}
 		}
 		if p.Item.Rating != "" {
 			b.WriteString("<rating><value>")

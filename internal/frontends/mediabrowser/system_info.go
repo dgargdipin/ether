@@ -303,9 +303,6 @@ func (i *instance) systemStorage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) dataDir() string {
-	if i.host.ClientsDir != "" {
-		return filepath.Dir(filepath.Clean(i.host.ClientsDir))
-	}
 	if i.host.CacheDir != "" {
 		clean := filepath.Clean(i.host.CacheDir)
 		frontendsDir := filepath.Dir(clean)
@@ -313,6 +310,9 @@ func (i *instance) dataDir() string {
 		if filepath.Base(frontendsDir) == "frontends" && filepath.Base(cacheDir) == "cache" {
 			return filepath.Dir(cacheDir)
 		}
+	}
+	if i.host.ClientsDir != "" {
+		return filepath.Dir(filepath.Clean(i.host.ClientsDir))
 	}
 	return ""
 }

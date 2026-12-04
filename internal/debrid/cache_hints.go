@@ -29,12 +29,33 @@ type CacheHinter interface {
 	CacheHints(ctx context.Context, cands []CacheHintCandidate, found func(map[string][]string))
 }
 
+// SearchCacheHinter is a CacheHinter whose sources may also be asked when a
+// title's search completes (plugins with the debrid_cache_hints_search
+// capability). SearchReady reports, without any I/O, whether any source
+// would be asked about the title named by key now. SearchCacheHints asks
+// them about it as CacheHints does, checking each source again as it
+// starts, and skips a source asked about that title recently or busy.
+type SearchCacheHinter interface {
+	SearchReady(key string) bool
+	SearchCacheHints(ctx context.Context, key string, cands []CacheHintCandidate, found func(map[string][]string))
+}
+
 const (
 	// cacheHintDeadline bounds the whole ask, from the first read to the
 	// last hint written; Play never waits longer.
 	cacheHintDeadline = 500 * time.Millisecond
 	// maxCacheHintTorrents is the shortlist preparation looks at.
 	maxCacheHintTorrents = 12
+	// searchCacheHintDeadline bounds a search-time ask the same way
+	// (wasm.CacheHintSearchDeadline is the plugin side of it).
+	searchCacheHintDeadline = 2 * time.Second
+	// maxSearchCacheHintTorrents is the most torrents a search-time ask
+	// names.
+	maxSearchCacheHintTorrents = 100
+	// searchHintWorkers run the search-time asks; searchHintQueue more
+	// wait. An ask that finds the queue full is dropped.
+	searchHintWorkers = 2
+	searchHintQueue   = 16
 )
 
 // SetCacheHinter attaches the cache-hint sources; nil detaches them.
@@ -97,15 +118,217 @@ func (x *Indexer) askCacheHints(ctx context.Context, out []core.Release) {
 			continue
 		}
 		seen[hash] = len(all)
-		all = append(all, CacheHintCandidate{InfoHash: hash, Private: r.Private})
+		// A hash this process saw a private copy of is sent as private.
+		all = append(all, CacheHintCandidate{InfoHash: hash, Private: r.Private || core.PrivateHashSeen(hash)})
 	}
 	if len(all) == 0 {
 		return
 	}
-	hctx, cancel := context.WithTimeout(ctx, cacheHintDeadline)
+	x.svc.askHints(ctx, cacheHintDeadline, lead, all, h.CacheHints)
+}
+
+// AskSearchCacheHints asks the search-time cache-hint sources about a
+// title's completed search results, for the providers that have no answer
+// of their own: up to maxSearchCacheHintTorrents distinct torrent hashes,
+// lower case, in the order found. A hash is left out if any copy of it in
+// rels, fallbacks included, is marked private, wherever that copy comes, or
+// if the search's gather (core.SearchGather.PrivateHashes) or this process
+// (core.PrivateHashSeen) saw a private copy of it that a de-duplication or
+// filter dropped before rels.
+// key names the title (and episode); without one, or when no source would
+// be asked about it now, nothing is read or asked. A lead known cached
+// does not end the round. The caller decides when a search asks.
+//
+// It only picks the hashes and hands the ask to the background runner,
+// then returns: the caller never waits, and its results are ranked with
+// the hints already known. The ask runs on the service's own context,
+// with ctx's purpose and background budget but not its cancellation; one
+// searchCacheHintDeadline covers the reads, the ask and the writes, as on
+// Play: each positive for a pair it asked about goes through ApplyHints as
+// it arrives, for later reads to see, and nothing is written after the
+// deadline. An ask for a key already queued or running, or one that finds
+// the queue full or the service closed, is dropped and reserves nothing.
+func (s *Service) AskSearchCacheHints(ctx context.Context, rels []core.Release, key string) {
+	if len(rels) == 0 || key == "" || ctx.Err() != nil || !s.Enabled() {
+		return
+	}
+	h, ok := s.cacheHinter().(SearchCacheHinter)
+	if !ok || !h.SearchReady(key) {
+		return
+	}
+	// skip holds the hashes not to send: every private one, before the
+	// cap, then each one already listed.
+	skip := map[string]bool{}
+	for _, hash := range core.SearchGatherFrom(ctx).PrivateHashes() {
+		skip[hash] = true
+	}
+	var private func([]core.Release)
+	private = func(rels []core.Release) {
+		for _, r := range rels {
+			if r.Private {
+				skip[strings.ToLower(r.InfoHash)] = true
+			}
+			private(r.Fallbacks)
+		}
+	}
+	private(rels)
+	var all []CacheHintCandidate
+	for _, r := range rels {
+		if len(all) == maxSearchCacheHintTorrents {
+			break
+		}
+		hash := strings.ToLower(r.InfoHash)
+		if r.Protocol != core.ProtocolTorrent || hash == "" || skip[hash] || core.PrivateHashSeen(hash) {
+			continue
+		}
+		skip[hash] = true
+		all = append(all, CacheHintCandidate{InfoHash: hash})
+	}
+	if len(all) == 0 {
+		return
+	}
+	s.hintJobs.enqueue(ctx, key, func(ctx context.Context) {
+		// A private copy learned while the ask waited counts too.
+		all := slices.DeleteFunc(all, func(c CacheHintCandidate) bool { return core.PrivateHashSeen(c.InfoHash) })
+		if len(all) == 0 || !h.SearchReady(key) {
+			return
+		}
+		s.askHints(ctx, searchCacheHintDeadline, "", all, func(ctx context.Context, cands []CacheHintCandidate, found func(map[string][]string)) {
+			// The last check, after the account reads and right before
+			// the plugins are called.
+			cands = slices.DeleteFunc(slices.Clone(cands), func(c CacheHintCandidate) bool { return core.PrivateHashSeen(c.InfoHash) })
+			if len(cands) > 0 {
+				h.SearchCacheHints(ctx, key, cands, found)
+			}
+		})()
+	})
+}
+
+// Close stops the search-time asks: queued ones are dropped, running ones
+// cancelled and waited for. It is safe to call more than once.
+func (s *Service) Close() { s.hintJobs.close() }
+
+// WaitSearchCacheHints blocks until no search-time ask is queued or
+// running, or the service is closed, so a test can look at an ask's
+// effect.
+func (s *Service) WaitSearchCacheHints() { s.hintJobs.wait() }
+
+// hintRunner runs the search-time asks: searchHintWorkers at a time,
+// searchHintQueue more waiting, at most one queued or running per key. Its
+// workers start with the first ask.
+type hintRunner struct {
+	mu     sync.Mutex
+	idle   sync.Cond
+	ctx    context.Context
+	cancel context.CancelFunc
+	jobs   chan hintJob
+	keys   map[string]bool // queued or running
+	closed bool
+	wg     sync.WaitGroup
+}
+
+type hintJob struct {
+	key string
+	src context.Context // the purpose and budget the ask runs with
+	run func(context.Context)
+}
+
+// enqueue hands run to a worker, unless key is already queued or running,
+// the queue is full or the runner closed.
+func (r *hintRunner) enqueue(src context.Context, key string, run func(context.Context)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.keys[key] {
+		return
+	}
+	if r.jobs == nil {
+		r.ctx, r.cancel = context.WithCancel(context.Background())
+		r.jobs = make(chan hintJob, searchHintQueue)
+		r.keys = map[string]bool{}
+		r.idle.L = &r.mu
+		for range searchHintWorkers {
+			r.wg.Add(1)
+			go r.work()
+		}
+	}
+	select {
+	case r.jobs <- hintJob{key: key, src: src, run: run}:
+		r.keys[key] = true
+	default:
+	}
+}
+
+func (r *hintRunner) work() {
+	defer r.wg.Done()
+	for {
+		select {
+		case <-r.ctx.Done():
+			return
+		case j := <-r.jobs:
+			if r.ctx.Err() == nil {
+				j.run(core.InheritBackground(core.InheritIndexerPurpose(r.ctx, j.src), j.src))
+			}
+			r.mu.Lock()
+			delete(r.keys, j.key)
+			if len(r.keys) == 0 {
+				r.idle.Broadcast()
+			}
+			r.mu.Unlock()
+		}
+	}
+}
+
+// close drops the queued jobs, releasing their contexts, cancels the
+// running ones and waits for them; every caller returns only after that
+// wait.
+func (r *hintRunner) close() {
+	r.mu.Lock()
+	var cancel context.CancelFunc
+	if !r.closed {
+		r.closed = true
+		cancel = r.cancel
+		for drained := false; !drained; {
+			select {
+			case j := <-r.jobs:
+				delete(r.keys, j.key)
+			default:
+				drained = true
+			}
+		}
+		if r.idle.L != nil {
+			r.idle.Broadcast()
+		}
+	}
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	r.wg.Wait()
+}
+
+func (r *hintRunner) wait() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for len(r.keys) > 0 && !r.closed {
+		r.idle.Wait()
+	}
+}
+
+// askHints is one round under deadline: the reads (cacheHintCandidates with
+// lead), the ask and the writes. A read still blocked at the deadline ends
+// the round. The returned wait blocks until the round's reads and ask have
+// returned, which may be after the round ended.
+func (s *Service) askHints(ctx context.Context, deadline time.Duration, lead string, all []CacheHintCandidate, ask func(context.Context, []CacheHintCandidate, func(map[string][]string))) (wait func()) {
+	hctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
+	var wg sync.WaitGroup
+	wait = wg.Wait
 	read := make(chan []CacheHintCandidate, 1)
-	go func() { read <- x.svc.cacheHintCandidates(hctx, lead, all) }()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		read <- s.cacheHintCandidates(hctx, lead, all)
+	}()
 	var cands []CacheHintCandidate
 	select {
 	case cands = <-read:
@@ -145,13 +368,15 @@ func (x *Indexer) askCacheHints(ctx context.Context, out []core.Release) {
 		}
 		mu.Unlock()
 		if len(hinted) > 0 {
-			x.svc.ApplyHints(hctx, hinted) // writes nothing once hctx ended
+			s.ApplyHints(hctx, hinted) // writes nothing once hctx ended
 		}
 	}
 	done := make(chan struct{})
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		defer close(done)
-		h.CacheHints(hctx, slices.Clone(cands), found)
+		ask(hctx, slices.Clone(cands), found)
 	}()
 	select {
 	case <-done:
@@ -160,6 +385,7 @@ func (x *Indexer) askCacheHints(ctx context.Context, out []core.Release) {
 	mu.Lock()
 	open = false
 	mu.Unlock()
+	return
 }
 
 // cacheHintCandidates does the reads before an ask: nil when the lead is
@@ -188,6 +414,9 @@ func (s *Service) cacheHintCandidates(ctx context.Context, lead string, all []Ca
 			}
 			all[i].ProviderKinds = append(all[i].ProviderKinds, kind)
 		}
+	}
+	if s.hintsReadHook != nil {
+		s.hintsReadHook()
 	}
 	if ctx.Err() != nil {
 		return nil

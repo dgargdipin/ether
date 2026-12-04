@@ -153,16 +153,17 @@ func (s *Servers) Close() error {
 // PMSServer is one configured server as the owner console shows it. It never
 // carries a token.
 type PMSServer struct {
-	ID        int64        `json:"id"`
-	Name      string       `json:"name"`
-	URL       string       `json:"url"`
-	MachineID string       `json:"machineId"`
-	Version   string       `json:"version"`
-	Owner     string       `json:"owner"`
-	StepAside bool         `json:"stepAside"`
-	CheckedAt int64        `json:"checkedAt"`
-	Problem   string       `json:"problem"`
-	Viewers   []PMSMapping `json:"viewers"`
+	ID           int64        `json:"id"`
+	Name         string       `json:"name"`
+	URL          string       `json:"url"`
+	MachineID    string       `json:"machineId"`
+	Version      string       `json:"version"`
+	Owner        string       `json:"owner"`
+	StepAside    bool         `json:"stepAside"`
+	SharesUplink bool         `json:"sharesUplink"`
+	CheckedAt    int64        `json:"checkedAt"`
+	Problem      string       `json:"problem"`
+	Viewers      []PMSMapping `json:"viewers"`
 	// StepAsideStatus explains what the step-aside scan last did, so the
 	// console can show whether the held set is complete or still converging.
 	// Nil when step-aside is off.
@@ -500,10 +501,11 @@ func (s *Servers) List(ctx context.Context) ([]PMSServer, error) {
 // coordinator to query /status/sessions without adding another URL/token
 // configuration surface).
 type LinkedServer struct {
-	MachineID string
-	Name      string
-	BaseURL   string
-	Token     string
+	MachineID    string
+	Name         string
+	BaseURL      string
+	Token        string
+	SharesUplink bool
 }
 
 // LinkedServers returns configured Plex Media Servers with their decrypted
@@ -512,7 +514,7 @@ func (s *Servers) LinkedServers(ctx context.Context) ([]LinkedServer, error) {
 	if s == nil || s.db == nil || !s.syncEnabled() {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT name,base_url,token,machine_id FROM plexwatch_pms ORDER BY id LIMIT ?`, pmsMaxServers*2)
+	rows, err := s.db.QueryContext(ctx, `SELECT name,base_url,token,machine_id,shares_uplink FROM plexwatch_pms ORDER BY id LIMIT ?`, pmsMaxServers*2)
 	if err != nil {
 		return nil, err
 	}
@@ -520,7 +522,8 @@ func (s *Servers) LinkedServers(ctx context.Context) ([]LinkedServer, error) {
 	var out []LinkedServer
 	for rows.Next() {
 		var name, baseURL, sealed, machineID string
-		if err := rows.Scan(&name, &baseURL, &sealed, &machineID); err != nil {
+		var sharesUplink int
+		if err := rows.Scan(&name, &baseURL, &sealed, &machineID, &sharesUplink); err != nil {
 			return nil, err
 		}
 		tok, err := s.open(sealed, machineID)
@@ -528,21 +531,34 @@ func (s *Servers) LinkedServers(ctx context.Context) ([]LinkedServer, error) {
 			continue
 		}
 		out = append(out, LinkedServer{
-			MachineID: machineID,
-			Name:      name,
-			BaseURL:   strings.TrimRight(baseURL, "/"),
-			Token:     tok,
+			MachineID:    machineID,
+			Name:         name,
+			BaseURL:      strings.TrimRight(baseURL, "/"),
+			Token:        tok,
+			SharesUplink: sharesUplink != 0,
 		})
 	}
 	return out, rows.Err()
 }
 
+// SetSharesUplink records the owner's topology declaration for this link.
+func (s *Servers) SetSharesUplink(ctx context.Context, id int64, shared bool) (PMSServer, error) {
+	flag := 0
+	if shared {
+		flag = 1
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE plexwatch_pms SET shares_uplink=? WHERE id=?`, flag, id); err != nil {
+		return PMSServer{}, err
+	}
+	return s.Server(ctx, id)
+}
+
 // Server returns one server and its mappings.
 func (s *Servers) Server(ctx context.Context, id int64) (PMSServer, error) {
 	var srv PMSServer
-	var stepAside int
-	err := s.db.QueryRowContext(ctx, `SELECT id,name,base_url,machine_id,version,owner_name,step_aside,checked_at,problem FROM plexwatch_pms WHERE id=?`, id).
-		Scan(&srv.ID, &srv.Name, &srv.URL, &srv.MachineID, &srv.Version, &srv.Owner, &stepAside, &srv.CheckedAt, &srv.Problem)
+	var stepAside, sharesUplink int
+	err := s.db.QueryRowContext(ctx, `SELECT id,name,base_url,machine_id,version,owner_name,step_aside,shares_uplink,checked_at,problem FROM plexwatch_pms WHERE id=?`, id).
+		Scan(&srv.ID, &srv.Name, &srv.URL, &srv.MachineID, &srv.Version, &srv.Owner, &stepAside, &sharesUplink, &srv.CheckedAt, &srv.Problem)
 	if errors.Is(err, sql.ErrNoRows) {
 		return srv, core.ErrNotFound
 	}
@@ -550,6 +566,7 @@ func (s *Servers) Server(ctx context.Context, id int64) (PMSServer, error) {
 		return srv, err
 	}
 	srv.StepAside = stepAside != 0
+	srv.SharesUplink = sharesUplink != 0
 	if srv.StepAside {
 		status, err := s.stepAsideStatus(ctx, id)
 		if err != nil {

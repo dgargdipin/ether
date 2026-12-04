@@ -173,7 +173,8 @@ func TestContinuousPlayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	time.Sleep(20 * time.Second)
+	prewarm := d.(*continuousDecoder).frames
+	waitFor(t, "decoder to fill its prewarm queue", func() bool { return len(prewarm) == cap(prewarm) })
 	for range 12 {
 		f, err := d.Next(ctx)
 		if err != nil {

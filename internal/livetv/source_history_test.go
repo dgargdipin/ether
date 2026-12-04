@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -51,6 +52,16 @@ func TestSourceHistoryPersistsAcrossRestart(t *testing.T) {
 	first.recordSourceHealth("ch", src, providerResponseError(458), false)
 	first.noteSourceEvidence("ch", src, SourceEvidence{Media: 30 * time.Minute, DamageEvents: 90, KeyframeGap: 9 * time.Second, Stalls: 2, newSession: true})
 	first.noteSourceMode("ch", src, "copy", "escalated")
+	factsSession := &session{
+		inputSource: src, inputURL: src.URL,
+		info: SessionInfo{Channel: Channel{ID: "ch"}, MediaInfo: &core.MediaInfo{
+			Container: "mpegts", Streams: []core.StreamInfo{
+				{Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+				{Type: "audio", Codec: "ac3", Channels: 6, ChannelLayout: "5.1"},
+			},
+		}},
+	}
+	first.rememberTuneFacts(factsSession)
 	first.Close()
 
 	second := historyService(t, db, clock)
@@ -62,6 +73,14 @@ func TestSourceHistoryPersistsAcrossRestart(t *testing.T) {
 	if h.Failures != 1 || h.LastError != "refused" || h.Sessions != 1 || h.DamageEvents != 90 || h.Stalls != 2 ||
 		h.MaxKeyframeGap() != 9*time.Second || h.LastMode != "copy" || h.LastOutcome != "escalated" {
 		t.Fatalf("restored history %+v", h)
+	}
+	facts := second.lastTuneFacts(factsSession)
+	if facts == nil || facts.GOP != 9*time.Second || !sameTuneStreams(&facts.Info, factsSession.info.MediaInfo) {
+		t.Fatalf("restored tune facts %+v", facts)
+	}
+	factsSession.inputURL += "?revision=next"
+	if second.lastTuneFacts(factsSession) != nil {
+		t.Fatal("changed upstream URL reused old tune facts")
 	}
 	if got := h.DamagePerHour(); got < 179 || got > 181 {
 		t.Fatalf("damage per hour %v, want 180", got)

@@ -165,6 +165,15 @@ export default function LiveTV() {
   const [saving, setSaving] = useState(false);
   const [guideFooter, setGuideFooter] = useState<React.ReactNode>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsLinked = params.get("settings") === "1";
+  function closeSettings() {
+    setSettingsOpen(false);
+    if (settingsLinked) {
+      const next = new URLSearchParams(params);
+      next.delete("settings");
+      setParams(next);
+    }
+  }
 
   useInterval(() => setNow(Date.now()), 30_000);
   const search = useDebouncedValue(q, 200);
@@ -1026,7 +1035,7 @@ export default function LiveTV() {
             ) : undefined)}
         </Workspace>
       )}
-      {settingsOpen ? <LiveTVSettings onClose={() => setSettingsOpen(false)} /> : null}
+      {settingsOpen || settingsLinked ? <LiveTVSettings onClose={closeSettings} /> : null}
       <Drawer
         open={guideOpen}
         onClose={() => void go({ kind: "guide" })}

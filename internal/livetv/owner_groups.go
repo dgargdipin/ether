@@ -805,14 +805,6 @@ func decodeOwnerGroupsRaw(raw string) ([]OwnerGroup, error) {
 	return gs, nil
 }
 
-func decodeOwnerGroupIndex(raw string) (*ownerGroupIndex, error) {
-	gs, err := decodeOwnerGroupsRaw(raw)
-	if err != nil {
-		return nil, err
-	}
-	return compileOwnerGroupIndex(gs), nil
-}
-
 func (s *Service) sourceNamesMap(ctx context.Context) (map[string]string, error) {
 	rows, err := s.o.DB.QueryContext(ctx, `SELECT id, data FROM livetv_sources`)
 	if err != nil {
@@ -1318,6 +1310,9 @@ func (s *Service) saveOwnerGroupsLocked(ctx context.Context, gs []OwnerGroup) er
 		return err
 	}
 	defer tx.Rollback()
+	if err = s.lockChannelWriter(ctx, tx); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO livetv_owner_groups(id,data) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, raw); err != nil {
 		return err
 	}
@@ -1328,10 +1323,6 @@ func (s *Service) saveOwnerGroupsLocked(ctx context.Context, gs []OwnerGroup) er
 		s.bumpLineup()
 	}
 	return err
-}
-
-func populateOwnerGroupCounts(gs []OwnerGroup, cs []ChannelSummary) []OwnerGroup {
-	return populateOwnerGroupCountsWithSources(gs, cs, nil)
 }
 
 func populateOwnerGroupCountsWithSources(gs []OwnerGroup, cs []ChannelSummary, sourceNames map[string]string) []OwnerGroup {

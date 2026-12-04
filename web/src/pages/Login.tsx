@@ -8,6 +8,8 @@ import { LanguagePicker } from "../i18n/react";
 import { api, ApiError, errorMessage, setToken } from "../lib/api";
 import type { Bootstrap } from "../lib/types";
 
+import OwnerResetForm from "./OwnerResetForm";
+
 const SIGN_IN_TIMEOUT_MS = 10 * 60 * 1000;
 const POLL_MS = 2000;
 
@@ -24,6 +26,22 @@ export default function Login({ boot, onReady }: { boot: Bootstrap; onReady: () 
   const [busy, setBusy] = useState(false);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [resetting, setResetting] = useState(false);
+  const startReset = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      await api.requestOwnerReset();
+      if (!cancelled.current) {
+        setPassword("");
+        setResetting(true);
+      }
+    } catch (err) {
+      if (!cancelled.current) setError(err);
+    } finally {
+      if (!cancelled.current) setBusy(false);
+    }
+  };
   const localSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -107,78 +125,99 @@ export default function Login({ boot, onReady }: { boot: Bootstrap; onReady: () 
         <div className="mb-6 flex flex-col items-center text-center">
           <EtherLogo className="w-48" />
           <h1 className="sr-only">{boot.serverName || "Ether"}</h1>
-          <p className="mt-4 text-sm text-fg-muted">{t("Sign in to Ether")}</p>
+          {!resetting ? (
+            <p className="mt-4 text-sm text-fg-muted">{t("Sign in to Ether")}</p>
+          ) : null}
         </div>
-        {error ? (
-          <Alert variant="destructive" className="mb-4" role="alert">
-            <AlertDescription>{errorMessage(error)}</AlertDescription>
-          </Alert>
-        ) : null}
-        {localEnabled ? (
-          <form onSubmit={(e) => void localSignIn(e)} className="mt-5 space-y-3">
-            <Label htmlFor="local-username">{t("Username")}</Label>
-            <Input
-              id="local-username"
-              autoComplete="username"
-              value={username}
-              onChange={(e) => setUsername(e.currentTarget.value)}
-            />
-            <Label htmlFor="local-password">{t("Password")}</Label>
-            <PasswordInput
-              id="local-password"
-              autoComplete="current-password"
-              value={password}
-              onChange={(e) => setPassword(e.currentTarget.value)}
-            />
-            <Button
-              type="submit"
-              size="lg"
-              className="w-full"
-              disabled={busy || !username || !password}
-            >
-              {t("Sign in")}
-            </Button>
-          </form>
-        ) : null}
-        {plexEnabled ? (
+        {resetting ? (
+          <OwnerResetForm onBack={() => setResetting(false)} onReady={onReady} />
+        ) : (
           <>
-            <Button
-              type="button"
-              size="lg"
-              variant={localEnabled ? "outline" : undefined}
-              className="mt-5 w-full"
-              onClick={() => void signIn()}
-              disabled={busy}
-            >
-              {pending ? t("Waiting for Plex…") : t("Sign in with Plex")}
-            </Button>
-            {pending ? (
-              <p className="mt-3 text-center text-xs text-fg-muted">
-                {tx("Finish signing in in the Plex window. No window? {link}.", {
-                  link: (
-                    <a
-                      className="font-medium text-primary underline-offset-4 hover:underline"
-                      href={pending.authUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      {t("Open the Plex sign-in page")}
-                    </a>
-                  ),
-                })}
+            {error ? (
+              <Alert variant="destructive" className="mb-4" role="alert">
+                <AlertDescription>{errorMessage(error)}</AlertDescription>
+              </Alert>
+            ) : null}
+            {localEnabled ? (
+              <form onSubmit={(e) => void localSignIn(e)} className="mt-5 space-y-3">
+                <Label htmlFor="local-username">{t("Username")}</Label>
+                <Input
+                  id="local-username"
+                  autoComplete="username"
+                  value={username}
+                  onChange={(e) => setUsername(e.currentTarget.value)}
+                />
+                <Label htmlFor="local-password">{t("Password")}</Label>
+                <PasswordInput
+                  id="local-password"
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.currentTarget.value)}
+                />
+                <Button
+                  type="submit"
+                  size="lg"
+                  className="w-full"
+                  disabled={busy || !username || !password}
+                >
+                  {t("Sign in")}
+                </Button>
+              </form>
+            ) : null}
+            {localEnabled && boot.ownerResetAvailable ? (
+              <a
+                href="#owner-reset"
+                className="mt-3 inline-block text-sm text-primary underline underline-offset-4 aria-disabled:opacity-50"
+                aria-disabled={busy}
+                onClick={(event) => {
+                  event.preventDefault();
+                  if (!busy) void startReset();
+                }}
+              >
+                {t("Forgot your sign-in?")}
+              </a>
+            ) : null}
+            {plexEnabled ? (
+              <>
+                <Button
+                  type="button"
+                  size="lg"
+                  variant={localEnabled ? "outline" : undefined}
+                  className="mt-5 w-full"
+                  onClick={() => void signIn()}
+                  disabled={busy}
+                >
+                  {pending ? t("Waiting for Plex…") : t("Sign in with Plex")}
+                </Button>
+                {pending ? (
+                  <p className="mt-3 text-center text-xs text-fg-muted">
+                    {tx("Finish signing in in the Plex window. No window? {link}.", {
+                      link: (
+                        <a
+                          className="font-medium text-primary underline-offset-4 hover:underline"
+                          href={pending.authUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          {t("Open the Plex sign-in page")}
+                        </a>
+                      ),
+                    })}
+                  </p>
+                ) : null}
+                <TokenFallback onReady={onReady} />
+              </>
+            ) : null}
+            {!localEnabled && !plexEnabled ? (
+              <p className="mt-5 text-sm text-fg-muted">
+                {t("No sign-in method is available. Contact the server owner.")}
               </p>
             ) : null}
-            <TokenFallback onReady={onReady} />
+            <p className="mt-6 text-center text-xs text-fg-subtle">
+              {t("Only the owner can access this console.")}
+            </p>
           </>
-        ) : null}
-        {!localEnabled && !plexEnabled ? (
-          <p className="mt-5 text-sm text-fg-muted">
-            {t("No sign-in method is available. Contact the server owner.")}
-          </p>
-        ) : null}
-        <p className="mt-6 text-center text-xs text-fg-subtle">
-          {t("Only the owner can access this console.")}
-        </p>
+        )}
       </Card>
     </main>
   );

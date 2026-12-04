@@ -25,7 +25,7 @@ func (a *App) CreateManualTitle(ctx context.Context, input catalog.ManualTitleIn
 		if err != nil {
 			return nil, err
 		}
-		if lib.MediaType != typ || (lib.Source != core.LibraryBuiltin && lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection) {
+		if lib.ArrBacked() || lib.MediaType != typ || (lib.Source != core.LibraryBuiltin && lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection) {
 			return nil, core.ErrUnsupported
 		}
 		if lib.Source == core.LibraryCollection {

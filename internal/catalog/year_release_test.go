@@ -70,3 +70,24 @@ func TestPrimaryReleaseYearSurvivesTheatricalDateAdded(t *testing.T) {
 		t.Fatalf("premiere year: year %d released %s", premiere.Year, premiere.Released.Format(time.DateOnly))
 	}
 }
+
+func TestDigitalDebutKeepsOriginalMovieYear(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/movie/556574" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":556574,"title":"Hamilton","release_date":"2025-09-05","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"type":4,"release_date":"2020-07-03T00:00:00Z"},{"type":3,"release_date":"2025-09-05T00:00:00Z"}]}]}}`))
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestCatalog(t, srv)
+	for _, read := range []func(context.Context, core.RatingKey) (*core.Title, error){c.Get, c.CachedTitle} {
+		got, err := read(t.Context(), core.MovieKey(556574))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Year != 2020 || got.Released.Format(time.DateOnly) != "2025-09-05" {
+			t.Fatalf("year %d, theatrical date %s", got.Year, got.Released.Format(time.DateOnly))
+		}
+	}
+}

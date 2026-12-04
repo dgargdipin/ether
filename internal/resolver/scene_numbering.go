@@ -58,7 +58,19 @@ func (s *Service) explicitNumberedRequest(ctx context.Context, req core.SearchRe
 // loads XEM. Season-less absolute releases ("Show - 750") do not prove season
 // numbering, so automatic mode still checks XEM and owner-chosen groups always
 // query both forms.
+//
+// The canonical and alias queries are one logical search: it asks the
+// search-time cache-hint plugins once, when it completes.
 func (s *Service) searchWithNumbering(ctx context.Context, req *core.SearchRequest, fresh bool) ([]core.Release, bool, error) {
+	ctx, gather, owner := core.WithSearchGather(ctx)
+	results, cached, err := s.searchNumbered(ctx, req, fresh)
+	if owner && err == nil {
+		s.finishSearch(ctx, *req, results, gather)
+	}
+	return results, cached, err
+}
+
+func (s *Service) searchNumbered(ctx context.Context, req *core.SearchRequest, fresh bool) ([]core.Release, bool, error) {
 	*req = s.explicitNumberedRequest(ctx, *req)
 	results, cached, err := s.searchCached(ctx, *req, fresh)
 	if err != nil || req.Type != core.TypeEpisode || req.ReleaseNumberingKnown || core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) {
@@ -89,6 +101,9 @@ func (s *Service) searchWithNumbering(ctx context.Context, req *core.SearchReque
 	ctx = context.WithValue(ctx, searchPreparationKey{}, (*searchPreparation)(nil))
 	extra, extraCached, extraErr := s.searchCached(ctx, aliasOnly, fresh)
 	if extraErr != nil {
+		// The alias answer is missing: nothing found proves absence, but
+		// the canonical results still stand for the search-time ask.
+		core.NoteSearchIncomplete(ctx)
 		return results, cached, nil
 	}
 	return append(results, novelReleases(results, extra)...), cached && extraCached, nil

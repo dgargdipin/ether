@@ -3,7 +3,9 @@ package transcode
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -286,4 +288,31 @@ func TestViewerSlotQueueSharesAdmissionOrder(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+}
+
+func TestAdaptiveEncoderWaitsForSlotRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := &Manager{cfg: config.Transcode{MaxTranscodes: 1}}
+		_, release, err := m.AcquireTranscodeSlot(t.Context(), SlotViewer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &Session{m: m, runSeq: 1, log: slog.New(slog.DiscardHandler), encoder: &encoderLifetime{}}
+		result := make(chan error, 1)
+		go func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			result <- s.reserveAdaptiveRunLocked(t.Context(), 1, 0, true)
+		}()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			t.Fatalf("start returned before slot release: %v", err)
+		default:
+		}
+		release()
+		if err := <-result; err != nil || !s.encoder.encoding.Load() {
+			t.Fatalf("start after slot release: %v, reserved = %v", err, s.encoder.encoding.Load())
+		}
+	})
 }

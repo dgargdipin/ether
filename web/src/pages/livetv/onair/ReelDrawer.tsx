@@ -1,3 +1,4 @@
+import { useAppOptional } from "../../../app-context";
 import { LinkImport } from "./LinkImport";
 import { friendlyMediaError } from "./mediaErrors";
 import { Badge, Button, Input, Popover, Select, Switch } from "@braedonsaunders/appkit-ui";
@@ -62,6 +63,7 @@ export function ReelDrawer({
   const [menu, setMenu] = useState<string | null>(null);
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");
+  const videoEncode = useAppOptional()?.boot.capabilities?.["video-encode"] !== false;
   const [preview, setPreview] = useState<string | null>(null),
     [rename, setRename] = useState<string | null>(null);
   const [channels, setChannels] = useState<ChannelSummary[]>([]);
@@ -257,58 +259,64 @@ export function ReelDrawer({
           value={draft.name}
           onChange={(e) => setDraft({ ...draft, name: e.currentTarget.value })}
         />
-        <input
-          ref={upload}
-          type="file"
-          accept=".mp4,.mov,.mkv,.webm"
-          multiple
-          hidden
-          onChange={(e) => void add(Array.from(e.currentTarget.files || []))}
-        />
-        <div
-          onDragOver={(e) => e.preventDefault()}
-          onDrop={(e) => {
-            e.preventDefault();
-            replace.current = null;
-            void add(Array.from(e.dataTransfer.files));
-          }}
-          className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border-strong bg-bg-subtle p-6 text-center"
-        >
-          <UploadCloud size={28} className="text-primary" />
-          <p className="text-sm font-medium text-fg">{t("Drop videos here, or choose files")}</p>
-          <p className="text-xs text-fg-muted">
-            {t("MP4, MOV, MKV, WebM · up to 3 min and 500 MB each")}
-          </p>
-          <Button
-            variant="outline"
-            disabled={busy}
-            onClick={() => {
-              replace.current = null;
-              upload.current?.click();
-            }}
-          >
-            {busy ? t("Uploading…") : t("Choose files")}
-          </Button>
-        </div>
-        <LinkImport
-          reelId={draft.id || undefined}
-          ensureReel={async () => {
-            if (current.current.id) return current.current.id;
-            const reel = await onair.saveReel({
-              ...current.current,
-              name: current.current.name.trim() || t("New reel"),
-            });
-            current.current = reel;
-            setDraft(reel);
-            setSaved(reel);
-            return reel.id;
-          }}
-          onImported={async () => {
-            const r = await onair.reel(current.current.id);
-            setDraft((d) => ({ ...d, clips: r.clips }));
-            setSaved((s) => ({ ...s, clips: r.clips }));
-          }}
-        />
+        {videoEncode && (
+          <>
+            <input
+              ref={upload}
+              type="file"
+              accept=".mp4,.mov,.mkv,.webm"
+              multiple
+              hidden
+              onChange={(e) => void add(Array.from(e.currentTarget.files || []))}
+            />
+            <div
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                replace.current = null;
+                void add(Array.from(e.dataTransfer.files));
+              }}
+              className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border-strong bg-bg-subtle p-6 text-center"
+            >
+              <UploadCloud size={28} className="text-primary" />
+              <p className="text-sm font-medium text-fg">
+                {t("Drop videos here, or choose files")}
+              </p>
+              <p className="text-xs text-fg-muted">
+                {t("MP4, MOV, MKV, WebM · up to 3 min and 500 MB each")}
+              </p>
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() => {
+                  replace.current = null;
+                  upload.current?.click();
+                }}
+              >
+                {busy ? t("Uploading…") : t("Choose files")}
+              </Button>
+            </div>
+            <LinkImport
+              reelId={draft.id || undefined}
+              ensureReel={async () => {
+                if (current.current.id) return current.current.id;
+                const reel = await onair.saveReel({
+                  ...current.current,
+                  name: current.current.name.trim() || t("New reel"),
+                });
+                current.current = reel;
+                setDraft(reel);
+                setSaved(reel);
+                return reel.id;
+              }}
+              onImported={async () => {
+                const r = await onair.reel(current.current.id);
+                setDraft((d) => ({ ...d, clips: r.clips }));
+                setSaved((s) => ({ ...s, clips: r.clips }));
+              }}
+            />
+          </>
+        )}
         {error ? (
           <p role="alert" className="text-sm text-danger">
             {error}
@@ -348,7 +356,10 @@ export function ReelDrawer({
                   <DragHandle handle={handle} label={t("Move {name}", { name: c.name })} />
                   <button
                     type="button"
-                    disabled={c.status !== "ready" && !(c.link && c.status === "error")}
+                    disabled={
+                      (!videoEncode && c.link && !c.cached) ||
+                      (c.status !== "ready" && !(c.link && c.status === "error"))
+                    }
                     onClick={() => void togglePreview(c)}
                     aria-label={t("Preview {name}", { name: c.name })}
                     className="relative h-12 w-20 shrink-0 overflow-hidden rounded-lg bg-bg-subtle"
@@ -458,16 +469,18 @@ export function ReelDrawer({
                       >
                         {t("Rename")}
                       </Button>
-                      <Button
-                        variant="ghost"
-                        onClick={() => {
-                          replace.current = c.id;
-                          setMenu(null);
-                          upload.current?.click();
-                        }}
-                      >
-                        {t("Replace file")}
-                      </Button>
+                      {videoEncode && (
+                        <Button
+                          variant="ghost"
+                          onClick={() => {
+                            replace.current = c.id;
+                            setMenu(null);
+                            upload.current?.click();
+                          }}
+                        >
+                          {t("Replace file")}
+                        </Button>
+                      )}
                       <Button
                         variant="ghost"
                         className="text-danger"

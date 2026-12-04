@@ -3,6 +3,7 @@ package playback
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -64,6 +65,18 @@ func (m *Manager) claimAbandonedPrepare(ctx context.Context, f *flight, id ident
 		!m.ownerPinAllowsRequest(core.ResolveRequest{Title: s.title, Client: caps, User: user, Prefer: prefer}, g.releaseID()) {
 		return false
 	}
+	// The retry's preference decides as Auto would have: a preference inside
+	// its failure window is not reused, and while it is eligible another
+	// release is claimed only after the preparation fell back from it.
+	pref, eligible := m.preferredReleaseRequest(core.ResolveRequest{Title: s.title, Client: caps, User: user, Prefer: prefer})
+	if pref != "" {
+		s.mu.Lock()
+		fellBack := slices.Contains(s.tried, pref) || (s.preferenceFailed && s.preference == pref)
+		s.mu.Unlock()
+		if (!eligible && g.releaseID() == pref) || (eligible && g.releaseID() != pref && !fellBack) {
+			return false
+		}
+	}
 
 	m.mu.Lock()
 	if ctx.Err() != nil || m.closed || m.draining || m.sessions[s.id] != s ||
@@ -85,6 +98,12 @@ func (m *Manager) claimAbandonedPrepare(ctx context.Context, f *flight, id ident
 	}
 	s.claimed = true
 	m.mu.Unlock()
+	if pref != "" {
+		// As openInitial records it: a claim of another release fell back.
+		s.mu.Lock()
+		s.notePreferenceLocked(pref, g.releaseID())
+		s.mu.Unlock()
+	}
 
 	s.setNoVideoTranscode(caps.NoVideoTranscode)
 	s.touch(m.now())

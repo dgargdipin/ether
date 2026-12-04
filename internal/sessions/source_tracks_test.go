@@ -216,3 +216,24 @@ func TestRuleChosenBurnInNeverFailsStart(t *testing.T) {
 		t.Fatalf("named image subtitle with transcoding off: %v", err)
 	}
 }
+
+func TestOfferedAudioFollowsLanguageAcrossFallback(t *testing.T) {
+	offered := core.MediaInfo{Streams: []core.StreamInfo{
+		{Type: "audio", Index: 1, Language: "jpn", Codec: "eac3"},
+		{Type: "audio", Index: 3, Language: "eng", Codec: "dts"},
+	}}
+	opened := core.MediaInfo{Streams: []core.StreamInfo{
+		{Type: "audio", Index: 3, Language: "ja", Codec: "aac"},
+		{Type: "audio", Index: 7, Language: "en", Codec: "aac"},
+	}}
+	intent := frontend.PlayIntent{AudioSet: true, Options: core.DecideOptions{AudioStream: 3}}
+	remapOfferedAudio(&intent, offered, opened)
+	if !intent.AudioSet || intent.Options.AudioStream != 7 {
+		t.Fatalf("English selection = %+v, want input stream 7", intent)
+	}
+	intent.Options.AudioStream = 3
+	remapOfferedAudio(&intent, offered, core.MediaInfo{Streams: opened.Streams[:1]})
+	if intent.AudioSet || intent.Options.AudioStream != -1 {
+		t.Fatalf("missing English track became another explicit selection: %+v", intent)
+	}
+}

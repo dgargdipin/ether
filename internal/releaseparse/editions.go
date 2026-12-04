@@ -51,3 +51,14 @@ func ParseEdition(name string) string {
 	}
 	return ""
 }
+
+// VersionEditionLabel accepts the canonical names returned by ParseEdition.
+func VersionEditionLabel(edition string) string {
+	edition = strings.TrimSpace(edition)
+	for _, pattern := range editionPatterns {
+		if edition == pattern.name {
+			return edition
+		}
+	}
+	return ""
+}

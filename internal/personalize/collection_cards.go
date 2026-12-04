@@ -36,20 +36,10 @@ func (e *Engine) CollectionCardHubs(ctx context.Context, user *core.User, hc cor
 		if r.Source != SourceCollectionCards || !r.active(user.ID, hc) {
 			continue
 		}
-		var rowKeys []core.RatingKey
-		if match := strings.TrimSpace(r.row.Source.Param("match", "")); match != "" {
-			var err error
-			rowKeys, err = source.FindCollectionCardKeys(ctx, match, core.MaxCollectionCards)
-			if err != nil {
-				e.log.WarnContext(ctx, "collection card row omitted", "row", r.RowID, "stage", "selection")
-				continue
-			}
-		} else {
-			for id := range strings.SplitSeq(r.row.Source.Param("collections", ""), ",") {
-				if key, err := core.ParseRatingKey(id); err == nil && key.Kind() == core.KindSmart && !key.IsEphemeral() {
-					rowKeys = append(rowKeys, key)
-				}
-			}
+		rowKeys, err := collectionCardKeys(ctx, source, r.row.Source)
+		if err != nil {
+			e.log.WarnContext(ctx, "collection card row omitted", "row", r.RowID, "stage", "selection")
+			continue
 		}
 		rows = append(rows, selection{r, rowKeys})
 		keys = append(keys, rowKeys...)
@@ -98,4 +88,17 @@ func (e *Engine) CollectionCardHubs(ctx context.Context, user *core.User, hc cor
 		hubs = append(hubs, hub)
 	}
 	return hubs
+}
+
+func collectionCardKeys(ctx context.Context, source collectionCardSource, row core.RowSource) ([]core.RatingKey, error) {
+	if match := strings.TrimSpace(row.Param("match", "")); match != "" {
+		return source.FindCollectionCardKeys(ctx, match, core.MaxCollectionCards)
+	}
+	var keys []core.RatingKey
+	for id := range strings.SplitSeq(row.Param("collections", ""), ",") {
+		if key, err := core.ParseRatingKey(id); err == nil && key.Kind() == core.KindSmart && !key.IsEphemeral() {
+			keys = append(keys, key)
+		}
+	}
+	return keys, nil
 }

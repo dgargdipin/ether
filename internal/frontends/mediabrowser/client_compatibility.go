@@ -33,6 +33,7 @@ func (i *instance) clientCompatibilityRoutes() error {
 		{"/Items/{id}/ThemeMedia", i.themeMedia}, {"/Items/{id}/ThemeSongs", i.themeMedia}, {"/Items/{id}/ThemeVideos", i.themeMedia},
 		{"/Items/{id}/PlaybackInfo", i.playbackInfo},
 		{"/Localization/Options", i.emptyOptionalArray},
+		{"/Localization/Cultures", i.cultures},
 		{"/System/WakeOnLanInfo", i.emptyOptionalArray},
 		{"/Users/{userId}/HomeSections", i.homeSections},
 		{"/Artists", i.artists(false)}, {"/Artists/AlbumArtists", i.artists(true)},
@@ -56,7 +57,26 @@ func (i *instance) clientCompatibilityRoutes() error {
 			return err
 		}
 	}
-	return i.router.Handle("DELETE", "/Videos/ActiveEncodings", http.HandlerFunc(i.stopEncoding))
+	if err := i.router.Handle("DELETE", "/Videos/ActiveEncodings", http.HandlerFunc(i.stopEncoding)); err != nil {
+		return err
+	}
+	if i.protocol != "emby" {
+		return nil
+	}
+	for _, entry := range []struct {
+		path    string
+		handler http.HandlerFunc
+	}{
+		{"/Items/Prefixes", i.itemPrefixes},
+		{"/Genres/{name}", i.facetByName("genre")},
+		{"/MusicGenres/{name}", i.facetByName("musicgenre")},
+		{"/Studios/{name}", i.facetByName("studio")},
+	} {
+		if err := i.router.Handle(http.MethodGet, entry.path, entry.handler); err != nil {
+			return err
+		}
+	}
+	return i.router.Handle(http.MethodPost, "/Videos/ActiveEncodings/Delete", http.HandlerFunc(i.stopEncoding))
 }
 
 // encodingOptions exposes Jellyfin's encoding configuration contract with
@@ -662,4 +682,20 @@ func (i *instance) authorizedTheme(w http.ResponseWriter, r *http.Request) (fron
 		return frontend.ItemDetail{}, false
 	}
 	return frontend.ItemDetail{Title: *title}, true
+}
+
+// itemPrefixes answers GET /Items/Prefixes, the A-Z jump bar Emby Web draws
+// beside a library list. Ether offers the full alphabet; picking a letter
+// filters by NameStartsWith like any list.
+func (i *instance) itemPrefixes(w http.ResponseWriter, r *http.Request) {
+	if v, _, err := i.viewer(r); err != nil || v == nil {
+		http.Error(w, "Unauthorized", 401)
+		return
+	}
+	out := make([]map[string]string, 0, 27)
+	out = append(out, map[string]string{"Name": "#"})
+	for c := 'A'; c <= 'Z'; c++ {
+		out = append(out, map[string]string{"Name": string(c)})
+	}
+	jsonReply(w, out)
 }

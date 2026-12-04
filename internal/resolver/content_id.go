@@ -144,9 +144,15 @@ func (s *Service) idContentKeys(releaseID string) []string {
 // idContentKeysDB extends idContentKeys with stored resolver_content_links when
 // releaseID is no longer in memory.
 func (s *Service) idContentKeysDB(ctx context.Context, releaseID string) []string {
+	keys, _ := s.idContentKeysDBErr(ctx, releaseID)
+	return keys
+}
+
+// idContentKeysDBErr is idContentKeysDB that also returns a failed lookup.
+func (s *Service) idContentKeysDBErr(ctx context.Context, releaseID string) ([]string, error) {
 	keys := s.idContentKeys(releaseID)
 	if s == nil || s.db == nil || releaseID == "" {
-		return keys
+		return keys, nil
 	}
 	var cid, pre string
 	err := s.db.QueryRowContext(ctx,
@@ -155,8 +161,10 @@ func (s *Service) idContentKeysDB(ctx context.Context, releaseID string) []strin
 	if err == nil {
 		keys = appendUniqueKey(keys, cid)
 		keys = appendUniqueKey(keys, pre)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return keys, err
 	}
-	return keys
+	return keys, nil
 }
 
 // preferredContentKey chooses the strongest content key (preferring "nzb:..."

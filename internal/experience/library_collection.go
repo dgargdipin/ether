@@ -15,7 +15,7 @@ var _ frontend.LibraryScopeReader = (*Service)(nil)
 func (s *Service) libraryBrowseFilter(ctx context.Context, v *core.User, lib core.Library, req core.Filter) core.Filter {
 	f := req
 	f.CatalogueSources = lib.Sources
-	if lib.Source == core.LibraryCatalog {
+	if lib.Source == core.LibraryCatalog && !lib.ArrBacked() {
 		f.ManualLibraryID = lib.ID
 	}
 	for _, source := range f.CatalogueSources {

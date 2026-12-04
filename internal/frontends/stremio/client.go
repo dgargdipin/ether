@@ -11,6 +11,8 @@ import "strings"
 // Signals, checked in order:
 //   - "nuvio" anywhere: Nuvio. Platform Android when the agent names Android
 //     or okhttp, iOS when it names CFNetwork, Darwin, iPhone or iPad.
+//     Nuvio TV's add-on HTTP client sends just Nuvio/<version>, without
+//     a device or codec declaration.
 //   - "okhttp/": a native Android app's HTTP stack (Stremio for Android and
 //     Android TV, Nuvio's React Native fetch). These play through ExoPlayer,
 //     libVLC or libmpv.
@@ -35,6 +37,8 @@ func stremioClient(userAgent string) (product, platform string) {
 			return "Nuvio", "Android"
 		case strings.Contains(ua, "cfnetwork") || strings.Contains(ua, "darwin") || strings.Contains(ua, "iphone") || strings.Contains(ua, "ipad"):
 			return "Nuvio", "iOS"
+		case strings.HasPrefix(strings.TrimSpace(ua), "nuvio/"):
+			return "Nuvio", "Android"
 		}
 		return "Stremio", ""
 	case strings.HasPrefix(ua, "okhttp/"):

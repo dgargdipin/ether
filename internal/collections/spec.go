@@ -36,7 +36,6 @@ var (
 		"random": true, "personal": true, "source": true, "latestEpisode": true, "latestSeasonPremiere": true,
 	}
 	artworkModes = map[string]bool{"auto": true, "collage": true, "backdrop": true, "tmdb": true, "custom": true}
-	deviceNames  = map[string]bool{core.DeviceTV: true, core.DeviceMobile: true, core.DeviceWeb: true, core.DeviceDesktop: true}
 	personRoles  = map[string]bool{"": true, "cast": true, "director": true, "writer": true, "crew": true}
 )
 

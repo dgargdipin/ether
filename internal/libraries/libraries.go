@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -362,10 +364,19 @@ func nextID(ctx context.Context, tx *sql.Tx) (core.LibraryID, error) {
 // compileCatalogueRules uses the exact bound serving compiler when wired by
 // the app. Standalone stores can still validate the portable rule language.
 func (s *Service) compileCatalogueRules(rules []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	var (
+		f   *libraryfilter.Filter
+		err error
+	)
 	if s.compileCataloguePolicy != nil {
-		return s.compileCataloguePolicy(rules, fallback)
+		f, err = s.compileCataloguePolicy(rules, fallback)
+	} else {
+		f, err = libraryfilter.CompilePolicy(rules, fallback)
 	}
-	return libraryfilter.CompilePolicy(rules, fallback)
+	if debuggate.Enabled(context.Background(), s.log) {
+		s.log.Debug("libraries: compiled catalogue rules", "rules", len(rules), "outcome", logredact.ErrorKind(err))
+	}
+	return f, err
 }
 
 func defaultPresentation(mt core.MediaType) string {

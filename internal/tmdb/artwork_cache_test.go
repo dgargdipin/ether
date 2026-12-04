@@ -40,7 +40,8 @@ func TestCachedArtworkVariantsNeverFetchesAndRejectsStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := c.settings()
-	key := strconv.FormatUint(cfg.generation, 10) + ":" + c.buildURL(p, q, cfg)
+	_, sanitized := c.buildURLs(p, q, cfg)
+	key := strconv.FormatUint(cfg.generation, 10) + ":" + sanitized
 	c.mu.Lock()
 	entry, found := c.cache.get(key)
 	if !found {

@@ -182,11 +182,8 @@ export function PluginSetup({
   const revoked = new Set(grants.revoked ?? []);
   const grantItems = buildGrantItems(detail).filter((g) => g.revocable);
   const access = detail.permissions.needsViewers || detail.permissions.needsFolders;
-  const showOperatorHosts = Boolean(
-    detail.permissions.needsOperatorHosts ||
-    (grants.operatorHosts?.length ?? 0) > 0 ||
-    (detail.pendingOperatorHosts?.length ?? 0) > 0,
-  );
+  const showOperatorHosts =
+    detail.permissions.needsOperatorHosts || (grants.operatorHosts?.length ?? 0) > 0;
   const canReachLocalHosts = detail.manifest.ether?.runtime?.kind !== "data";
   const hasRuntime = Boolean(
     detail.manifest.ether?.runtime?.kind && detail.manifest.ether.runtime.kind !== "data",
@@ -262,6 +259,7 @@ export function PluginSetup({
             <OperatorHostGrantsPicker
               value={grants.operatorHosts ?? []}
               pending={detail.pendingOperatorHosts ?? []}
+              revokeOnly={!detail.permissions.needsOperatorHosts}
               onChange={(operatorHosts) => void updateGrants({ ...grants, operatorHosts })}
             />
           ) : null}

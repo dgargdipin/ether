@@ -20,9 +20,13 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rangefile"
 )
 
+func (i *instance) downloadsAllowedByOperator() bool {
+	return i.host.HostConfig == nil || i.host.HostConfig().OperatorPolicy().Allows(frontend.OperatorDownloads)
+}
+
 func (i *instance) allowDownloads(viewer *frontend.Viewer) bool {
 	policy, ok := i.host.ViewerPolicy.(frontend.DownloadAccessPolicy)
-	if viewer == nil {
+	if viewer == nil || !i.downloadsAllowedByOperator() {
 		return false
 	}
 	if ok {
@@ -52,6 +56,9 @@ func (i *instance) serveItemFile(w http.ResponseWriter, r *http.Request, attachm
 	viewer, _, err := i.viewer(r)
 	if err != nil || viewer == nil {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if i.host.HostConfig != nil && !i.host.HostConfig().OperatorPolicy().AdmitHTTP(w, frontend.OperatorDownloads) {
 		return
 	}
 	if i.host.Experience == nil {

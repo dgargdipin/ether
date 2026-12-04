@@ -18,84 +18,6 @@ function json(body: unknown, status = 200): Response {
 
 const TEMPLATES: StudioTemplate[] = [
   {
-    id: "stremio_remix",
-    label: "From a Stremio link",
-    summary: "Install a Stremio plugin directly, or create a remix with settings and a page.",
-    kind: "extension",
-    capabilities: ["list_source", "ui"],
-    defaultPluginId: "community.studio.remix",
-    defaultName: "Stremio remix",
-    defaultRoute: "/catalog/movie/remix_top.json",
-    defaultPage: "remix",
-    supportsStremio: true,
-    files: {
-      "manifest.json": JSON.stringify(
-        {
-          id: "community.studio.remix",
-          version: "0.1.0",
-          name: "Stremio remix",
-          ether: {
-            protocol: 1,
-            kind: "extension",
-            capabilities: ["list_source", "ui"],
-            summary: "$t:summary",
-            runtime: { kind: "hosted", entry: "src/plugin.ts" },
-            strings: { en: "i18n/en.json" },
-          },
-        },
-        null,
-        2,
-      ),
-      "i18n/en.json": JSON.stringify(
-        { summary: "Wraps a Stremio plugin with settings and a native status page." },
-        null,
-        2,
-      ),
-      "src/plugin.ts": `export function handle(req: { path: string }) {\n  return { status: 200, body: { metas: [{ id: "tt0133093", name: "The Matrix" }] } };\n}\n`,
-    },
-  },
-  {
-    id: "channels",
-    label: "Channels",
-    summary: "Add live channels with numbers, logos and a programme guide to Live TV.",
-    kind: "livetv_source",
-    capabilities: ["livetv_channels", "ui"],
-    defaultPluginId: "community.studio.channels",
-    defaultName: "Community channels",
-    defaultRoute: "/ether/channels.json",
-    defaultPage: "lineup",
-    files: {
-      "manifest.json": JSON.stringify(
-        {
-          id: "community.studio.channels",
-          version: "0.1.0",
-          name: "Community channels",
-          ether: {
-            protocol: 1,
-            kind: "livetv_source",
-            capabilities: ["livetv_channels", "ui"],
-            summary: "$t:summary",
-            runtime: { kind: "hosted", entry: "src/plugin.ts" },
-            permissions: { network: ["api.pluto.tv"] },
-            strings: { en: "i18n/en.json" },
-            contributes: {
-              channels: { refresh: "6h", test: true },
-              pages: [{ key: "lineup", label: "Channel lineup", route: "/ether/view/lineup" }],
-            },
-          },
-        },
-        null,
-        2,
-      ),
-      "i18n/en.json": JSON.stringify(
-        { summary: "Live channels and six-day programme guide for Live TV." },
-        null,
-        2,
-      ),
-      "src/plugin.ts": `export function handle(req: { path: string }) {\n  if (req.path === "/ether/channels.json") {\n    return { status: 200, body: { channels: [{ id: "ch-1", number: "101", name: "Ether Cinema" }] } };\n  }\n  return { status: 200, body: { status: "ok" } };\n}\n`,
-    },
-  },
-  {
     id: "local_files",
     label: "Local files",
     summary: "Attach files from owner-picked folders to catalogue titles as direct releases.",
@@ -300,10 +222,10 @@ function defaultViewSpec(title: string) {
       body: [
         {
           kind: "stat-tile",
-          iconKey: "tv",
+          iconKey: "layers",
           accent: "primary",
-          label: "Active channels",
-          value: { $: "channelCount" },
+          label: "Status",
+          value: { $: "status" },
         },
         {
           kind: "panel",
@@ -320,8 +242,8 @@ function defaultViewSpec(title: string) {
     data: {
       title,
       subtitle: "Live ViewSpec v1 preview from the Studio sandbox.",
-      channelCount: "3",
-      note: "All channels have numbers, logos and guide data.",
+      status: "Ready",
+      note: "The draft answered in the Studio sandbox.",
     },
   };
 }
@@ -423,9 +345,10 @@ export function createStudioMock(onInstallPlugin?: (project: StudioProject) => v
         name?: string;
         pluginId?: string;
         slot?: string;
-        stremioUrl?: string;
       };
-      const tpl = TEMPLATES.find((t) => t.id === opts.template) ?? TEMPLATES[1]!;
+      const tpl =
+        TEMPLATES.find((t) => t.id === opts.template?.trim()) ??
+        TEMPLATES.find((t) => t.id === "list")!;
       seq++;
       const pluginId = opts.pluginId?.trim() || tpl.defaultPluginId;
       const id = projects.has(pluginId) ? `${pluginId}-${seq}` : pluginId;
@@ -462,7 +385,6 @@ export function createStudioMock(onInstallPlugin?: (project: StudioProject) => v
         name,
         pluginId,
         slot: opts.slot,
-        stremioUrl: opts.stremioUrl,
         files,
         shadow: true,
         diagnostics: [],
@@ -479,19 +401,8 @@ export function createStudioMock(onInstallPlugin?: (project: StudioProject) => v
         status: 200,
         ms: 8,
         request: JSON.stringify({ apiKey: "[redacted]" }),
-        response: JSON.stringify({
-          channels: [{ id: "ch-1", number: "101", name: "Ether Cinema" }],
-        }),
+        response: JSON.stringify({ ok: true }),
         created: now,
-      };
-      const initialHint: StudioValidationHint = {
-        callId: 1,
-        route: tpl.defaultRoute,
-        severity: "info",
-        field: "channels[0].logo",
-        message: "Channel 1 (Ether Cinema) has no logo link.",
-        suggestedFix:
-          "Add an SVG or PNG logo URL so the guide renders channel art instead of a text badge.",
       };
       const initialJournal: StudioJournalEntry = {
         id: 1,
@@ -506,7 +417,7 @@ export function createStudioMock(onInstallPlugin?: (project: StudioProject) => v
       projects.set(id, {
         project,
         calls: [initialCall],
-        hints: [initialHint],
+        hints: [],
         journal: [initialJournal],
         logs: ["info: initialized sandboxed dev instance"],
       });
@@ -553,9 +464,7 @@ export function createStudioMock(onInstallPlugin?: (project: StudioProject) => v
           title: doc.title,
           spec: doc.spec,
           data: doc.data,
-          body: {
-            channels: [{ id: "ch-1", number: "101", name: "Ether Cinema", group: "Movies" }],
-          },
+          body: { ok: true },
           valid: true,
           hints: sp.hints,
           ms: 7,
@@ -576,10 +485,7 @@ export function createStudioMock(onInstallPlugin?: (project: StudioProject) => v
           status: 200,
           ms: 6,
           request: JSON.stringify({ route }),
-          response: JSON.stringify({
-            ok: true,
-            channels: [{ id: "ch-1", number: "101", name: "Ether Cinema" }],
-          }),
+          response: JSON.stringify({ ok: true }),
           created: new Date().toISOString(),
         };
         sp.calls.unshift(call);
@@ -595,10 +501,7 @@ export function createStudioMock(onInstallPlugin?: (project: StudioProject) => v
         sp.journal.unshift(entry);
         return json({
           status: 200,
-          body: {
-            ok: true,
-            channels: [{ id: "ch-1", number: "101", name: "Ether Cinema" }],
-          },
+          body: { ok: true },
           ms: 6,
           units: 1200,
           logs: sp.logs,
@@ -681,6 +584,7 @@ export function createStudioMock(onInstallPlugin?: (project: StudioProject) => v
       }
 
       if (method === "POST" && action === "install/preview") {
+        const template = TEMPLATES.find((t) => t.id === sp.project.template);
         return json({
           preview: {
             manifest: {
@@ -689,12 +593,12 @@ export function createStudioMock(onInstallPlugin?: (project: StudioProject) => v
               name: sp.project.name,
               description: "Built in Plugin Studio.",
               ether: {
-                kind: "livetv_source",
+                kind: template?.kind ?? "extension",
                 summary: sp.project.name,
-                capabilities: ["livetv_channels", "ui"],
+                capabilities: template?.capabilities ?? [],
               },
             },
-            permissionLines: ["Connects to api.pluto.tv"],
+            permissionLines: [],
             needsViewers: false,
             needsFolders: false,
             verified: false,

@@ -1,3 +1,4 @@
+import { configuredUploadBudgetLabel } from "./UploadBudget";
 import { formatBitrate } from "../../lib/format";
 import { Badge, Button, EmptyState, Select, toast } from "@braedonsaunders/appkit-ui";
 import {
@@ -31,6 +32,7 @@ import {
 import type { AsyncState } from "../../lib/hooks";
 import { qualityFallback } from "../../lib/quality-fallback";
 import { useTitle } from "../../lib/titles";
+import { networkReasonLabel } from "./types";
 import { LiveProvider } from "./LiveProvider";
 import { clockOf, Flow, PlayDrawer, progressLabel, usePlayParam } from "./PlayDrawer";
 
@@ -92,6 +94,7 @@ function StreamCard({
 }) {
   const title = useTitle(s.ratingKey ? String(s.ratingKey) : s.key || undefined);
   const converting = isTranscoding(s);
+  const networkReason = networkReasonLabel(s.networkReason);
   const elapsed = s.progress !== null && s.durationMs ? s.progress * s.durationMs : null;
   const displayTitle = title?.title || s.title;
   const subtitle =
@@ -127,7 +130,11 @@ function StreamCard({
           />
           <div className="min-w-0 space-y-2 pb-0.5">
             <div className="flex flex-wrap items-center gap-1.5">
-              {isPausedSession(s) ? <Badge variant="warning">{t("Paused")}</Badge> : null}
+              {isPausedSession(s) ? (
+                <Badge variant="warning">
+                  {s.resourcesReleased ? t("Paused (resources released)") : t("Paused")}
+                </Badge>
+              ) : null}
               <Badge variant={converting ? "warning" : "success"}>{decisionLabel(s)}</Badge>
               {s.bitrateCapSource === "upload_budget" ? (
                 <Badge variant="info">{t("Upload budget")}</Badge>
@@ -211,7 +218,7 @@ function StreamCard({
         <Fact label={t("Network")}>
           <span
             className="inline-flex min-w-0 items-center gap-1.5"
-            title={s.networkReason || undefined}
+            title={networkReason || undefined}
           >
             {s.remote ? (
               <Globe size={13} className="shrink-0 text-info" />
@@ -223,9 +230,9 @@ function StreamCard({
               {s.ip ? <span className="font-mono text-xs text-fg-muted"> · {s.ip}</span> : null}
             </span>
           </span>
-          {s.networkReason ? (
-            <span className="block truncate text-xs text-fg-muted" title={s.networkReason}>
-              {s.networkReason}
+          {networkReason ? (
+            <span className="block truncate text-xs text-fg-muted" title={networkReason}>
+              {networkReason}
             </span>
           ) : null}
         </Fact>
@@ -239,9 +246,7 @@ function StreamCard({
           <span className="tabular-nums">{rate}</span>
           {s.bitrateCapSource === "upload_budget" && s.bitrateCapKbps ? (
             <span className="block text-xs text-info">
-              {t("Shared upload budget ({cap} cap)", {
-                cap: mbpsOf(s.bitrateCapKbps * 1000),
-              })}
+              {configuredUploadBudgetLabel(s.bitrateCapKbps)}
             </span>
           ) : null}
         </Fact>
@@ -283,6 +288,7 @@ function StreamRow({
 }) {
   const title = useTitle(s.ratingKey ? String(s.ratingKey) : s.key || undefined);
   const converting = isTranscoding(s);
+  const networkReason = networkReasonLabel(s.networkReason);
   const elapsed = s.progress !== null && s.durationMs ? s.progress * s.durationMs : null;
   const displayTitle = title?.title || s.title;
   const subtitle =
@@ -327,7 +333,7 @@ function StreamRow({
             </p>
             {isPausedSession(s) ? (
               <Badge variant="warning" className="shrink-0">
-                {t("Paused")}
+                {s.resourcesReleased ? t("Paused (resources released)") : t("Paused")}
               </Badge>
             ) : null}
             <Badge variant={converting ? "warning" : "success"} className="shrink-0">
@@ -387,7 +393,7 @@ function StreamRow({
         <div className="hidden min-w-0 space-y-1 text-xs lg:block">
           <p
             className="flex min-w-0 items-center gap-1.5 text-fg"
-            title={s.networkReason || undefined}
+            title={networkReason || undefined}
           >
             {s.remote ? (
               <Globe size={12} className="shrink-0 text-info" />
@@ -397,9 +403,9 @@ function StreamRow({
             <span className="shrink-0">{s.remote ? t("Away") : t("Home")}</span>
             {s.ip ? <span className="truncate font-mono text-fg-muted">{s.ip}</span> : null}
           </p>
-          {s.networkReason ? (
-            <p className="truncate text-fg-muted" title={s.networkReason}>
-              {s.networkReason}
+          {networkReason ? (
+            <p className="truncate text-fg-muted" title={networkReason}>
+              {networkReason}
             </p>
           ) : null}
           <p className="truncate text-fg-muted">
@@ -409,9 +415,7 @@ function StreamRow({
             {s.origin ? ` · ${s.origin}` : ""}
           </p>
           {s.bitrateCapSource === "upload_budget" && s.bitrateCapKbps ? (
-            <p className="truncate text-info">
-              {t("Upload budget ({cap} cap)", { cap: mbpsOf(s.bitrateCapKbps * 1000) })}
-            </p>
+            <p className="truncate text-info">{configuredUploadBudgetLabel(s.bitrateCapKbps)}</p>
           ) : null}
         </div>
         <div className="col-span-full min-w-0 lg:col-span-1">

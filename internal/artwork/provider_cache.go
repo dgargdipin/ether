@@ -9,7 +9,6 @@ import (
 	"image"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -257,11 +256,7 @@ func (im *Images) loadProviderOriginal(ctx context.Context, key, raw string, ref
 		result := providerMemoryEntry(key, img)
 		if img.NoStore {
 			if im.o.Dir != "" {
-				im.diskMu.Lock()
-				if info, err := os.Stat(im.diskPath(key)); err == nil && os.Remove(im.diskPath(key)) == nil && im.diskKnown {
-					im.diskUsed -= info.Size()
-				}
-				im.diskMu.Unlock()
+				im.removeDisk(im.diskPath(key))
 			}
 			im.mu.Lock()
 			im.items.Remove(key)

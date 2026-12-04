@@ -99,8 +99,11 @@ function CallsTable({
 
   // Routine health checks run every minute; the Responding tile covers them.
   const all = (calls ?? []).filter((c) => c.route !== "/ether/health");
-  const isFailed = (c: PluginCall) =>
-    Boolean(c.failure || c.error || c.status < 200 || c.status >= 300);
+  const isFailed = (c: PluginCall) => {
+    // The server records a failure for redirects it cannot relay.
+    const limit = c.route.startsWith("/ether/v1/frontend/") ? 400 : 300;
+    return Boolean(c.failure || c.error || c.status < 200 || c.status >= limit);
+  };
   const errors = all.filter(isFailed);
   const slow = all.filter((c) => c.ms >= SLOW_CALL_MS);
   const shown = (filter === "errors" ? errors : filter === "slow" ? slow : all).slice(0, 100);

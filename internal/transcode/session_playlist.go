@@ -30,7 +30,11 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		return
 	}
 	if err := s.awaitLiveTarget(r.Context(), 0); err != nil {
-		http.Error(w, "live playlist unavailable", http.StatusServiceUnavailable)
+		message := "live playlist unavailable"
+		if s.measuredArchive {
+			message = http.StatusText(http.StatusServiceUnavailable)
+		}
+		http.Error(w, message, http.StatusServiceUnavailable)
 		return
 	}
 	s.mu.Lock()
@@ -40,7 +44,14 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		return
 	}
 	var body []byte
-	if growing && s.archiveInput && s.plan != nil {
+	if s.measuredArchive {
+		if s.inputFailed {
+			s.mu.Unlock()
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
+		}
+		body = s.archivePlaylistLocked()
+	} else if growing && s.archiveInput && s.plan != nil {
 		listed := s.listedLocked(0)
 		body = s.scopePlaylistInit(planPlaylist(s.plan, s.container, s.segName, func(n int) bool {
 			return s.discontBeforeLocked(0, n)
@@ -486,7 +497,7 @@ func (s *Session) establishLiveTargetLocked(d time.Duration) {
 func (s *Session) awaitLiveTarget(ctx context.Context, track int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.liveInput || s.total != 0 || s.isDASH() {
+	if !s.measuredArchive && (!s.liveInput || s.total != 0 || s.isDASH()) {
 		return nil
 	}
 	timeout := s.m.opts.stallTimeout
@@ -495,19 +506,19 @@ func (s *Session) awaitLiveTarget(ctx context.Context, track int) error {
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	for s.liveTarget == 0 {
+	for s.liveTarget == 0 || (s.measuredArchive && len(s.archiveEnds) == 0) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if s.closed {
 			return fmt.Errorf("transcode: session closed")
 		}
-		if s.failErr != nil {
+		if s.failErr != nil && (!s.measuredArchive || s.inputFailed || s.sessionExhausted) {
 			return s.failErr
 		}
 		// Live lazy/ladder sessions cannot wait for a segment GET: there is no
 		// media URL to request until this first playlist can be published.
-		if s.cur == nil {
+		if s.cur == nil && (!s.measuredArchive || !s.pendingStart) {
 			s.wantTrack = track
 			if err := s.startRunForLocked(0, false, "live playlist startup"); err != nil {
 				return err

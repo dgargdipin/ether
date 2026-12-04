@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
@@ -135,6 +136,9 @@ func verifyArtifactDigest(data []byte, wantHex string) error {
 func (m *Manager) resolveCatalogueSource(ctx context.Context, src Source) (Source, error) {
 	if src.Kind != "catalogue" {
 		return src, nil
+	}
+	if err := m.deps.OperatorPolicy.Require(operatorpolicy.Marketplace); err != nil {
+		return src, err
 	}
 	if cat := m.getCatalogue(); cat != nil {
 		key := src.ID
@@ -593,6 +597,9 @@ func (m *Manager) PreviewInstall(ctx context.Context, src Source) (*Preview, err
 	if err := man.Validate(); err != nil {
 		return nil, err
 	}
+	if err := m.requireRuntimeAllowed(man); err != nil {
+		return nil, err
+	}
 	if src.reviewed != nil {
 		reviewed := src.reviewed
 		if man.Ether == nil || man.Ether.Kind != reviewed.Kind {
@@ -727,12 +734,20 @@ func mediaKindsOf(m Manifest) []MediaKindMeta {
 
 // Install installs (or updates to) a previewed source.
 func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) (Record, error) {
+	if p.source.Kind == "catalogue" {
+		if err := m.deps.OperatorPolicy.Require(operatorpolicy.Marketplace); err != nil {
+			return Record{}, err
+		}
+	}
 	if key := previewSourceCacheKey(p.source); key != "" {
 		m.previewMu.Lock()
 		delete(m.sourceCache, key)
 		m.previewMu.Unlock()
 	}
 	man := p.Manifest
+	if err := m.requireRuntimeAllowed(man); err != nil {
+		return Record{}, err
+	}
 	if cat := m.getCatalogue(); cat != nil {
 		if p.source.Kind == "catalogue" {
 			current, err := cat.Resolve(ctx, man.ID, man.Version)
@@ -943,11 +958,21 @@ func (m *Manager) CheckUpdate(ctx context.Context, id string) (*Preview, bool, e
 	if err != nil {
 		return nil, false, err
 	}
+	return m.checkUpdate(ctx, r)
+}
+
+func (m *Manager) checkUpdate(ctx context.Context, r Record) (*Preview, bool, error) {
+	id := r.ID
 	if r.SourceKind == "studio" {
 		// A Studio build's link (an edited add-on's) is not an update source.
 		return nil, false, fmt.Errorf("plugins: %s: %w", id, ErrNoUpdateSource)
 	}
 	sourceKind := r.SourceKind
+	if sourceKind == "catalogue" || r.SourceURL == "" {
+		if err := m.deps.OperatorPolicy.Require(operatorpolicy.Marketplace); err != nil {
+			return nil, false, err
+		}
+	}
 	if r.SourceURL == "" && sourceKind != "catalogue" {
 		// Installed from a package file: the signed marketplace is the update
 		// source when it lists this plugin. The catalogue review still gates
@@ -1424,6 +1449,9 @@ func (m *Manager) Options(ctx context.Context, id, field string, query ...map[st
 // A failing call feeds the failure policy through Call already; a plugin
 // reporting attention or error is recorded without counting as a crash.
 func (m *Manager) CheckHealth(ctx context.Context, id string) (Health, error) {
+	if rec, err := m.store.record(ctx, id); err == nil && m.requireRuntimeAllowed(rec.Manifest) != nil {
+		return m.HealthOf(ctx, id)
+	}
 	if m.settingsQuarantined(id) {
 		return m.HealthOf(ctx, id)
 	}

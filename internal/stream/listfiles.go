@@ -29,17 +29,36 @@ const (
 // Probing reuses the release's PAR2 state and shared article cache, so
 // subsequent Open calls do not re-fetch articles read here.
 func (e *Engine) ListFiles(ctx context.Context, releaseID string, nzbData []byte) ([]core.ReleaseFile, error) {
+	files, _, err := e.ListFilesWith(ctx, releaseID, nzbData, false)
+	return files, err
+}
+
+// ListFilesWith is ListFiles with an opt-in to skip the content probe. With
+// skipProbe the PAR2/yEnc probe is skipped only when every non-PAR2 file name
+// is readable (none is obfuscated). A file whose size is already known keeps
+// it; any other gets the NZB segment-derived estimate marked SizeApproximate.
+// When any file name is obfuscated the probe still runs, because without it
+// the files could not be identified. The returned stats say whether the probe
+// was skipped and how long it ran.
+func (e *Engine) ListFilesWith(ctx context.Context, releaseID string, nzbData []byte, skipProbe bool) (out []core.ReleaseFile, st core.ReleaseListStats, err error) {
 	if err := e.ctx.Err(); err != nil {
-		return nil, ErrClosed
+		return nil, st, ErrClosed
 	}
 	rel, err := e.acquire(nzbData)
 	if err != nil {
-		return nil, err
+		return nil, st, err
 	}
 	defer e.release(rel)
+	var probeStart time.Time
+	defer func() {
+		if !probeStart.IsZero() {
+			st.ProbeDuration = time.Since(probeStart)
+		}
+	}()
 
-	out := make([]core.ReleaseFile, len(rel.files))
+	out = make([]core.ReleaseFile, len(rel.files))
 	needProbe := false
+	anyObf := false
 	for i, pf := range rel.files {
 		rel.infoMu.RLock()
 		isPar2 := pf.file.Info.Kind == nzb.KindPar2
@@ -59,11 +78,19 @@ func (e *Engine) ListFiles(ctx context.Context, releaseID string, nzbData []byte
 		if !isPar2 && (out[i].SizeApproximate || obf) {
 			needProbe = true
 		}
+		if !isPar2 && obf {
+			anyObf = true
+		}
+	}
+	if needProbe && skipProbe && !anyObf {
+		st.ProbeSkipped = true
+		return out, st, nil
 	}
 	if !needProbe || e.fetcher == nil || ctx.Err() != nil {
-		return out, nil
+		return out, st, nil
 	}
 
+	probeStart = time.Now()
 	probeCtx, cancel := listFilesProbeContext(ctx)
 	defer cancel()
 
@@ -119,7 +146,7 @@ func (e *Engine) ListFiles(ctx context.Context, releaseID string, nzbData []byte
 		toProbe = append(toProbe, i)
 	}
 	if len(toProbe) == 0 || probeCtx.Err() != nil {
-		return out, nil
+		return out, st, nil
 	}
 	if len(toProbe) > maxReleaseFileProbes {
 		// Prioritize the largest files so media payloads get exact sizes before
@@ -193,7 +220,7 @@ func (e *Engine) ListFiles(ctx context.Context, releaseID string, nzbData []byte
 			}
 		}
 	}
-	return out, nil
+	return out, st, nil
 }
 
 func uniquePar2Length(cands []*par2.File) (int64, bool) {

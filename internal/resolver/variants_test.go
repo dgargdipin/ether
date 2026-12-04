@@ -74,7 +74,7 @@ func TestVariantsTiersEditionsAndLabels(t *testing.T) {
 		t.Fatalf("too many variants: %d", len(vs))
 	}
 	// Auto first, and it is the release normal resolution picks.
-	if !vs[0].Auto || vs[0].Release.ID != "uhd" || vs[0].Label != "Auto · 4K Dolby Vision Remux · TrueHD 7.1 · GRP" {
+	if !vs[0].Auto || vs[0].Release.ID != "uhd" || vs[0].Label != "Auto · 4K Dolby Vision Remux · TrueHD 7.1" {
 		t.Fatalf("auto variant %+v", vs[0])
 	}
 	// No duplicate releases; a (cut, tier) repeats only as one of Auto's
@@ -503,11 +503,11 @@ func TestPickVariantsSameQualityAlternatives(t *testing.T) {
 	if !out[0].Auto || out[1].Auto || out[2].Auto {
 		t.Errorf("only the first version is Auto: %+v", out)
 	}
-	if got := out[1].Label; got != "1080p WEB-DL · DD+ 5.1 · 2.3 GB · FLUX" {
+	if got := out[1].Label; got != "1080p WEB-DL · DD+ 5.1 · 2.3 GB" {
 		// 2400 MB is 2.34 GB, which rounds to 2.3
 		t.Errorf("alternative label %q", got)
 	}
-	if got := out[2].Label; got != "1080p WEB-DL · AAC 2.0 · 1.6 GB · EDITH" {
+	if got := out[2].Label; got != "1080p WEB-DL · AAC 2.0 · 1.6 GB" {
 		t.Errorf("alternative label %q", got)
 	}
 	// A smaller cap never drops a tier to make room for an alternative.
@@ -598,21 +598,21 @@ func TestVariantsAlternativeCountSetting(t *testing.T) {
 
 // Every version names its source and group, so viewers can tell which
 // release they would play (#188); Auto carries no size.
-func TestVariantLabelsNameSourceAndGroup(t *testing.T) {
+func TestVariantLabelsDescribeSourceWithoutGroup(t *testing.T) {
 	flux := withParsed(rel("x", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-FLUX", 2300))
 	for kind, want := range map[string]string{
-		"auto":   "Auto · 1080p WEB-DL · DD+ 5.1 · FLUX",
-		"tier":   "1080p WEB-DL · FLUX",
-		"4k":     "1080p WEB-DL · FLUX",
-		"compat": "1080p WEB-DL · FLUX (High Compatibility)",
-		"alt":    "1080p WEB-DL · DD+ 5.1 · 2.2 GB · FLUX",
+		"auto":   "Auto · 1080p WEB-DL · DD+ 5.1",
+		"tier":   "1080p WEB-DL",
+		"4k":     "1080p WEB-DL",
+		"compat": "1080p WEB-DL (High Compatibility)",
+		"alt":    "1080p WEB-DL · DD+ 5.1 · 2.2 GB",
 	} {
 		if got := variantLabel(flux, kind); got != want {
 			t.Errorf("%s label %q, want %q", kind, got, want)
 		}
 	}
 	dc := withParsed(rel("dc", "The.Signal.1999.Directors.Cut.1080p.BluRay.x264-AMIABLE", 9000))
-	if got := variantLabel(dc, "edition"); got != "Director's Cut — 1080p Blu-ray · AMIABLE" {
+	if got := variantLabel(dc, "edition"); got != "Director's Cut — 1080p Blu-ray" {
 		t.Errorf("edition label %q", got)
 	}
 	nogroup := withParsed(rel("n", "The Signal 1999 1080p WEB-DL", 2000))
@@ -659,7 +659,7 @@ func TestAutoLabelFollowsPlayedRelease(t *testing.T) {
 			want = autoLabel(withParsed(r))
 		}
 	}
-	if vs[0].Label != want || vs[0].Label == base[0].Label {
+	if vs[0].Label != want || vs[0].Release.ID != played {
 		t.Fatalf("auto label after a play of %s: %q, want %q", played, vs[0].Label, want)
 	}
 	// When Auto played the second-row same-tier alternative (base[1]),

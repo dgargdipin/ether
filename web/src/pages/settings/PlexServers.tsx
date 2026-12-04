@@ -30,6 +30,7 @@ import {
   pmsDirectionText,
   pmsProblemText,
   pmsStepAsideStateText,
+  setPlexServerSharedUplink,
   setPlexServerStepAside,
   startPlexServerBackfill,
   type PMSBackfillPreview,
@@ -391,6 +392,18 @@ export function PlexServers({ enabled }: { enabled: boolean }) {
     }
   };
 
+  const toggleSharedUplink = async (srv: PMSServer, next: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      replace(await setPlexServerSharedUplink(srv.id, next));
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const toggleStepAside = async (srv: PMSServer, next: boolean) => {
     setBusy(true);
     try {
@@ -616,6 +629,20 @@ export function PlexServers({ enabled }: { enabled: boolean }) {
                     onChange={(e) => void toggleStepAside(srv, e.currentTarget.checked)}
                   />
                 </span>
+              }
+            />
+            <SettingsRow
+              title={t("Shares this server's internet connection")}
+              description={t(
+                "Count this Plex server’s remote streams against Ether’s configured upload speed.",
+              )}
+              control={
+                <Switch
+                  aria-label={t("Shares this server's internet connection")}
+                  checked={Boolean(srv.sharesUplink)}
+                  disabled={busy}
+                  onChange={(e) => void toggleSharedUplink(srv, e.currentTarget.checked)}
+                />
               }
             />
             {accts === "error" ? (

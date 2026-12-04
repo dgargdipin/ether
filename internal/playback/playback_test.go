@@ -359,6 +359,28 @@ func TestServeRange(t *testing.T) {
 	}
 }
 
+func TestDownloadRangeCountsDeliveredBytes(t *testing.T) {
+	const size = 100_000
+	h := newHarness(t, []*fakeRelease{mkv("A", size, 100*time.Second)}, []string{"A"})
+	ps := h.prepare(owner, movieKey, "plexamp")
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req = req.WithContext(core.WithDownloadRange(req.Context()))
+
+	h.m.ServeRange(rec, req, ps.ID)
+
+	if rec.Code != http.StatusOK || rec.Body.Len() != size {
+		t.Fatalf("download response: status=%d bytes=%d, want status=200 bytes=%d", rec.Code, rec.Body.Len(), size)
+	}
+	got, ok := h.m.Session(ps.ID)
+	if !ok {
+		t.Fatal("playback session ended during download")
+	}
+	if got.BytesServed != size {
+		t.Fatalf("download delivered %d bytes but session recorded %d", size, got.BytesServed)
+	}
+}
+
 func TestRateMeter(t *testing.T) {
 	var r rateMeter
 	base := time.Unix(1000, 0)

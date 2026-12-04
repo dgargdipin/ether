@@ -22,8 +22,8 @@ func (e *Engine) PageDocument(ctx context.Context, key core.PageKey) (core.PageD
 	}
 	p, saved := e.Page(ctx, key)
 	doc := core.PageDocument{Page: p, Saved: saved, ViewersWithChanges: []core.ViewerChanges{}, DefaultLength: e.opts.MaxHomeRows}
-	libs := e.pageLibraries(ctx)
 	if id, _, ok := key.Library(); ok {
+		libs := e.pageLibraries(ctx)
 		doc.DefaultLength = e.opts.MaxSectionRows
 		for i := range libs {
 			if libs[i].ID == id {
@@ -32,7 +32,7 @@ func (e *Engine) PageDocument(ctx context.Context, key core.PageKey) (core.PageD
 			}
 		}
 	} else {
-		doc.Libraries = libs
+		doc.Libraries = e.pageLibraries(ctx)
 	}
 	for _, v := range p.Variants {
 		doc.ViewersWithChanges = append(doc.ViewersWithChanges, core.ViewerChanges{ID: v.Viewer, Changes: len(v.Rows)})

@@ -21,19 +21,27 @@ import (
 // title). ffmpeg runs are started at a segment boundary with -ss and
 // -copyts, so restarting at any segment (a seek far ahead or behind, a
 // failover to another release) keeps numbering and timestamps continuous.
+// Measured archives instead append muxed segments as they become available.
 //
 // An HLS session has one track of muxed segments. A DASH session has one
 // track per representation (video, audio); ffmpeg's dash muxer writes short
 // chunks that the session regroups into numbered segments by timestamp.
 type Session struct {
+	replayKey        [32]byte
+	replayProbe      replayOpeningProbe
+	replaySegments   [][]byte
 	vaapiToneLogged  sync.Once
 	archiveInput     bool
 	openArchiveRange core.ArchiveRangeOpener
 	archiveTrim      time.Duration
+	measuredArchive  bool
+	archiveEnds      []time.Duration // cumulative muxed segment lengths
+	archiveEOF       bool
 	// Explicit quality sessions retire the old run before starting a rung.
 	serialRungs             bool
 	adaptiveHLS             bool
 	adaptiveUnavailable     string
+	sdrFallback             string // quality rung an HDR master lists as its SDR alternative
 	adaptiveCopyAligned     bool
 	adaptiveExcludeCopy     bool
 	adaptiveCopyDecodeLead  time.Duration
@@ -41,6 +49,7 @@ type Session struct {
 	adaptiveLastRequest     time.Time
 	adaptiveInitRequests    int
 	copyOrigin              bool // continuous copy uses a measured presentation origin
+	copyOriginLead          time.Duration
 	diagnosticsEnabled      bool
 	preparation             []core.HLSPreparationEvent
 	diagnosticRecords       []core.HLSDiagnosticRecord
@@ -68,6 +77,10 @@ type Session struct {
 	watchers                sync.WaitGroup // running watch goroutines; Close waits for them
 	removals                pendingRemovals
 	segDur                  time.Duration
+	startupSegments         int
+	startupSegment          int // first media segment at the admitted play position
+	startupWaitLogged       bool
+	startupBuffered         map[int]bool // guarded by mu; leading segments became ready together per rendition
 	base                    time.Duration
 	total                   int // segments in the playlist; 0 = unknown duration
 	container               string
@@ -80,6 +93,9 @@ type Session struct {
 	created             time.Time
 	lastAccess          atomic.Int64 // unix nanos
 	lastMediaAccess     atomic.Int64 // unix nanos of last non-HEAD segment/init delivery (0 until media served)
+	pauseReleased       bool         // under mu, until client media demand starts a replacement
+	pauseInputDrained   <-chan struct{}
+	pausedKeepalive     atomic.Int64
 	pausedAt            atomic.Int64 // unix nanos when authenticated player paused (0 when not paused)
 	stoppedAt           atomic.Int64 // authenticated player stop; fetches after it do not revive
 	mu                  sync.Mutex
@@ -106,6 +122,7 @@ type sessionInput struct {
 	rtxTimeline            bool
 	rtxDiscontinuities     map[int]bool
 	loopInput              bool
+	liveKeyframeOpening    bool
 	liveInput              bool
 	noVideoTranscode       bool
 	liveFromBacklog        bool
@@ -144,7 +161,7 @@ type sessionInput struct {
 	liveFailures        int
 	liveRecovering      bool
 	liveDiscontinuities map[int]bool
-	liveTarget          time.Duration                 // fixed before the first live media playlist
+	liveTarget          time.Duration                 // fixed before the first live or measured archive playlist
 	liveRejected        map[string]bool               // sources that exceeded this session target
 	liveDurations       map[int]map[int]time.Duration // live: each published segment's real length (session_playlist.go)
 
@@ -167,11 +184,13 @@ type sessionInput struct {
 }
 
 // videoTranscodingOff reports whether video re-encoding is forbidden for this
-// session by either the per-viewer switch or the server-wide setting. Live TV
-// sessions are unaffected.
+// session by the operator policy, or by the user and server playback settings.
 func (s *Session) videoTranscodingOff() bool {
-	if s == nil || s.liveInput {
+	if s == nil {
 		return false
+	}
+	if s.liveInput {
+		return s.m != nil && s.m.videoEncodeBlocked()
 	}
 	return s.noVideoTranscode || (s.m != nil && s.m.VideoTranscodingOff())
 }
@@ -210,6 +229,12 @@ type sessionEncoding struct {
 	// stop. They are read only when ETHER_TRACE_PLAYBACK is on.
 	traceCause string
 	traceStop  string
+	// subtitleWant is the furthest segment a text subtitle request waited
+	// for on video rendition subtitleTrack, last asked at subtitleWantAt
+	// (text_subtitle_delivery.go).
+	subtitleWant   int
+	subtitleTrack  int
+	subtitleWantAt time.Time
 }
 
 // sessionDelivery owns one aspect of the session. Fields are guarded by Session.mu.
@@ -276,6 +301,8 @@ type mkvDelivery struct {
 
 // run is one ffmpeg process producing segments from startSeg on.
 type run struct {
+	previewTap          *previewTap
+	archivePrepared     bool // written by the output watcher before publishing segment zero
 	textSubtitles       map[int]*textSubtitleRead
 	releaseArchiveInput func()
 
@@ -368,18 +395,21 @@ func (s *Session) pauseDeadline() int64 {
 	if at <= 0 {
 		return 0
 	}
-	return at + int64(s.m.effectivePauseRetention())
+	return max(at, s.pausedKeepalive.Load()) + int64(s.m.effectivePauseRetention())
 }
 
 var _ core.SessionActivity = (*Session)(nil)
 
 func (s *Session) PlaybackState(state string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := s.m.now()
 	switch state {
 	case "paused":
 		s.stoppedAt.Store(0)
 		retention := s.m.effectivePauseRetention()
-		if s.pausedAt.Swap(now.UnixNano()) == 0 {
+		s.pausedKeepalive.Store(now.UnixNano())
+		if s.pausedAt.CompareAndSwap(0, now.UnixNano()) {
 			s.log.Info("player paused; retaining output", "retention", retention)
 		}
 		s.lastAccess.Store(now.UnixNano())
@@ -429,6 +459,9 @@ func (s *Session) Progress() Progress {
 func (s *Session) EncoderStatus() *core.EncoderStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.pauseReleased && s.pausedResourcesDrainedLocked() {
+		return &core.EncoderStatus{Decision: s.decision, Phase: "released"}
+	}
 	r := s.cur
 	if r == nil {
 		return nil
@@ -507,6 +540,8 @@ func plexHWEncoderName(accel string) string {
 		return "vaapi"
 	case AccelQSV:
 		return "qsv"
+	case AccelAMF:
+		return "amf"
 	default:
 		return ""
 	}

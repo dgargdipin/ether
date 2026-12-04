@@ -34,7 +34,7 @@ func (e *Engine) DurablePrefetch(ctx context.Context, id string, payload []byte,
 		if f.diskHas(idx) {
 			continue
 		}
-		data, err := f.block(ctx, idx, fetchPrefetch, 1, ctx)
+		data, err := f.block(ctx, idx, fetchPrefetch, 1, ctx, nil)
 		if err != nil {
 			return err
 		}

@@ -7,11 +7,26 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 type neutralLayoutTestSource struct {
 	rows []core.NeutralHomeRow
 	err  error
+}
+
+func TestLayoutRowsKeepsOwnerRowTitle(t *testing.T) {
+	title := core.Title{Key: core.MovieKey(1), Type: core.TypeMovie}
+	rows := []frontend.Row{{
+		ID: "home.trending", Title: "Producer title", Kind: "trending",
+		Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &title}},
+	}}
+	arranged := []core.NeutralHomeRow{{ID: "home.trending", Title: "Owner title", Kind: "trending", ItemCount: 1}}
+	got, err := LayoutRows(context.Background(), neutralLayoutTestSource{rows: arranged}, nil,
+		frontend.RowRequest{Viewer: &core.User{ID: 1}, Placement: frontend.PlacementHome}, core.HomeSituation{}, rows)
+	if err != nil || len(got) != 1 || got[0].Title != "Owner title" {
+		t.Fatalf("LayoutRows title = %q, err = %v; want owner title", got[0].Title, err)
+	}
 }
 
 func (s neutralLayoutTestSource) FinalizeNeutralHome(context.Context, *core.User, core.HomeSituation, string, []core.NeutralHomeRow) ([]core.NeutralHomeRow, error) {

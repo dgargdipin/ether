@@ -419,3 +419,21 @@ func TestXtreamDefaultsOffAndMountsWithNeutralExport(t *testing.T) {
 		t.Fatal("real host missing bounded neutral export")
 	}
 }
+
+func TestXtreamRootCompatibilityPaths(t *testing.T) {
+	for _, path := range []string{
+		"/player_api.php", "/xmltv.php", "/get.php",
+		"/live/user/pass/1.ts", "/live/user/pass/1.m3u8",
+		"/timeshift/user/pass/60/1700000000/1.m3u8", "/streaming/timeshift.php",
+		"/sessions/lazy/token/live/index.m3u8", "/image/token",
+	} {
+		if !xtreamRootPath(path) {
+			t.Errorf("%s was not routed to Xtream", path)
+		}
+	}
+	for _, path := range []string{"/library/metadata/1", "/live/user/pass", "/timeshift/user/pass/60/1.m3u8"} {
+		if xtreamRootPath(path) {
+			t.Errorf("%s was incorrectly routed to Xtream", path)
+		}
+	}
+}

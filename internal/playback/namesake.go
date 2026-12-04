@@ -257,6 +257,11 @@ type runtimeTracker struct {
 	fallbackGen  *generation
 	fallbackRes  *core.Resolution
 	fallbackDur  time.Duration
+	// preferred is the owner's preferred release the Play tried, and
+	// onRejected reports its final runtime rejection to the pin. Only a
+	// Play sets onRejected; a warm-up reports nothing.
+	preferred  string
+	onRejected func(core.Release)
 }
 
 type runtimeTrackerKey struct{}
@@ -464,6 +469,26 @@ func (rt *runtimeTracker) commitPendingRejections(ctx context.Context, m *Manage
 			m.log.Debug("persist runtime rejection failed", "key", s.title.Key, "release", p.release.ID, "err", err)
 		}
 		m.rememberOpenFailure(s, p.release, core.ErrReleaseRejected)
+		rt.rejected(p.release)
+	}
+}
+
+// tryingPreferred notes that the Play opens id, the preferred release its
+// resolution selected.
+func (rt *runtimeTracker) tryingPreferred(id string) {
+	rt.mu.Lock()
+	rt.preferred = id
+	rt.mu.Unlock()
+}
+
+// rejected reports r, now rejected for the title, when it is the preferred
+// release the Play tried.
+func (rt *runtimeTracker) rejected(r core.Release) {
+	rt.mu.Lock()
+	report := rt.onRejected != nil && r.ID != "" && r.ID == rt.preferred
+	rt.mu.Unlock()
+	if report {
+		rt.onRejected(r)
 	}
 }
 

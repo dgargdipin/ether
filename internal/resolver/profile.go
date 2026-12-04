@@ -416,6 +416,7 @@ func ApplyClientRulesForTitle(q config.Quality, caps core.ClientCaps, user *core
 func applyRuleLimits(caps core.ClientCaps, eff *ruleEffect) core.ClientCaps {
 	l := eff.limits
 	caps.QualityRuleMaxHeight = l.maxHeight
+	caps.QualityRuleMaxBitrateKbps = l.maxBitrateKbps
 	if l.maxHeight > 0 && (caps.MaxHeight == 0 || l.maxHeight < caps.MaxHeight) {
 		caps.MaxHeight = l.maxHeight
 		caps.MaxHeightSource = fmt.Sprintf("quality rule (max %dp)", l.maxHeight)
@@ -432,6 +433,14 @@ func applyRuleLimits(caps core.ClientCaps, eff *ruleEffect) core.ClientCaps {
 }
 
 func applyClientRules(q config.Quality, caps core.ClientCaps, user *core.User, target playTarget) (core.ClientCaps, ruleEffect) {
+	// Compatibility ranking needs the decoder's real resolution ceiling, not
+	// the effective ceiling after an owner quality rule is applied. Rules can
+	// be applied once before the title is known and again with title context,
+	// so retain the first, unmodified value.
+	if !caps.DeviceMaxHeightCaptured {
+		caps.DeviceMaxHeight = caps.MaxHeight
+		caps.DeviceMaxHeightCaptured = true
+	}
 	if len(caps.VideoCodecs) == 0 && !caps.PreserveEmptyVideoCodecs {
 		if defaults := clientreg.Playback(clientreg.Identity{Product: caps.Product, Platform: caps.Platform, Device: clientDevice(caps), Version: caps.Version}, nil); defaults.ID != "" && defaults.ID != "generic" && len(defaults.Video) > 0 {
 			caps.VideoCodecs = append([]string(nil), defaults.Video...)
@@ -465,7 +474,7 @@ func applyClientRules(q config.Quality, caps core.ClientCaps, user *core.User, t
 			}
 			eff.lifted = targetHeight
 		}
-		if caps.MaxHeight >= 2160 && prof.AllowHDR && !caps.ExplicitNoHDR {
+		if caps.MaxHeight >= 2160 && prof.AllowHDR && !caps.ExplicitNoHDR && caps.Protocol != "vela" {
 			eff.hdrLifted = !caps.HDR10
 			caps.HDR10 = true
 		}

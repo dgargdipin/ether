@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"io"
 	"os"
 	"time"
 
@@ -40,20 +41,38 @@ type TrailerPreviewResult struct {
 	RetryAfterSeconds int                  `json:"retryAfterSeconds,omitempty"`
 	Reason            string               `json:"reason,omitempty"`
 }
+
+// ActivePicture is the visible rectangle in the displayed video frame as
+// fractions of its width and height, with a top-left origin.
+type ActivePicture struct {
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+	Width  float64 `json:"width"`
+	Height float64 `json:"height"`
+}
+
 type TrailerPreviewGrant struct {
-	SessionID        string    `json:"sessionId"`
-	URL              string    `json:"url"`
-	MIMEType         string    `json:"mimeType"`
-	ExpiresAt        time.Time `json:"expiresAt"`
-	Purpose          string    `json:"purpose"`
-	SourceGeneration int64     `json:"sourceGeneration"`
-	SeekGeneration   int64     `json:"seekGeneration"`
+	ActivePicture    *ActivePicture `json:"activePicture,omitempty"`
+	SessionID        string         `json:"sessionId"`
+	URL              string         `json:"url"`
+	MIMEType         string         `json:"mimeType"`
+	ExpiresAt        time.Time      `json:"expiresAt"`
+	Purpose          string         `json:"purpose"`
+	SourceGeneration int64          `json:"sourceGeneration"`
+	SeekGeneration   int64          `json:"seekGeneration"`
 }
 
 // CachedExtraStreams serves the same durable bytes to authenticated local
 // trailer endpoints. The caller must authorize the parent before opening.
 type CachedExtraStreams interface {
 	OpenCachedExtra(context.Context, core.RatingKey) (*os.File, string, error)
+}
+
+// ProgressiveExtraStreams supplies either the complete cached MP4 or a live
+// fragmented MP4 reader. The caller must authorize the parent first.
+type ProgressiveExtraStreams interface {
+	CanStreamExtra(ExtraClip) bool
+	OpenExtraStream(context.Context, core.RatingKey, bool) (*os.File, io.ReadCloser, error)
 }
 
 // ExtraPlaybacks opens an explicitly selected trailer using the same durable

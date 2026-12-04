@@ -3,7 +3,7 @@ import { useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import { t } from "../i18n";
 import { api } from "../lib/api";
-import { formatDateTime } from "../lib/format";
+import { formatDate, formatDateTime } from "../lib/format";
 import { useAsync } from "../lib/hooks";
 import { Drawer } from "./Drawer";
 import { ErrorPanel, LoadingInline } from "./feedback";
@@ -17,14 +17,18 @@ export function UpdateNotesDrawer({
   version,
   available,
   automatic,
+  loadNotes,
   onClose,
 }: {
   version: string;
   available?: boolean;
   automatic?: boolean;
+  /** Notes source; defaults to Ether's own update notes. */
+  loadNotes?: typeof api.updateNotes;
   onClose?: () => void;
 }) {
-  const notes = useAsync((signal) => api.updateNotes(version, signal), [version]);
+  const load = loadNotes ?? api.updateNotes;
+  const notes = useAsync((signal) => load(version, signal), [version]);
   const [dismissed, setDismissed] = useState(false);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -67,7 +71,9 @@ export function UpdateNotesDrawer({
           ? t("Ether installed it by itself on {time}, while nobody was watching.", {
               time: formatDateTime(installed.at),
             })
-          : undefined
+          : notes.data?.published
+            ? `${t("Published")} ${formatDate(notes.data.published)}`
+            : undefined
       }
       footer={
         <div className="flex w-full items-center justify-between gap-3">

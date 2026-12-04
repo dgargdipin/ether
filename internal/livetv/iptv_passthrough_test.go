@@ -79,6 +79,9 @@ func TestIPTVFragmentedRelayRoutes(t *testing.T) {
 	}
 	ss := &session{info: SessionInfo{ID: "fragmented", UserID: 1, Channel: c}, user: *u, ready: true, relayInfo: &core.MediaInfo{Container: "fmp4"}}
 	ownedRelayFixture(t, s, ss, &fragmentedLiveFixture{}, core.Decision{Container: "fmp4", VideoCopy: true}, 2*time.Second)
+	if err := s.awaitOwnedStart(t.Context(), ss); err != nil {
+		t.Fatal(err)
+	}
 	s.mu.Lock()
 	s.sessions[ss.info.ID] = ss
 	s.mu.Unlock()

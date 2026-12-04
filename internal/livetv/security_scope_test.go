@@ -124,7 +124,7 @@ func TestPluginPlaybackChecksRedirectsAndResources(t *testing.T) {
 	t.Cleanup(origin.Close)
 	const pluginID = "example.channels"
 	s := testService(t, Options{HTTPClient: origin.Client()})
-	s.SetPluginStreamURLAuthorizer(func(ctx context.Context, id string, u *url.URL) (context.Context, bool, error) {
+	s.SetPluginStreamURLAuthorizer(func(ctx context.Context, id string, u *url.URL, _ func() bool) (context.Context, bool, error) {
 		if id != pluginID || "http://"+u.Host != origin.URL {
 			return ctx, false, errStreamDestination
 		}

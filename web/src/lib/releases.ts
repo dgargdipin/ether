@@ -78,16 +78,24 @@ export interface ConsoleRelease {
 }
 
 type PinStatus = "" | "healthy" | "unhealthy" | "rejected" | "unavailable";
+export type PinUpkeep = "ready" | "missing" | "unknown";
 
 export interface Pin {
   titleKey: string;
   titleName: string;
   release: Release;
   note?: string;
+  // Preferred, with fallback: normal ranking takes over when it cannot play.
+  fallback?: boolean;
   pinnedAt: string;
   lastStatus?: PinStatus;
   lastReason?: string;
   lastCheckedAt?: string;
+  // While the daily check is on, upkeep marks a pin it checks (a preferred
+  // torrent pin), with what it last found.
+  upkeep?: boolean;
+  upkeepStatus?: PinUpkeep;
+  upkeepCheckedAt?: string;
 }
 
 export interface ConsoleSearch {
@@ -184,6 +192,7 @@ export interface ChildTitle {
   episode?: number;
   aired?: string;
   pinned?: boolean;
+  fallback?: boolean;
 }
 
 interface ConsoleProfiles {
@@ -443,10 +452,10 @@ export const releaseConsole = {
   forget: (key: string) => post<{ ok: boolean }>("/forget", { key }),
   pins: async (signal?: AbortSignal) =>
     (await apiFetch<{ pins: Pin[] | null }>(`${base}/pins`, { signal })).pins ?? [],
-  pin: (key: string, releaseId: string, note: string) =>
-    post<Pin>("/pins", { key, releaseId, note }),
-  pinBatch: async (pins: { key: string; releaseId: string }[], note: string) =>
-    (await post<{ pins: Pin[] | null }>("/pins/batch", { pins, note })).pins ?? [],
+  pin: (key: string, releaseId: string, note: string, fallback = false) =>
+    post<Pin>("/pins", { key, releaseId, note, fallback }),
+  pinBatch: async (pins: { key: string; releaseId: string }[], note: string, fallback = false) =>
+    (await post<{ pins: Pin[] | null }>("/pins/batch", { pins, note, fallback })).pins ?? [],
   unpin: (key: string) => del(`/pins/${encodeURIComponent(key)}`),
   blocklist: async (
     params: { key?: string; source?: string; q?: string; limit?: number; offset?: number },
@@ -575,4 +584,10 @@ export const PIN_STATUS_LABEL = localized<Record<Exclude<PinStatus, "">, string>
   unhealthy: t("Failing"),
   rejected: t("Not playable here"),
   unavailable: t("Check failed"),
+}));
+
+export const PIN_UPKEEP_LABEL = localized<Record<PinUpkeep, string>>(() => ({
+  ready: t("Ready"),
+  missing: t("Missing"),
+  unknown: t("Unknown"),
 }));

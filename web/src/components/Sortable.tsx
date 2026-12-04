@@ -34,12 +34,14 @@ export function SortableList<T>({
   items,
   getId,
   onReorder,
+  canDrag,
   renderItem,
   className,
   strategy = "vertical",
 }: {
   items: T[];
   getId: (item: T) => string;
+  canDrag?: (item: T) => boolean;
   onReorder: (next: T[], moved: { from: number; to: number }) => void;
   renderItem: (item: T, handle: DragHandleProps, index: number) => ReactNode;
   className?: string;
@@ -65,7 +67,11 @@ export function SortableList<T>({
       >
         <div className={className}>
           {items.map((item, i) => (
-            <SortableItem key={ids[i]} id={ids[i] as string}>
+            <SortableItem
+              key={ids[i]}
+              id={ids[i] as string}
+              dragDisabled={canDrag ? !canDrag(item) : false}
+            >
               {(handle) => renderItem(item, handle, i)}
             </SortableItem>
           ))}
@@ -77,13 +83,16 @@ export function SortableList<T>({
 
 function SortableItem({
   id,
+  dragDisabled,
   children,
 }: {
   id: string;
+  dragDisabled: boolean;
   children: (h: DragHandleProps) => ReactNode;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id,
+    disabled: { draggable: dragDisabled },
   });
   const style: CSSProperties = {
     transform: CSS.Transform.toString(transform),

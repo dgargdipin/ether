@@ -259,6 +259,7 @@ func (h *Handler) dashboardBody(r *http.Request) map[string]any {
 		"sections": sections, "names": names,
 		"setupComplete": complete, "setupSteps": steps, "version": h.version,
 		"plexEnabled": plexEnabled, "serverName": cfg.Server.FriendlyName,
+		"configWarnings": h.savedConfigWarnings(cfg, nil),
 	}
 }
 

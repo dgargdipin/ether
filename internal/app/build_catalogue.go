@@ -49,12 +49,18 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 	log := a.log
 	var err error
 	// Catalogue.
-	a.tmdb = tmdb.NewFromConfig(cfg.Catalog, log.With("component", "tmdb"), parityTMDBOptions()...)
+	var tmdbOpts []tmdb.Option
+	if a.opts.DataDir != "" {
+		tmdbOpts = append(tmdbOpts, tmdb.WithCacheDir(filepath.Join(a.opts.DataDir, "cache", "tmdb")))
+	}
+	tmdbOpts = append(tmdbOpts, parityTMDBOptions()...)
+	a.tmdb = tmdb.NewFromConfig(cfg.Catalog, log.With("component", "tmdb"), tmdbOpts...)
 	parityConfigureTMDB(a.tmdb)
 	a.closers = append(a.closers, a.tmdb.Close)
 	opts := append(a.catalogOptions(),
 		catalog.WithStartupContext(ctx),
 		catalog.WithLibraryPolicies(a.loadLibraryPolicies(ctx)),
+		catalog.WithTMDBDemand(a.tmdbLibraryDemand),
 	)
 	opts = append(opts, parityCatalogueOptions()...)
 	if len(parityTMDBOptions()) == 0 {
@@ -73,7 +79,7 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 	a.catalogJobs, stopJobs = context.WithCancel(context.WithoutCancel(ctx))
 	a.closers = append(a.closers, stopJobs)
 	a.metadataSources = a.catalog.MetadataSources() // Catalog registers the TMDB adapter.
-	a.metadataSources.Register(tvdb.NewSource(filepath.Join(a.opts.DataDir, "cache", "tvdb"), func() (string, string) {
+	a.metadataSources.Register(tvdb.NewConfigSource(filepath.Join(a.opts.DataDir, "cache", "tvdb"), func() (string, string) {
 		cfg := a.cfg.Read().Catalog
 		return cfg.TVDBKey, cfg.Language
 	}))
@@ -83,4 +89,15 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 	a.catalog.SetSourceIdentityRekey(a.rekeyTitleBindings)
 
 	return nil
+}
+
+// tmdbLibraryDemand reports which media types have a live library drawing on
+// the TMDB catalogue. Background TMDB work follows it, so deleting the last
+// Movies library stops movie indexing and adding one back starts it again.
+func (a *App) tmdbLibraryDemand() catalog.TMDBDemand {
+	if a.libraries == nil {
+		return catalog.TMDBDemand{Movies: true, Shows: true}
+	}
+	movies, shows := a.libraries.TMDBDemand(context.Background())
+	return catalog.TMDBDemand{Movies: movies, Shows: shows}
 }

@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
+
 	"sync/atomic"
 	"testing"
 	"time"
@@ -149,5 +154,103 @@ func TestSplitTrailerMuxAndPlexRange(t *testing.T) {
 	}
 	if bytes.Index(full.Body.Bytes(), []byte("moov")) > bytes.Index(full.Body.Bytes(), []byte("mdat")) {
 		t.Fatal("MP4 is not faststart")
+	}
+}
+
+type plexLiveTrailer struct {
+	frontend.ExtraStreams
+	complete <-chan struct{}
+	track    atomic.Int32
+	file     string
+}
+
+func (s *plexLiveTrailer) CanStreamExtra(e frontend.ExtraClip) bool {
+	return e.Key == fightClubTrailer.Key
+}
+
+func (s *plexLiveTrailer) Resolve(ctx context.Context, _ frontend.ExtraClip) (frontend.ResolvedExtra, error) {
+	s.track.Add(1)
+	select {
+	case <-s.complete:
+		return frontend.ResolvedExtra{LocalPath: s.file, Container: "mp4"}, nil
+	case <-ctx.Done():
+		return frontend.ResolvedExtra{}, ctx.Err()
+	}
+}
+
+func (s *plexLiveTrailer) OpenExtraStream(_ context.Context, _ frontend.RatingKey, progressive bool) (*os.File, io.ReadCloser, error) {
+	select {
+	case <-s.complete:
+		f, err := os.Open(s.file)
+		return f, nil, err
+	default:
+	}
+	if !progressive {
+		return nil, nil, errors.New("cold part did not request a progressive stream")
+	}
+	reader, writer := io.Pipe()
+	go func() {
+		defer writer.Close()
+		if _, err := io.WriteString(writer, "init-fragment"); err != nil {
+			return
+		}
+		<-s.complete
+		_, _ = io.WriteString(writer, "-tail")
+	}()
+	return nil, reader, nil
+}
+
+func TestPlexColdTrailerDecisionAndPartDoNotWaitForCompleteMux(t *testing.T) {
+	f, ex, _ := extrasFixture(t)
+	complete := make(chan struct{})
+	release := sync.OnceFunc(func() { close(complete) })
+	path := filepath.Join(t.TempDir(), "trailer.mp4")
+	if err := os.WriteFile(path, []byte("init-fragment-tail"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	streams := &plexLiveTrailer{ExtraStreams: testExtraStreams{src: ex}, complete: complete, file: path}
+	f.srv.setExtras(streams)
+	server := httptest.NewServer(f.srv)
+	defer server.Close()
+	defer release()
+	request := func(ctx context.Context, path, value string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Plex-Token", ownerToken)
+		req.Header.Set("X-Plex-Client-Identifier", "client-1")
+		req.Header.Set("Range", value)
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	key := fightClubTrailer.Key.String()
+	decision := request(ctx, "/video/:/transcode/universal/decision?path=/library/metadata/"+key+"&session=cold-trailer&directPlay=1&directStream=1", "")
+	decisionBody, err := io.ReadAll(decision.Body)
+	if err != nil || decision.StatusCode != 200 || !bytes.Contains(decisionBody, []byte(`directPlayDecisionCode="1000"`)) || streams.track.Load() != 0 {
+		t.Fatalf("cold decision: %d resolves=%d %v %s", decision.StatusCode, streams.track.Load(), err, decisionBody)
+	}
+	part := "/library/parts/" + key + "/1/file.mp4"
+	resp := request(ctx, part, "bytes=0-")
+	start := make([]byte, len("init-fragment"))
+	if _, err := io.ReadFull(resp.Body, start); err != nil || resp.StatusCode != 200 || string(start) != "init-fragment" {
+		t.Fatalf("live part: %d %q %v", resp.StatusCode, start, err)
+	}
+	release()
+	tail, err := io.ReadAll(resp.Body)
+	if err != nil || string(tail) != "-tail" {
+		t.Fatalf("live part tail: %q %v", tail, err)
+	}
+	ranged := request(ctx, part, "bytes=5-12")
+	body, err := io.ReadAll(ranged.Body)
+	if err != nil || ranged.StatusCode != 206 || string(body) != "fragment" {
+		t.Fatalf("cached Plex seek: %d %q %v", ranged.StatusCode, body, err)
 	}
 }

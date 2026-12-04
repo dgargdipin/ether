@@ -32,8 +32,13 @@ type MPLSPlayItem struct {
 
 // MPLSPlayList is the parsed view of a single .mpls file.
 type MPLSPlayList struct {
-	Version   string // e.g. "0100", "0200", "0300"
-	PlayItems []MPLSPlayItem
+	InteractiveGraphics bool
+	Version             string // e.g. "0100", "0200", "0300"
+	PlayItems           []MPLSPlayItem
+	UOMasks             []uint64         // indexed by PlayItem
+	IGStreams           [][]MPLSIGStream // indexed by PlayItem
+	Marks               []MPLSMark
+	SubPaths            []MPLSSubPath
 }
 
 // DurationTicks returns the sum of (OutTime-InTime) across PlayItems in
@@ -54,6 +59,15 @@ func (p *MPLSPlayList) DurationTicks() int64 {
 // are skipped — we use each PlayItem's leading length field to advance
 // past everything we don't need.
 func ParseMPLS(data []byte) (*MPLSPlayList, error) {
+	return parseMPLS(data, false)
+}
+
+// ParseMPLSNavigation also reads playlist marks and interactive graphics references.
+func ParseMPLSNavigation(data []byte) (*MPLSPlayList, error) {
+	return parseMPLS(data, true)
+}
+
+func parseMPLS(data []byte, navigation bool) (*MPLSPlayList, error) {
 	if len(data) < mplsHeaderSize {
 		return nil, errors.New("mpls: truncated header")
 	}
@@ -82,6 +96,11 @@ func ParseMPLS(data []byte) (*MPLSPlayList, error) {
 	items := make([]MPLSPlayItem, 0, numPlayItems)
 	// PlayItems start after the 10-byte PlayList header.
 	cursor := 10
+	result := &MPLSPlayList{Version: version}
+	if navigation {
+		result.IGStreams = make([][]MPLSIGStream, numPlayItems)
+		result.UOMasks = make([]uint64, numPlayItems)
+	}
 	plBody := pl[:4+int(playListLen)]
 	for i := range numPlayItems {
 		if cursor+2 > len(plBody) {
@@ -110,8 +129,25 @@ func ParseMPLS(data []byte) (*MPLSPlayList, error) {
 			InTime:   binary.BigEndian.Uint32(body[12:16]),
 			OutTime:  binary.BigEndian.Uint32(body[16:20]),
 		})
+		result.InteractiveGraphics = result.InteractiveGraphics || playItemHasIG(body)
+		if navigation {
+			streams, err := parseIGStreams(body)
+			if err != nil {
+				return nil, fmt.Errorf("mpls: PlayItem %d: %w", i, err)
+			}
+			result.IGStreams[i] = streams
+			if len(body) >= 28 {
+				result.UOMasks[i] = binary.BigEndian.Uint64(body[20:28])
+			}
+		}
 		cursor = itemEnd
 	}
 
-	return &MPLSPlayList{Version: version, PlayItems: items}, nil
+	result.PlayItems = items
+	if navigation {
+		if err := result.parseNavigation(data, plBody[cursor:], int(binary.BigEndian.Uint16(plBody[8:10]))); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
 }

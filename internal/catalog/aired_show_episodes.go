@@ -43,8 +43,8 @@ func (c *Catalog) AiredShowEpisodes(ctx context.Context, shows []core.RatingKey)
 		}
 		scope, args := episodeScope(part, orders)
 		args = append(args, now, time.Unix(now, 0).UTC().Format(time.DateOnly))
-		rows, err := c.db.QueryContext(ctx, scope+`SELECT e.show_key,e.key FROM scoped_episodes e JOIN catalog_titles t ON t.key=e.key
- WHERE t.adult=0 AND e.season>=0 AND e.episode>0 AND `+scopedAired, args...)
+		rows, err := c.db.QueryContext(ctx, scope+`SELECT e.show_key,e.key`+scopedEpisodeTitles+`
+ WHERE t.key=e.key AND t.adult=0 AND e.season>=0 AND e.episode>0 AND `+scopedAired, args...)
 		if err != nil {
 			return nil, err
 		}

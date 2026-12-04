@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,22 +49,11 @@ func prowlarrScope(base string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
-// normalizeProwlarrBase preserves the URL spelling used by existing imported
-// IDs. Canonicalizing host case, ports or escaped paths here would change the
-// persisted identity and make additive imports create duplicate indexers.
-func normalizeProwlarrBase(raw string) (*url.URL, error) {
-	base, err := url.Parse(strings.TrimRight(raw, "/"))
-	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
-		return nil, fmt.Errorf("prowlarr: URL must be an HTTP(S) base URL")
-	}
-	return base, nil
-}
-
 // ProwlarrIDPrefix returns the ID prefix of indexers imported from cfg's
 // Prowlarr instance ("prowlarr-<scope>-"), or "" when the URL is not a
 // usable base URL (same validation as discovery).
 func ProwlarrIDPrefix(cfg config.Prowlarr) string {
-	base, err := normalizeProwlarrBase(cfg.URL)
+	base, err := config.ProwlarrBaseURL(cfg.URL)
 	if err != nil {
 		return ""
 	}
@@ -112,7 +100,7 @@ type prowlarrIndexer struct {
 // cfg.Tags empty keeps every enabled Usenet and torrent indexer. With tags
 // set, an indexer is kept only when its tags field shares one of those ids.
 func DiscoverProwlarrReport(ctx context.Context, cfg config.Prowlarr, opts Options) (ProwlarrDiscovery, error) {
-	base, err := normalizeProwlarrBase(cfg.URL)
+	base, err := config.ProwlarrBaseURL(cfg.URL)
 	if err != nil {
 		return ProwlarrDiscovery{}, err
 	}
@@ -201,7 +189,7 @@ func indexerHasTag(have, want []int) bool {
 // ListProwlarrTags reads Prowlarr's tag catalogue (GET /api/v1/tag) so the
 // owner can pick tags. It does not search or download.
 func ListProwlarrTags(ctx context.Context, cfg config.Prowlarr, opts Options) ([]ProwlarrTag, error) {
-	base, err := normalizeProwlarrBase(cfg.URL)
+	base, err := config.ProwlarrBaseURL(cfg.URL)
 	if err != nil {
 		return nil, err
 	}

@@ -269,8 +269,8 @@ func (m *Manager) prepareSpeedAlternate(g *generation) {
 		}
 		fallback := func(size int64) core.MediaInfo { return core.MediaInfo{Size: size, Estimated: true} }
 		prepared, failed, _ := m.raceAlternates(ctx, s, tried, alts, fallback, failoverRaceWidth, accept, nil)
-		// Some providers resolve their payload on demand rather than exposing
-		// a fetchable alternate. Keep their bounded, sequential preparation.
+		// Try remaining known alternates sequentially. Live recovery owns
+		// discovery if the prepared standby does not suffice.
 		if prepared == nil {
 			tried = append(tried, failed...)
 			limit := failoverRaceWidth
@@ -278,7 +278,7 @@ func (m *Manager) prepareSpeedAlternate(g *generation) {
 				limit = m.opts.MaxAttempts
 			}
 			for attempt := 0; attempt < limit && ctx.Err() == nil; attempt++ {
-				res, err := m.nextResolutionTracking(ctx, s, &tried, nil, alts)
+				res, err := m.nextResolutionTracking(ctx, s, &tried, nil, alts, searchKnownAlternates)
 				if err != nil {
 					break
 				}

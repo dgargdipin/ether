@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -82,7 +83,8 @@ func (a *App) buildAdmin() http.Handler {
 		VelaSkins:        a.velaSkinsAdmin(),
 		Extensions:       a.extensionHandlers(),
 		PublicExtensions: a.publicExtensionHandlers(),
-		ValidateExtra:    a.validateExtra,
+		ValidateExtra:    a.validateExtraScoped,
+		ValidateSaved:    playbackConfigProblems,
 		Logger:           a.log.With("component", "admin"),
 		Logs:             a.logs,
 		Support:          a.support,
@@ -90,6 +92,12 @@ func (a *App) buildAdmin() http.Handler {
 		Version:          a.opts.Version,
 		PlexAuth:         &plexAuth{app: a, pins: map[string]*plextv.PIN{}},
 		SignIn:           &plexSignIn{app: a, pins: map[string]*plextv.PIN{}},
+
+		PlexWebhookStatus: a.plexWebhookStatus,
+		PlexOwnerConfigured: func() bool {
+			viewer := a.users.ActivePlexUserByPlexID(a.users.OwnerPlexID())
+			return viewer != nil && viewer.IsOwner
+		},
 		ResolveOwnerToken: func(ctx context.Context, token string) (*core.User, error) {
 			if auth.IsOwnerSession(token) {
 				return a.users.OwnerSession(ctx, token)
@@ -115,13 +123,14 @@ func (a *App) buildAdmin() http.Handler {
 				return nil
 			}
 			if a.indexers != nil {
-				return a.indexers.TestIndexer(ctx, ix, a.cfg.Get().ClientIdentity)
+				cfg := a.cfg.Read()
+				return a.indexers.TestIndexer(ctx, cfg.IndexerWithProwlarrKey(ix), cfg.ClientIdentity)
 			}
 			return newznab.Test(ctx, ix, a.cfg.Get().ClientIdentity)
 		},
 		TestIndexerIdentity: func(ctx context.Context, ix config.Indexer, policy config.ClientIdentity) (config.Identity, error) {
 			if a.indexers != nil {
-				return a.indexers.TestIndexerCaps(ctx, ix, policy)
+				return a.indexers.TestIndexerCaps(ctx, a.cfg.Read().IndexerWithProwlarrKey(ix), policy)
 			}
 			return newznab.TestCaps(ctx, ix, policy)
 		},
@@ -140,7 +149,7 @@ func (a *App) buildAdmin() http.Handler {
 			return a.debrid.Test(ctx, p)
 		},
 		TestTMDB: func(ctx context.Context, key string) error {
-			c := tmdb.New(key, a.log)
+			c := tmdb.New(key, a.log.With("component", "tmdb"))
 			defer c.Close()
 			_, err := c.Configuration(ctx)
 			return err
@@ -157,12 +166,12 @@ func (a *App) buildAdmin() http.Handler {
 		},
 		TestLLM: func(ctx context.Context, c config.LLM) error {
 			c.Enabled = true // test the settings before the owner switches them on
-			_, err := llm.NewClient(llm.ClientOptions{Config: c, Logger: a.log}).Chat(ctx,
+			_, err := llm.NewClient(llm.ClientOptions{Config: c, Logger: a.log.With("component", "llm")}).Chat(ctx,
 				[]llm.Message{{Role: "user", Content: "Reply with the word ok."}}, false)
 			return err
 		},
 		LLMModels: func(ctx context.Context, c config.LLM) ([]admin.LLMModel, error) {
-			models, err := llm.NewClient(llm.ClientOptions{Config: c, Logger: a.log}).Models(ctx)
+			models, err := llm.NewClient(llm.ClientOptions{Config: c, Logger: a.log.With("component", "llm")}).Models(ctx)
 			out := make([]admin.LLMModel, len(models))
 			for i, m := range models {
 				out[i] = admin.LLMModel{ID: m.ID, Label: m.Label}
@@ -182,13 +191,7 @@ func (a *App) buildAdmin() http.Handler {
 			}
 			return r
 		},
-		CatalogStatus: func(ctx context.Context) any {
-			s, err := a.catalog.Stats(ctx)
-			if err != nil {
-				return map[string]string{"error": err.Error()}
-			}
-			return s
-		},
+		CatalogStatus:      a.catalogStatus,
 		PauseTierMigration: a.catalog.SetTierMigrationPaused,
 		StartCatalogSync: func(ctx context.Context) error {
 			return a.catalog.StartFullSync(ctx, a.catalogJobs)
@@ -215,6 +218,7 @@ func (a *App) buildAdmin() http.Handler {
 			cap := a.transcoder.Capability()
 			if cap.Notice != "" {
 				hw["notice"] = cap.Notice
+				hw["noticeInformational"] = cap.NoticeInformational
 			}
 			if cap.PlaybackError != "" {
 				hw["playbackError"] = cap.PlaybackError
@@ -248,6 +252,8 @@ func (a *App) buildAdmin() http.Handler {
 			"upload-budget": a.uploadBudgetStatus,
 			"updates":       a.updateStatus,
 			"storage":       a.storageStatus,
+			"clients":       a.clientsStatus,
+			"artwork":       a.artworkStatus,
 		},
 		ResolverTraces:  func(context.Context) (any, error) { return a.resolver.Traces(), nil },
 		Users:           a.users,
@@ -354,6 +360,18 @@ func (a *App) buildAdmin() http.Handler {
 		deps.SystemLoad = nil
 	}
 	a.remoteSourceAdminDeps(&deps)
+	deps.ProxyAuth = a.proxyAuth
+	if local != nil && grants != nil {
+		reset := &ownerConsoleReset{
+			codes: newRecovery(a.opts.DataDir, nil, a.baseLog),
+			app:   a, local: local, grants: grants,
+		}
+		deps.OwnerResetAvailable = reset.available
+		deps.OwnerReset = reset.serve
+	}
+	cfg := a.cfg.Read()
+	deps.SetupCode = admin.NewSetupCode(a.opts.DataDir, a.log,
+		a.proxyAuth == nil && !cfg.SetupComplete && !cfg.Plex.Claimed && !deps.OwnerConfigured(context.Background()))
 	h := admin.NewHandler(deps)
 	a.adminRoutes = h
 	if a.streamRT != nil {
@@ -364,7 +382,12 @@ func (a *App) buildAdmin() http.Handler {
 			})
 		}
 	}
-	return catalogueDeadline("console", sourceOwnerContext(h))
+	a.startCatalogStatus()
+	console := catalogueDeadline("console", sourceOwnerContext(h))
+	if a.proxyAuth != nil {
+		return console
+	}
+	return lanOnly(console, a.cfg.TrustedProxyCIDRs, a.cfg.AllowRemoteConsole, h.RemoteSetupAccess)
 }
 
 func (a *App) plexWatchAPI() admin.PlexWatch {
@@ -558,6 +581,22 @@ func (a *App) sharePlexViewer(ctx context.Context, usernameOrEmail string, userI
 
 // debridStatus is provider health, counters and latency EWMAs plus the
 // streaming engine's counters.
+// artworkStatus describes only the node serving this dashboard snapshot.
+func (a *App) artworkStatus(context.Context) any {
+	status := struct {
+		Failing []artwork.HostHealth `json:"failing"`
+		Node    string               `json:"node,omitempty"`
+	}{Failing: a.images.FailingHosts()}
+	if a.clustered() {
+		self := a.cluster.Self()
+		status.Node = self.Name
+		if status.Node == "" {
+			status.Node = self.ID
+		}
+	}
+	return status
+}
+
 func (a *App) debridStatus(context.Context) any {
 	st := a.debrid.Status()
 	es := a.media.Stats()
@@ -660,6 +699,10 @@ func (p *plexAuth) Claim(ctx context.Context) error {
 	}
 	p.mu.Unlock()
 	return p.app.users.BootstrapOwner(ctx, p.app.cfg.Get().Plex)
+}
+
+func (p *plexAuth) ClaimWithCode(ctx context.Context, code string) error {
+	return p.app.registrar.ClaimWithCode(ctx, strings.TrimSpace(code), false)
 }
 
 func (p *plexAuth) Status() any { return p.app.registrar.Status() }

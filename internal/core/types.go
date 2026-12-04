@@ -335,6 +335,11 @@ func (videoTranscodingDisabledError) Unwrap() error { return ErrNotAvailable }
 // no playable candidate.
 var ErrKindCandidatesRejected = fmt.Errorf("releases found but rejected: %w", ErrReleaseRejected)
 
+// PlaybackRejectionReason identifies server-approved details for client display.
+type PlaybackRejectionReason uint8
+
+const PlaybackRejectionSceneDateMismatch PlaybackRejectionReason = 1
+
 // RequiredAudioLanguageError reports that no release matched the quality
 // profile's required Audio language. It unwraps to ErrNotAvailable so existing
 // availability checks keep working while frontends surface the actionable hint.
@@ -568,6 +573,8 @@ type ClientCaps struct {
 
 	// BestEffortLiveStart bounds startup waits; playlist requests finish admission.
 	BestEffortLiveStart bool `json:"bestEffortLiveStart,omitempty"`
+	// NativeBrowserLiveHLS requires the browser's minimum startup window.
+	NativeBrowserLiveHLS bool `json:"-"`
 	// ProbeLiveWithoutCodecs requires codec analysis even without declared codecs.
 	ProbeLiveWithoutCodecs bool `json:"probeLiveWithoutCodecs,omitempty"`
 	// ProbeLiveInput requests source facts before live delivery selection.
@@ -604,11 +611,15 @@ type ClientCaps struct {
 
 	// PreferredSourceHeight softly favors a known HD source for a new quality
 	// request. It never constrains eligibility or replaces an active source.
-	PreferredSourceHeight int    `json:"preferredSourceHeight,omitempty"`
-	MaxHeight             int    `json:"maxHeight"`                   // 2160, 1080, 720...
-	ExplicitMaxHeight     bool   `json:"explicitMaxHeight,omitempty"` // true when MaxHeight came from a request header/query limitation rather than a product default
-	MaxHeightSource       string `json:"-"`                           // declaration, preset or override that established MaxHeight
-	QualityRuleMaxHeight  int    `json:"-"`                           // current owner resolution limit, independent of device defaults
+	PreferredSourceHeight     int    `json:"preferredSourceHeight,omitempty"`
+	MaxHeight                 int    `json:"maxHeight"`                   // 2160, 1080, 720...
+	ExplicitMaxHeight         bool   `json:"explicitMaxHeight,omitempty"` // true when MaxHeight came from a request header/query limitation rather than a product default
+	MaxHeightSource           string `json:"-"`                           // declaration, preset or override that established MaxHeight
+	DeviceMaxHeight           int    `json:"-"`                           // device ceiling before owner quality rules lower MaxHeight
+	DeviceMaxHeightCaptured   bool   `json:"-"`
+	QualityRuleMaxHeight      int    `json:"-"` // current owner resolution limit, independent of device defaults
+	QualityRuleMaxBitrateKbps int    `json:"-"`
+	UploadBudgetCapKbps       int    `json:"-"`
 	// HDRFormats preserves explicit display range declarations for Vela.
 	HDRFormats     []string `json:"hdrFormats,omitempty"`
 	HDR10          bool     `json:"hdr10"`
@@ -631,6 +642,9 @@ type ClientCaps struct {
 
 	// AudioLimits are request-declared limits on source audio and encoded output.
 	AudioLimits []AudioLimit `json:"audioLimits,omitempty"`
+	// TranscodeAACMaxChannels applies only when encoding AAC. A client can
+	// use a different channel layout for copied tracks or other codecs.
+	TranscodeAACMaxChannels int `json:"transcodeAacMaxChannels,omitempty"`
 
 	// TranscodeVideoCodecs and TranscodeAudioCodecs describe ordered output
 	// preferences for the current streaming protocol. Source selection and
@@ -676,6 +690,17 @@ type ClientCaps struct {
 	// instead of stream-copying video. Direct play of the original file is
 	// unaffected (additive).
 	AlwaysEncodeVideo bool `json:"alwaysEncodeVideo,omitempty"`
+}
+
+// SourceCompatibilityCaps keeps device capabilities and removes delivery caps.
+func (c ClientCaps) SourceCompatibilityCaps() ClientCaps {
+	c.MaxBitrateKbps = 0
+	c.QualityRuleMaxBitrateKbps = 0
+	c.UploadBudgetCapKbps = 0
+	if c.DeviceMaxHeightCaptured {
+		c.MaxHeight = c.DeviceMaxHeight
+	}
+	return c
 }
 
 // AudioLimit applies to one audio codec, or all codecs when Codec is "*".

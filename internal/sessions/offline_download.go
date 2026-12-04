@@ -9,6 +9,7 @@ import (
 
 type offlineDownloadSources struct {
 	opener     frontend.OfflineDownloadOpener
+	blocks     core.ReleaseBlockChecker
 	kindSource func(context.Context, *core.Viewer, core.RatingKey) (*core.KindInput, error)
 }
 
@@ -19,7 +20,15 @@ func NewOfflineDownloadSources(playback core.Playback, kindSource func(context.C
 	if !ok {
 		return nil
 	}
-	return offlineDownloadSources{opener: opener, kindSource: kindSource}
+	blocks, _ := playback.(core.ReleaseBlockChecker)
+	return offlineDownloadSources{opener: opener, blocks: blocks, kindSource: kindSource}
+}
+
+func (s offlineDownloadSources) ReleaseBlocked(ctx context.Context, release string) (bool, error) {
+	if s.blocks == nil {
+		return false, nil
+	}
+	return s.blocks.ReleaseBlocked(ctx, release)
 }
 
 func (s offlineDownloadSources) OpenOfflineDownload(ctx context.Context, viewer *core.Viewer, title *core.Title, caps core.ClientCaps, release string, declaration *frontend.OriginalPlaybackCapabilities) (*frontend.OfflineDownloadSource, error) {

@@ -24,7 +24,11 @@ function classifyDecisionClause(line: string): { text: string; generic?: boolean
   if (/no healthy candidates/i.test(line)) {
     return { text: t("Every matching release failed its health check") };
   }
-  if (/cached unavailable \(cooloff\)/i.test(line)) {
+  if (
+    /cached unavailable \(cooloff\)|speculative search skipped after a recent empty answer/i.test(
+      line,
+    )
+  ) {
     return { text: t("Skipped — recently checked and unavailable") };
   }
   if (/provider busy|stream limit reached/i.test(line)) {
@@ -36,7 +40,11 @@ function classifyDecisionClause(line: string): { text: string; generic?: boolean
   if (/background check cannot decide this source|add-on streams open only for play/i.test(line)) {
     return { text: t("Background check skipped live-only sources") };
   }
-  if (/discovery share reached|held back by local budget/i.test(line)) {
+  if (
+    /discovery share reached|held back by local budget|speculative search paused after a budget refusal/i.test(
+      line,
+    )
+  ) {
     return { text: t("Search budget saved for playback") };
   }
   if (/indexer host busy/i.test(line)) {

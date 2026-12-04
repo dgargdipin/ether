@@ -212,6 +212,48 @@ func (m *Manager) PluginLegacyReferences(ctx context.Context, releases []core.Re
 	return m.savePluginRefs(ctx, descriptors, false)
 }
 
+// PluginReleaseIndexer looks up the issuer of an opaque release reference for
+// owner diagnostics. Vault references issued before playback retain the source
+// in the vault entry.
+func (m *Manager) PluginReleaseIndexer(ctx context.Context, rel core.Release) (id, name string) {
+	ref, prefix, seal := rel.NZBRef, core.PluginNZBRefPrefix, pluginNZBSeal
+	if rel.Protocol == core.ProtocolTorrent {
+		ref, prefix, seal = rel.TorrentRef, core.PluginTorrentRefPrefix, pluginTorrentSeal
+	}
+	if ref == "" {
+		locator := strings.TrimPrefix(strings.TrimSpace(rel.NZBURL), "nzb:")
+		if value, ok := strings.CutPrefix(locator, prefix); ok {
+			ref = value
+		}
+	}
+	if ref != "" {
+		stored, err := m.openPluginRef(ctx, seal, strings.TrimPrefix(ref, prefix))
+		if err != nil {
+			return "", ""
+		}
+		id = stored.IndexerID
+		if stored.Key != "" && m.opts.Vault != nil {
+			entry, err := m.opts.Vault.Entry(ctx, stored.Key)
+			if err == nil {
+				id = entry.Source
+			}
+		}
+	} else if rel.NZBURL != "" {
+		legacy, err := m.legacyPluginDownload(rel)
+		if err == nil {
+			id = legacy.IndexerID
+		}
+	}
+	if id != "" {
+		for _, c := range m.Clients() {
+			if c.indexerID() == id {
+				return id, c.Name()
+			}
+		}
+	}
+	return id, ""
+}
+
 // RequestPluginNZB resolves a search reference, a native indexer/GUID
 // identity, or a legacy download link through the ordinary grab client.
 func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Release) ([]byte, string, error) {

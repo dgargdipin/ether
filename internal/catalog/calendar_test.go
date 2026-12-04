@@ -280,3 +280,40 @@ func containsSub(s, sub string) bool {
 	}
 	return false
 }
+
+func TestClientCalendarWindowUsesHomeReleasesAndSeasonPlaceholders(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	c, err := catalog.New(db, nil, config.Catalog{}, slog.New(slog.DiscardHandler), catalog.WithNow(func() time.Time { return day(10) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	show, film := core.ShowKey(478), core.MovieKey(479)
+	episode := core.EpisodeKey(478, 1, 1)
+	first, second := core.SeasonKey(478, 1), core.SeasonKey(478, 2)
+	for _, row := range []core.Title{
+		{Key: film, Type: core.TypeMovie, Released: day(1), Title: "First home release"},
+		{Key: show, Type: core.TypeShow, Released: day(1), Title: "Series", PosterPath: "/poster.jpg"},
+		{Key: first, Type: core.TypeSeason, Released: day(12), ShowKey: show, Season: 1},
+		{Key: second, Type: core.TypeSeason, Released: day(15), ShowKey: show, Season: 2},
+		{Key: episode, Type: core.TypeEpisode, Released: day(12), ShowKey: show, ParentKey: first, Season: 1, Episode: 1, Title: "Pilot"},
+	} {
+		if err := c.UpsertTitle(ctx, row, row.Type == core.TypeShow || row.Type == core.TypeMovie); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO catalog_home_release(key,checked,earliest_ts) VALUES(?,1,?)`, film, day(14).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',4,?)`, film, day(14).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.CalendarWindow(ctx, day(11), day(16), 20, false)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("date window: %+v, %v", got, err)
+	}
+	if got[0].Title.Key != episode || got[0].ShowPoster != "/poster.jpg" || got[1].Title.Key != second ||
+		got[2].Title.Key != film || !got[2].Title.HomeReleased.Equal(day(14)) || got[2].ReleaseKind != "digital" {
+		t.Fatalf("wrong calendar projection: %+v", got)
+	}
+}

@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/subtitles"
 )
 
@@ -52,17 +52,17 @@ func subtitleSyncHandler(
 	resolve func(context.Context, []core.RatingKey) ([]core.Title, error),
 	fallback http.Handler,
 ) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			if access, ok := admin.RequestAccess(r.Context()); !ok || !access.Owner {
-				w.WriteHeader(http.StatusForbidden)
-				return
-			}
-		}
-		if r.Method != http.MethodGet || strings.Trim(r.URL.Path, "/") != "" {
-			fallback.ServeHTTP(w, r)
+	s := route.NewSwitch(route.TrimmedSegments, http.NotFoundHandler())
+	adjust := func(w http.ResponseWriter, r *http.Request) {
+		if access, ok := admin.RequestAccess(r.Context()); !ok || !access.Owner {
+			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		fallback.ServeHTTP(w, r)
+	}
+	s.HandleFunc(http.MethodPost, "/", adjust)
+	s.HandleFunc(http.MethodPost, "/{id...}", adjust)
+	s.HandleFunc(http.MethodGet, "/", func(w http.ResponseWriter, r *http.Request) {
 		items, err := list()
 		if err != nil {
 			http.Error(w, "Subtitles unavailable", http.StatusInternalServerError)
@@ -109,4 +109,7 @@ func subtitleSyncHandler(
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(out)
 	})
+	s.Handle("*", "/", fallback)
+	s.Handle("*", "/{path...}", fallback)
+	return s
 }

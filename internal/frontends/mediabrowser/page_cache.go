@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
@@ -88,10 +89,9 @@ func cacheableBrowse(r *http.Request) bool {
 	if strings.Contains(p, "/Images/") || strings.Contains(p, "/Playback") || strings.Contains(p, "/Download") || strings.Contains(p, "/File") || strings.Contains(p, "/Subtitles/") || strings.Contains(p, "/Videos/") {
 		return false
 	}
-	// Library lists fill personalized shelves after the first response. Caching
-	// that first body would keep serving Movies and TV Shows after the warm
-	// finished, because personal identity is not part of page freshness.
-	if strings.HasSuffix(p, "/Views") || strings.HasSuffix(p, "/UserViews") {
+	// User views and their synthetic children share a short-lived Home
+	// snapshot. Never retain their bodies beyond the shelf snapshot.
+	if strings.HasSuffix(p, "/Views") || strings.HasSuffix(p, "/UserViews") || personalParent(r) {
 		return false
 	}
 	// Search responses can reflect superseded search-as-you-type waits or
@@ -101,6 +101,15 @@ func cacheableBrowse(r *http.Request) bool {
 		return false
 	}
 	return strings.Contains(p, "/Items") || strings.HasSuffix(p, "/NextUp")
+}
+
+func personalParent(r *http.Request) bool {
+	for _, parent := range route.Query(r.URL.Query(), "ParentId") {
+		if n, err := ids.ParseGUID(ids.View, parent); err == nil && ids.PersonalView(n) {
+			return true
+		}
+	}
+	return false
 }
 
 func browseCacheKey(f frontend.PageFreshness, r *http.Request) string {

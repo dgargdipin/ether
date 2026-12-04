@@ -23,12 +23,18 @@ func WorkProgress(ctx context.Context, name string, done, total int) {
 // survive interruption; callers retain their compare-and-swap predicates and
 // skip already converted values on restart. Close rolls back only the tail.
 type UpgradeBatch struct {
-	db     *sql.DB
-	tx     *sql.Tx
-	writes int
+	db      *sql.DB
+	tx      *sql.Tx
+	writes  int
+	lockKey string
 }
 
 func NewUpgradeBatch(db *sql.DB) *UpgradeBatch { return &UpgradeBatch{db: db} }
+
+// NewLockedUpgradeBatch acquires key before the first write of each batch.
+func NewLockedUpgradeBatch(db *sql.DB, key string) *UpgradeBatch {
+	return &UpgradeBatch{db: db, lockKey: key}
+}
 func (b *UpgradeBatch) Close() {
 	if b.tx != nil {
 		_ = b.tx.Rollback()
@@ -49,6 +55,13 @@ func (b *UpgradeBatch) ExecContext(ctx context.Context, query string, args ...an
 		b.tx, err = b.db.BeginTx(ctx, nil)
 		if err != nil {
 			return nil, err
+		}
+		if b.lockKey != "" {
+			if err := LockKey(ctx, DialectOf(b.db), b.tx, b.lockKey); err != nil {
+				_ = b.tx.Rollback()
+				b.tx = nil
+				return nil, err
+			}
 		}
 	}
 	result, err := b.tx.ExecContext(ctx, query, args...)

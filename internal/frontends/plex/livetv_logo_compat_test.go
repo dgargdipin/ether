@@ -49,6 +49,89 @@ func TestPlexWebGuideLogoUsesServerOriginAndViewer(t *testing.T) {
 	}
 }
 
+type pointLookupLogoLiveTV struct{ frontend.LiveTV }
+
+func (pointLookupLogoLiveTV) AllowedChannels(context.Context, *frontend.User) ([]frontend.LiveTVChannel, error) {
+	return nil, errors.New("logo fetch must not read the lineup")
+}
+
+func (pointLookupLogoLiveTV) GuideChannelLogos(context.Context, []frontend.LiveTVChannel) map[string]string {
+	panic("logo fetch must not read guide logos in bulk")
+}
+
+func TestPhotoTranscodeAcceptsPublishedLiveLogos(t *testing.T) {
+	f, service, channel := liveFixture(t)
+	const sourceLogo = "https://cdn.example.org/channel.png"
+	const guideLogo = "https://guide.example.org/channel.png"
+	_, err := service.ImportSource(context.Background(), livetv.Source{
+		Name: "IPTV",
+		Playlist: "#EXTM3U\n#EXTINF:-1 tvg-id=\"source\" tvg-logo=\"" + sourceLogo + "\",Source\nhttps://stream.example.test/source\n" +
+			"#EXTINF:-1 tvg-id=\"guide\",Guide\nhttps://stream.example.test/guide\n",
+		Guide: `<tv><channel id="guide"><display-name>Guide</display-name><icon src="` + guideLogo + `"/></channel></tv>`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	photo := func(logo string) string {
+		return "/photo/:/transcode?width=4&format=png&url=" + url.QueryEscape(logo)
+	}
+	if rec := f.get(t, photo(sourceLogo)); rec.Code != http.StatusForbidden {
+		t.Fatalf("unpublished logo: got %d, want 403", rec.Code)
+	}
+	lineup := f.get(t, liveProviderPath+"/lineups/dvr/channels", "Accept", "application/json", "X-Plex-Product", "Plex for Android (Mobile)")
+	byLogo := map[string]string{}
+	for _, raw := range decodeJSON(t, lineup)["Channel"].([]any) {
+		c := raw.(map[string]any)
+		byLogo[c["thumb"].(string)] = c["id"].(string)
+	}
+	if byLogo[sourceLogo] == "" || byLogo[guideLogo] == "" {
+		t.Fatal("lineup did not publish the source and guide logo URLs")
+	}
+	friendLineup := f.get(t, liveProviderPath+"/lineups/dvr/channels", "X-Plex-Token", friendToken, "X-Plex-Product", "Plex for Android (Mobile)")
+	if friendLineup.Code != http.StatusOK || !strings.Contains(friendLineup.Body.String(), sourceLogo) {
+		t.Fatal("friend lineup did not publish the source logo")
+	}
+	if err := service.SetChannelViewers(context.Background(), byLogo[sourceLogo], livetv.ChannelViewers{Deny: []int64{friendUser.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	f.srv.setLiveTV(pointLookupLogoLiveTV{service.Frontend()})
+
+	var data bytes.Buffer
+	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 8, 8))); err != nil {
+		t.Fatal(err)
+	}
+	fetch := &logoFetcher{data: data.Bytes(), contentType: "image/png"}
+	f.srv.channelLogos = fetch
+	signed := f.srv.cloudGuideLogo(context.Background(), livetv.ToFrontendChannel(channel), "https://previous-address.example.org")
+	for _, tc := range []struct {
+		target string
+		token  string
+		status int
+	}{
+		{sourceLogo, ownerToken, http.StatusOK},
+		{guideLogo, ownerToken, http.StatusOK},
+		{sourceLogo, friendToken, http.StatusForbidden},
+		{sourceLogo + "?other=1", ownerToken, http.StatusForbidden},
+		{sourceLogo, "", http.StatusUnauthorized},
+		{signed, "", http.StatusOK},
+		{strings.TrimSuffix(signed, ".png") + "x.png", "", http.StatusNotFound},
+	} {
+		rec := f.get(t, photo(tc.target), "X-Plex-Token", tc.token, "X-Plex-Client-Identifier", "")
+		if rec.Code != tc.status {
+			t.Fatalf("%s: got %d, want %d", tc.target, rec.Code, tc.status)
+		}
+		if tc.status == http.StatusOK {
+			if _, err := png.Decode(rec.Body); err != nil {
+				t.Fatalf("%s: %v", tc.target, err)
+			}
+		}
+	}
+	if len(fetch.urls) != 2 || fetch.urls[0] != sourceLogo || fetch.urls[1] != guideLogo {
+		t.Fatalf("unexpected upstream logo fetches: %v", fetch.urls)
+	}
+}
+
 // Plex for Android (Mobile and TV) shares the Bedrock Live TV guide and
 // fetches channel logos through Plex's cloud image service. Even when the
 // client connects directly over a LAN address at home, both the lineup thumb
@@ -258,12 +341,36 @@ func TestLiveChannelLogoPlezyCompatibility(t *testing.T) {
 	}
 }
 
-func TestLiveChannelLogoBlocksPrivateSource(t *testing.T) {
-	var requests atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); w.WriteHeader(200) }))
+func TestLiveChannelLogoAllowsOnlyConfiguredPrivateSource(t *testing.T) {
+	var sameOriginRequests, otherOriginRequests atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherOriginRequests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+	var upstream *httptest.Server
+	upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/playlist.m3u":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = w.Write([]byte("#EXTM3U\n" +
+				"#EXTINF:-1 tvg-id=\"same\" tvg-logo=\"" + upstream.URL + "/logo.png\",Same origin\nhttps://stream.example.test/same\n" +
+				"#EXTINF:-1 tvg-id=\"other\" tvg-logo=\"" + other.URL + "/logo.png\",Other origin\nhttps://stream.example.test/other\n" +
+				"#EXTINF:-1 tvg-id=\"redirect\" tvg-logo=\"" + upstream.URL + "/redirect.png\",Private redirect\nhttps://stream.example.test/redirect\n"))
+		case "/logo.png":
+			sameOriginRequests.Add(1)
+			w.Header().Set("Content-Type", "image/png")
+			_ = png.Encode(w, image.NewRGBA(image.Rect(0, 0, 2, 2)))
+		case "/redirect.png":
+			sameOriginRequests.Add(1)
+			http.Redirect(w, r, other.URL+"/logo.png", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
 	defer upstream.Close()
 	f, service, _ := liveFixture(t)
-	src := livetv.Source{Name: "Private logo", Playlist: "#EXTM3U\n#EXTINF:-1 tvg-id=\"private\" tvg-logo=\"" + upstream.URL + "\",Private logo\nhttps://stream.example.test/live\n"}
+	src := livetv.Source{Name: "Private logos", PlaylistURL: upstream.URL + "/playlist.m3u"}
 	if _, err := service.ImportSource(context.Background(), src); err != nil {
 		t.Fatal(err)
 	}
@@ -271,19 +378,25 @@ func TestLiveChannelLogoBlocksPrivateSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seen := map[string]bool{}
 	for _, c := range channels {
-		if c.Name == "Private logo" {
+		if c.Name == "Same origin" || c.Name == "Other origin" || c.Name == "Private redirect" {
+			seen[c.Name] = true
 			rec := f.get(t, "/photo/:/transcode?url="+url.QueryEscape(liveLogo(livetv.ToFrontendChannel(c))))
-			if rec.Code != 200 || rec.Header().Get("Content-Type") != "image/png" {
-				t.Fatalf("fallback: %d", rec.Code)
+			if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/png" {
+				t.Fatalf("%s logo: %d %s", c.Name, rec.Code, rec.Header().Get("Content-Type"))
 			}
-			if requests.Load() != 0 {
-				t.Fatal("private upstream reached")
-			}
-			return
 		}
 	}
-	t.Fatal("channel missing")
+	if !seen["Same origin"] || !seen["Other origin"] || !seen["Private redirect"] {
+		t.Fatalf("imported channels missing: %v", seen)
+	}
+	if sameOriginRequests.Load() != 2 {
+		t.Fatalf("same-origin private logo requests = %d, want 2", sameOriginRequests.Load())
+	}
+	if otherOriginRequests.Load() != 0 {
+		t.Fatalf("cross-origin private logo requests = %d, want 0", otherOriginRequests.Load())
+	}
 }
 
 func TestLiveChannelLogoFallsBackToGuideLogo(t *testing.T) {

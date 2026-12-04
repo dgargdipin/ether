@@ -24,6 +24,9 @@ func TestScopeClassifiesEveryField(t *testing.T) {
 	for i := 0; i < ct.NumField(); i++ {
 		f := ct.Field(i)
 		name := jsonName(f)
+		if !f.IsExported() || name == "-" {
+			continue
+		}
 		seen[name] = true
 		_, whole := sectionScopes[name]
 		sub, mixed := mixedSections[name]
@@ -41,6 +44,9 @@ func TestScopeClassifiesEveryField(t *testing.T) {
 			for j := 0; j < f.Type.NumField(); j++ {
 				sf := f.Type.Field(j)
 				sn := jsonName(sf)
+				if !sf.IsExported() || sn == "-" {
+					continue
+				}
 				subSeen[sn] = true
 				if _, ok := sub[sn]; !ok {
 					t.Errorf("config field %s.%s (%s.%s) is not classified as shared or node-local in mixedSections", name, sn, f.Name, sf.Name)
@@ -67,36 +73,42 @@ func TestScopeClassifiesEveryField(t *testing.T) {
 
 func TestScopeOf(t *testing.T) {
 	for path, want := range map[string]Scope{
-		"server.port":                Local,
-		"server.bindAddress":         Local,
-		"server.machineIdentifier":   Shared,
-		"plex.token":                 Shared,
-		"plex.publicPort":            Local,
-		"cache.dir":                  Local,
-		"cache.budgetBytes":          Local,
-		"cache.prefetchBytes":        Shared,
-		"transcode.hwAccel":          Local,
-		"transcode.videoTranscoding": Local,
-		"database":                   Local,
-		"spike":                      Local,
-		"usenet":                     Shared,
-		"indexers":                   Shared,
-		"prowlarr":                   Shared,
-		"frontends":                  Shared,
-		"vela":                       Local,
-		"setupComplete":              Shared,
-		"debrid.providers":           Shared,
-		"debrid.cachedOnly":          Shared,
-		"debrid.removeUncached":      Shared,
-		"debrid.chunkBytes":          Local,
-		"debrid.readAheadChunks":     Local,
-		"debrid.maxConnections":      Local,
-		"resolver":                   Shared,
-		"resolver.sourcePreference":  Shared,
-		"resolver.sourceScoreMargin": Shared,
-		"downloads.diskBudgetBytes":  Local,
-		"extras.resolverCommand":     Local,
-		"personalize":                Shared,
+		"server.port":                        Local,
+		"server.bindAddress":                 Local,
+		"server.machineIdentifier":           Shared,
+		"plex.token":                         Shared,
+		"plex.publicPort":                    Local,
+		"cache.dir":                          Local,
+		"cache.budgetBytes":                  Local,
+		"cache.prefetchBytes":                Shared,
+		"transcode.hwAccel":                  Local,
+		"transcode.videoTranscoding":         Local,
+		"database":                           Local,
+		"spike":                              Local,
+		"usenet":                             Shared,
+		"usenet.providers":                   Shared,
+		"usenet.loadMode":                    Shared,
+		"usenet.releaseHealth":               Shared,
+		"usenet.readAheadParallel":           Local,
+		"usenet.readParallel":                Local,
+		"indexers":                           Shared,
+		"prowlarr":                           Shared,
+		"frontends":                          Shared,
+		"vela":                               Local,
+		"setupComplete":                      Shared,
+		"debrid.providers":                   Shared,
+		"debrid.cachedOnly":                  Shared,
+		"debrid.removeUncached":              Shared,
+		"debrid.realDebridAddSpacingSeconds": Shared,
+		"debrid.chunkBytes":                  Local,
+		"debrid.readAheadChunks":             Local,
+		"debrid.maxConnections":              Local,
+		"resolver":                           Shared,
+		"resolver.sourcePreference":          Shared,
+		"resolver.sourceScoreMargin":         Shared,
+		"downloads.diskBudgetBytes":          Local,
+		"extras.resolverCommand":             Local,
+		"personalize":                        Shared,
 	} {
 		if got := ScopeOf(path); got != want {
 			t.Errorf("ScopeOf(%q) = %v, want %v", path, got, want)

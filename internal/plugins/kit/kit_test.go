@@ -627,3 +627,136 @@ func TestCheckDebridCacheHintsRoute(t *testing.T) {
 		})
 	}
 }
+
+// A plugin with only debrid_cache_hints_search is held to the same route
+// check as one with debrid_cache_hints, under the search-time deadline: a
+// handler that takes a second, past Play's 500 ms, passes.
+func TestCheckDebridCacheHintsSearchRoute(t *testing.T) {
+	for name, handler := range map[string]string{
+		"answers":    `return { status: 200, body: JSON.stringify({ cached: {} }) };`,
+		"one second": `const end = Date.now() + 1000; while (Date.now() < end) {} return { status: 200, body: JSON.stringify({ cached: {} }) };`,
+		// The search fixture's X-Ether-Deadline carries milliseconds, as in
+		// production; a whole-second header fails the route.
+		"milliseconds": `var dl = ((req && req.headers) || {})["X-Ether-Deadline"] || ""; if (!/\.\d{3}Z$/.test(dl)) { return { status: 500, body: JSON.stringify({ error: { code: "bad_deadline", message: "X-Ether-Deadline without milliseconds: " + dl } }) }; } return { status: 200, body: JSON.stringify({ cached: {} }) };`,
+		"unanswered":   "",
+	} {
+		answers := handler != ""
+		t.Run(name, func(t *testing.T) {
+			manBytes, files := baseGoodFiles()
+			var man map[string]any
+			if err := json.Unmarshal(manBytes, &man); err != nil {
+				t.Fatal(err)
+			}
+			eth := man["ether"].(map[string]any)
+			eth["kind"] = "integration"
+			eth["capabilities"] = []string{"list_source", "subtitles", "markers", "events", "ui", "tools", "debrid_cache_hints_search"}
+			contrib := eth["contributes"].(map[string]any)
+			delete(contrib, "rankingSteps")
+			delete(contrib, "ruleConditions")
+			contrib["integration"] = map[string]any{"category": "Downloads", "adds": []string{"Cache hints"}, "connect": "none"}
+			js := string(files["dist/plugin.js"])
+			js = js[:strings.Index(js, "function rank_key")]
+			if answers {
+				js = strings.Replace(js, `if (p === "/ether/event") {`, `if (p === "/ether/debrid/hints") { `+handler+` }
+  if (p === "/ether/event") {`, 1)
+			}
+			files["dist/plugin.js"] = []byte(js)
+			mutManBytes, _ := json.MarshalIndent(man, "", "  ")
+			pkg, err := FromFiles(mutManBytes, files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rep := Check(context.Background(), pkg)
+			if answers {
+				if !rep.OK {
+					t.Fatalf("expected Check to pass:\n%s", rep.Text())
+				}
+				return
+			}
+			for _, iss := range rep.Errors {
+				if iss.Rule == "routes" && iss.Field == "/ether/debrid/hints" {
+					return
+				}
+			}
+			t.Fatalf("expected a routes error for /ether/debrid/hints, got:\n%s", rep.Text())
+		})
+	}
+}
+
+func TestCheckAsksASeasonSourceForASeason(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "season-source")
+	if err := Scaffold(TemplateOptions{Dir: dir, Kind: "source", Lang: "ts"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var man map[string]any
+	if err := json.Unmarshal(raw, &man); err != nil {
+		t.Fatal(err)
+	}
+	man["ether"].(map[string]any)["contributes"].(map[string]any)["source"].(map[string]any)["season"] = true
+	if raw, err = json.MarshalIndent(man, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := Check(context.Background(), pkg)
+	if !rep.OK {
+		t.Fatalf("season source failed Check:\n%s", rep.Text())
+	}
+	for _, rt := range rep.Routes {
+		if rt.Route == "/stream/series/tt0012349:1:1.json" && rt.OK {
+			return
+		}
+	}
+	t.Fatalf("Check did not ask the season lookup: %+v", rep.Routes)
+}
+
+// A series handler that takes only TMDB ids is asked the season lookup by
+// its TMDB id, as Ether asks it.
+func TestCheckAsksASeasonSourceByTheIDItTakes(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "season-source")
+	if err := Scaffold(TemplateOptions{Dir: dir, Kind: "source", Lang: "ts"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var man map[string]any
+	if err := json.Unmarshal(raw, &man); err != nil {
+		t.Fatal(err)
+	}
+	man["ether"].(map[string]any)["contributes"].(map[string]any)["source"].(map[string]any)["season"] = true
+	man["idPrefixes"] = []string{"tmdb:"}
+	if raw, err = json.MarshalIndent(man, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := Check(context.Background(), pkg)
+	if !rep.OK {
+		t.Fatalf("season source failed Check:\n%s", rep.Text())
+	}
+	var asked []string
+	for _, rt := range rep.Routes {
+		if strings.HasPrefix(rt.Route, "/stream/series/") {
+			asked = append(asked, rt.Route)
+		}
+	}
+	if len(asked) != 1 || !strings.HasPrefix(asked[0], "/stream/series/tmdb:") || !strings.HasSuffix(asked[0], ":1:1.json") {
+		t.Fatalf("season lookup routes = %v, want one by a TMDB id", asked)
+	}
+}

@@ -1,13 +1,14 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
 type manualFileBrowser struct {
@@ -28,6 +30,7 @@ type manualFileScan struct {
 	dir                *os.File
 	fs                 *os.Root
 	lastRead           time.Time
+	coverageWarning    sync.Once
 }
 
 func (s *manualFileScan) close() {
@@ -90,93 +93,32 @@ func (a *App) ManualFiles(ctx context.Context, plugin, root, path, cursor string
 	if !filepath.IsLocal(path) {
 		return core.ManualFilePage{}, core.ErrUnsupported
 	}
-	b := &a.manualFileBrowser
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	now := time.Now()
-	for key, page := range b.pages {
-		if now.Sub(page.lastRead) > 2*time.Minute {
-			page.close()
-			delete(b.pages, key)
-		}
-	}
-	page := b.pages[cursor]
-	if cursor != "" {
-		if page == nil || page.plugin != plugin || page.root != root || page.path != path {
-			return core.ManualFilePage{}, core.ErrNotFound
-		}
-	} else {
-		if len(b.pages) >= 8 {
-			var oldest string
-			for key, candidate := range b.pages {
-				if oldest == "" || candidate.lastRead.Before(b.pages[oldest].lastRead) {
-					oldest = key
-				}
-			}
-			b.pages[oldest].close()
-			delete(b.pages, oldest)
-		}
-		var random [16]byte
-		if _, err := rand.Read(random[:]); err != nil {
-			return core.ManualFilePage{}, err
-		}
-		cursor = hex.EncodeToString(random[:])
-		fs, err := os.OpenRoot(root)
-		if err != nil {
-			return core.ManualFilePage{}, core.ErrNotFound
-		}
-		info, err := fs.Stat(path)
-		if err != nil || !info.IsDir() {
-			fs.Close()
-			return core.ManualFilePage{}, core.ErrNotFound
-		}
-		dir, err := fs.Open(path)
-		if err != nil {
-			fs.Close()
-			return core.ManualFilePage{}, core.ErrNotFound
-		}
-		if b.pages == nil {
-			b.pages = map[string]*manualFileScan{}
-		}
-		page = &manualFileScan{plugin: plugin, root: root, path: path, dir: dir, fs: fs}
-		b.pages[cursor] = page
-	}
-	page.lastRead = now
-	entries, err := page.dir.ReadDir(32)
+	page, entries, cursor, err := a.manualFileBrowser.read(plugin, root, path, cursor)
 	if err != nil {
-		page.close()
-		delete(b.pages, cursor)
-		if !errors.Is(err, io.EOF) {
-			return core.ManualFilePage{}, core.ErrNotFound
+		return core.ManualFilePage{}, err
+	}
+	manifest := rec.Manifest.Ether
+	var covered map[string]bool
+	if len(entries) != 0 && manifest != nil && manifest.Contributes.Source != nil && manifest.Contributes.Source.FileCoverage {
+		paths := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			paths = append(paths, filepath.ToSlash(filepath.Join(path, entry.Name())))
 		}
-		cursor = ""
+		covered, err = manualFileCoverage(ctx, a.pluginsRT.mgr.Call, plugin, root, paths)
+		if err != nil && ctx.Err() == nil {
+			page.coverageWarning.Do(func() {
+				a.log.Warn("Manual file coverage check failed", "plugin", plugin, "err", err)
+			})
+		}
 	}
 	out := core.ManualFilePage{Items: []core.ManualFile{}, Next: cursor}
-	checkedHeads := map[string]bool{}
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return core.ManualFilePage{}, err
 		}
 		path := filepath.Join(path, entry.Name())
-		if plugin == "tv.ether.examples.local-folders" {
-			top, _, _ := strings.Cut(filepath.ToSlash(path), "/")
-			matched, seen := checkedHeads[top]
-			if !seen {
-				var key bytes.Buffer
-				encoder := json.NewEncoder(&key)
-				encoder.SetEscapeHTML(false)
-				if err := encoder.Encode([2]string{root, top}); err != nil {
-					return core.ManualFilePage{}, err
-				}
-				_, matched, err = a.pluginsRT.mgr.HostFor(plugin).KVGet(ctx, "matched-file-head:"+strings.TrimSuffix(key.String(), "\n"))
-				if err != nil {
-					return core.ManualFilePage{}, err
-				}
-				checkedHeads[top] = matched
-			}
-			if matched {
-				continue
-			}
+		if covered[filepath.ToSlash(path)] {
+			continue
 		}
 		item := core.ManualFile{Name: entry.Name(), Path: path, Directory: entry.IsDir()}
 		if !item.Directory {
@@ -202,4 +144,101 @@ func (a *App) ManualFiles(ctx context.Context, plugin, root, path, cursor string
 		out.Items = append(out.Items, item)
 	}
 	return out, nil
+}
+
+func (b *manualFileBrowser) read(plugin, root, path, cursor string) (*manualFileScan, []os.DirEntry, string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	for key, page := range b.pages {
+		if now.Sub(page.lastRead) > 2*time.Minute {
+			page.close()
+			delete(b.pages, key)
+		}
+	}
+	page := b.pages[cursor]
+	if cursor != "" {
+		if page == nil || page.plugin != plugin || page.root != root || page.path != path {
+			return nil, nil, "", core.ErrNotFound
+		}
+	} else {
+		if len(b.pages) >= 8 {
+			var oldest string
+			for key, candidate := range b.pages {
+				if oldest == "" || candidate.lastRead.Before(b.pages[oldest].lastRead) {
+					oldest = key
+				}
+			}
+			b.pages[oldest].close()
+			delete(b.pages, oldest)
+		}
+		var random [16]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return nil, nil, "", err
+		}
+		cursor = hex.EncodeToString(random[:])
+		fs, err := os.OpenRoot(root)
+		if err != nil {
+			return nil, nil, "", core.ErrNotFound
+		}
+		info, err := fs.Stat(path)
+		if err != nil || !info.IsDir() {
+			fs.Close()
+			return nil, nil, "", core.ErrNotFound
+		}
+		dir, err := fs.Open(path)
+		if err != nil {
+			fs.Close()
+			return nil, nil, "", core.ErrNotFound
+		}
+		if b.pages == nil {
+			b.pages = map[string]*manualFileScan{}
+		}
+		page = &manualFileScan{plugin: plugin, root: root, path: path, dir: dir, fs: fs}
+		b.pages[cursor] = page
+	}
+	page.lastRead = now
+	entries, err := page.dir.ReadDir(32)
+	if err != nil {
+		page.close()
+		delete(b.pages, cursor)
+		if !errors.Is(err, io.EOF) {
+			return nil, nil, "", core.ErrNotFound
+		}
+		cursor = ""
+	}
+	return page, entries, cursor, nil
+}
+
+func manualFileCoverage(ctx context.Context, call func(context.Context, string, plugins.Request) (plugins.Response, error), plugin, root string, paths []string) (map[string]bool, error) {
+	body, err := json.Marshal(plugins.FileCoverageRequest{Root: root, Paths: paths})
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+	resp, err := call(ctx, plugin, plugins.Request{
+		Method: http.MethodPost, Path: "/ether/source/file-coverage",
+		ContentType: "application/json", Body: body,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if resp.Status < 200 || resp.Status >= 300 {
+		return nil, fmt.Errorf("plugin returned HTTP %d", resp.Status)
+	}
+	var result plugins.FileCoverageResponse
+	if err := json.Unmarshal(resp.Body, &result); err != nil {
+		return nil, err
+	}
+	covered := make(map[string]bool, len(paths))
+	for _, path := range result.Covered {
+		if slices.Contains(paths, path) {
+			covered[path] = true
+		}
+	}
+	return covered, nil
 }

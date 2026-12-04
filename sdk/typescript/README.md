@@ -78,7 +78,7 @@ export default hello;
 - `sourceSearch` (`GET /ether/search`, for a `contributes.source.search` declaration) and `releaseFiles` (`GET /ether/files/{id}`)
 - `subtitles` (`GET /subtitles/{type}/{id}[/{extra}].json`, requires `X-Ether-Pick` header)
 - `markers` (`GET /ether/markers/{type}/{id}.json`)
-- `debridCacheHints` (`POST /ether/debrid/hints`, capability `debrid_cache_hints`: which listed torrents a debrid service holds; see `docs/plugin-debrid.md`)
+- `debridCacheHints` (`POST /ether/debrid/hints`, capability `debrid_cache_hints` on Play or `debrid_cache_hints_search` at search time: which listed torrents a debrid service holds; see `docs/plugin-debrid.md`)
 - `channels` (`GET /ether/channels.json`) and `guide` (`GET /ether/guide/{channelId}.json`)
 - `notify` (`POST /ether/notify`)
 - `event` (`POST /ether/event`) and `ctx.ether.events.publish(key, payload, correlation?)` (`contributes.events.publish`)
@@ -230,6 +230,11 @@ own CPU and memory; owner download/archive ceilings also apply to their host
 services.
 
 An action or scheduled call returning `{job: "build-catalogue"}` starts a background continuation job.
+Add `label` to give the job a title in Background jobs, for example
+`{job: "build-catalogue", label: "$t:build_catalogue"}`. Pending resolve and match
+replies can also include a `label` alongside `job`. Labels may be plain text or
+`$t:key` references into plugin strings. Missing or unresolved labels fall back
+to the route. Labels longer than 1,024 UTF-8 bytes are ignored.
 Return `{continueInMs: 0, continuation: {next: 41}, progress: "Platform 41 of 92"}`
 from its handler to continue. The next `JobRequest.continuation` is that opaque
 JSON token. Return `{done: true, progress: "Ready"}` to finish, or
@@ -249,8 +254,9 @@ Tokens are limited to 64 KiB and progress to 1,024 UTF-8 bytes. The drawer shows
 progress and a Cancel button. The owner API provides `GET /api/plugins/{id}/jobs`
 and `POST /api/plugins/{id}/jobs/cancel` with `{"path":"/ether/job/build-catalogue"}`.
 Status includes total-time and attempt caps. Disabling, removing or reloading a
-plugin, or stopping Ether, cancels work. The last sixteen route snapshots per
-plugin are retained in memory. Store durable checkpoints in KV (`ctx.ether.kv.usage()` reports `{bytes, keys, quotaBytes, quotaKeys}`, including the 256-byte charge per key) to recover on a
+plugin, or stopping Ether, cancels work. Job history keeps up to sixteen snapshots per plugin in memory under normal
+load. At capacity it evicts older completed snapshots of repeated routes first,
+then the oldest completed snapshot if needed. Running jobs are kept. Store durable checkpoints in KV (`ctx.ether.kv.usage()` reports `{bytes, keys, quotaBytes, quotaKeys}`, including the 256-byte charge per key) to recover on a
 later owner-started or scheduled run after restart; Ether does not restart interrupted jobs automatically.
 
 Owner policy is persisted in `plugins.runtimeLimits` and

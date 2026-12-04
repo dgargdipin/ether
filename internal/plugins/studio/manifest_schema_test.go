@@ -16,6 +16,13 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
+func kindBrowseSortSchema() map[string]any {
+	return map[string]any{"anyOf": []any{
+		map[string]any{"enum": []string{"title", "added", "released", "year", "rating", "index", "lastViewed"}},
+		map[string]any{"type": "string", "pattern": "^field:[a-z][a-zA-Z0-9_]{0,39}$"},
+	}}
+}
+
 // schemaType follows the JSON contract, including anonymous presentation structs.
 // Keeping this in the test makes new Go fields fail the published-schema gate.
 func schemaType(typ reflect.Type) map[string]any {
@@ -61,9 +68,11 @@ func schemaType(typ reflect.Type) map[string]any {
 			props["card"] = map[string]any{"enum": []string{"poster", "landscape", "square"}}
 			props["dateDisplay"] = map[string]any{"enum": []string{"year", "date"}}
 			props["experience"] = map[string]any{"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"}
+		case reflect.TypeFor[plugins.KindBrowseDecl]():
+			props["sorts"] = map[string]any{"type": "array", "items": kindBrowseSortSchema()}
 		case reflect.TypeFor[plugins.KindLibraryTab]():
 			props["kind"] = map[string]any{"enum": []string{"recommended", "library", "collections", "people", "view", "live"}}
-			props["sort"] = map[string]any{"enum": []string{"title", "added", "released", "year", "rating", "index", "lastViewed"}}
+			props["sort"] = kindBrowseSortSchema()
 			props["direction"] = map[string]any{"enum": []string{"asc", "desc"}}
 			props["order"] = map[string]any{"enum": []string{"count", "name"}}
 			props["card"] = map[string]any{"enum": []string{"poster", "landscape", "square"}}

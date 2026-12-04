@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,7 +59,7 @@ func analyzeTable(ctx context.Context, conn *sql.Conn, name string) (time.Durati
 		return 0, 0, ctx.Err()
 	}
 	if !errors.Is(err, errNotCopyable) {
-		slog.Warn("store: planner statistics copy failed; analysing in place", "table", name, "err", err)
+		storeLog().Warn("store: planner statistics copy failed; analysing in place", "table", name, "err", err)
 	}
 	return analyzeFull(ctx, conn, name)
 }

@@ -6,7 +6,7 @@ import { LiveChannelArtwork } from "../../components/SessionArtwork";
 import { fixed, formatNumber, formatPercent } from "../../lib/format";
 import { LiveProvider } from "./LiveProvider";
 import { channelLabel } from "../../lib/health";
-import { DASH } from "./experience-format";
+import { DASH, formatViewingTime } from "./experience-format";
 import { getLocale, t, tn } from "../../i18n";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import type { EtherUser } from "../../lib/types";
@@ -238,7 +238,7 @@ export function PlayHistory({
               header: t("Viewing time"),
               align: "right",
               sortValue: (p) => p.watchedMs,
-              cell: (p) => t("{minutes} min", { minutes: fixed(p.watchedMs / 60000, 0) }),
+              cell: (p) => formatViewingTime(p.watchedMs),
             },
             { key: "status", header: t("Status"), cell: statusCell },
           ]}

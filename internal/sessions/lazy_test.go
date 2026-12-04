@@ -560,7 +560,7 @@ func TestLazyStreamLocalityFollowsLiveSourceIP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lazy.(*lazyStreams).SetClientIP(resolveIP)
+	lazy.(*lazyStreams).SetClientIP(resolveIP, clientnet.LAN)
 
 	// Issue a stream URL while the client appears remote.
 	req := frontend.PlanRequest{

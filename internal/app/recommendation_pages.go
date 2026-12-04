@@ -8,6 +8,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
@@ -215,4 +216,56 @@ func (a *App) pluginPageCandidates(ctx context.Context, viewer *core.User, id co
 			Hub: core.Hub{ID: r.ID, Title: r.Title, Items: r.Items, ItemCount: len(r.Items)}})
 	}
 	return rows
+}
+
+// recommendationHomeRows previews a concrete viewer without issuing row
+// receipts or writing a cached visit. The supplied situation also covers
+// scheduled and device-specific Designer previews.
+func (a *App) recommendationHomeRows(ctx context.Context, viewer *core.User, hc core.HubContext, count int) ([]core.HomeRow, bool, error) {
+	if viewer.ID <= 0 || a.frontends == nil || a.frontends.velaExperience == nil {
+		return nil, false, nil
+	}
+	svc := a.frontends.velaExperience
+	if _, err := svc.active(ctx, viewer.ID); err != nil {
+		// The typical-viewer simulation and synthetic diagnostic callers need
+		// no app session. The owner HTTP API already resolves active viewers.
+		return nil, false, nil
+	}
+	req := frontend.RowRequest{
+		Viewer: viewer, Device: frontend.Device{ID: "ether-home-preview", Product: "Vela", Platform: hc.Device},
+		Placement: frontend.PlacementHome, Limit: 50,
+	}
+	// The wire visit assembles up to 50 entries before it paginates.
+	sit := core.HomeSituation{Device: hc.Device, Now: hc.Now, Daypart: hc.Daypart, Weekend: hc.Weekend}
+	ctx = context.WithValue(svc.NoProviderWait(ctx), experienceSituationKey{}, sit)
+	assembled, err := svc.Service.SnapshotRows(ctx, req)
+	if err != nil {
+		return nil, true, err
+	}
+	rows := make([]core.HomeRow, 0, len(assembled))
+	for _, row := range assembled {
+		present := row.Layout.Present
+		present.Trailer = row.PreviewOnFocus
+		home := core.HomeRow{
+			HubID: row.ID, RowID: present.RowID, Title: row.Title, Kind: row.Kind,
+			Source: core.RowSourcePrecomposed, Present: present, Library: present.Library, Personal: present.Personal,
+			Hub: core.Hub{ID: row.ID, Title: row.Title, ItemCount: len(row.Entries)},
+		}
+		for _, entry := range row.Entries[:min(count, len(row.Entries))] {
+			switch {
+			case entry.Title != nil:
+				home.Items = append(home.Items, *entry.Title)
+			case entry.Collection != nil:
+				home.Hub.Collections = append(home.Hub.Collections, *entry.Collection)
+			case entry.Playlist != nil:
+				home.Items = append(home.Items, core.Title{Key: entry.Playlist.Key, Title: entry.Playlist.Title, Type: "playlist"})
+			case entry.LiveChannel != nil && entry.LiveChannel.Current != nil:
+				programme := entry.LiveChannel.Current
+				home.Items = append(home.Items, core.Title{Key: programme.Item, Title: programme.Title})
+			}
+		}
+		home.Hub.Items = home.Items
+		rows = append(rows, home)
+	}
+	return rows, true, nil
 }

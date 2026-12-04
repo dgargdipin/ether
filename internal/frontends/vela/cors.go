@@ -29,7 +29,7 @@ var velaCORSHeaders = map[string]bool{
 
 // velaCORSExpose lists the non-safelisted response headers Vela reads.
 const velaCORSExpose = "ETag, Retry-After, Content-Range, Accept-Ranges, Content-Disposition, " +
-	mediaCapWaitHeader + ", X-Ether-Media-Error, X-Ether-Trickplay-Fallback"
+	mediaCapWaitHeader + ", X-Ether-Media-Error, X-Ether-Trickplay-Fallback, Server-Timing"
 
 // cors marks a cross-origin response readable and answers browser preflights.
 // It reports true once it has answered the request.

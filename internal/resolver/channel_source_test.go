@@ -11,32 +11,36 @@ import (
 // Broadcast selection must never promote a verified REMUX above a source
 // that can actually feed the clock; throughput never relaxes the envelope.
 func TestChannelSourceAdmission(t *testing.T) {
-	svc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	idx := &accountThroughputIndexer{rate: 100_000}
+	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
+	svc := New(idx, fakeHealth{}, nil, testCfg(), Options{Now: func() time.Time { return now }})
+	defer svc.Close()
 	title := matrixTitle()
 	caps := webCaps()
 	caps.BroadcastBitrateKbps = 6000
 	caps.MaxBitrateKbps = 6000
 	small := rel("small", "The.Signal.1999.1080p.WEB-DL.H.264-GRP", 3000)
+	small.Protocol = core.ProtocolTorrent
 	heavy := rel("remux", "The.Signal.1999.1080p.BluRay.REMUX.H.264-GRP", 39000)
 	if !svc.ChannelSourceAllowed(small, caps, title) || svc.ChannelSourceAllowed(heavy, caps, title) {
-		t.Fatal("unmeasured sources did not respect rendition budget")
+		t.Fatal("passive account estimate changed the rendition envelope")
 	}
-	sample := func(r core.Release, rate float64) {
-		svc.delivery.samples = map[string]deliverySample{deliveryKey(r): {rate: rate, at: svc.now(), count: 3}}
+	for range 3 {
+		svc.ObserveSourceDelivery(small, 100_000)
+		now = now.Add(3 * time.Second)
 	}
-	sample(heavy, 2_000_000)
-	if svc.ChannelSourceAllowed(heavy, caps, title) {
-		t.Fatal("REMUX slower than real time admitted")
+	if !svc.ChannelSourceAllowed(small, caps, title) {
+		t.Fatal("demand-limited release reads rejected a broadcast input")
 	}
-	sample(heavy, 10_000_000)
+	idx.rate = 10_000_000
 	if svc.ChannelSourceAllowed(heavy, caps, title) {
 		t.Fatal("measured headroom admitted a forbidden remux")
 	}
-	sample(small, 100_000)
+	svc.ObserveSourceStall(small, 100_000)
 	if svc.ChannelSourceAllowed(small, caps, title) {
-		t.Fatal("known slow small source admitted")
+		t.Fatal("small source with a recent stall was admitted")
 	}
-	svc.delivery.samples[deliveryKey(small)] = deliverySample{rate: 100_000, at: svc.now().Add(-3 * time.Minute), count: 3}
+	now = now.Add(3 * time.Minute)
 	if !svc.ChannelSourceAllowed(small, caps, title) {
 		t.Fatal("stale delivery poisoned selection")
 	}
@@ -45,7 +49,6 @@ func TestChannelSourceAdmission(t *testing.T) {
 		idx := &fakeIndexer{}
 		svc := New(idx, fakeHealth{}, nil, testCfg(), Options{})
 		ctx := context.Background()
-		small.Protocol = core.ProtocolTorrent
 		small.InfoHash = "cached-film"
 		small.DebridCached = []string{"torbox"}
 		svc.rememberSearchResults(searchRequestFor(title), []core.Release{heavy, small})

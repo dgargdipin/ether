@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/sockerr"
 )
 
@@ -243,6 +244,9 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 		if len(nzb) == 0 || s.recentlyFailedRelease(c.rel) || s.isBadRelease(c.rel) {
 			continue
 		}
+		if s.checkReleaseChoice(ctx, c.rel, nzb) != nil {
+			continue
+		}
 		var keep []candidate
 		for _, o := range expanded {
 			if !slices.ContainsFunc(keep, func(k candidate) bool { return k.rel.ID == o.rel.ID }) {
@@ -255,7 +259,7 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 		tr.Winner = c.rel.ID
 		tr.Unverified = true
 		tr.Err = ""
-		s.log.Info("resolver: playing unverified release after health checks timed out", "title", key, "release", c.rel.ID)
+		s.log.Info("resolver: playing unverified release after health checks timed out", "title", key, "release_ref", logredact.Fingerprint(c.rel.ID))
 		// Inconclusive candidates stay usable alternates; confirmed
 		// failures and fetches that produced no NZB do not.
 		res := s.resolutionSkipping(key, keep, winner, nzb, func(o candidate) bool {

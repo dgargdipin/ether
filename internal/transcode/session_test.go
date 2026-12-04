@@ -58,6 +58,29 @@ func startSession(t *testing.T, m *Manager, req core.HLSRequest) *Session {
 	return hs.(*Session)
 }
 
+func TestPrimeOpeningStartsAtAdmittedSegment(t *testing.T) {
+	fr := newFakeRunner()
+	m := newTestManager(t, fr, config.Transcode{})
+	req := transcodeRequest(t, "prime-opening")
+	req.LazyStart = true
+	req.StartOffset = 3 * time.Minute
+	s := startSession(t, m, req)
+	if got := fr.startCount(); got != 0 {
+		t.Fatalf("lazy setup started %d encoders", got)
+	}
+	s.PrimeOpening()
+	s.PrimeOpening()
+	if got := fr.startCount(); got != 1 {
+		t.Fatalf("opening prime started %d encoders, want one", got)
+	}
+	if got := strings.Join(fr.lastStart(), " "); !strings.Contains(got, "-ss 180.000") {
+		t.Fatalf("encoder did not start at the admitted offset: %s", got)
+	}
+	if r := get(t, s, 0); r.Code != http.StatusOK || fr.startCount() != 1 {
+		t.Fatalf("opening GET status = %d, encoder starts = %d", r.Code, fr.startCount())
+	}
+}
+
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	// Generous: real ffmpeg work on a busy, race-instrumented CI runner can
@@ -117,6 +140,142 @@ func TestSessionServesPlaylistAndSegments(t *testing.T) {
 	}
 	if p := s.Progress(); p.Speed != 4 {
 		t.Errorf("progress %+v", p)
+	}
+}
+
+func TestSessionStartupSegmentsWaitsForLeadingBuffer(t *testing.T) {
+	info := mustParse(t, "mkv_truehd_atmos.json")
+	info.Duration = 10 * time.Minute
+	decisions := map[string]core.Decision{
+		"copy": {
+			Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true,
+			Container: ContainerMPEGTS, AudioStream: 1, SubtitleStream: -1,
+		},
+		"copy-video-transcode-audio": {
+			Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: false,
+			AudioCodec: "eac3", AudioChannels: 6, AudioBitrateKbps: 640,
+			Container: ContainerMPEGTS, AudioStream: 1, SubtitleStream: -1,
+		},
+		"full-transcode": {
+			Kind: core.DecisionTranscode, VideoCodec: "h264", AudioCodec: "eac3",
+			MaxHeight: 1080, BitrateKbps: 8000, AudioChannels: 6, AudioBitrateKbps: 640,
+			Container: ContainerMPEGTS, AudioStream: 1, SubtitleStream: -1,
+		},
+	}
+	for name, decision := range decisions {
+		t.Run(name, func(t *testing.T) {
+			fr := newFakeRunner()
+			fr.segDelay = 80 * time.Millisecond
+			m := newTestManager(t, fr, config.Transcode{})
+			s := startSession(t, m, core.HLSRequest{
+				SessionID: "startup-buffer-" + name, InputURL: "http://slow/source.mkv",
+				Info: info, Decision: decision, StartupSegments: 4,
+			})
+
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() { done <- get(t, s, 0) }()
+			waitFor(t, "first segment", func() bool {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return s.segmentPublishedLocked(0, 0)
+			})
+			select {
+			case <-done:
+				t.Fatal("first segment was served before the four-segment startup buffer was ready")
+			default:
+			}
+			select {
+			case rec := <-done:
+				if rec.Code != http.StatusOK || !strings.HasPrefix(segText(rec.Body.Bytes()), "segment 0") {
+					t.Fatalf("segment 0: %d %q", rec.Code, rec.Body.String())
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("first segment did not finish after the startup buffer became ready")
+			}
+		})
+	}
+}
+
+func TestRokuStartupBufferFollowsAdaptiveAudioTranscodeRendition(t *testing.T) {
+	fr := newFakeRunner()
+	fr.segDelay = 150 * time.Millisecond
+	m := newTestManager(t, fr, config.Transcode{ABRLadder: true, ABRLadderUnderCopy: true}, withRungDwell(8*time.Second))
+	info := mustParse(t, "mkv_truehd_atmos.json")
+	info.Duration = 10 * time.Minute
+	req := core.HLSRequest{
+		SessionID: "roku-audio-transcode", InputURL: "http://slow/top-gun.mkv", Info: info,
+		StartupSegments: 4,
+		Decision: core.Decision{
+			Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: false,
+			AudioCodec: "eac3", AudioChannels: 6, AudioBitrateKbps: 640,
+			Container: ContainerMPEGTS, AudioStream: 1, SubtitleStream: -1,
+		},
+	}
+	s := startSession(t, m, req)
+	if rec := get(t, s, 0); rec.Code != http.StatusOK {
+		t.Fatalf("initial rendition segment 0: %d %q", rec.Code, rec.Body.String())
+	}
+	var low core.HLSRung
+	for _, rung := range s.Rungs() {
+		if rung.ID == "360p800k" {
+			low = rung
+			break
+		}
+	}
+	if low.ID == "" {
+		t.Fatalf("missing Roku-selected 360p rendition: %+v", s.Rungs())
+	}
+	track := s.rungTrack(low.ID)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	started := time.Now()
+	go func() {
+		rec := httptest.NewRecorder()
+		req := mediaRequest(s, httptest.NewRequest(http.MethodGet, "/360p800k/00000.ts", nil), 0)
+		s.ServeRungSegment(rec, req, low.ID, 0)
+		done <- rec
+	}()
+	waitFor(t, "selected rendition first segment", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.segmentPublishedLocked(track, 0)
+	})
+	if time.Since(started) >= time.Second {
+		t.Fatal("selected startup rendition waited for the normal eight-second rung dwell")
+	}
+	s.mu.Lock()
+	fourthReady := s.segmentPublishedLocked(track, 3)
+	s.mu.Unlock()
+	if fourthReady {
+		t.Fatal("slow-source test did not observe the selected rendition before its startup lead completed")
+	}
+	select {
+	case <-done:
+		t.Fatal("selected rendition segment 0 was served before its own four-segment lead was ready")
+	default:
+	}
+	select {
+	case rec := <-done:
+		if rec.Code != http.StatusOK || !strings.HasPrefix(segText(rec.Body.Bytes()), "segment 0") {
+			t.Fatalf("selected rendition segment 0: %d %q", rec.Code, rec.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("selected rendition did not finish after its startup lead became ready")
+	}
+}
+
+func TestRokuStartupBufferStartsAtResumeSegment(t *testing.T) {
+	s := &Session{
+		startupSegments: 4,
+		startupSegment:  39,
+		total:           41,
+		sessionDelivery: sessionDelivery{done: []map[int]bool{{39: true}}},
+	}
+	if s.startupBufferReadyLocked(0, 39) {
+		t.Fatal("resume start was released without a following segment")
+	}
+	s.done[0][40] = true
+	if !s.startupBufferReadyLocked(0, 39) {
+		t.Fatal("resume start waited beyond the end of the title")
 	}
 }
 

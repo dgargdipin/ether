@@ -20,7 +20,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
 	"github.com/braedonsaunders/ether/internal/handles/capability"
 )
@@ -46,6 +45,7 @@ type lazyStreams struct {
 	ttl                  time.Duration
 	remote               func(*http.Request) bool
 	clientIP             func(*http.Request) (netip.Addr, bool)
+	playbackLAN          func(netip.Addr) bool
 	newHeartbeat         func(time.Duration) (<-chan time.Time, func())
 	directTickets        cipher.AEAD
 	listedTicketVersions frontend.ListedVersionHandles
@@ -53,8 +53,9 @@ type lazyStreams struct {
 
 // SetClientIP binds a host peer resolver so every lazy stream request updates
 // both ClientIP and Remote directly from the authenticated source address.
-func (s *lazyStreams) SetClientIP(fn func(*http.Request) (netip.Addr, bool)) {
+func (s *lazyStreams) SetClientIP(fn func(*http.Request) (netip.Addr, bool), playbackLAN func(netip.Addr) bool) {
 	s.clientIP = fn
+	s.playbackLAN = playbackLAN
 }
 
 // NewLazyStreams creates a surface-bound durable, reusable capability issuer.
@@ -486,7 +487,7 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.clientIP != nil {
 		if ip, ok := s.clientIP(r); ok && ip.IsValid() && !ip.IsUnspecified() && !ip.IsMulticast() {
 			req.Caps.ClientIP = ip.Unmap().String()
-			req.Caps.Remote = !clientnet.LAN(ip)
+			req.Caps.Remote = !s.playbackLAN(ip)
 		} else {
 			req.Caps.ClientIP = ""
 			req.Caps.Remote = true
@@ -863,12 +864,14 @@ func (s *lazyStreams) sourceGone(w http.ResponseWriter, r *http.Request) {
 // when the broker named a delay.
 func (s *lazyStreams) writePlaybackError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, core.ErrVersionUnavailable) {
-		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Ether-Playback-Error", "version_unavailable")
-		w.WriteHeader(http.StatusConflict)
-		return
 	}
 	if frontend.WritePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
+		return
+	}
+	if errors.Is(err, core.ErrVersionUnavailable) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusConflict)
 		return
 	}
 	if frontend.WritePlaybackPending(w, err, r.Header.Get("Accept-Language")) {

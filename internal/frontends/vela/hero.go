@@ -24,7 +24,7 @@ type heroCandidate struct {
 // heroesFromRows consumes the already-ranked, policy-checked visit. It does
 // no catalogue hydration, trailer discovery, or new ranking work. Source order
 // is the ranker's order, including the owner's Home Designer placements.
-func heroesFromRows(rows []object, provenance ...map[string]heroSource) ([]object, []object) {
+func heroesFromRows(rows []object, provenance ...map[string]heroSource) []object {
 	candidates := []heroCandidate{}
 	for _, row := range rows {
 		id, _ := row["id"].(string)
@@ -42,7 +42,7 @@ func heroesFromRows(rows []object, provenance ...map[string]heroSource) ([]objec
 	}
 	heroes := []object{}
 	chosen := map[string]bool{}
-	// Series cards and their episodes share one slot and one shelf exclusion.
+	// Series cards and their episodes share one slot in the hero carousel.
 	families := map[string]bool{}
 	add := func(c heroCandidate) bool {
 		title := c.hero["title"].(object)
@@ -88,40 +88,7 @@ func heroesFromRows(rows []object, provenance ...map[string]heroSource) ([]objec
 			pick(func(heroCandidate) bool { return true })
 		}
 	}
-	if len(heroes) == 0 {
-		return nil, rows
-	}
-	shelves := make([]object, 0, len(rows))
-	for _, row := range rows {
-		if row["kind"] == "surface" {
-			shelves = append(shelves, row)
-			continue
-		}
-		entries, _ := row["items"].([]object)
-		kept := make([]object, 0, len(entries))
-		for _, entry := range entries {
-			if entry["kind"] == "title" {
-				if title, ok := entry["title"].(object); ok {
-					if families[heroFamily(title)] {
-						continue
-					}
-				}
-			}
-			kept = append(kept, entry)
-		}
-		// Keep the original issued cursor: its offset includes entries now shown
-		// in heroes. Recomputing it from the shorter shelf would repeat cards.
-		if len(kept) == 0 && row["continuation"] == "exhausted" {
-			continue
-		}
-		shelf := object{}
-		for key, value := range row {
-			shelf[key] = value
-		}
-		shelf["items"] = kept
-		shelves = append(shelves, shelf)
-	}
-	return heroes, shelves
+	return heroes
 }
 
 // The backdrop kind is a host assertion about real source art, independent of

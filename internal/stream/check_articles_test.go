@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/archive/archivetest"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/nzb"
 )
 
 type priorityRecordingFetcher struct {
@@ -218,6 +219,9 @@ func TestCheckArticlesMissingAndErrors(t *testing.T) {
 		if res.Reason != "articles_missing" {
 			t.Fatalf("Reason = %q, want articles_missing (no raw provider/message-id leak)", res.Reason)
 		}
+		if len(res.MissingFiles) != 1 || res.MissingFiles[0] != (core.UsenetMissingFile{Index: 0, Path: "Track_001.mkv", Missing: 1}) {
+			t.Fatalf("BODY miss attribution = %+v", res.MissingFiles)
+		}
 	})
 
 	t.Run("NZB XML gap fails without NNTP calls", func(t *testing.T) {
@@ -241,6 +245,9 @@ func TestCheckArticlesMissingAndErrors(t *testing.T) {
 		}
 		if res.Available || res.Missing != 1 || res.Checked != 1 || res.Reason != "segment_absent_from_nzb" {
 			t.Fatalf("unexpected XML gap verdict: %+v", res)
+		}
+		if len(res.MissingFiles) != 1 || res.MissingFiles[0] != (core.UsenetMissingFile{Index: 0, Path: "Album.flac", Missing: 1}) {
+			t.Fatalf("XML gap attribution = %+v", res.MissingFiles)
 		}
 		ff.mu.Lock()
 		calls := ff.totalCalls
@@ -470,6 +477,26 @@ func TestCheckArticlesRARHeaders(t *testing.T) {
 		}
 		if !res.Available || res.Missing != 0 {
 			t.Fatalf("got %+v, want Available=true Missing=0", res)
+		}
+		assertBackgroundBounded(t, ff, MaxArticleCheckSamples)
+	})
+
+	t.Run("targeted RAR check includes later volumes", func(t *testing.T) {
+		ff := newPriorityRecordingFetcher()
+		video := mkvBytes(71, 600_000)
+		vols := buildRAR(t, []archivetest.RARFile{{Name: "Movie.2026.mkv", Data: video}}, archivetest.RAROptions{Version: 5, VolumeSize: 150_000})
+		doc := postVolumes(t, ff.fakeFetcher, 30_000, vols, newStyle("Movie.2026"))
+		parsed, err := nzb.Parse(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ff.missing[parsed.Files[1].Segments[0].MessageID] = true
+		e := New(ff, nil, Options{}, nil)
+		defer e.Close()
+
+		res, err := e.CheckFileArticles(t.Context(), "rel-rar-target", doc, &core.ReleaseTarget{FileIndex: new(0)})
+		if err != nil || res.Available || len(res.MissingFiles) != 1 || res.MissingFiles[0].Index != 1 {
+			t.Fatalf("targeted RAR verdict = %+v, %v", res, err)
 		}
 		assertBackgroundBounded(t, ff, MaxArticleCheckSamples)
 	})

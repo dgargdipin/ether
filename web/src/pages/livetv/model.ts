@@ -122,6 +122,7 @@ export type Channel = {
   favorite: boolean;
   rating?: string;
   logo?: string;
+  customLogo?: boolean;
   sourceId?: string;
   guideId?: string;
   /** The provider's own tvg-name label; a hint for guide matching, not a key. */
@@ -145,6 +146,8 @@ export type Channel = {
   providerNumber?: string;
   /** The provider's guide id; differs from `guideId` when the owner remapped or cleared it. */
   providerGuideId?: string;
+  /** The provider's logo; differs from `logo` when the owner replaced or cleared it. */
+  providerLogo?: string;
   epoch: string;
   seed: number;
   shuffle: boolean;
@@ -877,6 +880,10 @@ export const tv = {
       json(s.id ? "PUT" : "POST", s),
     );
   },
+  playbackDomains: (id: string, signal: AbortSignal) =>
+    apiFetch<string[]>(`/livetv/sources/${enc(id)}/playback-cdn-domains`, { signal }),
+  savePlaybackDomains: (id: string, domains: string[]) =>
+    apiFetch<string[]>(`/livetv/sources/${enc(id)}/playback-cdn-domains`, json("PUT", domains)),
   sourceProgress: (id: string) =>
     apiFetch<SourceProgress | null>(`/livetv/sources/progress/${enc(id)}`),
   uploadSource: (id: string, part: "playlist" | "guide", file: File) =>

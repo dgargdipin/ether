@@ -25,6 +25,17 @@ func init() {
 		);
 	`)
 	store.RegisterViewerTable("safety", "safety_offline_download_grants", "user_id", store.ViewerMergeDrop)
+	// The UTC day of the usage row a grant was charged on, so a rebind
+	// reconciles that row. Empty on grants admitted before this column.
+	store.Register("safety", 5, `ALTER TABLE safety_offline_download_grants ADD COLUMN day TEXT NOT NULL DEFAULT '';`)
+	// The release a grant's one rebind replaced. Empty until it rebinds,
+	// and on grants stored before this column, which can still rebind once.
+	// handle_issued is 1 once a grant answered with the release's own handle
+	// before the rebind; 0 on grants stored before this column.
+	store.Register("safety", 6, `
+		ALTER TABLE safety_offline_download_grants ADD COLUMN previous_release TEXT NOT NULL DEFAULT '';
+		ALTER TABLE safety_offline_download_grants ADD COLUMN handle_issued INTEGER NOT NULL DEFAULT 0;
+	`)
 }
 
 var _ core.DownloadLimitPolicy = (*Service)(nil)

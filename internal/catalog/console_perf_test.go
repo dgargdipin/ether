@@ -3,9 +3,6 @@ package catalog
 import (
 	"context"
 	"database/sql"
-	"github.com/braedonsaunders/ether/internal/config"
-	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 	"math"
 	"os"
 	"sort"
@@ -13,6 +10,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Run explicitly: ETHER_CATALOG_PERF=1 go test ./internal/catalog -run TestConsole600K -count=1 -v.
@@ -48,33 +49,49 @@ func TestConsole600K(t *testing.T) {
 		}
 	}
 	t.Log("loading 600k fixture")
-	insert := `WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<600000)
+	const titles = 600_000
+	base := int64(core.MovieKey(0))
+	insert := `WITH RECURSIVE seq(i) AS (SELECT CAST(? AS INTEGER) UNION ALL SELECT i+1 FROM seq WHERE i<?)
       INSERT INTO catalog_titles(key,type,tmdb_id,title,sort_title,year,released_ts,popularity,rating,vote_count,runtime_sec,language,browsable,adult)
       SELECT CAST(? AS BIGINT)+i,'movie',i,printf('Title %06d',i),printf('Title %06d',i),1970+(i%55),1600000000,600000-i,4+(i%60)/10.0,i%10000,3600+(i%180)*60,CASE WHEN i%3=0 THEN 'fr' ELSE 'en' END,1,0 FROM seq`
 	if !sqlite {
 		insert = strings.ReplaceAll(insert, "printf('Title %06d',i)", "('Title ' || lpad(CAST(i AS TEXT),6,'0'))")
 	}
-	if _, err := c.db.ExecContext(context.Background(), insert, int64(core.MovieKey(0))); err != nil {
-		t.Fatal(err)
+	batchSize := titles
+	if sqlite {
+		// The store disables SQLite auto-checkpointing. Commit in batches so
+		// the fixture can truncate the WAL before the next batch.
+		batchSize = 10_000
+	}
+	for start := 1; start <= titles; start += batchSize {
+		if _, err := c.db.ExecContext(t.Context(), insert, start, min(start+batchSize-1, titles), base); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.TruncateWAL(t.Context(), c.db, time.Second); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if sqlite {
 		t.Log("rebuilding FTS")
 		if _, err := c.db.Exec(`INSERT INTO catalog_titles_fts(catalog_titles_fts) VALUES('rebuild'); CREATE TRIGGER catalog_titles_fts_insert AFTER INSERT ON catalog_titles BEGIN INSERT INTO catalog_titles_fts(rowid,title,original_title) VALUES(new.key,new.title,new.original_title); END;`); err != nil {
 			t.Fatal(err)
 		}
-	}
-	genreSeed := `INSERT INTO catalog_genres(key,genre) SELECT key,CASE WHEN tmdb_id%2=0 THEN 'Thriller' ELSE 'Comedy' END FROM catalog_titles`
-	if sqlite {
-		if _, err := c.db.Exec(genreSeed); err != nil {
+		if _, err := store.TruncateWAL(t.Context(), c.db, time.Second); err != nil {
 			t.Fatal(err)
 		}
-	} else {
+	}
+	genreSeed := `INSERT INTO catalog_genres(key,genre) SELECT key,CASE WHEN tmdb_id%2=0 THEN 'Thriller' ELSE 'Comedy' END FROM catalog_titles WHERE key>? AND key<=?`
+	if !sqlite {
 		// Production metadata transactions are bounded per batch. Keep the same
 		// trigger/advisory-lock behavior instead of enlarging PG's lock table.
-		for start := 0; start < 600000; start += 2000 {
-			if _, err := c.db.ExecContext(context.Background(), genreSeed+` WHERE key>? AND key<=?`, int64(core.MovieKey(int64(start))), int64(core.MovieKey(int64(min(start+2000, 600000))))); err != nil {
-				t.Fatal(err)
-			}
+		batchSize = 2000
+	}
+	for start := 0; start < titles; start += batchSize {
+		if _, err := c.db.ExecContext(t.Context(), genreSeed, base+int64(start), base+int64(min(start+batchSize, titles))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.TruncateWAL(t.Context(), c.db, time.Second); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if _, err := c.db.Exec(`ANALYZE`); err != nil {
@@ -93,6 +110,9 @@ func TestConsole600K(t *testing.T) {
 		{`ANALYZE`, nil},
 	} {
 		if _, err := c.db.ExecContext(context.Background(), seed.sql, seed.args...); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.TruncateWAL(t.Context(), c.db, time.Second); err != nil {
 			t.Fatal(err)
 		}
 	}

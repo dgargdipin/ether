@@ -61,39 +61,6 @@ func (s *Service) allowedPluginPeopleLibraries(ctx context.Context, v *core.User
 	return allowed, ppl, nil
 }
 
-// searchablePluginPeopleLibraries is allowedPluginPeopleLibraries for an
-// unscoped people search: opted-in private libraries (PluginOptInLibraries)
-// are reached only by a search scoped to them.
-func (s *Service) searchablePluginPeopleLibraries(ctx context.Context, v *core.User) ([]core.Library, PluginPeopleLibraries, error) {
-	libs, ppl, err := s.allowedPluginPeopleLibraries(ctx, v)
-	if err != nil || len(libs) == 0 {
-		return libs, ppl, err
-	}
-	kept := libs[:0]
-	for _, lib := range libs {
-		if !s.optInLibrary(ctx, lib) {
-			kept = append(kept, lib)
-		}
-	}
-	return kept, ppl, nil
-}
-
-func rolesFromCounts(counts map[string]int) []string {
-	return sortPersonRoleCounts(counts)
-}
-
-func mergeRoleBucketCounts(dst map[string]int, raw map[string]int) {
-	for k, n := range raw {
-		if n <= 0 {
-			continue
-		}
-		dept := creditDepartment(k)
-		if dept != "" {
-			dst[dept] += n
-		}
-	}
-}
-
 // SearchPluginPeople searches people across the viewer's allowed, published
 // plugin libraries and returns both the matched people cards and all of their
 // visible credited plugin titles. Exposed as a standalone people-titles search
@@ -112,7 +79,7 @@ func (s *Service) searchPluginPeopleForUser(ctx context.Context, v *core.User, q
 	if query == "" {
 		return nil, nil, nil
 	}
-	libs, ppl, err := s.searchablePluginPeopleLibraries(ctx, v)
+	libs, ppl, err := s.allowedPluginPeopleLibraries(ctx, v)
 	if err != nil || len(libs) == 0 || ppl == nil {
 		return nil, nil, err
 	}
@@ -170,18 +137,14 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 				ap = &aggPerson{roles: make(map[string]int)}
 				byID[m.PersonID] = ap
 			}
-			mergeRoleBucketCounts(ap.roles, m.Roles)
 			for _, t := range visibleTitles {
-				for _, group := range [][]core.Person{t.Cast, t.Directors, t.Writers, t.Crew} {
-					for _, p := range group {
-						if p.TMDB == m.PersonID && strings.TrimSpace(p.Name) != "" {
-							if merged, mErr := mergeVisiblePerson(ap.vis, p, t.Key); mErr == nil {
-								ap.vis = merged
-							}
-						}
+				matched := visitPluginPersonCredits(t, m.PersonID, func(dept string, p core.Person) {
+					ap.roles[dept]++
+					if merged, err := mergeVisiblePerson(ap.vis, p, t.Key); err == nil {
+						ap.vis = merged
 					}
-				}
-				if !seenTitle[t.Key] {
+				})
+				if matched && !seenTitle[t.Key] {
 					seenTitle[t.Key] = true
 					// A full-name match ranks the person's titles like a
 					// catalogue person match: right after exact titles.
@@ -193,17 +156,6 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 						t.SearchScore = floor
 					}
 					titles = append(titles, t)
-				}
-			}
-			if ap.vis.detail.ID == "" && len(visibleTitles) > 0 {
-				ap.vis = visiblePerson{
-					detail: frontend.PersonDetail{
-						ID:          personFacetID(m.PersonID),
-						Name:        m.Name,
-						TMDB:        m.PersonID,
-						ArtworkItem: visibleTitles[0].Key,
-					},
-					hasPortrait: m.HasThumb,
 				}
 			}
 		}
@@ -218,7 +170,7 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 			continue
 		}
 		d := ap.vis.detail
-		d.Roles = rolesFromCounts(ap.roles)
+		d.Roles = sortPersonRoleCounts(ap.roles)
 		if d.KnownFor == "" && len(d.Roles) > 0 {
 			d.KnownFor = d.Roles[0]
 		}
@@ -238,7 +190,7 @@ func (s *Service) pluginPeopleForScope(ctx context.Context, viewer *core.Viewer,
 	if err != nil {
 		return nil, err
 	}
-	libs, ppl, err := s.searchablePluginPeopleLibraries(ctx, v)
+	libs, ppl, err := s.allowedPluginPeopleLibraries(ctx, v)
 	if err != nil || len(libs) == 0 || ppl == nil {
 		return nil, err
 	}
@@ -445,53 +397,43 @@ func (s *Service) pluginPersonRoles(ctx context.Context, v *core.User, personID 
 		if err != nil {
 			return nil, err
 		}
-		if len(visibleTitles) == 0 {
-			continue
-		}
-		seenDeptPerTitle := map[core.RatingKey]map[string]bool{}
 		for _, t := range visibleTitles {
-			if len(t.MediaCredits) > 0 && t.MediaClass != "" && t.MediaClass != core.MediaClassVideo {
-				for _, cr := range t.MediaCredits {
-					if cr.TMDB == personID && strings.TrimSpace(cr.Name) != "" {
-						dept := creditDepartment(cr.Role)
-						if dept == "" {
-							continue
-						}
-						if seenDeptPerTitle[t.Key] == nil {
-							seenDeptPerTitle[t.Key] = map[string]bool{}
-						}
-						if !seenDeptPerTitle[t.Key][dept] {
-							seenDeptPerTitle[t.Key][dept] = true
-							counts[dept]++
-						}
-					}
-				}
-				continue
-			}
-			for _, g := range []struct {
-				dept   string
-				people []core.Person
-			}{
-				{"Acting", t.Cast},
-				{"Directing", t.Directors},
-				{"Writing", t.Writers},
-				{"Crew", t.Crew},
-			} {
-				for _, p := range g.people {
-					if p.TMDB == personID && strings.TrimSpace(p.Name) != "" {
-						if seenDeptPerTitle[t.Key] == nil {
-							seenDeptPerTitle[t.Key] = map[string]bool{}
-						}
-						if !seenDeptPerTitle[t.Key][g.dept] {
-							seenDeptPerTitle[t.Key][g.dept] = true
-							counts[g.dept]++
-						}
-					}
-				}
-			}
+			visitPluginPersonCredits(t, personID, func(dept string, _ core.Person) { counts[dept]++ })
 		}
 	}
 	return counts, nil
+}
+
+// visitPluginPersonCredits uses only the credited title's own people and role
+// facts. A match from a library-wide people index may include hidden credits.
+func visitPluginPersonCredits(t core.Title, personID int64, visit func(string, core.Person)) bool {
+	seen := make(map[string]bool)
+	note := func(dept string, p core.Person) {
+		if dept != "" && !seen[dept] && p.TMDB == personID && strings.TrimSpace(p.Name) != "" {
+			seen[dept] = true
+			visit(dept, p)
+		}
+	}
+	if len(t.MediaCredits) > 0 && t.MediaClass != "" && t.MediaClass != core.MediaClassVideo {
+		for _, cr := range t.MediaCredits {
+			note(creditDepartment(cr.Role), core.Person{TMDB: cr.TMDB, Name: cr.Name, ThumbPath: cr.ThumbPath})
+		}
+	} else {
+		for _, g := range []struct {
+			dept   string
+			people []core.Person
+		}{
+			{"Acting", t.Cast},
+			{"Directing", t.Directors},
+			{"Writing", t.Writers},
+			{"Crew", t.Crew},
+		} {
+			for _, p := range g.people {
+				note(g.dept, p)
+			}
+		}
+	}
+	return len(seen) > 0
 }
 
 func isHexFacetID(id string) bool {

@@ -82,6 +82,17 @@
             },
             {
               "help": {
+                "source": "Enter your home’s public IP address, exact subnet, or dynamic DNS name. After an address change, playback may count as away until DNS updates."
+              },
+              "key": "homeNetworks",
+              "kind": "list",
+              "label": {
+                "source": "Home networks"
+              },
+              "placeholder": "203.0.113.10, 2001:db8:1::/56, home.example.com"
+            },
+            {
+              "help": {
                 "source": "IP addresses, CIDR ranges or host names of reverse proxies on other machines (such as Caddy or Nginx) whose forwarded client IP headers Ether should trust. A Docker container name such as nginx-proxy-manager also works and keeps working when the container gets a new address. Proxies on this computer are already trusted."
               },
               "key": "trustedProxyCIDRs",
@@ -864,6 +875,12 @@
                   "label": {
                     "source": "VA-API (Linux)"
                   }
+                },
+                {
+                  "value": "amf",
+                  "label": {
+                    "source": "AMF (AMD Windows)"
+                  }
                 }
               ]
             }
@@ -891,6 +908,22 @@
               },
               "min": 0,
               "step": 1
+            },
+            {
+              "help": {
+                "source": "Minutes before a paused video stream frees its encoder. The player can resume from the same place when an encoder is available. 0 uses 15 minutes."
+              },
+              "key": "pauseReleaseMinutes",
+              "kind": "number",
+              "label": {
+                "source": "Release paused transcodes after"
+              },
+              "max": 1440,
+              "min": 0,
+              "step": 1,
+              "unit": {
+                "source": "min"
+              }
             },
             {
               "help": {
@@ -922,7 +955,7 @@
             },
             {
               "help": {
-                "source": "Total upload speed shared across all remote streams. 0 lets Ether measure it automatically from real remote streams."
+                "source": "Total upload speed available to remote streams. Leave at 0 to disable the shared upload budget."
               },
               "key": "remoteUploadBudgetKbps",
               "kind": "number",
@@ -1239,7 +1272,7 @@
             },
             {
               "help": {
-                "source": "When a viewer's subtitle setting asks for subtitles and none in their language is available, Ether downloads one once the video starts playing. Uses one OpenSubtitles download per title per viewer, so standard accounts may run out sooner."
+                "source": "When the viewer's settings call for subtitles, Ether looks for each missing preferred language after playback starts. OpenSubtitles downloads count toward the daily quota."
               },
               "key": "automaticPreferred",
               "kind": "bool",
@@ -1534,6 +1567,22 @@
               "max": 16,
               "min": 0,
               "step": 1
+            },
+            {
+              "help": {
+                "source": "Minimum time between adds on each Real-Debrid account. Reads are unaffected. 0 = 20 seconds; at most 300 seconds."
+              },
+              "key": "realDebridAddSpacingSeconds",
+              "kind": "number",
+              "label": {
+                "source": "Real-Debrid add spacing"
+              },
+              "max": 300,
+              "min": 0,
+              "step": 1,
+              "unit": {
+                "source": "seconds"
+              }
             }
           ],
           "title": {
@@ -1939,6 +1988,17 @@
               "label": {
                 "source": "Machine identifier"
               }
+            },
+            {
+              "help": {
+                "source": "Enter your home’s public IP address, exact subnet, or dynamic DNS name. After an address change, playback may count as away until DNS updates."
+              },
+              "key": "homeNetworks",
+              "kind": "list",
+              "label": {
+                "source": "Home networks"
+              },
+              "placeholder": "203.0.113.10, 2001:db8:1::/56, home.example.com"
             },
             {
               "help": {

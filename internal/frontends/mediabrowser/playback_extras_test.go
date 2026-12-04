@@ -2,11 +2,13 @@ package mediabrowser
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/conform/openapi/spectest"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -173,6 +175,87 @@ func TestLocalTrailersAndFeaturesFollowAuthorizedExtras(t *testing.T) {
 	}, jfDTO)
 	if jfDTO["LocalTrailerCount"] != 1 || jfDTO["SpecialFeatureCount"] != 1 {
 		t.Fatalf("jellyfin extra counts = trailer:%v feature:%v", jfDTO["LocalTrailerCount"], jfDTO["SpecialFeatureCount"])
+	}
+}
+
+// splitAVExtras mimics yt-dlp's separate video+audio URLs: Open cannot return a
+// single public progressive URL, and Resolve would wait for the cache fill.
+type splitAVExtras struct {
+	extraCatalog
+	resolves int
+}
+
+func (c *splitAVExtras) Open(context.Context, core.RatingKey) (string, string, map[string]string, error) {
+	c.opens++
+	return "", "", nil, core.ErrNotAvailable
+}
+
+func (c *splitAVExtras) Clip(key core.RatingKey) (frontend.ExtraClip, bool) {
+	e, ok := c.Lookup(key)
+	if !ok {
+		return frontend.ExtraClip{}, false
+	}
+	return frontend.ExtraClip{
+		Key: e.Key, ParentKey: e.ParentKey, Title: e.Title, Subtype: e.Kind,
+		Site: "YouTube", SiteKey: "gN7LkRfbfh4", Source: "command",
+	}, true
+}
+
+func (c *splitAVExtras) Resolve(ctx context.Context, _ frontend.ExtraClip) (frontend.ResolvedExtra, error) {
+	c.resolves++
+	<-ctx.Done()
+	return frontend.ResolvedExtra{}, ctx.Err()
+}
+
+func TestExtraPlaybackInfoReturnsStreamWithoutPreparingSplitAudioVideo(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 1}
+	identity := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
+	experience := frontendtest.Experience{ItemFunc: func(_ context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+		if req.Key != core.MovieKey(9) {
+			return frontend.ItemDetail{}, frontend.ErrNotFound
+		}
+		return frontend.ItemDetail{Title: frontend.Title{Key: req.Key}}, nil
+	}}
+	streams := &splitAVExtras{}
+	for _, tc := range []struct {
+		name  string
+		front frontend.Frontend
+	}{{"jellyfin", Jellyfin{MachineID: "test"}}, {"emby", Emby{MachineID: "test"}}} {
+		streams.opens, streams.resolves = 0, 0
+		inst, err := tc.front.Mount(context.Background(), frontend.Host{
+			Identity: identity, Experience: experience, ExtraStreams: streams,
+			Sessions: frontendtest.Sessions{}, Capabilities: frontendtest.Capabilities{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := "/Items/" + ids.RatingKeyGUID(core.ExtraKey(4)) + "/PlaybackInfo"
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"IsPlayback":true}`)).WithContext(ctx)
+		r.Header.Set("X-Emby-Token", "valid")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		cancel()
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s PlaybackInfo = %d %s", tc.name, w.Code, w.Body.String())
+		}
+		if streams.opens != 0 || streams.resolves != 0 {
+			t.Fatalf("%s opened %d and resolved %d extras during PlaybackInfo", tc.name, streams.opens, streams.resolves)
+		}
+		var reply struct {
+			MediaSources []struct {
+				ID, DirectStreamURL, Container string
+				SupportsDirectPlay             bool
+			}
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil || len(reply.MediaSources) != 1 {
+			t.Fatalf("%s body %s, err %v", tc.name, w.Body.String(), err)
+		}
+		source := reply.MediaSources[0]
+		path = "/Videos/" + ids.RatingKeyGUID(core.ExtraKey(4)) + "/stream?Static=true&MediaSourceId=" + source.ID
+		if source.ID == "" || source.DirectStreamURL != path || source.Container != "mp4" || !source.SupportsDirectPlay {
+			t.Fatalf("%s source %+v", tc.name, source)
+		}
 	}
 }
 

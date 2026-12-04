@@ -659,3 +659,18 @@ func TestReleaseBlockPersistsWithoutTitleKey(t *testing.T) {
 		t.Fatalf("persisted block: %v %v", blocked, err)
 	}
 }
+
+// A failed content-alias lookup is an error, never an unblocked release:
+// offline downloads switch files on a positive answer only.
+func TestReleaseBlockedReturnsContentLinkLookupError(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	s := New(&fakeIndexer{}, fakeHealth{}, db, testCfg(), Options{})
+	defer s.Close()
+	if _, err := db.ExecContext(ctx, `DROP TABLE resolver_content_links`); err != nil {
+		t.Fatal(err)
+	}
+	if blocked, err := s.ReleaseBlocked(ctx, "unknown-title"); err == nil || blocked {
+		t.Fatalf("ReleaseBlocked = %v, %v; want the lookup error", blocked, err)
+	}
+}

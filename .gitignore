@@ -36,6 +36,7 @@ node_modules/
 !/release-notes/*.md
 !/sdk/README.md
 !/sdk/**/README.md
+!/testdata/disc/README.md
 /scripts/lab/lab.env
 /scripts/lab/data/
 /scripts/lab/.conform/

@@ -36,6 +36,7 @@ import {
   type ProviderRuntime,
   type SportsProvider,
 } from "./providers/types.ts";
+import { link } from "./sdk/screens.ts";
 
 export interface SportsSettings {
   leagues: string[];
@@ -49,6 +50,8 @@ export interface SportsHandlerOptions {
 }
 
 const FEED_PREFIX = "/ether/v1/live/sports";
+const GAME_LINKS_SOURCE = "/ether/v1/screens/sports/sources/game-links";
+const GAME_EVENT_PREFIX = "event:org.ether.sports:sports:";
 
 function defaultGetEther(): HostedEtherGlobal {
   const g = globalThis as unknown as { ether?: HostedEtherGlobal };
@@ -332,14 +335,22 @@ export function createSportsHandler(
         return jsonResponse(200, result);
       }
 
-      // GET /ether/v1/live/sports/events/{id}
-      if (path.startsWith(`${FEED_PREFIX}/events/`) && method === "GET") {
-        const rawSeg = decodeSegment(path.slice(`${FEED_PREFIX}/events/`.length));
-        if (!rawSeg || rawSeg.includes("/")) {
-          return errorResponse(404, "not_found", "Event not found");
+      const wantsGameLinks = path === GAME_LINKS_SOURCE && method === "POST";
+      if (wantsGameLinks || (path.startsWith(`${FEED_PREFIX}/events/`) && method === "GET")) {
+        let localId: string;
+        if (wantsGameLinks) {
+          const event = (req.body as { args?: { event?: unknown } } | null)?.args?.event;
+          if (typeof event !== "string" || !event.startsWith(GAME_EVENT_PREFIX)) {
+            return errorResponse(404, "not_found", "Event not found");
+          }
+          localId = event.slice(GAME_EVENT_PREFIX.length);
+        } else {
+          const rawSeg = decodeSegment(path.slice(`${FEED_PREFIX}/events/`.length));
+          if (rawSeg.includes("/")) {
+            return errorResponse(404, "not_found", "Event not found");
+          }
+          localId = rawSeg.slice(rawSeg.lastIndexOf(":") + 1);
         }
-        const colon = rawSeg.lastIndexOf(":");
-        const localId = colon >= 0 ? rawSeg.slice(colon + 1) : rawSeg;
         const parsed = parseEventId(localId);
         if (!parsed) {
           return errorResponse(404, "not_found", "Event not found");
@@ -352,6 +363,13 @@ export function createSportsHandler(
         );
         if (!detail) {
           return errorResponse(404, "not_found", "Event not found");
+        }
+        if (wantsGameLinks) {
+          const links = (detail.links ?? []).map(({ label, url }) => ({
+            label,
+            url: link(url),
+          }));
+          return jsonResponse(200, { value: { links } });
         }
         return jsonResponse(200, detail);
       }

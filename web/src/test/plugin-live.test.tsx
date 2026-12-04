@@ -60,6 +60,33 @@ describe("formatItemDate", () => {
   });
 });
 
+it("offers only visible facets for a plugin library", async () => {
+  const baseKind = PLUGIN_LIBRARY.kind!;
+  const library: Library = {
+    ...PLUGIN_LIBRARY,
+    kind: {
+      ...baseKind,
+      fields: [
+        { key: "internal", type: "string", label: "Internal ID", indexed: true, rules: false },
+      ],
+      browse: { ...baseKind.browse, facets: ["year", "internal"] },
+    },
+  };
+  const items = vi.spyOn(librariesApi, "items").mockResolvedValue({ total: 0, items: [] });
+  const facets = vi.spyOn(librariesApi, "facets").mockResolvedValue({ field: "year", values: [] });
+  render(
+    <MemoryRouter initialEntries={["/?facet.internal=123"]}>
+      <PluginBrowse library={library} />
+    </MemoryRouter>,
+  );
+
+  expect(await screen.findByRole("button", { name: "Year" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Internal ID" })).not.toBeInTheDocument();
+  expect(facets).toHaveBeenCalledWith(library.id, "year", "", expect.any(AbortSignal));
+  expect(facets).not.toHaveBeenCalledWith(library.id, "internal", "", expect.anything());
+  expect(items.mock.calls[0]?.[1]?.["facet.internal"]).toBe("123");
+});
+
 describe("PluginBrowse dateDisplay and live tab", () => {
   it("shows full release date on cards and switches to the live tab with filters and preview", async () => {
     const released = Math.floor(Date.UTC(2026, 4, 9, 18, 0, 0) / 1000);

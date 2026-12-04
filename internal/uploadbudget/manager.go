@@ -45,7 +45,7 @@ type Options struct {
 // StatusSnapshot is the live upload budget status exposed to the owner console.
 type StatusSnapshot struct {
 	Enabled             bool                   `json:"enabled"`
-	Source              string                 `json:"source"` // "override" | "measured" | "learning"
+	Source              string                 `json:"source"` // "override" | "learning"
 	OverrideKbps        int                    `json:"overrideKbps"`
 	MeasuredKbps        int                    `json:"measuredKbps"`
 	MeasuredSamples     int                    `json:"measuredSamples"`
@@ -80,6 +80,7 @@ type Manager struct {
 	mu            sync.Mutex
 	capped        map[string]sessionCapRecord
 	lastBufEvents map[string]int
+	lastStallAt   map[string]time.Time
 
 	wake chan struct{}
 }
@@ -103,66 +104,18 @@ func NewManager(opts Options) *Manager {
 		poller:        opts.Poller,
 		capped:        map[string]sessionCapRecord{},
 		lastBufEvents: map[string]int{},
+		lastStallAt:   map[string]time.Time{},
 		wake:          make(chan struct{}, 1),
 	}
 }
 
-// EffectiveCapacity returns the active upload capacity in kbps and its source
-// ("override", "measured", or "learning"). Override always wins when > 0.
-func (m *Manager) EffectiveCapacity() (capacityKbps int, source string, overrideKbps int, measuredKbps int, samples int) {
-	if m == nil {
-		return 0, "learning", 0, 0, 0
-	}
-	if m.opts.OverrideKbps != nil {
-		overrideKbps = max(0, m.opts.OverrideKbps())
-	}
-	measuredKbps, samples = m.estimator.Estimate()
-	if measuredKbps > 0 {
-		if smoothKbps := m.activeSmoothRemoteKbps(); smoothKbps > 0 && UsableBudgetKbps(measuredKbps) < smoothKbps {
-			measuredKbps = minCapacityForUsable(smoothKbps)
-		}
-	}
-	if overrideKbps > 0 {
-		return overrideKbps, "override", overrideKbps, measuredKbps, samples
-	}
-	if measuredKbps > 0 {
-		return measuredKbps, "measured", 0, measuredKbps, samples
-	}
-	return 0, "learning", 0, 0, samples
-}
-
-// activeSmoothRemoteKbps sums the current playing bitrates of remote streams
-// that are demonstrably playing smoothly right now (without buffering), so an
-// automatic learned budget is never lowered below them.
-func (m *Manager) activeSmoothRemoteKbps() int {
-	if m == nil || m.opts.ActiveSessions == nil {
+// configuredCapacity returns the owner-configured total. Passive delivery
+// measurements are used only in Status.
+func (m *Manager) configuredCapacity() int {
+	if m.opts.OverrideKbps == nil {
 		return 0
 	}
-	now := m.now()
-	total := 0
-	for _, ps := range m.opts.ActiveSessions() {
-		if !core.SessionActiveStream(ps) || !ps.Client.Remote {
-			continue
-		}
-		if m.estimator.IsSessionStarved(ps.ID, now) {
-			continue
-		}
-		if ps.Experience != nil && ps.Experience.BufferEvents > 0 {
-			continue
-		}
-		smooth := m.estimator.IsSessionSmooth(ps.ID, now)
-		if !smooth && ps.Experience != nil && ps.Experience.Pictured && !ps.Experience.PicturedAt.IsZero() && now.Sub(ps.Experience.PicturedAt) >= minSmoothSpan {
-			smooth = true
-		}
-		if !smooth {
-			continue
-		}
-		curKbps, _ := sessionBitrates(ps)
-		if curKbps > 0 {
-			total += curKbps
-		}
-	}
-	return total
+	return max(0, m.opts.OverrideKbps())
 }
 
 // NoteBufferEvents tracks a session's cumulative client BufferEvents count and
@@ -179,6 +132,8 @@ func (m *Manager) NoteBufferEvents(sessionID string, bufferEvents int) bool {
 	prev := m.lastBufEvents[sessionID]
 	if bufferEvents > prev {
 		m.lastBufEvents[sessionID] = bufferEvents
+		m.lastStallAt[sessionID] = m.now()
+		m.OnSessionsChanged()
 		return true
 	}
 	return false
@@ -188,30 +143,31 @@ func (m *Manager) NoteBufferEvents(sessionID string, bufferEvents int) bool {
 // stream. LAN streams (!remote) are never affected. Direct-play-only streams
 // (allowTranscoding == false or VideoTranscodingOff) are never forced to
 // transcode.
-func (m *Manager) RemoteCapForNewStream(ctx context.Context, sessionID string, remote bool, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool) {
-	if m == nil || !remote {
+func (m *Manager) RemoteCapForNewStream(ctx context.Context, sessionID string, caps core.ClientCaps, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool) {
+	if m == nil || !caps.Remote {
 		return existingCapKbps, false
 	}
 	if !allowTranscoding || (m.opts.VideoTranscodingOff != nil && m.opts.VideoTranscodingOff()) {
 		return existingCapKbps, false
 	}
 
-	capacityKbps, _, _, _, _ := m.EffectiveCapacity()
-	usableKbps := UsableBudgetKbps(capacityKbps)
+	// Poll while remote sessions exist so Activity can show the other load
+	// on the connection. Subtract it only from a configured total.
+	m.OnSessionsChanged()
+	override := m.configuredCapacity()
+	usableKbps := UsableBudgetKbps(override)
 	if usableKbps <= 0 {
 		return existingCapKbps, false
 	}
 
-	// Trigger a non-blocking sibling PMS refresh when remote streams begin,
-	// using any already-cached reading immediately so startup never blocks.
-	externalKbps := 0
-	if m.poller != nil {
-		externalKbps = m.poller.Snapshot().TotalKbps
-		m.OnSessionsChanged()
-	}
-
 	active := m.snapshotActiveStreams()
-	budgetCap := AllocateForNewStream(usableKbps, externalKbps, active, sessionID, demandKbps)
+	congested := m.recentStall(active, m.now())
+	for i := range active {
+		active[i].MinKbps = streamFloor(active[i].Client, usableKbps, congested)
+	}
+	floor := streamFloor(caps, usableKbps, congested)
+	externalKbps := m.poller.Snapshot().TotalKbps
+	budgetCap := AllocateForNewStream(usableKbps, externalKbps, active, sessionID, demandKbps, existingCapKbps, floor)
 	if budgetCap <= 0 {
 		return existingCapKbps, false
 	}
@@ -221,9 +177,6 @@ func (m *Manager) RemoteCapForNewStream(ctx context.Context, sessionID string, r
 	// Only attribute the cap to the shared upload budget if it actually
 	// constrains this stream (or source demand isn't known yet).
 	constrained := demandKbps <= 0 || demandKbps > budgetCap
-	if sessionID != "" {
-		m.RecordSessionCap(sessionID, budgetCap, constrained)
-	}
 	return budgetCap, constrained
 }
 
@@ -305,13 +258,15 @@ func (m *Manager) ObserveDelivery(sessionID string, obs Observation) bool {
 		obs.ConcurrentStreams = concurrent
 	}
 
-	beforeCap, _, _, _, _ := m.EffectiveCapacity()
-	recorded := m.estimator.Observe(obs)
-	afterCap, _, _, _, _ := m.EffectiveCapacity()
-	if beforeCap != afterCap {
-		m.OnSessionsChanged()
+	return m.estimator.Observe(obs)
+}
+
+// InvalidateLinkedPMS drops cached readings when an owner edits a link.
+func (m *Manager) InvalidateLinkedPMS() {
+	if m.poller != nil {
+		m.poller.invalidate()
 	}
-	return recorded
+	m.OnSessionsChanged()
 }
 
 // OnSessionsChanged signals the background coordinator to reconcile active
@@ -363,6 +318,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) []Adjustment {
 		liveIDs[s.ID] = struct{}{}
 		if s.Remote {
 			remoteCount++
+			m.NoteBufferEvents(s.ID, s.BufferEvents)
 		}
 	}
 
@@ -377,6 +333,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) []Adjustment {
 	for id := range m.lastBufEvents {
 		if _, ok := liveIDs[id]; !ok {
 			delete(m.lastBufEvents, id)
+			delete(m.lastStallAt, id)
 		}
 	}
 	m.mu.Unlock()
@@ -384,8 +341,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) []Adjustment {
 	externalKbps := 0
 	if m.poller != nil {
 		if remoteCount > 0 {
-			ext := m.poller.PollIfDue(ctx, false)
-			externalKbps = ext.TotalKbps
+			externalKbps = m.poller.PollIfDue(ctx, false).TotalKbps
 		} else {
 			// Requirement: never poll sibling PMS while Ether has no remote streams.
 			m.poller.ClearIdle()
@@ -394,7 +350,7 @@ func (m *Manager) ReconcileOnce(ctx context.Context) []Adjustment {
 
 	if remoteCount == 0 {
 		// Still tick hysteresis with empty active list so state cleans up.
-		_ = m.hysteresis.Reconcile(now, 0, 0, nil)
+		_ = m.hysteresis.Reconcile(now, 0, 0, nil, false)
 		return nil
 	}
 
@@ -402,10 +358,13 @@ func (m *Manager) ReconcileOnce(ctx context.Context) []Adjustment {
 		return nil
 	}
 
-	capacityKbps, _, _, _, _ := m.EffectiveCapacity()
-	usableKbps := UsableBudgetKbps(capacityKbps)
-
-	adjustments := m.hysteresis.Reconcile(now, usableKbps, externalKbps, active)
+	override := m.configuredCapacity()
+	usableKbps := UsableBudgetKbps(override)
+	allowDownshift := m.recentStall(active, now)
+	for i := range active {
+		active[i].MinKbps = streamFloor(active[i].Client, usableKbps, allowDownshift)
+	}
+	adjustments := m.hysteresis.Reconcile(now, usableKbps, externalKbps, active, allowDownshift)
 	if len(adjustments) == 0 || m.opts.ApplySessionCap == nil {
 		return adjustments
 	}
@@ -416,7 +375,6 @@ func (m *Manager) ReconcileOnce(ctx context.Context) []Adjustment {
 		if !ok {
 			continue
 		}
-		m.RecordSessionCap(adj.SessionID, adj.CapKbps, adj.CapKbps > 0)
 		m.log.Info("adjusted remote stream for shared upload budget",
 			"session", adj.SessionID,
 			"capKbps", adj.CapKbps,
@@ -435,8 +393,14 @@ func (m *Manager) Status() StatusSnapshot {
 	if m == nil {
 		return StatusSnapshot{Source: "learning"}
 	}
-	effective, source, overrideKbps, measuredKbps, samples := m.EffectiveCapacity()
-	usable := UsableBudgetKbps(effective)
+	overrideKbps := m.configuredCapacity()
+	source := "learning"
+	if overrideKbps > 0 {
+		source = "override"
+	}
+	observedKbps := m.estimator.ObservedKbps()
+	_, samples := m.estimator.Estimate()
+	usable := UsableBudgetKbps(overrideKbps)
 
 	var etherKbps, etherStreams, budgetCapped int
 	for _, s := range m.snapshotActiveStreams() {
@@ -445,7 +409,7 @@ func (m *Manager) Status() StatusSnapshot {
 		}
 		etherStreams++
 		etherKbps += effectiveStreamBitrate(s)
-		if s.CurrentCapKbps > 0 {
+		if s.CurrentCapKbps > 0 || s.AdmittedCapKbps > 0 {
 			budgetCapped++
 		}
 	}
@@ -456,12 +420,12 @@ func (m *Manager) Status() StatusSnapshot {
 	}
 
 	return StatusSnapshot{
-		Enabled:             effective > 0,
+		Enabled:             overrideKbps > 0,
 		Source:              source,
 		OverrideKbps:        overrideKbps,
-		MeasuredKbps:        measuredKbps,
+		MeasuredKbps:        observedKbps,
 		MeasuredSamples:     samples,
-		EffectiveKbps:       effective,
+		EffectiveKbps:       overrideKbps,
 		UsableKbps:          usable,
 		EtherRemoteKbps:     etherKbps,
 		EtherRemoteStreams:  etherStreams,
@@ -499,20 +463,33 @@ func (m *Manager) snapshotActiveStreams() []ActiveStream {
 				baseKbps = rungsKbps[0]
 			}
 		}
+		admittedCap := 0
 		if currentCap == 0 {
 			if capKbps, ok := m.SessionBudgetCap(ps.ID); ok {
-				currentCap = capKbps
+				admittedCap = capKbps
+			} else if isLive && ps.Client.UploadBudgetCapKbps == ps.Client.MaxBitrateKbps {
+				admittedCap = ps.Client.UploadBudgetCapKbps
 			}
+		}
+		if adaptive && currentCap > 0 && curKbps > currentCap {
+			curKbps = currentCap
+		}
+		bufferEvents := 0
+		if ps.Experience != nil && !ps.Client.NoPlaybackTelemetry {
+			bufferEvents = ps.Experience.BufferEvents
 		}
 		out = append(out, ActiveStream{
 			ID:              ps.ID,
 			Remote:          ps.Client.Remote,
+			Client:          ps.Client,
+			BufferEvents:    bufferEvents,
 			Live:            isLive,
 			DirectPlay:      directPlay,
 			Adaptive:        adaptive,
 			BitrateKbps:     curKbps,
 			BaseBitrateKbps: baseKbps,
 			CurrentCapKbps:  currentCap,
+			AdmittedCapKbps: admittedCap,
 			RungKbps:        rungsKbps,
 		})
 	}
@@ -553,4 +530,17 @@ func sessionBitrates(ps *core.PlaySession) (currentKbps, baseKbps int) {
 		}
 	}
 	return currentKbps, baseKbps
+}
+
+// recentStall requires a new client-reported mid-play buffer event on an
+// active remote stream. Transport measurements alone never trigger stepping.
+func (m *Manager) recentStall(active []ActiveStream, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, stream := range active {
+		if at := m.lastStallAt[stream.ID]; stream.Remote && !at.IsZero() && now.Sub(at) <= starvedSessionTTL {
+			return true
+		}
+	}
+	return false
 }

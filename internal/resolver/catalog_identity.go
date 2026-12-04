@@ -12,11 +12,13 @@ import (
 	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 // AnimeReleaseStyleIdentityReason is recorded when anime-specific release
-// packaging disambiguates an animated series from non-animated namesakes.
+// packaging disambiguates an animated series from its namesakes.
 const AnimeReleaseStyleIdentityReason = "anime release style identifies the animated series"
 
 type localIdentity struct{ core.EpisodeIdentity }
@@ -54,7 +56,9 @@ func (s *Service) localEpisodeIdentity(ctx context.Context, t *core.Title, req c
 	}
 	facts, err := s.episodeIdentity(ctx, t.ShowKey, req.Season, req.Episode, names)
 	if err != nil {
-		s.log.Debug("local episode identity unavailable", "show", t.ShowKey, "err", err)
+		if debuggate.Enabled(ctx, s.log) {
+			s.log.Debug("local episode identity unavailable", "show", t.ShowKey, "outcome", logredact.ErrorKind(err))
+		}
 		return localIdentity{}
 	}
 	return localIdentity{facts}
@@ -114,8 +118,8 @@ func (f localIdentity) matchingNamesakes(req core.SearchRequest) []core.EpisodeN
 }
 
 // animeIdentifiesTarget reports whether the requested series is animation and
-// every locally known namesake for this title is positively known not to be
-// animation. Missing genre metadata is treated as unknown, never evidence.
+// every namesake without a confirmed future premiere is known not to be
+// animation. Missing premiere or episode metadata does not exclude a namesake.
 func (f localIdentity) animeIdentifiesTarget(t *core.Title, req core.SearchRequest) bool {
 	if !f.targetIsAnimation(t) {
 		return false
@@ -125,6 +129,9 @@ func (f localIdentity) animeIdentifiesTarget(t *core.Title, req core.SearchReque
 		return false
 	}
 	for _, other := range others {
+		if other.Upcoming {
+			continue
+		}
 		animated, known := namesakeAnimationState(other)
 		if !known || animated {
 			return false
@@ -303,7 +310,7 @@ func (f localIdentity) otherEpisode(rel core.Release, t *core.Title, req core.Se
 	for _, n := range slices.Sorted(maps.Keys(f.Episodes)) {
 		title := f.Episodes[n]
 		words := identityWords(title)
-		if n == req.Episode || slices.Contains(rel.Info.Episodes, n) || words == "" || words == own || len(strings.Fields(words)) < 2 || (own != "" && identityPhrase(req.EpisodeTitle, title)) {
+		if n == req.Episode || n == req.AbsoluteEpisode || slices.Contains(rel.Info.Episodes, n) || slices.Contains(rel.Info.AbsoluteEpisodes, n) || words == "" || words == own || len(strings.Fields(words)) < 2 || (own != "" && identityPhrase(req.EpisodeTitle, title)) {
 			continue
 		}
 		inShowTitle := false

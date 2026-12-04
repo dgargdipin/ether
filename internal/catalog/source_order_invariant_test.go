@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"testing"
 	"time"
 
@@ -119,6 +120,72 @@ type linkedLayoutSource struct{ layoutSource }
 
 func (linkedLayoutSource) Lookup(context.Context, core.ProviderRef) (*core.Title, error) {
 	return &core.Title{Type: core.TypeShow, IDs: core.IDs{IMDB: "tt0123000", TVDB: 970}, Title: "Linked", Released: metadataDate("2020-01-01")}, nil
+}
+
+type absoluteGapSource struct{ layoutSource }
+
+func (absoluteGapSource) Seasons(context.Context, core.ProviderRef, core.EpisodeOrder) ([]core.SeasonSummary, error) {
+	counts := []int{32, 21, 18, 17, 24}
+	out := make([]core.SeasonSummary, len(counts))
+	for i, count := range counts {
+		out[i] = core.SeasonSummary{Ref: core.ProviderRef{Source: core.MetadataTVDB, ID: fmt.Sprint(500 + i), Type: core.TypeSeason}, Season: i + 1, EpisodeCount: count}
+	}
+	return out, nil
+}
+
+func (absoluteGapSource) Episodes(_ context.Context, _ core.ProviderRef, _ core.EpisodeOrder, season int) ([]core.EpisodeDetail, error) {
+	if season != 5 {
+		return nil, nil
+	}
+	return []core.EpisodeDetail{{
+		Ref: core.ProviderRef{Source: core.MetadataTVDB, ID: "589", Type: core.TypeEpisode},
+		IDs: core.IDs{TMDB: 7089, TVDB: 589}, Season: 5, Episode: 1,
+		Title: "Compensation for Power", AirDate: "2009-12-17",
+	}}, nil
+}
+
+func TestSourceOrderBackfillsMissingAbsoluteEpisode(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	c, err := New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.MetadataSources().Register(absoluteGapSource{})
+	show := core.ShowKey(31910)
+	titles := []core.Title{{Key: show, Type: core.TypeShow, IDs: core.IDs{TMDB: 31910, TVDB: 79824}, Title: "Naruto Shippuden", Released: metadataDate("2007-02-15")}}
+	for season, count := range []int{32, 21, 18, 17, 24} {
+		n := season + 1
+		titles = append(titles, core.Title{Key: core.SeasonKey(31910, n), Type: core.TypeSeason, ShowKey: show, Season: n, ChildCount: count, Released: metadataDate("2007-02-15")})
+	}
+	titles = append(titles, core.Title{Key: core.EpisodeKey(31910, 5, 1), Type: core.TypeEpisode, IDs: core.IDs{TMDB: 7089}, ShowKey: show, Season: 5, Episode: 1, Title: "Compensation for Power", Released: metadataDate("2009-12-17")})
+	if err := c.upsertMany(ctx, titles, upsertOpts{browsable: true, detail: true}); err != nil {
+		t.Fatal(err)
+	}
+	official := core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
+	c.SetEpisodeOrderDefault(func(context.Context, *core.Title) (EffectiveEpisodeOrder, error) {
+		return EffectiveEpisodeOrder{LibraryDefault: official, LibraryID: 2}, nil
+	})
+	seasons, err := c.Children(ctx, show)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fifth core.RatingKey
+	for _, season := range seasons {
+		if season.Season == 5 {
+			fifth = season.Key
+		}
+	}
+	if fifth == 0 {
+		t.Fatalf("season 5 missing from provider order: %+v", seasons)
+	}
+	episodes, err := c.Children(ctx, fifth)
+	if err != nil || len(episodes) != 1 {
+		t.Fatalf("season 5 episodes = %+v, %v", episodes, err)
+	}
+	if got := episodes[0].AbsoluteEpisode; got != 89 {
+		t.Fatalf("S05E01 absolute = %d, want 89", got)
+	}
 }
 
 func TestAllocatedSourceAliasKeepsCanonicalWatchIdentity(t *testing.T) {

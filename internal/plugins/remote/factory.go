@@ -115,6 +115,20 @@ func endpointOf(source string, man plugins.Manifest) (endpointMode, string) {
 	return mode, base
 }
 
+// ConnectionEndpoint gives the owner console the remote origin, without the
+// install path, query or credentials.
+func (f *Factory) ConnectionEndpoint(r plugins.Record) string {
+	if r.Manifest.RuntimeKind() != "remote" {
+		return ""
+	}
+	mode, base := endpointOf(r.SourceURL, r.Manifest)
+	u, err := url.Parse(base)
+	if mode != endpointURL || err != nil || u.Hostname() == "" {
+		return ""
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
+}
+
 // SidecarState reports whether a remote plugin is served by a sidecar over
 // the tunnel and whether that sidecar is connected now (plugins.SidecarState).
 func (f *Factory) SidecarState(r plugins.Record) (needsSidecar, connected bool) {
@@ -263,6 +277,9 @@ func toRequest(req plugins.Request) Request {
 		Headers: headers,
 		Body:    body,
 		Locale:  req.Locale,
+		// Milliseconds for a search-time cache-hint ask, as the manager
+		// advertises it.
+		DeadlineLayout: plugins.DeadlineLayout(req),
 	}
 }
 

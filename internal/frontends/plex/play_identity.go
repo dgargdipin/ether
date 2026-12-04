@@ -61,9 +61,10 @@ func (s *Server) playIdentityFor(pr *Request, key frontend.RatingKey) playIdenti
 type playIdentity struct {
 	// variants is the Play Version list last issued, Auto first; resolved
 	// with no variants means the client was issued a single version.
-	variants []frontend.ReleaseVariant
-	resolved bool
-	at       time.Time
+	variants   []frontend.ReleaseVariant
+	resolved   bool
+	configured bool
+	at         time.Time
 	// frozen: a session is being admitted or is live. The list, selected
 	// Media and part keys are not re-resolved until a render finds no
 	// session and no admission in flight.
@@ -74,10 +75,12 @@ type playIdentity struct {
 	// admittedRelease is the release it opened on, before any failover.
 	selected        int64
 	admittedRelease string
+	admittedPlayID  string
 	// autoAligned is the admitted release the pinned Auto row was last
 	// relabelled for (see alignAuto).
-	autoAligned string
-	media       map[int64]*issuedMedia
+	autoAligned                       string
+	media                             map[int64]*issuedMedia
+	translationSource, translationURL string
 }
 
 type issuedMedia struct {
@@ -113,6 +116,7 @@ type remapTarget struct {
 type pinnedVariants struct {
 	variants        []frontend.ReleaseVariant
 	resolved        bool
+	configured      bool
 	frozen          bool
 	selected        int64
 	admittedRelease string
@@ -216,14 +220,26 @@ func (p *playIdentities) pinned(k playIdentityKey, live bool, now time.Time) pin
 		// re-read collapse to one Media when the resolver's cached search
 		// had expired during the movie. The list still expires with the
 		// identity (playIdentityTTL from last use, below).
-		e.frozen, e.selected, e.admittedRelease, e.autoAligned = false, 0, "", ""
+		e.frozen, e.selected, e.admittedRelease, e.admittedPlayID, e.autoAligned = false, 0, "", "", ""
 		e.flowUntil = time.Time{}
 	}
 	if !e.frozen && now.Sub(e.at) > playIdentityTTL {
 		return pinnedVariants{}
 	}
 	e.at = now
-	return pinnedVariants{variants: cloneVariants(e.variants), resolved: e.resolved, frozen: e.frozen, selected: e.selected, admittedRelease: e.admittedRelease, autoAligned: e.autoAligned}
+	return pinnedVariants{variants: cloneVariants(e.variants), resolved: e.resolved, configured: e.configured, frozen: e.frozen, selected: e.selected, admittedRelease: e.admittedRelease, autoAligned: e.autoAligned}
+}
+
+func (p *playIdentities) admittedPlayID(k playIdentityKey) string {
+	if p == nil || !k.valid() {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.m[k]; e != nil {
+		return e.admittedPlayID
+	}
+	return ""
 }
 
 // issueList remembers a real detail list for positional version choices.
@@ -325,7 +341,7 @@ func (p *playIdentities) beginAdmission(k playIdentityKey, now time.Time) {
 // endAdmission records the Media the session was admitted on. A failed
 // admission leaves the previous selection; the next render without a
 // session thaws the identity.
-func (p *playIdentities) endAdmission(k playIdentityKey, mediaID int64, release string, ok bool, now time.Time) {
+func (p *playIdentities) endAdmission(k playIdentityKey, mediaID int64, playID, release string, ok bool, now time.Time) {
 	if p == nil || !k.valid() {
 		return
 	}
@@ -339,14 +355,14 @@ func (p *playIdentities) endAdmission(k playIdentityKey, mediaID int64, release 
 		e.admitting--
 	}
 	if ok {
-		e.selected, e.admittedRelease = mediaID, release
+		e.selected, e.admittedPlayID, e.admittedRelease = mediaID, playID, release
 	}
 	e.at = now
 }
 
 // admit records a session admitted outside a decision (a direct part
 // read). An identity already admitted keeps its selection unless replace.
-func (p *playIdentities) admit(k playIdentityKey, mediaID int64, release string, replace bool, now time.Time) {
+func (p *playIdentities) admit(k playIdentityKey, mediaID int64, playID, release string, replace bool, now time.Time) {
 	if p == nil || !k.valid() {
 		return
 	}
@@ -359,7 +375,7 @@ func (p *playIdentities) admit(k playIdentityKey, mediaID int64, release string,
 	e.frozen = true
 	e.at = now
 	if replace || e.selected == 0 {
-		e.selected, e.admittedRelease = mediaID, release
+		e.selected, e.admittedPlayID, e.admittedRelease = mediaID, playID, release
 	}
 }
 
@@ -390,6 +406,13 @@ func (e *playIdentity) mediaLocked(id int64) *issuedMedia {
 		e.media[id] = im
 	}
 	return im
+}
+
+// A real audio ID must keep its language when the source changes. A
+// missing language leaves the old ID usable as intent for a later restart.
+func audioAliasCompatible(old issuedStream, next model.Stream, estimated bool) bool {
+	return old.typ != 2 || old.estimated || (!estimated &&
+		(old.lang == next.LanguageCode || sameLanguage(old.lang, next.LanguageCode)))
 }
 
 // issueStreams rewrites out's ids so every id this client was issued for
@@ -428,6 +451,9 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 		if !ok || a == 0 || used[a] {
 			continue
 		}
+		if j, ok := issued[a]; ok && !audioAliasCompatible(im.streams[j], out[i], info.Estimated) {
+			continue
+		}
 		if j, owned := owner[a]; owned && j != i {
 			continue
 		}
@@ -455,7 +481,8 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 			continue
 		}
 		for i := range out {
-			if final[i] != 0 || natural[i] == 0 || out[i].StreamType != is.typ || isExternalStream(out[i]) {
+			if final[i] != 0 || natural[i] == 0 || out[i].StreamType != is.typ || isExternalStream(out[i]) ||
+				!audioAliasCompatible(is, out[i], info.Estimated) {
 				continue
 			}
 			score := 1

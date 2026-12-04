@@ -177,9 +177,12 @@ func TestUserDataMutationIsViewerScoped(t *testing.T) {
 
 func TestSearchHintsUsesExperience(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 1}
-	exp := frontendtest.Experience{SearchFunc: func(_ context.Context, v *frontend.Viewer, _ frontend.Device, term string, q frontend.ItemQuery) (frontend.SearchPage, error) {
+	exp := frontendtest.Experience{SearchFunc: func(ctx context.Context, v *frontend.Viewer, _ frontend.Device, term string, q frontend.ItemQuery) (frontend.SearchPage, error) {
 		if v != viewer || term != "search" || q.Offset != 1 || q.Limit != 2 {
 			t.Fatal(v, term, q)
+		}
+		if frontend.ArtworkMetadataWanted(ctx) {
+			t.Fatal("search hints should only request image tags")
 		}
 		return frontend.SearchPage{Page: frontend.Page{Items: []frontend.Title{{Key: 5, Type: "movie", Title: "Found"}}, Total: 3}}, nil
 	}}

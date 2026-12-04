@@ -42,6 +42,7 @@ type ChannelSummary struct {
 	Group         string   `json:"group,omitempty"`
 	MergedInto    string   `json:"mergedInto,omitempty"`
 	ArchiveDays   int      `json:"archiveDays,omitempty"`
+	Health        string   `json:"health,omitempty"`
 
 	rawHiddenApps []string
 	numberKey     numberKey
@@ -93,26 +94,16 @@ type ChannelPage struct {
 	NextNumber string          `json:"nextNumber"`
 }
 
-// ChannelSummaries returns the whole lineup in display order. The result is
-// shared and must be treated as read-only.
+// ChannelSummaries returns the console lineup in display order with current health.
 func (s *Service) ChannelSummaries(ctx context.Context) ([]ChannelSummary, error) {
 	all, err := s.channelSummaries(ctx)
 	if err != nil {
 		return nil, err
 	}
-	hasMerged := false
-	for i := range all {
-		if all[i].MergedInto != "" {
-			hasMerged = true
-			break
-		}
-	}
-	if !hasMerged {
-		return all, nil
-	}
 	out := make([]ChannelSummary, 0, len(all))
 	for _, c := range all {
 		if c.MergedInto == "" {
+			c.Health = s.sweepState(Channel{ID: c.ID, Kind: c.Kind, sweepKey: c.sweepKey})
 			out = append(out, c)
 		}
 	}
@@ -484,6 +475,7 @@ func (s *Service) ChannelPage(ctx context.Context, q ChannelPageQuery) (ChannelP
 			v = channelFromSummary(c)
 		}
 		v.HiddenApps = groupIdx.effectiveHiddenApps(v)
+		v.Health = s.sweepState(v)
 		page.Channels = append(page.Channels, v)
 	}
 	return page, nil

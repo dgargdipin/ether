@@ -473,9 +473,9 @@ func (s *Service) CollectionArtwork(ctx context.Context, user *core.User, key co
 
 // posterWidths are the widths collection posters are rendered at. Requests
 // snap up to one of them, so a client asking for every width from 150 to
-// 1200 shares a handful of cached renders instead of filling the poster
+// 2560 shares a handful of cached renders instead of filling the poster
 // cache (and the CPU) with one render per width.
-var posterWidths = []int{150, 300, 450, 600, 900, 1200}
+var posterWidths = []int{150, 300, 450, 600, 900, 1200, 1920, 2560}
 
 func posterWidth(w int) int {
 	if w <= 0 {

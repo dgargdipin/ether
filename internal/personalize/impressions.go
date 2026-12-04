@@ -205,6 +205,9 @@ func parseHubKind(hubID string) string {
 		return KindRecentlyAdded
 	case hubID == "home.playlists":
 		return KindPlaylists
+	case hubID == "availability.movies", hubID == "availability.episodes":
+		kind, _ := sourceOf(hubID, "")
+		return kind
 	}
 	stem := hubID
 	for _, p := range []string{"home.", "movie.", "tv."} {

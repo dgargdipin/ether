@@ -11,14 +11,30 @@ import (
 
 var favoriteRole = regexp.MustCompile(`^[a-z][a-zA-Z]{0,31}$`)
 
-func (i *instance) favoriteTitlesSource() (frontend.FavoriteTitles, bool) {
-	source, ok := i.host.Experience.(frontend.FavoriteTitles)
-	return source, ok
+func offersFavorites(settings map[string]any) bool {
+	enabled, set := settings["offerFavorites"].(bool)
+	return !set || enabled
 }
 
-func (i *instance) favoritesListAvailable() bool {
-	_, ok := i.favoriteTitlesSource()
-	return ok
+// ownerOfferFeature advertises a default-on viewer feature.
+func ownerOfferFeature(offered bool) map[string]any {
+	if offered {
+		return map[string]any{"available": true}
+	}
+	return map[string]any{"available": false, "reason": "disabled_by_owner"}
+}
+
+func (i *instance) offersFavorites() bool {
+	settings, _ := i.velaSettings()
+	return offersFavorites(settings)
+}
+
+func (i *instance) favoriteTitlesSource(settings map[string]any) (frontend.FavoriteTitles, bool) {
+	if !offersFavorites(settings) {
+		return nil, false
+	}
+	source, ok := i.host.Experience.(frontend.FavoriteTitles)
+	return source, ok
 }
 
 // favoriteTitles serves GET /vela/v0/favorites/titles?role=&cursor=&limit=:
@@ -30,7 +46,8 @@ func (i *instance) favoriteTitles(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	source, ok := i.favoriteTitlesSource()
+	settings, _ := i.velaSettings()
+	source, ok := i.favoriteTitlesSource(settings)
 	if !ok {
 		i.unavailable(w, r)
 		return

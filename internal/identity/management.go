@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type LinkedIdentity struct {
@@ -37,6 +38,10 @@ func (l *Local) Links(ctx context.Context, viewerID int64) ([]LinkedIdentity, er
 // for the viewer. Lock the viewer while checking for an existing link so
 // concurrent resets cannot create extra sign-in names on different nodes.
 func (l *Local) UpsertPassword(ctx context.Context, viewerID int64, username, password string) error {
+	return l.upsertPassword(ctx, viewerID, username, password, false)
+}
+
+func (l *Local) upsertPassword(ctx context.Context, viewerID int64, username, password string, ownerOnly bool) error {
 	if viewerID <= 0 || !validUsername(username) {
 		return errors.New("identity: invalid local identity")
 	}
@@ -51,8 +56,15 @@ func (l *Local) UpsertPassword(ctx context.Context, viewerID int64, username, pa
 	defer tx.Rollback()
 	// Take the viewer row's write lock before reading its local links. On
 	// PostgreSQL the next statement then sees the previous reset's commit.
-	if _, err := tx.ExecContext(ctx, `UPDATE auth_users SET updated_at=updated_at WHERE id=? AND origin<>'dlna_guest'`, viewerID); err != nil {
+	locked, err := tx.ExecContext(ctx, `UPDATE auth_users SET updated_at=updated_at WHERE id=? AND origin<>'dlna_guest'
+		AND (?=0 OR (is_owner=1 AND active=1))`, viewerID, store.BoolInt(ownerOnly))
+	if err != nil {
 		return err
+	}
+	if n, err := locked.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return core.ErrUnauthorized
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO identity_links
 		(viewer_id, provider, subject, display, verified_at, password_hash)

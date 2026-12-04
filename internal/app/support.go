@@ -19,6 +19,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/logfile"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/speedtest"
+	"github.com/braedonsaunders/ether/internal/tmdb"
+	"github.com/braedonsaunders/ether/internal/tvdb"
 	"github.com/braedonsaunders/ether/internal/updater"
 )
 
@@ -50,6 +52,7 @@ func (a *App) supportDeps() diagnostics.Deps {
 						"ownerCredentialAvailable": d.OwnerCredentialAvailable,
 						"matchingDevices":          d.MatchingDevices, "sameNameServers": d.SameNameServers,
 						"tokenMatchesDevice": d.TokenMatchesDevice, "owned": d.Owned,
+						"deviceTokenPresent": d.DeviceTokenPresent, "claimIdentityMatchesConfig": d.ClaimIdentityMatchesConfig,
 						"provides": d.Provides, "product": d.Product, "sourceTitlePresent": d.SourceTitlePresent,
 						"claimResponseShapes": d.ClaimResponseShapes,
 					}
@@ -67,7 +70,17 @@ func (a *App) supportDeps() diagnostics.Deps {
 
 func supportSecrets(cfg config.Config) []string {
 	out := config.ProtectedValues(cfg)
-	if v := strings.TrimSpace(os.Getenv("ETHER_DATABASE_URL")); v != "" {
+	for _, variable := range []string{"ETHER_DATABASE_URL", config.PlexClaimEnv} {
+		if v := strings.TrimSpace(os.Getenv(variable)); v != "" {
+			out = append(out, v)
+		}
+	}
+	for _, key := range []string{tmdb.EnvKey(), tvdb.EnvKey(), tmdb.EnvDefaultKey(), tvdb.EnvDefaultKey()} {
+		if key != "" {
+			out = append(out, key)
+		}
+	}
+	if v, err := config.EnvAIAPIKey(); err == nil && v != "" {
 		out = append(out, v)
 	}
 	return out

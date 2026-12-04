@@ -50,7 +50,7 @@ func ProjectTools(s *Studio) []tools.Tool {
 		}
 		return tools.Result{Data: readableProject(p)}, nil
 	}
-	create := tools.Tool{Name: "studio_project_create", Title: "Create Studio draft", Description: "Create a saved plugin draft from template channels (Live TV), video_source (playable sources for catalogue titles), list (Home rows and collections), local_files, notification, ranking, tool, stremio_remix or page (console page; only when asked). Drafts are sandboxed and never installed, so this applies immediately. Read the saved source before editing it.", Audience: tools.AudienceOwner, Owner: "builtin", InputSchema: json.RawMessage(`{"type":"object","required":["template","name"],"properties":{"template":{"type":"string"},"name":{"type":"string"},"pluginId":{"type":"string"}},"additionalProperties":false}`)}
+	create := tools.Tool{Name: "studio_project_create", Title: "Create Studio draft", Description: "Create a saved plugin draft from template content_kind (a new library), list (Home rows and collections), local_files, notification, ranking, tool or page (console page; only when asked). Drafts are sandboxed and never installed, so this applies immediately. Read the saved source before editing it.", Audience: tools.AudienceOwner, Owner: "builtin", InputSchema: json.RawMessage(`{"type":"object","required":["template","name"],"properties":{"template":{"type":"string"},"name":{"type":"string"},"pluginId":{"type":"string"}},"additionalProperties":false}`)}
 	create.Execute = func(ctx context.Context, _ tools.Principal, input map[string]any) (tools.Result, error) {
 		template, err := reqString(input, "template", 64)
 		if err != nil {

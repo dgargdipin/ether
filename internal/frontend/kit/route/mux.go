@@ -15,12 +15,13 @@ type Mux struct {
 }
 
 func (m *Mux) Handle(pattern string, handler http.Handler) {
-	m.mux.Handle(pattern, handler)
 	method, path, hasMethod := strings.Cut(pattern, " ")
 	if !hasMethod {
 		method, path = "*", pattern
 	}
-	m.routes = append(m.routes, Route{Method: method, Pattern: path})
+	rt := Route{Method: method, Pattern: path}
+	m.mux.Handle(pattern, decorate(rt, handler))
+	m.routes = append(m.routes, rt)
 }
 
 func (m *Mux) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
@@ -30,6 +31,15 @@ func (m *Mux) HandleFunc(pattern string, handler func(http.ResponseWriter, *http
 func (m *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) { m.mux.ServeHTTP(w, r) }
 
 func (m *Mux) Routes() []Route { return append([]Route(nil), m.routes...) }
+
+// OpaqueChi returns Opaque(h) for a chi router and h otherwise. chi
+// records patterns without methods, so its subtree gets one identity.
+func OpaqueChi(h http.Handler) http.Handler {
+	if _, ok := h.(chi.Routes); ok {
+		return Opaque(h)
+	}
+	return h
+}
 
 // Registered returns the inventory of a handler that exposes its registrations.
 func Registered(h http.Handler) ([]Route, bool) {

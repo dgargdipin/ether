@@ -160,8 +160,7 @@ func (i *instance) stream(w http.ResponseWriter, r *http.Request) {
 const autoVersionLabelBudget = 1500 * time.Millisecond
 
 // autoVersionName is the name of the version Ether plays (the same label
-// Plex, Jellyfin, Emby and Silo show, "Auto · 1080p WEB-DL · DD+ 5.1 ·
-// FLUX"), or "" when no version is known yet.
+// Plex, Jellyfin and Emby show, "Auto · 1080p WEB-DL · DD+ 5.1"), or "" when no version is known yet.
 func (i *instance) autoVersionName(r *http.Request, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey) string {
 	defer frontend.MeasureWait(r.Context(), "stremio.auto_label")()
 	ctx, cancel := context.WithTimeout(r.Context(), autoVersionLabelBudget)

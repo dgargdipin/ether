@@ -287,6 +287,47 @@ func (c *blockedFlightCache) Put(string, int, []byte) error {
 	<-c.release
 	return nil
 }
+
+func TestCanceledPlaybackFillKeepsItsSharedWriteSlot(t *testing.T) {
+	f := newLaneFetcher()
+	e, rel, pf := flightFixture(t, f)
+	cache := &blockedFlightCache{started: make(chan struct{}), release: make(chan struct{})}
+	e.cache = cache
+	var unblock sync.Once
+	t.Cleanup(func() { unblock.Do(func() { close(cache.release) }) })
+
+	start := func(ctx context.Context, drain bool) <-chan error {
+		result := make(chan error, 1)
+		go func() {
+			_, err := e.segment(ctx, rel, pf, 0, core.PriorityPrefetch, fetchOpts{cacheID: "disk", noHot: true, drain: drain})
+			result <- err
+		}()
+		return result
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	owner := start(ctx, true)
+	waitLane(t, f.started, core.PriorityPrefetch)
+	shared := start(context.Background(), false)
+	waitFlightWaiters(t, e, rel, pf, core.PriorityPrefetch, 2)
+	close(f.gates[core.PriorityPrefetch])
+	select {
+	case <-cache.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("prefetch did not reach disk")
+	}
+	cancel()
+	waitFlightWaiters(t, e, rel, pf, core.PriorityPrefetch, 1)
+	select {
+	case err := <-owner:
+		t.Fatalf("playback fill released its slot during a shared cache write: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	unblock.Do(func() { close(cache.release) })
+	waitLaneResult(t, owner, context.Canceled)
+	waitLaneResult(t, shared, nil)
+}
+
 func TestLiveHedgeConsumesNoHotDecodeBeforeDiskPersistence(t *testing.T) {
 	f := newLaneFetcher()
 	e, rel, pf := flightFixture(t, f)

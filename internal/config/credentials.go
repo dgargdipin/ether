@@ -138,7 +138,7 @@ func isSecretMap(parent, k string) bool {
 }
 
 // secretChild covers secrets whose key is only sensitive in context, such as
-// the database connection URL (which embeds a password).
+// the database connection URL (which can embed credentials).
 func secretChild(parent, k string) bool {
 	return strings.EqualFold(parent, "database") && strings.EqualFold(k, "url")
 }
@@ -152,6 +152,12 @@ func secretChild(parent, k string) bool {
 func secretIn(m map[string]any, parent, k string) bool {
 	if secretField(k) || secretChild(parent, k) {
 		return true
+	}
+	// A proxy address is sensitive when it carries userinfo. Keep opening
+	// addresses already sealed, and leave the direct keyword in diagnostics.
+	if parent == "rules" && k == "proxy" {
+		text, _ := m[k].(string)
+		return strings.Contains(text, "@") || strings.HasPrefix(text, sealedMarker)
 	}
 	if strings.EqualFold(k, "url") {
 		if kind, ok := m["kind"].(string); ok && strings.EqualFold(kind, "stremio") {
@@ -466,6 +472,18 @@ func clone(c Config) Config {
 	var out Config
 	_ = json.Unmarshal(b, &out)
 	syncDerived(&out)
+	out.operatorPolicy = c.operatorPolicy
+	out.Outbound.lockedRules = slices.Clone(c.Outbound.lockedRules)
+	if c.sourceFileLocks != nil {
+		locks := *c.sourceFileLocks
+		locks.Usenet = slices.Clone(locks.Usenet)
+		locks.Debrid = slices.Clone(locks.Debrid)
+		locks.ArrIntegrations = slices.Clone(locks.ArrIntegrations)
+		locks.Indexers = slices.Clone(locks.Indexers)
+		out.sourceFileLocks = &locks
+	}
+	out.Transcode.videoEncodeBlocked = c.Transcode.videoEncodeBlocked
+	out.LLM.lockedOff = c.LLM.lockedOff
 	return out
 }
 

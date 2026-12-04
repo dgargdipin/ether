@@ -268,25 +268,29 @@ func TestBreakerAdaptiveTimeout(t *testing.T) {
 	for i := range minLatencySamples - 1 {
 		b.done(now, breakerTicket{}, false, time.Duration(i+1)*100*time.Millisecond)
 	}
-	if got := b.timeout(ceiling); got != 0 {
+	if got := b.timeout(ceiling, adaptiveFloor); got != 0 {
 		t.Fatalf("adaptive timeout with too few samples: %v", got)
 	}
 	b.done(now, breakerTicket{}, false, time.Second)
-	if got := b.timeout(ceiling); got != adaptiveFloor {
+	if got := b.timeout(ceiling, adaptiveFloor); got != adaptiveFloor {
 		t.Fatalf("fast indexer: %v, want the floor", got)
+	}
+	// A higher floor (e.g. Prowlarr) raises the minimum adaptive timeout.
+	if got := b.timeout(prowlarrHTTPTimeout, prowlarrAdaptiveFloor); got != prowlarrAdaptiveFloor {
+		t.Fatalf("fast prowlarr indexer: %v, want %v", got, prowlarrAdaptiveFloor)
 	}
 	// A slow indexer gets its p95 plus a quarter.
 	for range latencySamples {
 		b.done(now, breakerTicket{}, false, 16*time.Second)
 	}
-	if got := b.timeout(ceiling); got != 20*time.Second {
+	if got := b.timeout(ceiling, adaptiveFloor); got != 20*time.Second {
 		t.Fatalf("slow indexer: %v", got)
 	}
 	// Past the ceiling the ordinary timeout stands.
 	for range latencySamples {
 		b.done(now, breakerTicket{}, false, 28*time.Second)
 	}
-	if got := b.timeout(ceiling); got != 0 {
+	if got := b.timeout(ceiling, adaptiveFloor); got != 0 {
 		t.Fatalf("above the ceiling: %v", got)
 	}
 	// After a failure the next request gets the full ceiling.
@@ -294,7 +298,7 @@ func TestBreakerAdaptiveTimeout(t *testing.T) {
 		b.done(now, breakerTicket{}, false, time.Second)
 	}
 	b.done(now, breakerTicket{}, true, 0)
-	if got := b.timeout(ceiling); got != 0 {
+	if got := b.timeout(ceiling, adaptiveFloor); got != 0 {
 		t.Fatalf("adaptive timeout right after a failure: %v", got)
 	}
 }

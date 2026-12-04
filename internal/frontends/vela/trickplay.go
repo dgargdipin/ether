@@ -254,6 +254,12 @@ func (i *instance) trickplaySheet(w http.ResponseWriter, r *http.Request) {
 		return etagHeaderMatches(inm, etag)
 	})
 	if err != nil {
+		if errors.Is(err, frontend.ErrNotAvailable) {
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Cache-Control", "no-store")
+			problem(w, http.StatusServiceUnavailable, "unavailable", "trickplay_pending")
+			return
+		}
 		if errors.Is(err, frontend.ErrNotFound) {
 			problem(w, http.StatusNotFound, "not-found", "trickplay_unavailable")
 			return

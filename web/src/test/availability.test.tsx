@@ -191,6 +191,21 @@ describe("New release modes", () => {
     });
   });
 
+  it("turns on the preferred-pin upkeep check beside the daily budgets", async () => {
+    const { fake } = renderApp("/sources/indexers");
+    const toggle = await screen.findByRole("switch", { name: "Check preferred pins" });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    const bar = screen.getByRole("region", { name: "Unsaved changes" });
+    fireEvent.click(within(bar).getByRole("button", { name: "Save changes" }));
+    await settleUi(() => {
+      expect(calls(fake, "PUT", "/config/availability")).toHaveLength(1);
+    });
+    expect(calls(fake, "PUT", "/config/availability")[0]!.body).toMatchObject({
+      pinUpkeep: true,
+    });
+  });
+
   it("merges the release-date gate into the three release cards", async () => {
     renderApp("/services/tmdb");
     expect(await screen.findByRole("radio", { name: /On digital release/ })).toBeVisible();

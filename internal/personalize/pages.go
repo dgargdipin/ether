@@ -75,6 +75,9 @@ func (s *sqlStore) loadPages(ctx context.Context) (map[core.PageKey]core.RowPage
 			return nil, fmt.Errorf("personalize: page %s: %w", key, err)
 		}
 		p.Key, p.Revision = core.PageKey(key), rev
+		if !p.Key.Valid() {
+			continue
+		}
 		out[p.Key], _ = splitAvailabilityRows(p)
 	}
 	return out, rows.Err()
@@ -154,6 +157,14 @@ func (e *Engine) Page(ctx context.Context, key core.PageKey) (core.RowPage, bool
 	return d, false
 }
 
+// HasSavedHomePage reports whether the Home layout has been configured.
+func (e *Engine) HasSavedHomePage() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, saved := e.pages[core.PageHome]
+	return saved
+}
+
 // SavePage validates and stores a page. Rows without an id get one. The
 // page's Revision must match the saved one (0 for a page never saved);
 // otherwise ErrPageConflict.
@@ -169,6 +180,9 @@ func (e *Engine) SavePage(ctx context.Context, p core.RowPage) (core.RowPage, er
 	e.mu.Unlock()
 	if had && cur.Revision != p.Revision || !had && p.Revision != 0 {
 		return p, ErrPageConflict
+	}
+	if had && cur.Picks && !p.Picks {
+		e.carryAutomaticRowHides(ctx, cur, &p)
 	}
 	p.Revision++
 	p.UpdatedAt = e.now()
@@ -278,6 +292,9 @@ func (e *Engine) NormalizePage(ctx context.Context, p core.RowPage) (core.RowPag
 		return p, &ValidationError{Problems: []Problem{{"page", err.Error()}}}
 	}
 	for i, r := range p.Rows {
+		if err := normalizeCollectionPage(p.Key, &p.Rows[i]); err != nil {
+			return p, &ValidationError{Problems: []Problem{{fmt.Sprintf("rows[%d].collectionPage", i), err.Error()}}}
+		}
 		src, ok := e.sourceInfo(r.Source.Kind)
 		if !ok && strings.HasPrefix(r.Source.Kind, "plugin:") {
 			// A plugin's list that isn't loaded (or was uninstalled): kept on

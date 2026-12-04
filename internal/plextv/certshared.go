@@ -222,6 +222,7 @@ func (m *CertManager) syncSharedLocked(ctx context.Context) (bool, error) {
 	m.mu.Lock()
 	m.info.LastAttempt, m.info.LastError, m.info.RetryAfter = blob.State.LastAttempt, blob.State.LastError, blob.State.RetryAfter
 	m.info.ReissueRequired = blob.State.ReissueRequired
+	m.info.rateLimitFailures = blob.State.RateLimitFailures
 	m.sharedVer = v
 	m.mu.Unlock()
 	return changed, nil
@@ -229,7 +230,7 @@ func (m *CertManager) syncSharedLocked(ctx context.Context) (bool, error) {
 
 func (m *CertManager) currentState() certState {
 	info := m.Info()
-	return certState{LastAttempt: info.LastAttempt, LastError: info.LastError, Hash: info.Hash, RetryAfter: info.RetryAfter, ReissueRequired: info.ReissueRequired}
+	return certState{LastAttempt: info.LastAttempt, LastError: info.LastError, Hash: info.Hash, RetryAfter: info.RetryAfter, ReissueRequired: info.ReissueRequired, RateLimitFailures: info.rateLimitFailures}
 }
 
 // pushSharedLocked stores the served certificate (unless self-signed, which

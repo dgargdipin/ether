@@ -466,12 +466,6 @@ func syncMergedDonorInput(donor Channel, donorSrc StreamSource, prev map[string]
 	}
 }
 
-func sameChannelJSON(a, b Channel) bool {
-	ja, err1 := json.Marshal(a)
-	jb, err2 := json.Marshal(b)
-	return err1 == nil && err2 == nil && bytes.Equal(ja, jb)
-}
-
 func needsMergeReconcile(cs []Channel) bool {
 	for i := range cs {
 		if hasInputMergeRules(cs[i]) || cs[i].MergedInto != "" || hasMergedStreamSources(cs[i]) {
@@ -744,6 +738,10 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel) ([]stri
 	}
 	defer tx.Rollback()
 
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return nil, err
+	}
+
 	all, err := channels(ctx, tx)
 	if err != nil {
 		return nil, err
@@ -758,8 +756,30 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel) ([]stri
 			if hasInputMergeRules(all[i]) || all[i].MergedInto != "" || hasMergedStreamSources(all[i]) {
 				needReconcile = true
 			}
-			if c.Kind == "iptv" && c.SourceID == all[i].SourceID {
+			if c.Kind == "iptv" && (c.SourceID == "" || c.SourceID == all[i].SourceID) {
+				if all[i].ProviderNumber != "" && all[i].Number == all[i].ProviderNumber && c.Number == c.ProviderNumber {
+					c.Number = all[i].Number
+				}
+				if all[i].ProviderGuideID != "" && all[i].GuideSourceID == "" && all[i].GuideID == all[i].ProviderGuideID && c.GuideSourceID == "" && c.GuideID == c.ProviderGuideID {
+					c.GuideID = all[i].GuideID
+				}
+				c.SourceID = all[i].SourceID
 				c.Archive = all[i].Archive
+				c.ProviderAdult = all[i].ProviderAdult
+				if all[i].SourceID != "" {
+					if !all[i].CustomLogo && all[i].Logo == all[i].ProviderLogo && !c.CustomLogo && c.ProviderLogo != "" && c.Logo == c.ProviderLogo {
+						c.Logo = all[i].Logo
+						c.LogoMatched = all[i].LogoMatched
+					} else if c.Logo != all[i].Logo {
+						c.LogoMatched = false
+						c.CustomLogo = all[i].ProviderLogo == "" || c.Logo != all[i].ProviderLogo
+					} else if all[i].CustomLogo {
+						c.CustomLogo = true
+					}
+				}
+				c.ProviderNumber = all[i].ProviderNumber
+				c.ProviderGuideID = all[i].ProviderGuideID
+				c.ProviderLogo = all[i].ProviderLogo
 			}
 			all[i] = *c
 			replaced = true
@@ -769,6 +789,11 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel) ([]stri
 	}
 	if !replaced {
 		all = append(all, *c)
+	}
+	if c.SourceID != "" {
+		if err := s.lockSourceEdits(ctx, tx, []string{c.SourceID}); err != nil {
+			return nil, err
+		}
 	}
 
 	if !needReconcile {
@@ -847,7 +872,21 @@ func (s *Service) SetSourceOrder(ctx context.Context, ids []string) ([]Source, e
 	}
 	defer tx.Rollback()
 
+	if err := s.lockChannelWriter(ctx, tx); err != nil {
+		return nil, err
+	}
+
 	srcs, err := s.sourcesTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	allSourceIDs := make([]string, len(srcs))
+	for i, src := range srcs {
+		allSourceIDs[i] = src.ID
+	}
+	if err := s.lockSourceEdits(ctx, tx, allSourceIDs); err != nil {
+		return nil, err
+	}
 	if err != nil {
 		return nil, err
 	}

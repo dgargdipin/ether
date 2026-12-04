@@ -1,6 +1,7 @@
 package plex
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -87,6 +88,53 @@ func TestAndroidTrackChoiceSurvivesStop(t *testing.T) {
 		t.Fatalf("replay decision %d: %s", replay.Code, replay.Body.String())
 	}
 	assertRemuxAudio(t, replay.Body.String(), "fra", "eng")
+}
+
+func TestAndroidDirectPlayAudioDefaultOnUnprobedVersion(t *testing.T) {
+	for _, mediaIndex := range []int{0, 1} {
+		t.Run(fmt.Sprint(mediaIndex), func(t *testing.T) {
+			f, pb, _ := configuredVariantFixture(t)
+			pb.variantProtocol = core.ProtocolHTTP
+			pb.resolution = &core.Resolution{Release: core.Release{ID: "resolved-auto", Protocol: core.ProtocolHTTP}}
+			probe := issue624ProbedDualAudio("bul")
+			audio := probe.Streams[1]
+			probe.Streams = probe.Streams[:1]
+			for i, lang := range []string{"bul", "cze", "dan", "dut", "eng", "spa", "ger", "hun", "ita", "nor", "rum", "rus", "swe"} {
+				audio.Index = i + 1
+				audio.Language = lang
+				audio.Default = mediaIndex == 0 && i == 0
+				probe.Streams = append(probe.Streams, audio)
+			}
+			pb.info = probe
+
+			headers := []string{"X-Plex-Product", "Plex for Android (Mobile)", "X-Plex-Platform", "Android"}
+			path := "/library/metadata/" + fightClub.Key.String()
+			before := f.get(t, path, headers...)
+			label := fmt.Sprintf("Known release %d", mediaIndex)
+			block := mediaBlock(before.Body.String(), label)
+			heldAudio := audioTags(block)
+			if before.Code != http.StatusOK || len(heldAudio) != 1 || streamAttr(heldAudio[0], "index") != "1" {
+				t.Fatalf("expected only estimated audio for %s: %d %s", label, before.Code, before.Body.String())
+			}
+			rec := f.get(t, "/video/:/transcode/universal/decision?path="+path+
+				fmt.Sprintf("&mediaIndex=%d&hasMDE=1&directPlay=1&directStream=1&protocol=hls&session=android-audio", mediaIndex), headers...)
+			body := rec.Body.String()
+			part := regexp.MustCompile(`<Part\b[^>]*decision="directplay"[^>]*>`).FindString(body)
+			if rec.Code != http.StatusOK || part == "" || streamAttr(part, "id") != streamAttr(block, "id") {
+				t.Fatalf("expected direct play of the same media: %d %s", rec.Code, body)
+			}
+			audios := selectedMediaAudioTags(body)
+			english := audioByLang(audios, "eng")
+			if len(audios) != 13 || streamAttr(english, "index") != "5" || streamAttr(english, "selected") != "1" {
+				t.Fatalf("decision should select English track 5 of 13: %q", audios)
+			}
+			for _, track := range audios {
+				if got, want := streamAttr(track, "default") == "1", track == english; got != want {
+					t.Errorf("only selected audio should be default: %s", track)
+				}
+			}
+		})
+	}
 }
 
 // When Auto playback resolves a fallback candidate (because the top cached

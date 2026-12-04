@@ -64,3 +64,31 @@ func TestAvailabilityCheckOpensOnDemandStreamsOnly(t *testing.T) {
 		t.Fatal("WithoutOnDemandStreams did not override the availability mark")
 	}
 }
+
+func TestOnDemandPlayTracksAcquisitionsAcrossLinks(t *testing.T) {
+	p := &OnDemandPlay{}
+	ctx := WithOnDemandPlay(t.Context(), p)
+	a := Release{InfoHash: "same-hash", StreamURL: "https://addon.test/a"}
+	_, finish, err := BeginOnDemandOpen(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := Release{InfoHash: "other-hash", StreamURL: "https://addon.test/b"}
+	if _, _, err := BeginOnDemandOpen(ctx, b); err == nil {
+		t.Fatal("a second acquisition started while the first was in flight")
+	}
+	finish(false)
+	a.StreamURL = "https://addon.test/alternate-provider"
+	if _, _, err := BeginOnDemandOpen(ctx, a); err == nil {
+		t.Fatal("the same torrent was admitted through a second provider")
+	}
+	work, finish, err := BeginOnDemandOpen(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish(false)
+	p.Cancel()
+	if work.Err() != context.Canceled {
+		t.Fatalf("in-flight acquisition context = %v", work.Err())
+	}
+}

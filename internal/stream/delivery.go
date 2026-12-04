@@ -123,7 +123,7 @@ func (s *source) SourceDelivery() core.SourceDelivery {
 // wantedParallel is how many concurrent read-ahead fetches this source wants
 // before applying multi-stream provider connection sharing.
 func (s *source) wantedParallel() int {
-	base := max(1, min(s.e.opts.ReadAheadParallel, maxAdaptiveParallel))
+	base := max(1, min(s.e.readAheadParallel(), maxAdaptiveParallel))
 	rate := s.playRate.Load()
 	per := s.meter.perFetchBps()
 	if rate <= 0 || per <= 0 {
@@ -147,7 +147,7 @@ func (s *source) raLimit() int {
 // read-ahead concurrency; streamAllowance is its water-filled connection
 // ceiling (0 when the fetcher reports no connection limit).
 func (s *source) raBudget() (limit int, share int) {
-	base := s.e.opts.ReadAheadParallel
+	base := s.e.readAheadParallel()
 	want := s.wantedParallel()
 	allowance, known := s.e.readAheadAllowance()
 	if !known {
@@ -265,7 +265,7 @@ func (m *deliveryMeter) acquire(ctx context.Context, prio core.Priority) (func()
 			return nil, err
 		}
 		limit, share := m.owner.raBudget()
-		prefetchCap := max(1, min(m.owner.e.opts.PrefetchParallel, limit/2))
+		prefetchCap := max(1, min(m.owner.e.prefetchParallel(), limit/2))
 		totalCap := limit
 		if share > limit {
 			totalCap = min(share, limit+prefetchCap)

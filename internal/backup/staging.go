@@ -171,7 +171,12 @@ func PrepareStaged(dataDir, id string, current config.Server) error {
 		return err
 	}
 	return cfg.Update(func(c *config.Config) error {
-		c.Server.Port, c.Server.BindAddress = current.Port, current.BindAddress
+		// An environment-owned port already binds the same listener after
+		// restore. Keep the port saved in the backup for when it is unset.
+		if cfg.EnvironmentLock("server.port") == "" {
+			c.Server.Port = current.Port
+		}
+		c.Server.BindAddress = current.BindAddress
 		c.Database = config.Database{}
 		return nil
 	})

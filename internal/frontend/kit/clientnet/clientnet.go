@@ -199,7 +199,7 @@ func LAN(ip netip.Addr) bool {
 
 // LocalityReason returns a human-readable explanation for a session's computed
 // local-vs-remote classification from its resolved source IP and remote flag.
-func LocalityReason(ipStr string, remote bool) string {
+func LocalityReason(ipStr string, remote bool, home ...string) string {
 	ip, err := netip.ParseAddr(strings.TrimSpace(ipStr))
 	if err != nil || !ip.IsValid() {
 		if remote {
@@ -211,7 +211,7 @@ func LocalityReason(ipStr string, remote bool) string {
 	if remote {
 		return fmt.Sprintf("Remote network (source %s)", ip)
 	}
-	if c := Classify(ip); c.Local {
+	if c := ClassifyHome(ip, home); c.Local {
 		return c.Reason
 	}
 	return fmt.Sprintf("Home network (source %s)", ip)
@@ -360,6 +360,10 @@ func ParseProxyEntry(raw string) (netip.Prefix, error) {
 // names. Lookups without a usable cached answer share a single bounded wait.
 // Entries with usable answers refresh asynchronously on use.
 func ProxyPrefixes(entries []string) []netip.Prefix {
+	return proxyHosts.prefixes(entries, false)
+}
+
+func (cache *hostCache) prefixes(entries []string, home bool) []netip.Prefix {
 	var out []netip.Prefix
 	type pendingHost struct {
 		entry *proxyHostEntry
@@ -367,11 +371,16 @@ func ProxyPrefixes(entries []string) []netip.Prefix {
 	}
 	var hosts []pendingHost
 	for _, raw := range entries {
-		raw = proxyEntryHost(raw)
+		parseName := proxyHostName
+		if home {
+			parseName = homeHostName
+		} else {
+			raw = proxyEntryHost(raw)
+		}
 		if p, err := ParseProxyEntry(raw); err == nil {
 			out = append(out, p)
-		} else if name, ok := proxyHostName(raw); ok {
-			entry, ready := startProxyHost(name)
+		} else if name, ok := parseName(raw); ok {
+			entry, ready := cache.start(name, home)
 			hosts = append(hosts, pendingHost{entry, ready})
 		}
 	}
@@ -393,8 +402,8 @@ pending:
 			}
 		}
 	}
-	proxyHosts.mu.Lock()
-	defer proxyHosts.mu.Unlock()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
 	now := time.Now()
 	for _, host := range hosts {
 		if now.Before(host.entry.staleUntil) {

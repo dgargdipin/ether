@@ -31,9 +31,10 @@ func (m *Manager) copyDamage(ctx context.Context, req core.HLSRequest, d core.De
 	if req.Info.Duration > points[0]+4*time.Second {
 		points = append(points, points[0]+(req.Info.Duration-points[0])/2)
 	}
-	for _, at := range points {
+	type result struct{ damage, heal bool }
+	sample := func(at time.Duration) result {
 		if ctx.Err() != nil {
-			return false, false
+			return result{}
 		}
 		args := []string{"-hide_banner", "-v", "warning", "-nostdin", "-threads", "1", "-probesize", "1048576", "-analyzeduration", "500000"}
 		args = append(args, inputSafetyArgs(req.InputURL, false)...)
@@ -41,13 +42,34 @@ func (m *Manager) copyDamage(ctx context.Context, req core.HLSRequest, d core.De
 		args = appendInputHeaders(args, spec.commandHeaders())
 		args = append(args, "-ss", secs(at), "-i", req.InputURL, "-map", fmt.Sprintf("0:%d", v.Index), "-an", "-sn", "-frames:v", "24", "-threads", "1", "-f", "null", "-")
 		evidence := &copyDamageEvidence{}
-		err = m.runEncoderPreflight(ctx, life, Command{Path: m.ffmpeg, Args: args, Stderr: evidence, Stdout: io.Discard, Background: true})
+		err := m.runEncoderPreflight(ctx, life, Command{Path: m.ffmpeg, Args: args, Stderr: evidence, Stdout: io.Discard, Background: true})
 		// Failed opens/probes and aborted decodes never trigger conversion.
-		if err == nil && ctx.Err() == nil && (evidence.damaged() || (req.Info.Container == "mpegts" && evidence.clockJump())) {
-			return true, req.Info.Container == "mpegts" && evidence.clockJump()
+		if err != nil || ctx.Err() != nil {
+			return result{}
+		}
+		heal := req.Info.Container == "mpegts" && evidence.clockJump()
+		return result{damage: evidence.damaged() || heal, heal: heal}
+	}
+	if len(points) == 1 {
+		r := sample(points[0])
+		return r.damage, r.heal
+	}
+	// Both positions are independent. Reap both probes before publishing a
+	// playlist and cancel unnecessary work once conversion is required.
+	results := make(chan result, len(points))
+	for _, at := range points {
+		go func() { results <- sample(at) }()
+	}
+	var combined result
+	for range points {
+		r := <-results
+		combined.damage = combined.damage || r.damage
+		combined.heal = combined.heal || r.heal
+		if r.damage {
+			cancel()
 		}
 	}
-	return false, false
+	return combined.damage, combined.heal
 }
 
 // Keep bounded decoder diagnostics, never source URLs or errors in logs.

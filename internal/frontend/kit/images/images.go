@@ -66,3 +66,14 @@ func Blur(src image.Image) (*image.NRGBA, error) {
 	}
 	return out, nil
 }
+
+// PosterWidthBucket bounds the number of source and compositor variants.
+// The transcoder can fit these variants to the exact requested box.
+func PosterWidthBucket(width int) int {
+	for _, bucket := range [...]int{500, 780, 1280, 1920, 2560} {
+		if width <= bucket {
+			return bucket
+		}
+	}
+	return 4000
+}

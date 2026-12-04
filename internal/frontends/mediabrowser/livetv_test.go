@@ -177,7 +177,14 @@ func TestLiveTVInfoViewChannelAndOnNow(t *testing.T) {
 			return w
 		}
 		info := call("/LiveTv/Info")
-		if info.Code != 200 || !strings.Contains(info.Body.String(), `"IsEnabled":true`) || !strings.Contains(info.Body.String(), `"EnabledUsers":[]`) || !strings.Contains(info.Body.String(), `"Name":"Ether"`) || !strings.Contains(info.Body.String(), `"IsVisible":true`) {
+		var liveInfo struct {
+			IsEnabled    bool
+			EnabledUsers []string
+		}
+		userID, _ := ids.GUID(ids.User, viewer.ID)
+		if info.Code != 200 || json.Unmarshal(info.Body.Bytes(), &liveInfo) != nil ||
+			!liveInfo.IsEnabled || len(liveInfo.EnabledUsers) != 1 || liveInfo.EnabledUsers[0] != userID ||
+			!strings.Contains(info.Body.String(), `"Name":"Ether"`) || !strings.Contains(info.Body.String(), `"IsVisible":true`) {
 			t.Fatal(front.Describe().ID, info.Code, info.Body.String())
 		}
 		views := call("/UserViews")
@@ -479,6 +486,30 @@ func TestLiveChannelItemsDefaultOrderFollowsChannelNumbers(t *testing.T) {
 		}
 		if got := getNames("/Items?ParentId=" + liveView + "&SortBy=SortName&SortOrder=Ascending"); len(got) != 2 || got[0] != "Alpha TV" || got[1] != "Zebra TV" {
 			t.Fatalf("%s explicit SortName order: %v", front.Describe().ID, got)
+		}
+	}
+}
+
+func TestLiveTVDiscoveryRequiresViewerVisibility(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 1}
+	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
+	live := frontendtest.LiveTV{VisibleToFunc: func(context.Context, *frontend.User) bool { return false }}
+
+	for _, front := range []frontend.Frontend{Jellyfin{MachineID: "test"}, Emby{MachineID: "test"}} {
+		inst, err := front.Mount(t.Context(), frontend.Host{Identity: ident, Experience: frontendtest.Experience{}, LiveTV: live})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{"/LiveTv/Info", "/UserViews"} {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, path, nil)
+			r.Header.Set("X-Emby-Token", "grant")
+			inst.Handler().ServeHTTP(w, r)
+			body := w.Body.String()
+			if w.Code != 200 || strings.Contains(body, `"IsEnabled":true`) || strings.Contains(body, `"CollectionType":"livetv"`) ||
+				(path == "/LiveTv/Info" && !strings.Contains(body, `"EnabledUsers":[]`)) {
+				t.Fatalf("%s %s advertised Live TV to the viewer: %d %s", front.Describe().ID, path, w.Code, body)
+			}
 		}
 	}
 }

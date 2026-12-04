@@ -3,12 +3,15 @@ package catalog
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func waitSearchIndex(t *testing.T, c *Catalog, ctx context.Context) {
@@ -339,5 +342,106 @@ func TestSearchFranchiseNameFindsItsFilms(t *testing.T) {
 	}
 	if got := searchTitles(t, c, ctx, "solo saga"); len(got) != 0 {
 		t.Errorf("Search(solo saga) = %v, a one-film collection is not a franchise", got)
+	}
+}
+
+func TestPrepareSearchPublishesLocalAndTailIndexes(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	if _, err := writeTailFile(dir, testTail(t), 1); err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil, WithTailIndex(dir, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PrepareSearch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c.searchIx.ix.Load() == nil || !c.TailStatus().Ready {
+		t.Fatal("search indexes were not published before startup returned")
+	}
+}
+
+func TestShortChildLookupFollowsVisibilityAndKeepsLiteralMatch(t *testing.T) {
+	ctx := t.Context()
+	c := newChunkTestCatalog(t)
+	released := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	episode := core.EpisodeKey(8, 1, 1)
+	if err := c.upsertMany(ctx, []core.Title{
+		{Key: core.ShowKey(8), Type: core.TypeShow, Title: "Fixture", Released: released},
+		{Key: episode, Type: core.TypeEpisode, ShowKey: core.ShowKey(8), Title: "Aspen", Season: 1, Episode: 1, Released: released, AlternativeTitles: []string{"Aspen alternate"}},
+		{Key: core.EpisodeKey(8, 1, 2), Type: core.TypeEpisode, ShowKey: core.ShowKey(8), Title: "Space", Season: 1, Episode: 2, Released: released, Adult: true},
+	}, upsertOpts{browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PrepareSearch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ctx = WithReadWaitBudget(ctx, 0)
+	summary := core.WithSearchSummaryFacts(ctx)
+	projected := core.WithSearchCandidates(summary, &core.SearchCandidates{})
+	for _, tc := range []struct {
+		ctx   context.Context
+		count int
+	}{{projected, 0}, {summary, 1}, {ctx, 1}} {
+		got, err := c.Search(tc.ctx, "Sp", []core.MediaType{core.TypeEpisode}, 12)
+		if err != nil || len(got) != 1 || got[0].Key != episode || got[0].ShowTitle != "Fixture" || len(got[0].AlternativeTitles) != tc.count {
+			t.Fatalf("short season/episode search = %v, %v", got, err)
+		}
+	}
+}
+
+func TestShortHeadsKeepRankedCandidates(t *testing.T) {
+	ix := testTail(t).ix
+	queries := []string{"b", "bl", "l", "cl", "c", "z"}
+	before := make([][]indexHit, len(queries))
+	for i, query := range queries {
+		before[i] = ix.search(parseSearchQuery(query), true, true, 10)
+	}
+	ix.buildShortHeads()
+	for i, query := range queries {
+		if got := ix.search(parseSearchQuery(query), true, true, 10); !slices.Equal(got, before[i]) {
+			t.Errorf("query %q changed ranking: %v, want %v", query, got, before[i])
+		}
+	}
+}
+
+func TestShortChildSnapshotRejectsStaleRevision(t *testing.T) {
+	name := filepath.Join(t.TempDir(), shortChildSnapshotName)
+	ix := make(shortChildIndex)
+	key := core.EpisodeKey(8, 1, 1)
+	ix.addName("Aspen", false, key)
+	if err := writeShortChildSnapshot(name, shortChildSnapshot{Revision: 7, Heads: ix}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := readShortChildSnapshot(name, 7).candidates("Sp", false, true); !slices.Equal(got, []core.RatingKey{key}) {
+		t.Fatalf("snapshot restored %v", got)
+	}
+	if got := readShortChildSnapshot(name, 8); got != nil {
+		t.Fatal("accepted a stale short search snapshot")
+	}
+}
+
+func TestSearchLocalBrowseUsesStoredSourceMembership(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := core.WithSearchLocalOnly(t.Context())
+	title := core.Title{Key: core.MovieKey(41), IDs: core.IDs{TMDB: 41}, Type: core.TypeMovie, Title: "City at Night", Released: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)}
+	if err := c.upsert(ctx, title, upsertOpts{browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.db.ExecContext(ctx, "INSERT INTO libraries_catalogue_members(source_id,key) VALUES ('fixture-source',?)", title.Key); err != nil {
+		t.Fatal(err)
+	}
+	c.SetCatalogueSourceLoader(func(context.Context, []string) error {
+		t.Fatal("local search attempted to load a catalogue source")
+		return nil
+	})
+	page, err := c.Browse(ctx, core.BrowseQuery{
+		Filter: core.Filter{Type: core.TypeMovie, LocalOnly: true, IncludeKeys: []core.RatingKey{title.Key}, CatalogueSources: []string{"fixture-source"}},
+		Limit:  1, NoTotal: true, Sort: core.SortKey,
+	})
+	if err != nil || len(page.Items) != 1 || page.Items[0].Key != title.Key {
+		t.Fatalf("local source search = %+v, %v", page, err)
 	}
 }

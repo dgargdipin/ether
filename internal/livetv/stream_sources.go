@@ -159,14 +159,21 @@ func mergeImportedStreams(imported, previous Channel) []StreamSource {
 	// Only the import-owned entry follows refreshed playlist URLs. Removing that
 	// entry is an explicit owner override; refresh must not recreate it.
 	for i := range out {
-		if out[i].ID == stableID(imported.ID, "playlist") {
+		playlist := out[i].ID == stableID(imported.ID, "playlist")
+		if playlist {
 			out[i].URL = imported.StreamURL
-			for _, src := range imported.StreamSources {
-				if src.ID == out[i].ID {
-					out[i].Headers = CleanInputHeaders(src.Headers)
-					break
-				}
+		}
+		for _, src := range imported.StreamSources {
+			if src.ID != out[i].ID {
+				continue
 			}
+			if out[i].AuthSourceID == "" && src.AuthSourceID != "" {
+				out[i].AuthSourceID = src.AuthSourceID
+			}
+			if playlist {
+				out[i].Headers = CleanInputHeaders(src.Headers)
+			}
+			break
 		}
 	}
 	return out
@@ -297,7 +304,7 @@ func (s *Service) StreamSourceStatuses(ctx context.Context, channelID string) ([
 
 func (s *Service) recordSourceHealth(channelID string, src StreamSource, err error, played bool) {
 	if src.ID == "" || strings.HasPrefix(channelID, directChannelPrefix) || errors.Is(err, context.Canceled) ||
-		errors.Is(err, core.ErrStreamLimit) || errors.Is(err, ErrProviderPaced) || errors.Is(err, errStreamDestination) {
+		errors.Is(err, core.ErrStreamLimit) || errors.Is(err, ErrProviderPaced) || errors.Is(err, ErrProviderAccountInactive) || errors.Is(err, errStreamDestination) {
 		return
 	}
 	s.sourceMu.Lock()
@@ -516,11 +523,12 @@ var errStreamDestination = fmt.Errorf("%w: stream destination is outside the plu
 
 // streamURLPolicy is carried into playback so redirects and playlist
 // resources use the same plugin identity as the initial stream URL.
-type streamURLAuthorizer func(context.Context, string, *url.URL) (context.Context, bool, error)
+type streamURLAuthorizer func(context.Context, string, *url.URL, func() bool) (context.Context, bool, error)
 
 type streamURLPolicy struct {
 	pluginID  string
 	authorize streamURLAuthorizer
+	allowCDN  func(context.Context, string) bool
 }
 
 func (p streamURLPolicy) authorizeURL(ctx context.Context, u *url.URL) (context.Context, bool, error) {
@@ -530,7 +538,9 @@ func (p streamURLPolicy) authorizeURL(ctx context.Context, u *url.URL) (context.
 	if p.authorize == nil || u == nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return ctx, false, errStreamDestination
 	}
-	authorized, guarded, err := p.authorize(ctx, p.pluginID, u)
+	authorized, guarded, err := p.authorize(ctx, p.pluginID, u, func() bool {
+		return u.Scheme == "https" && p.allowCDN != nil && p.allowCDN(ctx, u.Hostname())
+	})
 	if err != nil {
 		var blocked interface{ BlockedHost() string }
 		detail := Diagnose("stream_destination", errStreamDestination)
@@ -606,6 +616,7 @@ func (s *Service) streamPolicy(ctx context.Context, c Channel, input StreamSourc
 
 func (s *Service) loadStreamPolicy(ctx context.Context, c Channel, input StreamSource, requireOwner bool) (streamURLPolicy, error) {
 	var pluginID string
+	var allowCDN func(context.Context, string) bool
 	if sourceID := streamSourceOwner(c, input); sourceID != "" {
 		src, err := s.storedSourceByID(ctx, sourceID)
 		if err != nil {
@@ -619,9 +630,11 @@ func (s *Service) loadStreamPolicy(ctx context.Context, c Channel, input StreamS
 		if src.Disabled {
 			return streamURLPolicy{}, core.ErrNotAvailable
 		}
-		pluginID = livePluginID(src.Kind)
-		if pluginID == "" {
-			pluginID = livePluginID(src.PlaylistURL)
+		pluginID = sourcePluginID(src)
+		if inputPlugin := livePluginID(input.URL); pluginID != "" && (inputPlugin == "" || inputPlugin == pluginID) {
+			allowCDN = func(ctx context.Context, host string) bool {
+				return s.sourceAllowsPlaybackHost(ctx, sourceID, pluginID, host)
+			}
 		}
 	}
 	if pluginID == "" {
@@ -639,7 +652,7 @@ func (s *Service) loadStreamPolicy(ctx context.Context, c Channel, input StreamS
 	r.mu.RLock()
 	authorize := r.streamAuthorize
 	r.mu.RUnlock()
-	return streamURLPolicy{pluginID: pluginID, authorize: authorize}, nil
+	return streamURLPolicy{pluginID: pluginID, authorize: authorize, allowCDN: allowCDN}, nil
 }
 
 var errSilentInput = errors.New("live input has no audio")
@@ -748,7 +761,8 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 		ss.startDeadline = time.Time{}
 		// ffmpeg and ffprobe read this input through a loopback grant, never
 		// with the provider URL or headers on their command line.
-		var spent time.Duration
+		var spent, openingWait time.Duration
+		admissionStarted := time.Now()
 		err = s.withProviderCapacity(ctx, c, src, func(admitCtx context.Context) error {
 			return s.grantInputForContext(admitCtx, ss, grantSrc, headers, true, s.latencyPolicy().TargetLatency())
 		})
@@ -756,12 +770,15 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 		if err == nil {
 			_, err = s.paceSessionInput(ctx, ss)
 		}
+		admissionElapsed := time.Since(admissionStarted)
 		if err == nil {
 			probeStarted := time.Now()
 			err = s.startIPTVSource(ctx, ss, sniffBudget, probeBudget, primaryCount > 1 && index < primaryCount)
 			spent = time.Since(probeStarted)
 			if err == nil {
+				openingStarted := time.Now()
 				err = s.awaitOwnedStart(ctx, ss)
+				openingWait = time.Since(openingStarted)
 			}
 		}
 		remaining = max(remaining-min(resolveElapsed+spent, connectBudget), 0)
@@ -777,8 +794,9 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 			}
 			if ss.info.ActiveSourceID == src.ID {
 				s.recordSourceHealth(c.ID, src, nil, false)
+				s.rememberTuneFacts(ss)
 			}
-			readyAttrs := []any{"elapsed", time.Since(started)}
+			readyAttrs := []any{"elapsed", time.Since(started), "resolve", resolveElapsed, "admission_and_pacing", admissionElapsed, "prepare_input_and_output", spent, "opening_window_wait", openingWait}
 			if index > 0 {
 				readyAttrs = append(readyAttrs, "from", candidates[0].ID, "to", src.ID)
 				readyAttrs = append(readyAttrs, s.duplicateFailoverLogAttrs(c, candidates[0], src)...)
@@ -817,6 +835,10 @@ func (s *Service) startIPTV(ctx context.Context, ss *session) error {
 func (s *Service) channelSourceEnabled(ctx context.Context, id string) bool {
 	if id == "" {
 		return true
+	}
+	if sources, ok := ctx.Value(exportSourcesKey{}).(map[string]authEntry); ok {
+		entry, exists := sources[id]
+		return exists && !entry.disabled
 	}
 	src, err := s.storedSourceByID(ctx, id)
 	return err == nil && !src.Disabled

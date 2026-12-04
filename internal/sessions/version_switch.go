@@ -136,6 +136,12 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	if !ok {
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
+	if slotSelector {
+		offered := b.shownVersionOffer(s.public.Protocol, viewer.ID, s.public.Device.ID, normalizeVersionHandle(versionHandle))
+		var selection frontend.PlayIntent
+		carryVersionTracks(s, entry.Info, offered.Info, false, &selection)
+		ctx = core.WithVersionVariantOffer(ctx, targetSelector, offered, offeredAudioLanguage(selection, offered.Info))
+	}
 	opts := s.versionAdmission.opts
 	opts.AudioStream, opts.SubtitleStream = -1, -1
 	planReq := frontend.PlanRequest{
@@ -309,9 +315,10 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		}
 	}
 
-	relID := ""
+	var relID, releaseName string
 	if ps.Resolution != nil {
 		relID = ps.Resolution.Release.ID
+		releaseName = frontend.ReleaseDisplayName(ps.Resolution.Release)
 	}
 	normHandle := normalizeVersionHandle(versionHandle)
 
@@ -351,7 +358,6 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		b.transferPlanSourceLocked(ps.ID)
 		stopOld = b.releaseSessionSourceLocked(oldPlayID)
 		live.trickplay = nil
-		live.trickplayStarted = false
 		live.originalSubstituted = false
 		// A previous original grant may already be in the decoder.
 		if oldPinned || s.originalReplaced {
@@ -370,6 +376,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	live.manualSubtitle = planReq.Intent.SubtitleSet
 	live.decision = dec
 	live.versionHandle = normHandle
+	live.detailSource = ""
 	live.exactRelease = relID
 	live.autoRelease = isAuto
 	if !sameSource || pinned {
@@ -431,6 +438,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		ETag:                  etag,
 		VersionHandle:         normHandle,
 		ReleaseID:             relID,
+		ReleaseName:           releaseName,
 		OriginalOverClientCap: originalChoice,
 	}, nil
 }

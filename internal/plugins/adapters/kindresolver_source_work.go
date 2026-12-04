@@ -36,9 +36,12 @@ type sourceWorkFlight struct {
 }
 
 type cachedReleaseFiles struct {
-	files     []core.ReleaseFile
-	expiresAt time.Time
-	lastUsed  time.Time
+	files []core.ReleaseFile
+	// probeSkipped marks a listing made without the content probe: its sizes
+	// are approximate, so a full listing must not read it as complete.
+	probeSkipped bool
+	expiresAt    time.Time
+	lastUsed     time.Time
 }
 
 type sourceHandoffEntry struct {
@@ -184,9 +187,12 @@ func (r *KindResolver) closeSourceFlights() {
 	r.sourceFlightWG.Wait()
 }
 
-func (r *KindResolver) lookupUsenetReleaseFiles(releaseKey string) ([]core.ReleaseFile, bool) {
+// lookupUsenetReleaseFiles returns a cached listing. A probe-less listing is
+// returned only when allowProbeSkipped is set (the caller asked to skip the
+// probe); a full listing is always acceptable.
+func (r *KindResolver) lookupUsenetReleaseFiles(releaseKey string, allowProbeSkipped bool) ([]core.ReleaseFile, bool, bool) {
 	if r == nil || releaseKey == "" {
-		return nil, false
+		return nil, false, false
 	}
 	now := r.now()
 	r.releaseFilesMu.Lock()
@@ -196,14 +202,17 @@ func (r *KindResolver) lookupUsenetReleaseFiles(releaseKey string) ([]core.Relea
 		if ok {
 			delete(r.releaseFilesCache, releaseKey)
 		}
-		return nil, false
+		return nil, false, false
+	}
+	if ent.probeSkipped && !allowProbeSkipped {
+		return nil, false, false
 	}
 	ent.lastUsed = now
 	r.releaseFilesCache[releaseKey] = ent
-	return cloneReleaseFiles(ent.files), true
+	return cloneReleaseFiles(ent.files), ent.probeSkipped, true
 }
 
-func (r *KindResolver) storeUsenetReleaseFiles(releaseKey string, files []core.ReleaseFile) {
+func (r *KindResolver) storeUsenetReleaseFiles(releaseKey string, files []core.ReleaseFile, probeSkipped bool) {
 	if r == nil || releaseKey == "" || len(files) == 0 {
 		return
 	}
@@ -217,6 +226,9 @@ func (r *KindResolver) storeUsenetReleaseFiles(releaseKey string, files []core.R
 		if !ent.expiresAt.After(now) {
 			delete(r.releaseFilesCache, k)
 		}
+	}
+	if old, ok := r.releaseFilesCache[releaseKey]; ok && probeSkipped && !old.probeSkipped && old.expiresAt.After(now) {
+		return // never replace a full listing with a probe-less one
 	}
 	for len(r.releaseFilesCache) >= maxReleaseFilesCacheEntries {
 		var oldestKey string
@@ -233,9 +245,10 @@ func (r *KindResolver) storeUsenetReleaseFiles(releaseKey string, files []core.R
 		delete(r.releaseFilesCache, oldestKey)
 	}
 	r.releaseFilesCache[releaseKey] = cachedReleaseFiles{
-		files:     cloneReleaseFiles(files),
-		expiresAt: now.Add(releaseFilesCacheTTL),
-		lastUsed:  now,
+		files:        cloneReleaseFiles(files),
+		probeSkipped: probeSkipped,
+		expiresAt:    now.Add(releaseFilesCacheTTL),
+		lastUsed:     now,
 	}
 }
 
@@ -328,6 +341,7 @@ func cloneSourceCandidates(in []core.SourceCandidate) []core.SourceCandidate {
 		}
 		if c.UsenetCheck != nil {
 			v := *c.UsenetCheck
+			v.MissingFiles = slices.Clone(v.MissingFiles)
 			c.UsenetCheck = &v
 		}
 		out[i] = c

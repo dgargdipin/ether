@@ -18,7 +18,7 @@ import (
 func (a *App) buildPrerolls() error {
 	var conv prerolls.Converter
 	if a.transcoder != nil {
-		conv = prerolls.FFmpeg{Path: a.transcoder.FFmpegPath, ProbeFunc: a.transcoder.Probe}
+		conv = prerolls.FFmpeg{OperatorPolicy: a.cfg.OperatorPolicy(), Path: a.transcoder.FFmpegPath, ProbeFunc: a.transcoder.Probe}
 	}
 	opts := prerolls.Options{
 		DB:        a.db,

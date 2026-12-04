@@ -1,7 +1,10 @@
 package transcode
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -11,11 +14,103 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// #650: Roku retries a stalled progressive stream with a nonzero Range.
-// The session must refuse it without restarting (or killing) the encode:
-// a 200 restart writes a fresh Matroska header where the player expects
-// continuation bytes, and superseding ends the playing connection with a
-// clean EOF that reads as the end of the title.
+func TestHTTPSessionContinuesActiveMuxAcrossRanges(t *testing.T) {
+	fr := newFakeRunner()
+	pattern := make([]byte, 251)
+	for i := range pattern {
+		pattern[i] = byte(i)
+	}
+	fr.httpPayload = bytes.Repeat(pattern, (12<<20)/len(pattern))
+	m := newTestManager(t, fr, config.Transcode{})
+	hs, err := m.StartHLS(t.Context(), core.HLSRequest{
+		SessionID:   "http-opening-range",
+		InputURL:    "http://127.0.0.1/src",
+		Info:        httpInfo(),
+		Decision:    core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCodec: "aac", Container: "mkv"},
+		Protocol:    core.ProtocolHTTP,
+		StartOffset: 15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if starts := fr.startCount(); starts != 0 {
+		t.Fatalf("session creation started %d muxes before the first GET", starts)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(hs.(core.HTTPSession).ServeHTTP))
+	t.Cleanup(srv.Close)
+	get := func(rng, etag string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Range", rng)
+		req.Header.Set("If-Range", etag)
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = res.Body.Close() })
+		return res
+	}
+	readAll := func(res *http.Response) []byte {
+		t.Helper()
+		body, err := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+
+	const offset = 631
+	probe := get("bytes=0-630", "")
+	etag := probe.Header.Get("ETag")
+	if probe.StatusCode != http.StatusPartialContent || etag == "" ||
+		probe.Header.Get("Content-Range") != "bytes 0-630/*" || !bytes.Equal(readAll(probe), fr.httpPayload[:offset]) {
+		t.Fatalf("unexpected opening probe: status %d, headers %v", probe.StatusCode, probe.Header)
+	}
+
+	active := get("bytes=631-", etag)
+	if active.StatusCode != http.StatusOK || active.ContentLength != -1 ||
+		active.Header.Get("Content-Range") != "" || active.Header.Get("ETag") != etag {
+		t.Fatalf("expected live progressive framing: status %d, headers %v", active.StatusCode, active.Header)
+	}
+	const consumed = 10 << 20
+	part := make([]byte, consumed)
+	n, err := io.ReadFull(active.Body, part)
+	_ = active.Body.Close()
+	if err != nil || !bytes.Equal(part, fr.httpPayload[:consumed]) {
+		t.Fatalf("live 200 did not begin at byte zero after reading %d bytes: %v", n, err)
+	}
+
+	// A disconnected reader leaves the produced bytes available past the
+	// old prefix cap, even before the mux has finished.
+	next := get(fmt.Sprintf("bytes=%d-%d", consumed-256, consumed-1), etag)
+	if body := readAll(next); next.StatusCode != http.StatusPartialContent || next.Header.Get("ETag") != etag ||
+		!bytes.Equal(body, fr.httpPayload[consumed-256:consumed]) {
+		t.Fatalf("bounded continuation returned status %d and %d bytes", next.StatusCode, len(body))
+	}
+	full := get("", "")
+	if body := readAll(full); full.StatusCode != http.StatusOK || !bytes.Equal(body, fr.httpPayload) {
+		t.Fatalf("full response returned status %d and %d bytes", full.StatusCode, len(body))
+	}
+
+	// Once EOF is known, the same bytes=631- request returns precisely the
+	// requested suffix and names the complete representation length.
+	finished := get("bytes=631-", etag)
+	wantRange := fmt.Sprintf("bytes %d-%d/%d", offset, len(fr.httpPayload)-1, len(fr.httpPayload))
+	if body := readAll(finished); finished.StatusCode != http.StatusPartialContent ||
+		finished.Header.Get("Content-Range") != wantRange || finished.ContentLength != int64(len(fr.httpPayload)-offset) ||
+		!bytes.Equal(body, fr.httpPayload[offset:]) {
+		t.Fatalf("completed range returned status %d, range %q and %d bytes", finished.StatusCode, finished.Header.Get("Content-Range"), len(body))
+	}
+	if starts := fr.startCount(); starts != 1 {
+		t.Fatalf("range requests started %d muxes", starts)
+	}
+}
+
+// An offset outside the available representation must not start a new mux.
 func TestHTTPSessionRangeRetryRefused(t *testing.T) {
 	fr := newFakeRunner()
 	m := newTestManager(t, fr, config.Transcode{})
@@ -52,7 +147,7 @@ func TestHTTPSessionRangeRetryRefused(t *testing.T) {
 		}
 	}
 
-	// A range from byte 0 is a fresh GET.
+	// A request from byte zero can replay the same representation.
 	rec = httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Range", "bytes=0-")

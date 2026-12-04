@@ -10,10 +10,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/blobcache"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/httpjson"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/braedonsaunders/ether/internal/viewspec"
 )
@@ -21,7 +24,7 @@ import (
 // Handler serves the owner API. It is mounted at /api/plugins by the app,
 // behind owner auth; paths here are relative to that mount.
 func (m *Manager) Handler() http.Handler {
-	mux := http.NewServeMux()
+	mux := new(route.Mux)
 	mux.HandleFunc("GET /", m.handleList)
 	mux.HandleFunc("GET /catalogue", m.handleCatalogue)
 	mux.HandleFunc("POST /catalogue/refresh", m.handleCatalogue)
@@ -69,6 +72,9 @@ func (m *Manager) Handler() http.Handler {
 }
 
 func (m *Manager) handleCatalogue(w http.ResponseWriter, r *http.Request) {
+	if !m.deps.OperatorPolicy.AdmitHTTP(w, operatorpolicy.Marketplace) {
+		return
+	}
 	cat := m.getCatalogue()
 	if cat == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"entries": []any{}, "configured": false})
@@ -297,9 +303,10 @@ func (m *Manager) handleIcon(w http.ResponseWriter, r *http.Request) {
 // privacy label and impact.
 type Detail struct {
 	Summary
-	DurableQuota  *blobcache.DurableQuota `json:"durableQuota,omitempty"`
-	Manifest      Manifest                `json:"manifest"`
-	RuntimeLimits *RuntimeLimits          `json:"runtimeLimits,omitempty"`
+	ConnectionEndpoint string                  `json:"connectionEndpoint,omitempty"`
+	DurableQuota       *blobcache.DurableQuota `json:"durableQuota,omitempty"`
+	Manifest           Manifest                `json:"manifest"`
+	RuntimeLimits      *RuntimeLimits          `json:"runtimeLimits,omitempty"`
 	// ListItems is how many titles one sync of each of its lists reads.
 	ListItems   *ListItemsGrant `json:"listItems,omitempty"`
 	Permissions struct {
@@ -357,6 +364,8 @@ func (m *Manager) fail(w http.ResponseWriter, err error) {
 	var runtimeError *wasm.Error
 	var input *CollectionInputError
 	switch {
+	case errors.Is(err, operatorpolicy.ErrDisabled):
+		operatorpolicy.DenyHTTP(w, err.Error())
 	case errors.As(err, &input):
 		writeErr(w, http.StatusBadRequest, "validation", input.Message, nil)
 	case errors.As(err, &runtimeError) && runtimeError.Status == wasm.StatusInvalidInput:
@@ -427,6 +436,12 @@ func (m *Manager) handleGet(w http.ResponseWriter, r *http.Request) {
 	h = m.liveHealth(rec, h)
 	g, _ := m.store.grants(r.Context(), id)
 	d := Detail{Summary: m.summary(rec, h), Manifest: m.localizedKindLibraries(r.Context(), id, rec.Manifest), RuntimeLimits: m.grantedRuntimeLimits(rec.Manifest), HealthDetail: h}
+	m.mu.Lock()
+	endpoint := m.connectionEndpoint
+	m.mu.Unlock()
+	if endpoint != nil {
+		d.ConnectionEndpoint = endpoint(rec)
+	}
 	d.DurableQuota = m.grantedDurableQuota(rec.Manifest)
 	d.Permissions.Lines, d.Permissions.NeedsViewers, d.Permissions.NeedsFolders = PermissionSheet(rec.Manifest)
 	if rec.Manifest.Ether != nil {
@@ -981,14 +996,49 @@ func (m *Manager) handleCalls(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
-	p, available, err := m.CheckUpdate(r.Context(), r.PathValue("id"))
+	ctx := r.Context()
+	rec, err := m.store.record(ctx, r.PathValue("id"))
 	if err != nil {
+		m.fail(w, err)
+		return
+	}
+	var cachedCatalogueAt *time.Time
+	if rec.SourceKind != "studio" && (rec.SourceKind == "catalogue" || rec.SourceURL == "") {
+		if err := m.deps.OperatorPolicy.Require(operatorpolicy.Marketplace); err != nil {
+			m.fail(w, err)
+			return
+		}
+		if cat, ok := m.getCatalogue().(interface {
+			RefreshForUpdateCheck(context.Context) (*time.Time, error)
+		}); ok {
+			cachedCatalogueAt, err = cat.RefreshForUpdateCheck(ctx)
+			if err != nil {
+				m.log.Warn("plugin update check catalogue refresh failed", "err", err, "using_cache", cachedCatalogueAt != nil)
+				if cachedCatalogueAt == nil {
+					writeErr(w, http.StatusBadGateway, "refresh_failed", "Could not refresh the plugin marketplace to check for updates.", nil)
+					return
+				}
+			}
+			rec, err = m.store.record(ctx, rec.ID)
+			if err != nil {
+				m.fail(w, err)
+				return
+			}
+		}
+	}
+	p, available, err := m.checkUpdate(ctx, rec)
+	if err != nil {
+		if cachedCatalogueAt != nil && (errors.Is(err, ErrNoUpdateSource) || errors.Is(err, ErrNotFound)) {
+			writeErr(w, http.StatusConflict, "no_update_source", "Could not refresh the plugin marketplace. The cached index does not list an update source for this plugin.", nil)
+			return
+		}
 		m.fail(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"updateAvailable": available, "version": p.Manifest.Version,
-		"addedPermissions": p.AddedPermissions,
+		"addedPermissions":  p.AddedPermissions,
+		"cachedCatalogueAt": cachedCatalogueAt,
 	})
 }
 

@@ -50,6 +50,9 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 	if err := store.ExportLogical(ctx, src, &dump); err != nil {
 		t.Fatal(err)
 	}
+	if bytes.Contains(dump.Bytes(), []byte(`{"table":"plugin_catalogue_revision"`)) {
+		t.Fatal("logical backup exported a local plugin catalogue revision")
+	}
 	want := tableContents(t, src)
 	if !strings.Contains(want["catalog_show_episodes"], "10|2") || !strings.Contains(want["catalog_person_names"], "7|Ada Actor|2") {
 		t.Fatalf("fixture did not exercise the derived tables: %q %q", want["catalog_show_episodes"], want["catalog_person_names"])
@@ -60,6 +63,9 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 			dst := store.OpenTest(t)
 			before := policyEpoch(t, dst)
 			beforeChannel := channelEpoch(t, dst)
+			if _, err := dst.ExecContext(ctx, `UPDATE plugin_catalogue_revision SET revision=42 WHERE id=1`); err != nil {
+				t.Fatal(err)
+			}
 			if err := store.ImportLogical(ctx, dst, bytes.NewReader(dump)); err != nil {
 				t.Fatal(err)
 			}
@@ -67,6 +73,9 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 			for table, rows := range want {
 				// The source's new people wait in the facet identifier
 				// queue for the fold loop; a restore names them at once.
+				if table == "plugin_catalogue_revision" {
+					continue
+				}
 				if table == "catalog_facet_ids" || table == "catalog_facet_id_queue" {
 					continue
 				}
@@ -82,6 +91,9 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 			}
 			if after := channelEpoch(t, dst); after <= beforeChannel || after <= channelEpoch(t, src) {
 				t.Errorf("channel epoch %d after restore; target was %d, source %d", after, beforeChannel, channelEpoch(t, src))
+			}
+			if revision := got["plugin_catalogue_revision"]; revision == "" || revision == "1|42" || revision == want["plugin_catalogue_revision"] {
+				t.Errorf("restore did not publish a fresh plugin catalogue revision: %q", revision)
 			}
 			if store.DialectOf(dst) != store.Postgres {
 				// Full-text indexes are not in dumps; the restore rebuilds them.

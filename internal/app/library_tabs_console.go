@@ -247,6 +247,9 @@ func (c *librariesConsole) buildLibraryTabsDTO(ctx context.Context, lib core.Lib
 				})
 			}
 			addDeclaredField := func(fd plugins.KindField) {
+				if !fd.RulesVisible() {
+					return
+				}
 				label := c.catalogueLabel(ctx, lib.PluginID, fd.Label, fd.Key)
 				if fd.Type == "people" {
 					addPerson(fd.Key, label)
@@ -479,8 +482,8 @@ func effectivePreviewSortDir(tab core.LibraryTab, defaultSort string) (string, s
 	s := cmp.Or(tab.Sort, defaultSort)
 	d := tab.Direction
 	if d == "" {
-		switch s {
-		case "server", "title", "index":
+		switch {
+		case s == "server", s == "title", s == "index", strings.HasPrefix(s, "field:"):
 			d = "asc"
 		default:
 			d = "desc"
@@ -881,14 +884,4 @@ func (c *librariesConsole) handleTabsPreview(w http.ResponseWriter, r *http.Requ
 			"more":   page.More,
 		})
 	}
-}
-
-func isValidPluginTabSort(decl plugins.MediaKindMeta, sort string) bool {
-	if core.IsLastViewedSort(sort) {
-		return true
-	}
-	if len(decl.Browse.Sorts) == 0 {
-		return sort == "server"
-	}
-	return slices.Contains(decl.Browse.Sorts, sort)
 }

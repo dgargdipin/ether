@@ -1,3 +1,4 @@
+import { useAppOptional } from "../../../app-context";
 import { useEffect, useId, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { Button, Checkbox, Input, cn, confirmDialog } from "@braedonsaunders/appkit-ui";
@@ -952,6 +953,7 @@ function ReelClipLibraryDrawer({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const isError = a.status === "error";
+  const videoEncode = useAppOptional()?.boot.capabilities?.["video-encode"] !== false;
 
   const handleRetry = async () => {
     if (!a.reelId || !a.clipId) return;
@@ -1022,7 +1024,7 @@ function ReelClipLibraryDrawer({
               <Trash2 size={14} />
               {t("Delete")}
             </Button>
-            {a.link || a.source ? (
+            {videoEncode && (a.link || a.source) ? (
               <Button disabled={busy} onClick={() => void handleRetry()}>
                 <RotateCcw size={14} />
                 {busy ? t("Retrying…") : t("Retry")}
@@ -1092,6 +1094,7 @@ function AssetDrawer({
 }) {
   const [params, setParams] = useSearchParams();
   const tab = params.get("assetTab") ?? "preview";
+  const videoEncode = useAppOptional()?.boot.capabilities?.["video-encode"] !== false;
   const [name, setName] = useState(a.name),
     [license, setLicense] = useState(a.license ?? ""),
     [attribution, setAttribution] = useState(a.attribution ?? ""),
@@ -1273,7 +1276,7 @@ function AssetDrawer({
         )}
         {tab === "preview" &&
           (!a.status || a.status === "ready") &&
-          (a.kind === "audio" || a.kind === "video") && (
+          (a.kind === "audio" || (a.kind === "video" && videoEncode)) && (
             <div
               role="group"
               aria-label={t("Save a clip")}

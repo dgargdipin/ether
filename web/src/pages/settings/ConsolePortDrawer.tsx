@@ -1,3 +1,5 @@
+import { useAppOptional } from "../../app-context";
+import { environmentLockNote } from "./SchemaForm";
 import { Button, Input, SettingsSection, Switch, toast } from "@braedonsaunders/appkit-ui";
 import { AlertTriangle } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -15,6 +17,7 @@ export function ConsolePortDrawer({
   open,
   onClose,
   consolePort,
+  environmentLock,
   disableOnMainPort,
   serverPort,
   onSave,
@@ -22,6 +25,7 @@ export function ConsolePortDrawer({
   open: boolean;
   onClose: () => void;
   consolePort: number;
+  environmentLock?: string;
   disableOnMainPort: boolean;
   serverPort: number;
   onSave: (next: { consolePort: number; disableConsoleOnMainPort: boolean }) => Promise<void>;
@@ -116,13 +120,15 @@ export function ConsolePortDrawer({
           <div className="min-w-0 flex-1">
             <p className="text-sm font-medium text-fg">{t("Dedicated console port")}</p>
             <p className="mt-0.5 text-xs text-fg-muted">
-              {t("Serve /ether and its API on a separate port.")}
+              {environmentLock
+                ? environmentLockNote(environmentLock)
+                : t("Serve /ether and its API on a separate port.")}
             </p>
           </div>
           <Switch
             aria-label={t("Dedicated console port")}
             checked={dedicated}
-            disabled={saving}
+            disabled={saving || !!environmentLock}
             onChange={(e) => {
               const checked = e.currentTarget.checked;
               setDedicated(checked);
@@ -148,7 +154,7 @@ export function ConsolePortDrawer({
                 className="w-36"
                 placeholder={String(suggestedPort)}
                 value={portText}
-                disabled={saving}
+                disabled={saving || !!environmentLock}
                 onChange={(e) => {
                   setPortText(e.currentTarget.value);
                   setFieldError(undefined);
@@ -190,6 +196,7 @@ export function ConsolePortDrawer({
 }
 
 export function ConsolePortSection() {
+  const environmentLock = useAppOptional()?.boot?.environmentLocks?.["server.consolePort"];
   const [drawerOpen, setDrawerOpen] = useState(false);
   const state = useAsync(async () => {
     const [cfgRes, status] = await Promise.all([
@@ -271,7 +278,15 @@ export function ConsolePortSection() {
         <SettingsRow
           setting="consolePort"
           title={t("Owner console port")}
-          description={description}
+          description={
+            environmentLock ? (
+              <>
+                {description} {environmentLockNote(environmentLock)}
+              </>
+            ) : (
+              description
+            )
+          }
           control={
             <div className="flex items-center gap-2">
               <span className="rounded-md border border-border bg-bg-subtle px-2.5 py-1 font-mono text-xs text-fg">
@@ -294,6 +309,7 @@ export function ConsolePortSection() {
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
         consolePort={consolePort}
+        environmentLock={environmentLock}
         disableOnMainPort={disableOnMain}
         serverPort={serverPort}
         onSave={save}

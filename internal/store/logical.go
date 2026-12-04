@@ -375,7 +375,7 @@ func ImportLogical(ctx context.Context, db *sql.DB, r io.Reader) (err error) {
 	for _, t := range targetTables {
 		known[t] = true
 	}
-	rctx := withRestoreDialect(ctx, d)
+	rctx := context.WithValue(withRestoreDialect(ctx, d), restoreMigrationsKey{}, h.Migrations)
 	finish, err := beginRestoreHooks(rctx, tx)
 	if err != nil {
 		return err

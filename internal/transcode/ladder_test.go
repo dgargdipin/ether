@@ -311,7 +311,7 @@ func TestBuildRungsHealthyLinkKeepsOriginal(t *testing.T) {
 	// EAC3 5.1 at 640 kbps re-encoded to stereo AAC: BANDWIDTH drops the
 	// difference instead of advertising the file's peak.
 	info.Streams[1] = core.StreamInfo{Index: 1, Type: "audio", Codec: "eac3", Channels: 6, SampleRate: 48000, BitrateKbps: 640}
-	d := core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCodec: "aac", AudioStream: 1, Container: ContainerMPEGTS}
+	d := core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCodec: "aac", AudioChannels: 2, AudioStream: 1, Container: ContainerMPEGTS}
 	base := buildRungs(info, d, under)[0]
 	file := HLSCopyPeakKbps(info, 0)
 	if dropped := info.BitrateKbps - base.avgKbps; dropped <= 0 || base.peakKbps != file-dropped {

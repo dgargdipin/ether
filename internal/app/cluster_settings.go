@@ -30,6 +30,18 @@ func (a *App) attachCluster(ctx context.Context, databaseURL string) error {
 	}); err != nil {
 		return fmt.Errorf("cluster settings: %w", err)
 	}
+	if a.restoreApplied() {
+		if cur := a.cfg.Get().LLM; !cur.OwnerConfigured && !cur.DefaultApplied && !cur.HasOwnerChatSettings() {
+			if err := a.cfg.Update(func(c *config.Config) error {
+				if !c.LLM.OwnerConfigured && !c.LLM.DefaultApplied && !c.LLM.HasOwnerChatSettings() {
+					c.LLM.OwnerConfigured = true
+				}
+				return nil
+			}); err != nil {
+				return fmt.Errorf("cluster settings: preserve restored AI choice: %w", err)
+			}
+		}
+	}
 	a.databaseURL = databaseURL
 	a.closers = append(a.closers, a.cfg.Close)
 	a.log.Info("cluster: using shared settings from PostgreSQL", "version", a.cfg.SharedVersion())

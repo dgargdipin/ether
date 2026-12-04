@@ -143,6 +143,69 @@ func TestResolveExcludeReleasesSkipsReposts(t *testing.T) {
 	}
 }
 
+func TestViewerSubtitlesRespectProfileQuality(t *testing.T) {
+	title := &core.Title{
+		Key: core.EpisodeKey(1, 1, 12), Type: core.TypeEpisode,
+		ShowTitle: "Fool Night", ShowYear: 2026, Season: 1, Episode: 12,
+		Language: "ja", Genres: []string{"Animation"}, Runtime: 24 * time.Minute,
+	}
+	viewer := &core.User{ID: 7, AudioLanguages: []string{"ja"}, SubtitleLanguages: []string{"en"}}
+	hd := rel("hd", "Fool.Night.2026.S01E12.1080p.NF.WEB-DL.H.264.DDP5.1-UBWEB", 1400)
+	low := rel("low", "[Erai-raws] Fool Night - 12 [720p NF WEB-DL AVC EAC3][MultiSub]", 900)
+	for _, tc := range []struct {
+		name          string
+		minHeight     int
+		subtitleScore int
+		listed        bool
+	}{
+		{"below the floor", 1080, 1000, true},
+		{"within the floor", 720, 1000, true},
+		{"title tag only", 1080, 1000, false},
+		{"score disabled", 1080, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testCfg()
+			for i := range cfg.Quality.Profiles {
+				p := &cfg.Quality.Profiles[i]
+				if p.Name == "1080p" {
+					p.MinHeight = tc.minHeight
+					p.FallbackBelowMin = true
+					p.CustomFormatScores[core.FormatViewerSubtitles] = tc.subtitleScore
+				}
+			}
+			candidate := low
+			if tc.listed {
+				candidate.IndexerSubtitles = []string{"english"}
+			}
+			s := New(&fakeIndexer{releases: []core.Release{candidate, hd}}, fakeHealth{}, nil, cfg, Options{})
+			defer s.Close()
+			res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: title, User: viewer, Client: webCaps()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Release.ID != hd.ID {
+				t.Errorf("selected %s, want %s", res.Release.ID, hd.ID)
+			}
+			traces := s.Traces()
+			if len(traces) == 0 {
+				t.Fatal("missing resolution trace")
+			}
+			for _, c := range traces[0].Candidates {
+				if c.ReleaseID == low.ID && !c.Rejected {
+					wantFormat := tc.listed && tc.subtitleScore > 0
+					if got := slices.ContainsFunc(c.CustomFormats, func(f FormatMatch) bool {
+						return f.ID == core.FormatViewerSubtitles && f.Score > 0
+					}); got != wantFormat {
+						t.Errorf("subtitle format matched = %v, want %v", got, wantFormat)
+					}
+					return
+				}
+			}
+			t.Error("720p release missing or rejected")
+		})
+	}
+}
+
 func TestViewerSubtitlesScoringAndRemoval(t *testing.T) {
 	viewer := &core.User{ID: 7, SubtitleLanguages: []string{"ar"}}
 	plain := rel("plain", "The.Signal.1999.1080p.WEB-DL.H264-AAA", 4000)
@@ -190,6 +253,22 @@ func TestViewerSubtitlesScoringAndRemoval(t *testing.T) {
 	})
 	if err != nil || res.Release.ID != direct.ID {
 		t.Fatalf("transcode with subs beat DirectPlay: got (%+v, %v), want %s", res, err, direct.ID)
+	}
+
+	audioTranscode := rel("audio-transcode-subs", "The.Signal.1999.1080p.WEB-DL.H264.DDP5.1-BBB", 4000)
+	audioTranscode.IndexerSubtitles = []string{"arabic"}
+	audioDirect := rel("audio-direct", "The.Signal.1999.1080p.WEB-DL.H264.AAC-AAA", 4000)
+	// With direct-play weighting off, the existing subtitle preference can
+	// still choose a source whose audio needs conversion.
+	cfg.Resolver.PreferDirectVersions = "off"
+	s3 := New(&fakeIndexer{releases: []core.Release{audioDirect, audioTranscode}}, nil, nil, cfg, Options{})
+	defer s3.Close()
+	res, err = s3.Resolve(t.Context(), core.ResolveRequest{
+		Title: matrixTitle(), User: viewer,
+		Client: core.ClientCaps{VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}},
+	})
+	if err != nil || res.Release.ID != audioTranscode.ID {
+		t.Fatalf("same-quality source with subtitles and audio conversion: got (%+v, %v), want %s", res, err, audioTranscode.ID)
 	}
 }
 

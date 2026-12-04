@@ -87,6 +87,69 @@ func TestPermanentlyTruncatedBodyStopsAfterBoundedRetries(t *testing.T) {
 	}
 }
 
+type readAheadBudgetCache struct {
+	core.SegmentCache
+	beforeUsage func()
+}
+
+func (c readAheadBudgetCache) Usage() (int64, int64) {
+	c.beforeUsage()
+	return c.SegmentCache.Usage()
+}
+
+func TestPermanentlyTruncatedBodyStopsAfterBoundedRetriesWithReadAhead(t *testing.T) {
+	r := newEngineRig(t, 2*testBlock, -1)
+	cfg := r.svc.Config()
+	cfg.ChunkBytes = testBlock
+	cfg.ReadAheadChunks = 1
+	r.svc.UpdateConfig(cfg)
+
+	transport := r.eng.hc.Transport
+	var foreground, ahead atomic.Int32
+	r.eng.hc = &http.Client{Transport: deliveryTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.Header.Get("Range") {
+		case fmt.Sprintf("bytes=0-%d", testBlock-1):
+			foreground.Add(1)
+		case fmt.Sprintf("bytes=%d-%d", testBlock, 2*testBlock-1):
+			ahead.Add(1)
+		default:
+			t.Errorf("unexpected range %q", req.Header.Get("Range"))
+		}
+		resp, err := transport.RoundTrip(req)
+		if err == nil {
+			resp.Body = readCloser{Reader: io.LimitReader(resp.Body, 123), Closer: resp.Body}
+		}
+		return resp, err
+	})}
+	src, err := r.eng.Open(context.Background(), r.rel.ID, r.pl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	s := src.(*httpSource)
+	// Let the foreground flight fail and retire before read-ahead submits
+	// its adjacent range and the reader waits for the foreground result.
+	var runs *seekRuns
+	r.eng.cache = readAheadBudgetCache{SegmentCache: r.cache, beforeUsage: func() {
+		runs, _ = s.raCtx.Value(seekRunsKey{}).(*seekRuns)
+		runs.wait()
+	}}
+	if n, err := src.ReadAt(make([]byte, testBlock), 0); n != 0 || !errors.Is(err, core.ErrSourceUnavailable) {
+		t.Fatalf("read n=%d err=%v", n, err)
+	}
+	if runs == nil {
+		t.Fatal("read-ahead did not run")
+	}
+	// Drain the seek epoch without cancelling it to count every attempt.
+	runs.wait()
+	if got := foreground.Load(); got != maxRangeAttempts {
+		t.Errorf("foreground attempts=%d, want %d", got, maxRangeAttempts)
+	}
+	if got := ahead.Load(); got != maxRangeAttempts {
+		t.Errorf("read-ahead attempts=%d, want %d", got, maxRangeAttempts)
+	}
+}
+
 func TestMediaBudgetIncludesHedgesAndHoldsUntilBodyClose(t *testing.T) {
 	r := newEngineRig(t, testBlock, time.Millisecond)
 	var calls atomic.Int32
@@ -98,14 +161,14 @@ func TestMediaBudgetIncludesHedgesAndHoldsUntilBodyClose(t *testing.T) {
 	slots := make(chan struct{}, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	first, _, err := r.eng.get(ctx, "http://media.invalid/file", 0, 3, 4, true, slots)
+	first, _, err := r.eng.get(ctx, "http://media.invalid/file", 0, 3, 4, true, slots, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.Body.Close()
 	done := make(chan *http.Response, 1)
 	go func() {
-		resp, _, err := r.eng.get(ctx, "http://media.invalid/file", 0, 3, 4, true, slots)
+		resp, _, err := r.eng.get(ctx, "http://media.invalid/file", 0, 3, 4, true, slots, nil)
 		if err != nil {
 			done <- nil
 			return
@@ -152,7 +215,7 @@ func TestHedgeWinnerImmediatelyCancelsStalledLoser(t *testing.T) {
 	slots := make(chan struct{}, 2)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	resp, _, err := r.eng.get(ctx, "http://media.invalid/file", 0, 3, 4, true, slots)
+	resp, _, err := r.eng.get(ctx, "http://media.invalid/file", 0, 3, 4, true, slots, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +251,7 @@ func TestFullBudgetSkipsHedgeWithoutBlockingPrimary(t *testing.T) {
 	slots := make(chan struct{}, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	resp, _, err := r.eng.get(ctx, "http://media.invalid/file", 0, 3, 4, true, slots)
+	resp, _, err := r.eng.get(ctx, "http://media.invalid/file", 0, 3, 4, true, slots, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

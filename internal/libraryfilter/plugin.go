@@ -3,7 +3,6 @@ package libraryfilter
 import (
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -77,7 +76,7 @@ func conditionHasPositiveViewer(c condition) bool {
 		(g.Unwatched != nil && !*g.Unwatched) ||
 		(g.InProgress != nil && *g.InProgress) ||
 		(g.History != nil && *g.History) ||
-		(g.Favorite != nil && *g.Favorite) ||
+		(g.Favorite != nil && *g.Favorite) || g.RatingAtLeast != nil ||
 		(g.Watchlist != nil && *g.Watchlist) ||
 		(g.OnWatchlist != nil && *g.OnWatchlist) ||
 		g.LastViewedAfter > 0 || g.LastViewedBefore > 0
@@ -124,8 +123,6 @@ func compilePluginViewerGroup(g *core.FilterGroup, viewerID int64) (string, []an
 	}
 	keyBase := core.PluginKeyOffset
 	keyEnd := core.PluginKeyOffset + core.PluginKeyMaxSeq
-	keyMinStr := strconv.FormatInt(keyBase+1, 10)
-	keyEndStr := strconv.FormatInt(keyEnd, 10)
 
 	var parts []string
 	var args []any
@@ -194,6 +191,11 @@ SELECT p3.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.ratin
 			args = append(args, uid, uid, uid, uid, uid)
 		}
 	}
+	if g.RatingAtLeast != nil {
+		q, a := pluginRatingSeqs(uid, *g.RatingAtLeast)
+		parts = append(parts, "i.seq IN ("+q+")")
+		args = append(args, a...)
+	}
 	if g.Favorite != nil {
 		if uid <= 0 {
 			if *g.Favorite {
@@ -202,8 +204,9 @@ SELECT p3.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.ratin
 				parts = append(parts, "1=1")
 			}
 		} else if *g.Favorite {
-			parts = append(parts, fmt.Sprintf("i.seq IN (SELECT CAST(fav.subject_id AS BIGINT)-%d FROM favorites_items fav WHERE fav.viewer_id=? AND fav.kind='title' AND fav.subject_id>='%s' AND fav.subject_id<'%s')", keyBase, keyMinStr, keyEndStr))
-			args = append(args, uid)
+			q, a := pluginFavoriteSeqs(uid)
+			parts = append(parts, "i.seq IN ("+q+")")
+			args = append(args, a...)
 		} else {
 			parts = append(parts, fmt.Sprintf("NOT EXISTS (SELECT 1 FROM favorites_items fav WHERE fav.viewer_id=? AND fav.kind='title' AND fav.subject_id=CAST((%d+i.seq) AS TEXT))", keyBase))
 			args = append(args, uid)
@@ -274,6 +277,75 @@ SELECT p3.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.ratin
 		return "1=0", nil
 	}
 	return strings.Join(parts, " AND "), args
+}
+
+func pluginRatingSeqs(uid int64, minimum float64) (string, []any) {
+	if uid <= 0 {
+		return "SELECT CAST(NULL AS BIGINT) AS seq WHERE 1=0", nil
+	}
+	base := core.PluginKeyOffset
+	return fmt.Sprintf("SELECT w.rating_key-%d AS seq FROM state_watch w WHERE w.user_id=? AND w.rating_key>%d AND w.rating_key<%d AND w.user_rating>=?", base, base, base+core.PluginKeyMaxSeq), []any{uid, minimum}
+}
+
+func pluginFavoriteSeqs(uid int64) (string, []any) {
+	if uid <= 0 {
+		return "SELECT CAST(NULL AS BIGINT) AS seq WHERE 1=0", nil
+	}
+	base := core.PluginKeyOffset
+	return fmt.Sprintf("SELECT CAST(fav.subject_id AS BIGINT)-%d AS seq FROM favorites_items fav WHERE fav.viewer_id=? AND fav.kind='title' AND fav.subject_id>='%d' AND fav.subject_id<'%d'", base, base+1, base+core.PluginKeyMaxSeq), []any{uid}
+}
+
+// PluginRatingCandidateSeqs returns a viewer-state candidate set for a single
+// allow rule involving ratings. The full policy still filters those candidates.
+func (f *Filter) PluginRatingCandidateSeqs(viewerID int64) (string, []any) {
+	if f == nil || f.movieFallback != "hide" || f.showFallback != "hide" || len(f.rules) != 1 || f.rules[0].action != "show" {
+		return "", nil
+	}
+	r := f.rules[0]
+	q, args, rating := pluginViewerCandidates(r.rules, r.match == "any", viewerID)
+	if !rating {
+		return "", nil
+	}
+	return q, args
+}
+
+func pluginViewerCandidates(conditions []condition, anyMatch bool, viewerID int64) (string, []any, bool) {
+	var parts []string
+	var args []any
+	var rating bool
+	for _, c := range conditions {
+		var q string
+		var a []any
+		var rated bool
+		switch {
+		case c.field == "group" && c.op != "isNot":
+			q, a, rated = pluginViewerCandidates(c.children, c.op == "in", viewerID)
+		case c.field == "viewer" && c.op == "is":
+			g := c.predicate.Group
+			uid := g.UserID
+			if uid <= 0 {
+				uid = viewerID
+			}
+			if g.RatingAtLeast != nil {
+				q, a = pluginRatingSeqs(uid, *g.RatingAtLeast)
+				rated = true
+			} else if g.Favorite != nil && *g.Favorite {
+				q, a = pluginFavoriteSeqs(uid)
+			}
+		}
+		if !anyMatch && rated {
+			return q, a, true
+		}
+		if anyMatch && q == "" {
+			return "", nil, false
+		}
+		if q != "" && (anyMatch || len(parts) == 0) {
+			parts = append(parts, q)
+			args = append(args, a...)
+		}
+		rating = rating || rated
+	}
+	return strings.Join(parts, " UNION "), args, rating
 }
 
 func pluginViewerStateColumn(field string) (string, int64) {
@@ -394,7 +466,7 @@ func CompilePluginPolicy(specs []core.LibraryExclusion, fallback string, declare
 			return strings.TrimPrefix(where.String(), " AND "), args, nil
 		}
 	}
-	f, err := compilePolicy(specs, fallback, browse)
+	f, err := compilePolicy(specs, fallback, browse, true)
 	if err != nil {
 		return nil, MarkInvalidFilter(err)
 	}

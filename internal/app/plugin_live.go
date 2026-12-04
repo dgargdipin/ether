@@ -16,6 +16,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
@@ -86,7 +87,7 @@ func NewPluginLiveService(app *App) *PluginLiveService {
 }
 
 func (a *App) pluginLiveService() *PluginLiveService {
-	if a == nil {
+	if a == nil || !a.cfg.OperatorPolicy().Allows(operatorpolicy.LiveTV) {
 		return nil
 	}
 	if a.pluginLive != nil {

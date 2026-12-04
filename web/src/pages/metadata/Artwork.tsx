@@ -260,7 +260,7 @@ export function ArtworkSettings() {
           </Badge>
         }
         aside={
-          <>
+          <div className="metadata-artwork-controls">
             <div className="metadata-enable">
               <div>
                 <label htmlFor="overlay-enabled">{t("Ether posters")}</label>
@@ -311,6 +311,7 @@ export function ArtworkSettings() {
               <div className="metadata-field">
                 <label htmlFor="overlay-style">{t("Badge finish")}</label>
                 <SearchSelect
+                  className="w-full"
                   id="overlay-style"
                   ariaLabel={t("Badge finish")}
                   disabled={appearanceDisabled}
@@ -328,6 +329,7 @@ export function ArtworkSettings() {
                 <div className="metadata-field">
                   <label htmlFor="overlay-position">{t("Placement")}</label>
                   <SearchSelect
+                    className="w-full"
                     id="overlay-position"
                     ariaLabel={t("Placement")}
                     disabled={appearanceDisabled}
@@ -343,6 +345,7 @@ export function ArtworkSettings() {
                 <div className="metadata-field">
                   <label htmlFor="overlay-size">{t("Badge size")}</label>
                   <SearchSelect
+                    className="w-full"
                     id="overlay-size"
                     ariaLabel={t("Badge size")}
                     disabled={appearanceDisabled}
@@ -456,6 +459,7 @@ export function ArtworkSettings() {
                     <div className="metadata-field mt-1 mb-2">
                       <label htmlFor="overlay-rating-style">{t("Rating style")}</label>
                       <SearchSelect
+                        className="w-full"
                         id="overlay-rating-style"
                         ariaLabel={t("Rating style")}
                         disabled={appearanceDisabled}
@@ -521,15 +525,11 @@ export function ArtworkSettings() {
               description={t("Try your design on artwork from your catalogue.")}
             >
               <TitleSearch placeholder={t("Search movies and shows…")} onPick={setTitle} />
-              {title && (
-                <Button size="sm" variant="ghost" onClick={() => setPinning(title)}>
-                  <Pin size={13} /> {t("Edit this title’s artwork")}
-                </Button>
-              )}
               <div className="metadata-field-row">
                 <div className="metadata-field">
                   <label htmlFor="overlay-preview-viewer">{t("Preview as")}</label>
                   <SearchSelect
+                    className="w-full"
                     id="overlay-preview-viewer"
                     ariaLabel={t("Preview as")}
                     value={previewUser != null ? String(previewUser) : ""}
@@ -545,6 +545,7 @@ export function ArtworkSettings() {
                 <div className="metadata-field">
                   <label htmlFor="overlay-preview-language">{t("Preview language")}</label>
                   <SearchSelect
+                    className="w-full"
                     id="overlay-preview-language"
                     ariaLabel={t("Preview language")}
                     value={lang}
@@ -563,9 +564,19 @@ export function ArtworkSettings() {
               title={t("Title artwork")}
               description={t("Give an individual title its own poster or backdrop.")}
             >
+              {title && (
+                <Button
+                  className="w-full justify-start"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setPinning(title)}
+                >
+                  <Pin size={13} /> {t("Edit this title’s artwork")}
+                </Button>
+              )}
               <TitleSearch placeholder={t("Find a title to customise…")} onPick={setPinning} />
             </Section>
-          </>
+          </div>
         }
         main={
           <>

@@ -104,6 +104,11 @@ func dashDecision(info core.MediaInfo, d core.Decision) core.Decision {
 	}
 	if d.EncodesVideo(info) {
 		d.Kind = core.DecisionTranscode
+		// A decision made for Matroska may have kept the track embedded.
+		if sub := pickSubtitle(info, d.SubtitleStream); !d.BurnSubtitles && sub != nil && IsImageSubtitle(sub.Codec) {
+			d.BurnSubtitles = true
+			d.Reason += fmt.Sprintf("; burning in %s subtitles", sub.Codec)
+		}
 	}
 	return d
 }

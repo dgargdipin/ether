@@ -102,6 +102,12 @@ type Release struct {
 	Info       ReleaseInfo `json:"info"`
 	Score      float64     `json:"score"`
 
+	EnclosureLength int64 `json:"enclosureLength,omitempty"` // Newznab enclosure length, when positive
+
+	// DisplayName overrides a synthetic Name with source-supplied display text.
+	// A pointer to an empty string marks a source with no display name.
+	DisplayName *string `json:"-"`
+
 	// IndexerID binds a result to its configured origin; Indexer is a display label.
 	IndexerID string `json:"indexerId,omitempty"`
 	// SourceOrder is the 1-based position of this result in the source's own
@@ -113,6 +119,12 @@ type Release struct {
 	TitleIDs IDs `json:"titleIds,omitempty"`
 	// TitleIDsEchoed marks request IDs echoed by a source, not reported evidence.
 	TitleIDsEchoed bool `json:"titleIdsEchoed,omitempty"`
+	// StremioMovieLookup records the IMDb or TMDB ID used on the add-on's
+	// movie stream route. It is lookup provenance, not a reported title ID.
+	StremioMovieLookup IDs `json:"stremioMovieLookup,omitzero"`
+	// StremioEpisodeIMDb is the show's IMDb ID from the episode stream request.
+	// It scopes the lookup and carries no independently reported title evidence.
+	StremioEpisodeIMDb string `json:"stremioEpisodeImdb,omitempty"`
 	// FileName retains the add-on's matched filename for torrent file selection.
 	FileName string `json:"fileName,omitempty"`
 
@@ -166,6 +178,7 @@ type Release struct {
 	// importing it on request), so every open costs the source real work
 	// (additive). See OpensOnDemand.
 	StreamOnDemand bool `json:"streamOnDemand,omitempty"`
+	StreamUncached bool `json:"streamUncached,omitempty"`
 	// AddonSubtitles contains sealed references for sidecars offered with this file.
 	AddonSubtitles []AddonSubtitle `json:"addonSubtitles,omitempty"`
 	// IndexerSubtitles are the subtitle languages the indexer lists for the
@@ -449,6 +462,7 @@ func (r Release) ProbeContentKeys() []string {
 // release, already health-checked, plus fallbacks for mid-stream failover.
 type Resolution struct {
 	AutoSelectionReason AutoSelectionReason `json:"autoSelectionReason,omitempty"`
+	SelectionDetail     string              `json:"-"`
 	// VersionSelector is the configured slot that this concrete release fulfilled.
 	VersionSelector string `json:"versionSelector,omitempty"`
 	// HealthVerified means the complete volume sample passed, rather than an
@@ -461,6 +475,12 @@ type Resolution struct {
 	Alternates      []Release `json:"alternates"` // next candidates, best first
 	FailedReleases  []string  `json:"-"`          // concrete release IDs rejected during this resolve
 	ResolvedAt      time.Time `json:"resolvedAt"`
+	// PreferenceFailed is the owner's preferred release (a pin with fallback)
+	// that this resolve tried and could not use before ranking took over.
+	PreferenceFailed string `json:"-"`
+	// PreferenceUsed is the owner's preferred release when this resolve
+	// selected it; playback reports on the pin when it fails to open.
+	PreferenceUsed string `json:"-"`
 	// ValidationFallback is the last unverified candidate after bounded validation.
 	ValidationFallback bool `json:"-"`
 }

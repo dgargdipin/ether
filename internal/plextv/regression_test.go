@@ -185,7 +185,7 @@ func TestRegistrarRetriesFailedCertificateAfterRetryAfter(t *testing.T) {
 	f.mu.Lock()
 	f.csrStatus = 0
 	f.mu.Unlock()
-	advance(2*time.Hour + time.Minute)
+	advance(r.Status().Cert.NextAttempt.Sub(clock()))
 	r.runDue(ctx)
 	if st := r.Status(); st.Cert.SelfSigned || st.Cert.Hash != fakeHash {
 		t.Fatalf("certificate not retried after RetryAfter: %+v %q", st.Cert, st.CertError)

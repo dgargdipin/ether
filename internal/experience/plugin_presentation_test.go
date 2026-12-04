@@ -272,7 +272,8 @@ func TestPluginLibraryPresentationBucketsCollectionsRowsAndSorts(t *testing.T) {
 				{ID: "library", Label: "Library", Kind: "library"},
 				{ID: "developers", Label: "Developers", Kind: "collections", Facet: "developers", Order: "name", Search: true, SearchPlaceholder: "Search developers", Sort: "released", Direction: "desc"},
 			},
-			Sorts: []string{"released", "added", "title", "year", "rating", "index"},
+			Sorts:        []string{"released", "added", "title", "year", "rating", "index"},
+			HiddenFacets: map[string]bool{"developers": true},
 			Facets: []frontend.ViewFacet{
 				{ID: "developers", Label: "Developers", Type: "strings", Multi: true},
 				{ID: "platforms", Label: "Platforms", Type: "strings", Multi: true},
@@ -321,11 +322,11 @@ func TestPluginLibraryPresentationBucketsCollectionsRowsAndSorts(t *testing.T) {
 			pView = v
 		}
 	}
-	if pView.Card != "landscape" || len(pView.Tabs) != 3 || pView.Tabs[2].Facet != "developers" || pView.Tabs[2].Order != "name" || !pView.Tabs[2].Search || pView.Tabs[2].SearchPlaceholder != "Search developers" || len(pView.Sorts) != 6 || len(pView.Facets) != 3 {
+	if pView.Card != "landscape" || len(pView.Tabs) != 3 || pView.Tabs[2].Facet != "developers" || pView.Tabs[2].Order != "name" || !pView.Tabs[2].Search || pView.Tabs[2].SearchPlaceholder != "Search developers" || len(pView.Sorts) != 6 || len(pView.Facets) != 2 || pView.Facets[0].ID != "platforms" || pView.Facets[1].ID != "genres" {
 		t.Fatalf("unexpected plugin View metadata: %+v", pView)
 	}
 
-	// FacetBuckets validates declared facets and library access.
+	// Explicit facet queries, including those used by existing tabs, still work.
 	buckets, err := svc.LibraryFacetBuckets(ctx, owner, core.Device{}, "9", "developers")
 	if err != nil || len(buckets) != 6 {
 		t.Fatalf("LibraryFacetBuckets = %+v, err=%v", buckets, err)

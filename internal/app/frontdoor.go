@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/sockerr"
 	"github.com/braedonsaunders/ether/internal/startup"
 )
@@ -33,9 +35,10 @@ import (
 // recovery page. If binding the dedicated console port fails, frontDoor falls
 // back to the main port and logs it so the owner is never locked out.
 type frontDoor struct {
-	tracker *startup.Tracker
-	gate    *startup.Gate
-	log     *slog.Logger
+	proxyAuth *admin.ProxyAuth
+	tracker   *startup.Tracker
+	gate      *startup.Gate
+	log       *slog.Logger
 
 	ln   net.Listener
 	srv  *http.Server
@@ -72,17 +75,22 @@ type frontDoor struct {
 }
 
 func newFrontDoor(tracker *startup.Tracker, log *slog.Logger) *frontDoor {
+	return newFrontDoorWithProxyAuth(tracker, log, admin.LoadProxyAuth(log))
+}
+
+func newFrontDoorWithProxyAuth(tracker *startup.Tracker, log *slog.Logger, proxyAuth *admin.ProxyAuth) *frontDoor {
 	f := &frontDoor{
-		tracker: tracker,
-		log:     log,
-		errc:    make(chan error, 1),
-		retry:   make(chan struct{}, 1),
+		proxyAuth: proxyAuth,
+		tracker:   tracker,
+		log:       log,
+		errc:      make(chan error, 1),
+		retry:     make(chan struct{}, 1),
 	}
 	f.consoleOnMain.Store(true)
 	f.gate = &startup.Gate{
 		Tracker:        f.tracker,
 		Shell:          admin.Shell(),
-		Console:        func(h http.Handler) http.Handler { return lanOnly(h, f.trustedProxies, f.remoteConsole) },
+		Console:        f.consoleNetwork,
 		DisableConsole: func() bool { return !f.consoleOnMain.Load() },
 		Recovery: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if h := f.recovery.Load(); h != nil {
@@ -99,7 +107,7 @@ func (f *frontDoor) newConsoleGate() *startup.Gate {
 	return &startup.Gate{
 		Tracker:      f.tracker,
 		Shell:        admin.Shell(),
-		Console:      func(h http.Handler) http.Handler { return lanOnly(h, f.trustedProxies, f.remoteConsole) },
+		Console:      f.consoleNetwork,
 		RedirectRoot: true,
 		Recovery: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if h := f.recovery.Load(); h != nil {
@@ -109,6 +117,13 @@ func (f *frontDoor) newConsoleGate() *startup.Gate {
 			http.NotFound(w, r)
 		}),
 	}
+}
+
+func (f *frontDoor) consoleNetwork(h http.Handler) http.Handler {
+	if f.proxyAuth != nil {
+		return f.proxyAuth.Require(h, func() []netip.Prefix { return identity.ProxyPrefixes(f.trustedProxies()) })
+	}
+	return lanOnly(h, f.trustedProxies, f.remoteConsole)
 }
 
 func (f *frontDoor) bound() bool { return f.ln != nil }
@@ -140,7 +155,7 @@ func (f *frontDoor) bind(server config.Server, envPort bool) error {
 	if err != nil {
 		return err
 	}
-	cidrs, remote := server.TrustedProxyCIDRs, server.AllowRemoteConsole
+	cidrs, remote := server.EffectiveTrustedProxyCIDRs(), server.AllowRemoteConsole
 	f.setProxies(func() []string { return cidrs })
 	f.setRemote(func() bool { return remote })
 	f.serve(ln)

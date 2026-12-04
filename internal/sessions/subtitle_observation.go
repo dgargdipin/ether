@@ -20,7 +20,7 @@ func validObservedTrack(info core.MediaInfo, kind string, index int) bool {
 	return false
 }
 
-// recordTrackCommand preserves the existing explicit manual command semantics.
+// recordTrackCommand validates explicit track commands and records subtitle intent.
 // No automatic command is emitted; that requires a verified client mechanism.
 func (b *Broker) recordTrackCommand(ctx context.Context, actor *core.Viewer, owner bool, target frontend.Session, cmd frontend.Command) error {
 	access := frontend.SessionAccess{Viewer: actor, Owner: owner, Device: target.Device, Protocol: target.Protocol}
@@ -49,6 +49,9 @@ func (b *Broker) recordTrackCommand(ctx context.Context, actor *core.Viewer, own
 		if !validObservedTrack(info, kind, cmd.StreamIndex) {
 			return core.ErrNotAvailable
 		}
+		if cmd.Kind == frontend.CommandSetAudio {
+			return nil
+		}
 		if err := b.RecordAuthorizedSubtitleIntent(ctx, s.public.ViewerID, s.public.Item, true); err != nil {
 			return err
 		}
@@ -73,7 +76,7 @@ func (b *Broker) recordTrackCommand(ctx context.Context, actor *core.Viewer, own
 }
 
 // observeSubtitleSelection runs after session authorization, sequence and stale
-// report checks under the broker owner gate. Changed telemetry is a conservative
+// report checks under the broker owner gate. A changed subtitle index is a conservative
 // automatic-work veto, NOT proof of manual intent: ordinary client progress also
 // carries indices, and choosing off when already off is unobservable.
 func (b *Broker) observeSubtitleSelection(ctx context.Context, s *brokerSession, t frontend.Timeline) error {
@@ -104,12 +107,9 @@ func (b *Broker) observeSubtitleSelection(ctx context.Context, s *brokerSession,
 		if t.SubtitleStreamIndex != nil && !validObservedTrack(info, "subtitle", *t.SubtitleStreamIndex) {
 			return core.ErrNotAvailable
 		}
-		audio, subtitle := s.opts.AudioStream, s.opts.SubtitleStream
-		changed := (t.AudioStreamIndex != nil && *t.AudioStreamIndex != audio) ||
-			(t.SubtitleStreamIndex != nil && *t.SubtitleStreamIndex != subtitle)
-		// Existing commands are explicit manual actions and already record the
+		// Explicit subtitle commands already record the
 		// durable veto. Their later telemetry must not repeatedly write it.
-		veto := changed && !s.manualSubtitle
+		veto := t.SubtitleStreamIndex != nil && *t.SubtitleStreamIndex != s.opts.SubtitleStream && !s.manualSubtitle
 		if veto {
 			if err := b.RecordAuthorizedSubtitleIntent(ctx, s.public.ViewerID, s.public.Item, true); err != nil {
 				return err

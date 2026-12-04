@@ -85,7 +85,8 @@ func rungCodecs(info core.MediaInfo, d core.Decision, outHeight int) string {
 			c = "avc1.640033"
 		}
 	}
-	if audio := segmentedAudioCodecs(info, d); audio != "" {
+	// Rung codecs feed HLS masters; DASH takes only the video part.
+	if audio := hlsAudioCodecs(segmentedAudioCodecs(info, d)); audio != "" {
 		c += "," + audio
 	}
 	return c
@@ -342,6 +343,28 @@ func (s *Session) AdaptiveRungs() []core.HLSRung {
 	return rungs
 }
 
+// SDRFallbackRung implements core.HLSSDRFallbackSession: the tone-mapped
+// rung an HDR (PQ/HLG) master also lists, after its HDR variants, so an
+// AVPlayer on an SDR output has a variant it can select. Like every quality
+// rung it encodes only once fetched. None when the base is already SDR.
+func (s *Session) SDRFallbackRung() (core.HLSRung, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sdrFallback == "" || s.closed || s.isDASH() || len(s.rungs) < 2 {
+		return core.HLSRung{}, false
+	}
+	rungs := s.rungsLocked()
+	if rungs[0].DynamicRange == rangeSDR || rungs[0].DynamicRange == "" {
+		return core.HLSRung{}, false
+	}
+	for t, r := range rungs[1:] {
+		if r.ID == s.sdrFallback && r.DynamicRange == rangeSDR && r.Bandwidth > 0 && s.rungWithinAdaptiveCapLocked(t+1) {
+			return r, true
+		}
+	}
+	return core.HLSRung{}, false
+}
+
 // AdaptiveHLSUnavailable identifies the gate that prevented a switching set.
 func (s *Session) AdaptiveHLSUnavailable() string {
 	s.mu.Lock()
@@ -494,7 +517,7 @@ func adaptiveHEVCLevel(r rung, fps float64) int {
 
 // Cache the declaration when authoring the rung. Init segments remain
 // diagnostic evidence and cannot rewrite an already published master.
-func setAdaptiveRungCodecs(info core.MediaInfo, r *rung, v *core.StreamInfo) {
+func setAdaptiveRungCodecs(info core.MediaInfo, r *rung, v *core.StreamInfo, encoder string) {
 	if r.decision.VideoCopy {
 		if v.CodecString != "" && !r.decision.StripDolbyVision {
 			setRungVideoCodec(r, v.CodecString)
@@ -511,7 +534,7 @@ func setAdaptiveRungCodecs(info core.MediaInfo, r *rung, v *core.StreamInfo) {
 		}
 		r.codecs = rungCodecs(info, r.decision, r.height)
 	case "hevc":
-		setAdaptiveHEVCLevel(r, v)
+		setAdaptiveHEVCLevel(r, v, encoder)
 	}
 }
 
@@ -523,7 +546,20 @@ func setRungVideoCodec(r *rung, video string) {
 	}
 }
 
-func setAdaptiveHEVCLevel(r *rung, v *core.StreamInfo) {
+// hevcEncoderConstraint is the general constraint byte (progressive,
+// interlaced, non-packed, frame-only flags) an HEVC encoder writes into its
+// SPS profile_tier_level, so a rung's CODECS match its parameter sets:
+// VAAPI and VideoToolbox set non_packed_constraint_flag (0xB0); libx265
+// clears it (0x90). Other encoders keep 0x90.
+func hevcEncoderConstraint(encoder string) string {
+	switch encoder {
+	case "hevc_vaapi", "hevc_videotoolbox":
+		return "B0"
+	}
+	return "90"
+}
+
+func setAdaptiveHEVCLevel(r *rung, v *core.StreamInfo, encoder string) {
 	if r.decision.VideoCopy || r.decision.VideoCodec != "hevc" || v.FrameRate <= 0 {
 		return
 	}
@@ -534,9 +570,9 @@ func setAdaptiveHEVCLevel(r *rung, v *core.StreamInfo) {
 	r.hevcLevel = level
 	var video string
 	if keepsHDR(v) && !r.decision.ToneMap {
-		video = fmt.Sprintf("hvc1.2.4.L%d.90", level)
+		video = fmt.Sprintf("hvc1.2.4.L%d.%s", level, hevcEncoderConstraint(encoder))
 	} else {
-		video = fmt.Sprintf("hvc1.1.6.L%d.90", level)
+		video = fmt.Sprintf("hvc1.1.6.L%d.%s", level, hevcEncoderConstraint(encoder))
 	}
 	setRungVideoCodec(r, video)
 }

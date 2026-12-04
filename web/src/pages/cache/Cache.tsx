@@ -212,9 +212,16 @@ function DurationPicker({
 }
 
 export default function Cache() {
-  const { health } = useApp();
+  const { boot, health } = useApp();
+  const persistent = boot.capabilities?.["cache.persistent"] !== false;
+  const policyEditable = persistent && !boot.locked?.some((path) => path.startsWith("cache."));
+  const tabs = CACHE_TABS.filter((item) => {
+    if (item.key === "preloading") return policyEditable;
+    if (item.key === "explorer") return persistent;
+    return true;
+  });
   const config = useAsync(() => api.getConfig(), []);
-  const tab = useRouteTab(CACHE_TABS);
+  const tab = useRouteTab(tabs);
   const explorer = tab === "explorer";
   const live = useAsync(
     (signal) => apiFetch<CacheSnapshot>(explorer ? "/cache/?files=1" : "/cache/", { signal }),
@@ -399,9 +406,13 @@ export default function Cache() {
           >
             {t("Clear cache")}
           </Button>
-          <Button size="sm" onClick={() => setEditor("policy")}>
-            <Settings2 size={14} /> {t("Edit policy")}
-          </Button>
+          {policyEditable ? (
+            <Button size="sm" onClick={() => setEditor("policy")}>
+              <Settings2 size={14} /> {t("Edit policy")}
+            </Button>
+          ) : (
+            <span className="text-xs text-fg-muted">{t("Fixed by operator policy")}</span>
+          )}
         </>
       }
     >
@@ -449,7 +460,7 @@ export default function Cache() {
             ariaLabel={t("Cache sections")}
             active={tab}
             onSelect={(key) => navigate(`/cache/${key}`)}
-            tabs={CACHE_TABS.map((tabDef) =>
+            tabs={tabs.map((tabDef) =>
               tabDef.key === "explorer" && snap?.releases.length
                 ? { ...tabDef, count: snap.releases.length }
                 : tabDef,
@@ -495,13 +506,17 @@ export default function Cache() {
                 name={activePolicyName}
                 freeBytes={disk.data?.freeBytes}
                 busy={busy !== null}
-                onProfile={() => {
-                  setProfileChoice(null);
-                  setEditor("profiles");
-                }}
-                onExplore={() => navigate("/cache/explorer")}
-                onPreloading={() => navigate("/cache/preloading")}
-                onWarm={() => void action("warm")}
+                onProfile={
+                  policyEditable
+                    ? () => {
+                        setProfileChoice(null);
+                        setEditor("profiles");
+                      }
+                    : undefined
+                }
+                onExplore={persistent ? () => navigate("/cache/explorer") : undefined}
+                onPreloading={policyEditable ? () => navigate("/cache/preloading") : undefined}
+                onWarm={policyEditable ? () => void action("warm") : undefined}
               />
             </div>
           ) : tab === "explorer" ? (

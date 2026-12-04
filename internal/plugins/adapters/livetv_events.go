@@ -138,11 +138,12 @@ func (k *channelSourceKind) fetchEventCatalogs(
 			Kind:     "iptv",
 			Enabled:  true,
 			StreamSources: []livetv.StreamSource{{
-				ID:       livetv.AddonInputID(chID, 0),
-				Name:     chName,
-				URL:      eventURL,
-				Enabled:  true,
-				Priority: 0,
+				ID:           livetv.AddonInputID(chID, 0),
+				Name:         chName,
+				URL:          eventURL,
+				Enabled:      true,
+				Priority:     0,
+				AuthSourceID: src.ID,
 			}},
 			StreamURL: eventURL,
 		}
@@ -681,11 +682,15 @@ func (b *Bridge) expandPluginStream(
 		return nil, nil, nil, true, err
 	}
 
+	authSourceID := src.AuthSourceID
+	if authSourceID == "" {
+		authSourceID = c.SourceID
+	}
 	var sources []livetv.StreamSource
 	var byInput map[string]livetv.Programme
 	var primary *livetv.Programme
 	if len(liveProgs) > 0 {
-		sources, byInput, primary = resolveEventProgrammesStreams(openCtx, addon, c.ID, liveProgs)
+		sources, byInput, primary = resolveEventProgrammesStreams(openCtx, addon, c.ID, authSourceID, liveProgs)
 	}
 
 	// If the local guide had no live event (e.g., source was idle while no one
@@ -714,7 +719,7 @@ func (b *Bridge) expandPluginStream(
 				}
 			}
 			if len(unseen) > 0 {
-				sources, byInput, primary = resolveEventProgrammesStreams(openCtx, addon, c.ID, unseen)
+				sources, byInput, primary = resolveEventProgrammesStreams(openCtx, addon, c.ID, authSourceID, unseen)
 				if len(liveProgs) == 0 {
 					liveProgs = unseen
 				}
@@ -754,7 +759,7 @@ func fetchLiveCatalogEvents(ctx context.Context, addon stremio.Addon, guideChID,
 func resolveEventProgrammesStreams(
 	ctx context.Context,
 	addon stremio.Addon,
-	chID string,
+	chID, authSourceID string,
 	liveProgs []livetv.Programme,
 ) ([]livetv.StreamSource, map[string]livetv.Programme, *livetv.Programme) {
 	if len(liveProgs) > maxTuneLiveEvents {
@@ -831,12 +836,13 @@ func resolveEventProgrammesStreams(
 			id := livetv.AddonInputPrefix + stableID(chID, liveProgs[i].ID, u)
 			name := eventStreamLabel(liveProgs[i].Item.Title, inputName(st))
 			out = append(out, livetv.StreamSource{
-				ID:       id,
-				Name:     name,
-				URL:      u,
-				Enabled:  true,
-				Priority: len(out),
-				Headers:  livetv.CleanInputHeaders(st.BehaviorHints.ProxyHeaders.Request),
+				ID:           id,
+				Name:         name,
+				URL:          u,
+				Enabled:      true,
+				Priority:     len(out),
+				AuthSourceID: authSourceID,
+				Headers:      livetv.CleanInputHeaders(st.BehaviorHints.ProxyHeaders.Request),
 			})
 			byInput[id] = liveProgs[i]
 			addedForEvent++
