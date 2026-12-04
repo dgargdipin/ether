@@ -28,17 +28,28 @@ func init() {
 	// Older fork databases used resolver/12 for the table above. They skip
 	// upstream's resolver/12, which adds fallback to resolver_pins.
 	const pinFallback = `ALTER TABLE resolver_pins ADD COLUMN fallback INTEGER NOT NULL DEFAULT 0;`
+	const resolver12Applied = `EXISTS(SELECT 1 FROM schema_migrations WHERE component='resolver' AND version=12)`
 	store.Register(sourceOverrideMigrations, 2, pinFallback)
-	store.RegisterDialect(sourceOverrideMigrations, 2, store.Postgres, `ALTER TABLE resolver_pins ADD COLUMN IF NOT EXISTS fallback INTEGER NOT NULL DEFAULT 0;`)
 	store.RegisterSQLiteApply(sourceOverrideMigrations, 2, func(ctx context.Context, tx *sql.Tx) error {
-		var present bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('resolver_pins') WHERE name='fallback')`).Scan(&present); err != nil {
+		var repair bool
+		if err := tx.QueryRowContext(ctx, `SELECT `+resolver12Applied+` AND NOT EXISTS(SELECT 1 FROM pragma_table_info('resolver_pins') WHERE name='fallback')`).Scan(&repair); err != nil {
 			return err
 		}
-		if present {
+		if !repair {
 			return nil
 		}
 		_, err := tx.ExecContext(ctx, pinFallback)
+		return err
+	})
+	store.RegisterPostgresApply(sourceOverrideMigrations, 2, func(ctx context.Context, tx *sql.Tx) error {
+		var applied bool
+		if err := tx.QueryRowContext(ctx, `SELECT `+resolver12Applied).Scan(&applied); err != nil {
+			return err
+		}
+		if !applied {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `ALTER TABLE resolver_pins ADD COLUMN IF NOT EXISTS fallback INTEGER NOT NULL DEFAULT 0;`)
 		return err
 	})
 }
