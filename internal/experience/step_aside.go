@@ -28,6 +28,8 @@ type StepAsideHeld struct {
 // this server" enabled) wire StepAside; Jellyfin, Emby, and Silo viewers cannot
 // see that server and remain unaffected.
 type StepAsideOptions struct {
+	// StartRefresh runs a cache refresh on the owning service lifetime.
+	StartRefresh func(func(context.Context)) bool
 	// Held returns the current in-memory matched-title snapshot.
 	Held func() StepAsideHeld
 	// AiredEpisodes returns all aired non-adult EpisodeKeys for the given
@@ -462,14 +464,20 @@ func (s *StepAside) refreshAsync(h StepAsideHeld, ck stepAsideCacheKey, heldChan
 	s.mu.Lock()
 	s.inflight = done
 	s.mu.Unlock()
-	go func() {
+	run := func(parent context.Context) {
 		defer close(done)
 		defer s.refreshing.Store(false)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 		defer cancel()
 		s.compile(ctx, h, ck)
 		s.lastRefresh.Store(time.Now().UnixNano())
-	}()
+	}
+	if s.opts.StartRefresh == nil {
+		go run(context.Background())
+	} else if !s.opts.StartRefresh(run) {
+		s.refreshing.Store(false)
+		close(done)
+	}
 	return done
 }
 

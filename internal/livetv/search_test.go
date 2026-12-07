@@ -57,18 +57,16 @@ func TestLiveSearchAcrossGuidesScale(t *testing.T) {
 	if e != nil || len(first.Channels) == 0 {
 		t.Fatalf("first search fallback: %+v %v", first, e)
 	}
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		hits, e := host.SearchLiveTV(ctx, owner, "c00042", 20)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if !hits.Partial {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("index not ready")
-		}
-		time.Sleep(10 * time.Millisecond)
+	// The first request starts backfill. Wait for that worker to publish
+	// its result before checking indexed queries on the full lineup.
+	s.searchMu.Lock()
+	done := s.searchDone
+	s.searchMu.Unlock()
+	if done != nil {
+		<-done
+	}
+	if !s.isSearchReady() {
+		t.Fatal("search index backfill did not complete successfully")
 	}
 	virtual := testChannel()
 	virtual.ID = "virtual-search"

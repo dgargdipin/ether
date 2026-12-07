@@ -21,6 +21,44 @@ import (
 
 const pluginNZBSeal = "plugin-indexer-release/v1"
 
+const pluginFolderFileSeal = "plugin-folder-file/v1"
+
+// PluginFolderFileReferences mints one opaque reference per owner-folder
+// file a source plugin offered, in the same order. The sealed descriptor
+// (plugin id + file path) stays server-side; callers hand the reference
+// back and Ether maps it to the file again, so the path never leaves
+// Ether towards other plugins. A reference is "" when it could not be
+// stored.
+func (m *Manager) PluginFolderFileReferences(ctx context.Context, plugin string, files []string) []string {
+	descriptors := make([]pluginRefDescriptor, len(files))
+	for i, file := range files {
+		if plugin == "" || file == "" {
+			continue
+		}
+		descriptors[i] = pluginRefDescriptor{pluginFolderFileSeal, pluginNZBReference{
+			IndexerID: plugin,
+			ID:        fmt.Sprintf("%x", sha256.Sum256([]byte(file))),
+			Link:      file,
+		}}
+	}
+	return m.savePluginRefs(ctx, descriptors, true)
+}
+
+// ResolvePluginFolderFile maps a reference from
+// PluginFolderFileReferences back to its file, for the plugin it was
+// minted for only. The caller still re-validates the file against the
+// plugin's current folder grants before opening it.
+func (m *Manager) ResolvePluginFolderFile(ctx context.Context, plugin, ref string) (string, error) {
+	stored, err := m.openPluginRef(ctx, pluginFolderFileSeal, ref)
+	if err != nil {
+		return "", err
+	}
+	if stored.IndexerID != plugin || stored.Link == "" {
+		return "", errPluginNZB
+	}
+	return stored.Link, nil
+}
+
 var errPluginNZB = fmt.Errorf("indexer NZB unavailable: %w", core.ErrSourceUnavailable)
 
 // IsIndexerHost is evaluated against the current configuration on every call.

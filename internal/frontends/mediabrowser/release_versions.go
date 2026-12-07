@@ -118,6 +118,9 @@ func mediaSourceName(v frontend.ReleaseVariant) string {
 	if audio := quality.VersionAudioLabel(info); audio != "" {
 		parts = append(parts, audio)
 	}
+	if langs := quality.VersionLanguageLabel(info); langs != "" {
+		parts = append(parts, langs)
+	}
 	if size := quality.VersionSizeLabel(v.Release.Size); size != "" {
 		parts = append(parts, size)
 	}
@@ -125,7 +128,7 @@ func mediaSourceName(v frontend.ReleaseVariant) string {
 	if name == "" {
 		name = "Standard"
 	}
-	return name
+	return quality.WithStereoLabel(name, quality.StereoLayout(v.Release, v.Info))
 }
 
 func plannedMediaSourceName(plan frontend.PlayPlan) string {
@@ -189,6 +192,7 @@ func (i *instance) releaseVersionSourceWithHandle(r *http.Request, scope fronten
 		i.jellyfinMediaSourceDTO(source, v.Info, false)
 		i.jellyfinViewerStreamDefaults(r, scope.Viewer, key, original, source, v.Info)
 	}
+	applyLanguageVersionAudioDefault(source, v.Info, v.ID)
 	return source, true
 }
 
@@ -361,10 +365,28 @@ func (i *instance) autoSwitchPlan(ctx context.Context, r *http.Request, scope fr
 	alt.Version, alt.ResolvedRelease = handle, release
 	alt.Intent.ExactVersion, alt.Intent.AutoVersion = true, true
 	plan, err := i.host.Sessions.Plan(ctx, alt)
-	if err != nil || plan.Estimated {
+	if err != nil || plan.Estimated || plan.Media.Estimated {
 		return base, frontend.PlayPlan{}, "", false
 	}
 	return alt, plan, handle, true
+}
+
+// tryCompatibleRelease probes other ranked releases after Auto's actual
+// source failed negotiation. Estimates can omit the tracks that decide
+// compatibility, so only a successful foreground plan can replace Auto.
+func (i *instance) tryCompatibleRelease(ctx context.Context, r *http.Request, scope frontend.VersionScope, base frontend.PlanRequest, variants []frontend.ReleaseVariant) (frontend.PlanRequest, frontend.PlayPlan, string, string) {
+	for _, variant := range variants[1:] {
+		if ctx.Err() != nil {
+			break
+		}
+		if variant.Release.ID == "" || variant.Release.ID == variants[0].Release.ID {
+			continue
+		}
+		if alt, plan, handle, ok := i.autoSwitchPlan(ctx, r, scope, base, variant.Release.ID); ok {
+			return alt, plan, variant.Release.ID, handle
+		}
+	}
+	return base, frontend.PlayPlan{}, "", ""
 }
 
 func (i *instance) issueReleaseHandle(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, release string) string {
@@ -481,6 +503,7 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 			i.jellyfinMediaSourceDTO(source, version.Media, false)
 			i.jellyfinViewerStreamDefaults(r, v, key, d.Title.Language, source, version.Media)
 		}
+		applyLanguageVersionAudioDefault(source, version.Media, version.ID)
 		sources = append(sources, source)
 	}
 	if needDefault && releaseID == "" {
@@ -501,46 +524,4 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 		return nil
 	}
 	return sources
-}
-
-// videoTranscode reports that a plan would re-encode video for this client.
-// A remux or audio-only conversion leaves VideoCopy true and does not count.
-func videoTranscode(plan frontend.PlayPlan) bool {
-	return !plan.Decision.VideoCopy && plan.Media.Video() != nil
-}
-
-// maxAutoTranscodeTrials bounds the extra candidates Auto tries before it
-// accepts a video transcode, per the owner's spec.
-const maxAutoTranscodeTrials = 3
-
-// avoidVideoTranscode returns the release id Auto should play instead of its
-// own pick when the automatic choice would force a video transcode and a
-// ranked alternative would not. It plans at most maxAutoTranscodeTrials next
-// variants in rank order with an estimate (no probe, no session), and returns
-// "" when none avoids a video transcode (keep Auto).
-func (i *instance) avoidVideoTranscode(ctx context.Context, req frontend.PlanRequest, variants []frontend.ReleaseVariant) string {
-	if i.host.Sessions == nil || len(variants) < 2 {
-		return ""
-	}
-	trials := 0
-	for idx := 1; idx < len(variants) && trials < maxAutoTranscodeTrials; idx++ {
-		v := variants[idx]
-		if v.Release.ID == "" {
-			continue
-		}
-		trials++
-		candidate := req
-		candidate.Version = v.Release.ID
-		candidate.ResolvedRelease = ""
-		candidate.Intent.ExactVersion = false
-		candidate.Intent.Estimate = true
-		plan, err := i.host.Sessions.Plan(ctx, candidate)
-		if err != nil {
-			continue
-		}
-		if !videoTranscode(plan) {
-			return v.Release.ID
-		}
-	}
-	return ""
 }

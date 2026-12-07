@@ -32,6 +32,7 @@ func (e flagErr) Upstream() bool      { return e.upstr }
 type fakeStudio struct {
 	specs    map[string]core.CollectionSpec
 	lastPrev core.CollectionSpec
+	rebuild  func(context.Context, string) (*core.CollectionSpec, error)
 }
 
 func newFakeStudio() *fakeStudio {
@@ -85,9 +86,9 @@ func (f *fakeStudio) DeleteSpec(ctx context.Context, id string) error {
 
 func (f *fakeStudio) Preview(ctx context.Context, s core.CollectionSpec, n int) (*core.CollectionPreview, error) {
 	f.lastPrev = s
-	return &core.CollectionPreview{Total: 42, TookMs: 7, Warnings: []string{"heads up"}, Items: []core.Title{
+	return &core.CollectionPreview{Total: 42, MatchedTotal: 168, TookMs: 7, Warnings: []string{"heads up"}, Items: []core.Title{
 		{Key: core.MovieKey(5), Type: core.TypeMovie, Title: "Five", Year: 1999, PosterPath: "/five.jpg", BackdropPath: "/bd.jpg",
-			Runtime: 95 * time.Minute, Rating: 7.86, Genres: []string{"Drama"}},
+			Runtime: 95 * time.Minute, Rating: 7.86, VoteCount: 512, Popularity: 12.25, Genres: []string{"Drama"}},
 	}}, nil
 }
 
@@ -96,6 +97,9 @@ func (f *fakeStudio) BulkAction(_ context.Context, ids []string, _ string) []err
 }
 
 func (f *fakeStudio) Rebuild(ctx context.Context, id string) (*core.CollectionSpec, error) {
+	if f.rebuild != nil {
+		return f.rebuild(ctx, id)
+	}
 	return f.GetSpec(ctx, id)
 }
 
@@ -209,33 +213,32 @@ func TestCollectionsAPI(t *testing.T) {
 	// Preview returns TitleCards with proxied images.
 	rec = serve(h, authed(req(http.MethodPost, "/ether/api/collections/preview", `{"name":"P","sources":[{"kind":"catalog"}],"rules":[{"field":"genre","op":"is","value":"Drama"}]}`)))
 	var prev struct {
-		Total int `json:"total"`
-		Items []struct {
+		Total        int `json:"total"`
+		MatchedTotal int `json:"matchedTotal"`
+		Items        []struct {
 			Key            string  `json:"key"`
 			Poster         string  `json:"poster"`
 			Backdrop       string  `json:"backdrop"`
 			RuntimeMinutes int     `json:"runtimeMinutes"`
 			Rating         float64 `json:"rating"`
+			VoteCount      int     `json:"voteCount"`
+			Popularity     float64 `json:"popularity"`
 		} `json:"items"`
 		Warnings []string `json:"warnings"`
 		TookMs   int64    `json:"tookMs"`
 	}
 	decode(t, rec, &prev)
-	if rec.Code != 200 || prev.Total != 42 || len(prev.Items) != 1 || prev.TookMs != 7 || prev.Warnings[0] != "heads up" {
+	if rec.Code != 200 || prev.Total != 42 || prev.MatchedTotal != 168 || len(prev.Items) != 1 || prev.TookMs != 7 || prev.Warnings[0] != "heads up" {
 		t.Fatalf("preview: %d %s", rec.Code, rec.Body)
 	}
 	it := prev.Items[0]
-	if it.Key != core.MovieKey(5).String() || it.Poster != "/ether/api/image?path=%2Ffive.jpg&w=342" || it.RuntimeMinutes != 95 || it.Rating != 7.9 {
+	if it.Key != core.MovieKey(5).String() || it.Poster != "/ether/api/image?path=%2Ffive.jpg&w=342" || it.RuntimeMinutes != 95 || it.Rating != 7.9 || it.VoteCount != 512 || it.Popularity != 12.25 {
 		t.Fatalf("title card: %+v", it)
 	}
 	if string(st.lastPrev.Rules[0].Value) != `"Drama"` {
 		t.Fatalf("rule value not passed through: %s", st.lastPrev.Rules[0].Value)
 	}
 
-	rec = serve(h, authed(req(http.MethodPost, "/ether/api/collections/1/rebuild", "")))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"itemCount"`) || !strings.Contains(rec.Body.String(), `"lastBuiltAt"`) {
-		t.Fatalf("rebuild: %d %s", rec.Code, rec.Body)
-	}
 	rec = serve(h, authed(req(http.MethodGet, "/ether/api/collections/templates", "")))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"templates":[{"id":"t1"`) {
 		t.Fatalf("templates: %d %s", rec.Code, rec.Body)
@@ -460,5 +463,42 @@ func TestCatalogTitlePluginKeys(t *testing.T) {
 	hNoPlugin, _, _ := studioHandler(t)
 	if rec := serve(hNoPlugin, authed(req(http.MethodPost, "/ether/api/catalog/title/"+trackKey.String(), ""))); rec.Code != http.StatusNotFound {
 		t.Fatalf("unwired plugin title: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestCollectionRebuildStatus(t *testing.T) {
+	h, studio, _ := studioHandler(t)
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	studio.rebuild = func(ctx context.Context, id string) (*core.CollectionSpec, error) {
+		close(started)
+		<-finish
+		return studio.GetSpec(ctx, id)
+	}
+	path := "/ether/api/collections/1/rebuild"
+	rec := serve(h, authed(req(http.MethodPost, path, "")))
+	if rec.Code != http.StatusAccepted {
+		close(finish)
+		t.Fatalf("start rebuild: %d %s", rec.Code, rec.Body)
+	}
+	var job struct {
+		Job string `json:"job"`
+		ID  string `json:"id"`
+	}
+	decode(t, rec, &job)
+	<-started
+	rec = serve(h, authed(req(http.MethodGet, path+"?job="+job.Job, "")))
+	close(finish)
+	if rec.Code != http.StatusAccepted || !strings.Contains(rec.Body.String(), `"running"`) {
+		t.Fatalf("running rebuild: %d %s", rec.Code, rec.Body)
+	}
+	if job.Job == "" || job.ID != "1" {
+		t.Fatalf("invalid rebuild job: %+v", job)
+	}
+	// A short status wait allows the API to report completion without the
+	// browser having to poll on a fixed interval.
+	rec = serve(h, authed(req(http.MethodGet, path+"?job="+job.Job+"&wait=1", "")))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"itemCount":3`) || !strings.Contains(rec.Body.String(), `"lastBuiltAt"`) {
+		t.Fatalf("completed rebuild: %d %s", rec.Code, rec.Body)
 	}
 }

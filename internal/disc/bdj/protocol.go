@@ -16,6 +16,7 @@ const (
 	blockReply
 	clockCommand
 	rateCommand
+	touchEnableCommand
 )
 
 const (
@@ -29,11 +30,14 @@ const (
 )
 
 const (
-	maxWidth     = 1920
-	maxHeight    = 1080
-	sectorSize   = 2048
-	maxBlocks    = 256
-	maxFrameSize = 1 + 18 + 4*maxWidth*maxHeight
+	touchFrame      = 0x8c
+	maxTouchTargets = 16
+	maxTouchPayload = 1 + maxTouchTargets*8
+	maxWidth        = 1920
+	maxHeight       = 1080
+	sectorSize      = 2048
+	maxBlocks       = 256
+	maxFrameSize    = 1 + 18 + 4*maxWidth*maxHeight
 )
 
 var le = binary.LittleEndian
@@ -49,6 +53,8 @@ func readFrame(r io.Reader) (byte, []byte, error) {
 	}
 	limit := uint32(40)
 	switch h[4] {
+	case touchFrame:
+		limit = maxTouchPayload
 	case errorFrame, vfsOpenFrame, vfsDirFrame:
 		limit = maxVFSPath
 	}

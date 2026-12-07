@@ -2,28 +2,43 @@ package raster
 
 import (
 	"encoding/json"
-	"github.com/braedonsaunders/ether/internal/onair/scene"
-	"golang.org/x/image/font/opentype"
 	"image"
 	"image/draw"
+	"maps"
 	"math"
+	"slices"
 	"sync"
+
+	"github.com/braedonsaunders/ether/internal/onair/scene"
+	"golang.org/x/image/font/opentype"
 )
 
-// cachedRun retains tightly cropped static regions in painter order.
+type plateKey struct {
+	parent  matrix
+	opacity float64
+}
+
 type layerPlate struct {
-	key   string
+	key   plateKey
 	image *image.RGBA
 }
 
 func cropPlate(full *image.RGBA) *image.RGBA {
-	bounds := image.Rectangle{}
+	minX, minY := full.Rect.Max.X, full.Rect.Max.Y
+	maxX, maxY := full.Rect.Min.X, full.Rect.Min.Y
 	for y := full.Rect.Min.Y; y < full.Rect.Max.Y; y++ {
-		for x := full.Rect.Min.X; x < full.Rect.Max.X; x++ {
-			if full.Pix[full.PixOffset(x, y)+3] != 0 {
-				bounds = bounds.Union(image.Rect(x, y, x+1, y+1))
+		row := full.Pix[full.PixOffset(full.Rect.Min.X, y):][:full.Rect.Dx()*4]
+		for i := 3; i < len(row); i += 4 {
+			if row[i] != 0 {
+				x := full.Rect.Min.X + i/4
+				minX, minY = min(minX, x), min(minY, y)
+				maxX, maxY = max(maxX, x+1), max(maxY, y+1)
 			}
 		}
+	}
+	bounds := image.Rectangle{Min: image.Pt(minX, minY), Max: image.Pt(maxX, maxY)}
+	if bounds.Empty() {
+		bounds = image.Rectangle{}
 	}
 	dst := image.NewRGBA(bounds)
 	draw.Draw(dst, bounds, full, bounds.Min, draw.Src)
@@ -46,14 +61,39 @@ type Sequence struct {
 	runs            []cachedRun
 	plate, previous *image.RGBA
 	key             string
-	state           any
+	keyframes       []any
+	previousTime    float64
 	procedural      bool
-	cache           map[string]layerPlate
+	renderer        render
 	RasterCalls     int
 }
 
+// NewSequence compiles a snapshot. To render edits, create a new Sequence,
+// which owns a fresh plate cache keyed by the document's unique layer IDs.
+// The decoded image and font objects must remain immutable.
 func NewSequence(d scene.Document, b Bindings, w, h int) *Sequence {
-	s := &Sequence{doc: d, bind: b, w: w, h: h, cache: map[string]layerPlate{}}
+	d.Layers = cloneLayers(d.Layers)
+	d.Post = slices.Clone(d.Post)
+	for i := range d.Post {
+		d.Post[i].Amount = cloneValue(d.Post[i].Amount)
+	}
+	d.Slots = slices.Clone(d.Slots)
+	if d.Audio != nil {
+		audio := *d.Audio
+		d.Audio = &audio
+	}
+	b.Slots, b.Assets, b.Fonts = maps.Clone(b.Slots), maps.Clone(b.Assets), maps.Clone(b.Fonts)
+	if b.Tokens != nil {
+		b.Tokens = cloneValue(b.Tokens).(map[string]any)
+	}
+	s := &Sequence{doc: d, bind: b, w: w, h: h}
+	s.renderer = render{
+		b: b, w: w, h: h, parsed: map[string]*opentype.Font{}, scratch: &scratch{},
+		cache: map[string]layerPlate{}, cacheable: map[string]bool{}, paths: map[string][]contour{},
+	}
+	for _, l := range d.Layers {
+		s.renderer.compileLayer(l)
+	}
 	for _, l := range d.Layers {
 		if moving(l) {
 			break
@@ -63,7 +103,7 @@ func NewSequence(d scene.Document, b Bindings, w, h int) *Sequence {
 	// Keep static runs in painter order. Destination-dependent blend modes
 	// stay in the animated pass so their result sees the actual lower layers.
 	for _, l := range d.Layers[s.prefix:] {
-		cacheable := !moving(l) && plainBlend(l)
+		cacheable := s.renderer.cacheable[l.ID]
 		if len(s.runs) == 0 || (s.runs[len(s.runs)-1].image != nil) != cacheable {
 			run := cachedRun{}
 			if cacheable {
@@ -74,10 +114,70 @@ func NewSequence(d scene.Document, b Bindings, w, h int) *Sequence {
 		i := len(s.runs) - 1
 		s.runs[i].layers = append(s.runs[i].layers, l)
 	}
-	bts, _ := json.Marshal(d.Layers[s.prefix:])
-	_ = json.Unmarshal(bts, &s.state)
 	s.procedural = proceduralLayers(d.Layers[s.prefix:])
+	if !s.procedural {
+		for _, l := range d.Layers[s.prefix:] {
+			s.collectKeyframes(l)
+		}
+	}
 	return s
+}
+
+func (r *render) compileLayer(l scene.Layer) {
+	r.cacheable[l.ID] = !moving(l) && plainBlend(l)
+	for _, child := range l.Layers {
+		r.compileLayer(child)
+	}
+}
+
+func cloneValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := maps.Clone(x)
+		for k, value := range out {
+			out[k] = cloneValue(value)
+		}
+		return out
+	case []any:
+		out := slices.Clone(x)
+		for i, value := range out {
+			out[i] = cloneValue(value)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func layerValues(l *scene.Layer) [18]*any {
+	return [18]*any{&l.X, &l.Y, &l.W, &l.H, &l.Scale, &l.ScaleX, &l.ScaleY, &l.Rotate, &l.Opacity,
+		&l.Fill, &l.Stroke, &l.StrokeWidth, &l.Text, &l.Font, &l.Size, &l.Track, &l.Src, &l.Tint}
+}
+
+func cloneLayers(ls []scene.Layer) []scene.Layer {
+	out := slices.Clone(ls)
+	for i := range out {
+		l := &out[i]
+		for _, v := range layerValues(l) {
+			*v = cloneValue(*v)
+		}
+		l.Layers = cloneLayers(l.Layers)
+		if l.Reveal != nil {
+			reveal := *l.Reveal
+			l.Reveal = &reveal
+		}
+		l.Behave = slices.Clone(l.Behave)
+		for j := range l.Behave {
+			b := &l.Behave[j]
+			for _, p := range []**scene.Params{&b.Typewriter, &b.Flicker, &b.Wiggle, &b.Bounce, &b.Glint, &b.Chroma, &b.Drift, &b.Pop, &b.Squash} {
+				if *p != nil {
+					params := **p
+					*p = &params
+				}
+			}
+		}
+	}
+	return out
 }
 func proceduralLayers(ls []scene.Layer) bool {
 	for _, l := range ls {
@@ -118,53 +218,52 @@ func moving(l scene.Layer) bool {
 	case "noise", "blob", "particles", "grid":
 		return true
 	}
-	b, _ := json.Marshal(l)
-	var v any
-	_ = json.Unmarshal(b, &v)
-	var animated func(any) bool
-	animated = func(v any) bool {
-		switch x := v.(type) {
-		case map[string]any:
-			if _, ok := x["keys"]; ok {
-				return true
-			}
-			for _, v := range x {
-				if animated(v) {
-					return true
-				}
-			}
-		case []any:
-			for _, v := range x {
-				if animated(v) {
-					return true
-				}
-			}
+	for _, v := range layerValues(&l) {
+		if hasKeyframes(*v) {
+			return true
 		}
+	}
+	return false
+}
+
+func hasKeyframes(v any) bool {
+	m, ok := v.(map[string]any)
+	if !ok {
 		return false
 	}
-	return animated(v)
+	_, ok = m["keys"]
+	return ok
 }
-func evaluated(v any, b scene.Bindings, t float64) any {
-	switch x := v.(type) {
-	case map[string]any:
-		if _, ok := x["keys"]; ok {
-			return scene.Eval(x, b, t)
+
+func (s *Sequence) collectKeyframes(l scene.Layer) {
+	for _, v := range layerValues(&l) {
+		if hasKeyframes(*v) {
+			s.keyframes = append(s.keyframes, *v)
 		}
-		out := map[string]any{}
-		for k, v := range x {
-			out[k] = evaluated(v, b, t)
-		}
-		return out
-	case []any:
-		out := make([]any, len(x))
-		for i, v := range x {
-			out[i] = evaluated(v, b, t)
-		}
-		return out
-	default:
-		return scene.Eval(v, b, t)
+	}
+	for _, child := range l.Layers {
+		s.collectKeyframes(child)
 	}
 }
+
+func (s *Sequence) frameKey(t float64) string {
+	if s.procedural || len(s.keyframes)+len(s.doc.Post) == 0 {
+		return ""
+	}
+	state := make([]any, 0, len(s.keyframes)+2*len(s.doc.Post))
+	for _, v := range s.keyframes {
+		state = append(state, scene.Eval(v, s.bind.Bindings, t))
+	}
+	for _, effect := range s.doc.Post {
+		state = append(state, scene.Eval(effect.Amount, s.bind.Bindings, t))
+		if effect.Type == "grain" || effect.Type == "flicker" {
+			state = append(state, math.Floor(t*24))
+		}
+	}
+	key, _ := json.Marshal(state)
+	return string(key)
+}
+
 func (s *Sequence) Frame(t float64) *image.RGBA {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -175,25 +274,14 @@ func (s *Sequence) Frame(t float64) *image.RGBA {
 		s.plate = Render(d, s.bind, 0, s.w, s.h)
 		s.RasterCalls++
 	}
-	d := s.doc
-	d.Layers = d.Layers[s.prefix:]
-	state := []any{evaluated(s.state, s.bind.Bindings, t)}
-	if s.procedural {
-		state = append(state, t)
-	}
-	for _, effect := range d.Post {
-		state = append(state, effect.Type, scene.Eval(effect.Amount, s.bind.Bindings, t))
-		if effect.Type == "grain" || effect.Type == "flicker" {
-			state = append(state, math.Floor(t*24))
-		}
-	}
-	key, _ := json.Marshal(state)
-	if s.previous != nil && s.key == string(key) {
+	key := s.frameKey(t)
+	if s.previous != nil && s.key == key && (!s.procedural || s.previousTime == t) {
 		return s.previous
 	}
 	dst := image.NewRGBA(s.plate.Rect)
 	copy(dst.Pix, s.plate.Pix)
-	r := render{s.bind, t, s.w, s.h, map[string]*opentype.Font{}, s.cache}
+	r := &s.renderer
+	r.t = t
 	for i := range s.runs {
 		run := &s.runs[i]
 		if run.image != nil {
@@ -208,13 +296,14 @@ func (s *Sequence) Frame(t float64) *image.RGBA {
 			}
 			draw.Draw(dst, run.image.Rect, run.image, run.image.Rect.Min, draw.Over)
 		} else {
-			r.layers(dst, run.layers, matrix{a: float64(s.w) / 1920, d: float64(s.h) / 1080}, 1, nil)
+			r.layers(&surface{dst, dst.Rect}, run.layers, matrix{a: float64(s.w) / 1920, d: float64(s.h) / 1080}, 1, nil)
 			s.RasterCalls++
 		}
 	}
 
-	r.post(dst, d.Post)
-	s.key = string(key)
+	r.post(dst, s.doc.Post)
+	s.key = key
+	s.previousTime = t
 	s.previous = dst
 	return dst
 }

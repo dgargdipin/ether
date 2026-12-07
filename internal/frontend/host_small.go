@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
@@ -49,6 +50,13 @@ func NewClusterOrigin() string                         { return clusterbus.NewOr
 func TagClusterMessage(origin string, b []byte) []byte { return clusterbus.Tag(origin, b) }
 func UntagClusterMessage(msg []byte) (string, []byte)  { return clusterbus.Untag(msg) }
 func StandaloneClusterNode(id string) ClusterNode      { return clusterbus.NewHub().Node(id) }
+
+// WithDatabaseTiming measures the database work in one frontend operation.
+// An outer request observer continues to record the same queries.
+func WithDatabaseTiming(ctx context.Context) (context.Context, func() time.Duration) {
+	ctx, stats := store.WithQueryStats(ctx)
+	return ctx, stats.DBTime
+}
 
 // Store helpers exposed across the frontend boundary.
 func RegisterMigration(component string, version int, sql string) {

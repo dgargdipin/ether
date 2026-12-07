@@ -26,6 +26,23 @@ type RouteFailure struct {
 	Status            int    `json:"status,omitempty"`
 	TimeoutSeconds    int    `json:"timeoutSeconds,omitempty"`
 	RetryAfterSeconds int    `json:"retryAfterSeconds,omitempty"`
+	Retryable         bool   `json:"retryable,omitempty"`
+}
+
+const maxPluginBackoff = 5 * time.Minute
+
+// IsRetryable reports whether the response declares a temporary upstream failure.
+func (f *RouteFailure) IsRetryable() bool {
+	return f != nil && f.Retryable
+}
+
+// RetryAfter returns the retry hint, capped for temporary upstream failures.
+func (f *RouteFailure) RetryAfter() time.Duration {
+	seconds := min(f.RetryAfterSeconds, maxRouteRetrySeconds())
+	if f.IsRetryable() {
+		seconds = min(seconds, int(maxPluginBackoff/time.Second))
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func (f *RouteFailure) Error() string {
@@ -58,11 +75,13 @@ func DiagnoseRouteResponse(path string, resp Response, now time.Time, redact fun
 		Message           string          `json:"message"`
 		RetryAfterSeconds int             `json:"retryAfterSeconds"`
 		RetryAfterSnake   int             `json:"retry_after_seconds"`
+		Retryable         bool            `json:"retryable"`
 	}
 	var detail struct {
 		Code              string `json:"code"`
 		Message           string `json:"message"`
 		RetryAfterSeconds int    `json:"retryAfterSeconds"`
+		Retryable         bool   `json:"retryable"`
 	}
 	if len(resp.Body) <= diagnosticBodyLimit {
 		_ = json.Unmarshal(resp.Body, &env)
@@ -94,6 +113,8 @@ func DiagnoseRouteResponse(path string, resp Response, now time.Time, redact fun
 		}
 		f.Message = truncate(strings.Join(strings.Fields(cleanRouteDiagnostic(message, redact)), " "), 300)
 	}
+	f.Retryable = resp.Status == http.StatusTooManyRequests || resp.Status == http.StatusServiceUnavailable ||
+		detail.Code == "rate_limited" || detail.Code == "upstream_unavailable" || detail.Retryable || env.Retryable
 	switch detail.Code {
 	case "auth", "rate_limited", "upstream_unavailable", "not_found", "invalid_settings":
 		f.Code = detail.Code

@@ -15,7 +15,7 @@ func TestSnapshotsNeverBuild(t *testing.T) {
 	// A deliberately bare service has no index, source registry or builder.
 	// Either read would panic if it tried to evaluate a source.
 	s := &Service{db: db}
-	_, err := db.ExecContext(ctx, `INSERT INTO collections_specs(id,spec_json,enabled) VALUES(1,?,1)`, `{"name":"Saved","mediaType":"movie","sources":[{"kind":"catalog"}]}`)
+	_, err := db.ExecContext(ctx, `INSERT INTO collections_specs(id,spec_json) VALUES(1,?)`, `{"name":"Saved","mediaType":"movie","sources":[{"kind":"catalog"}]}`)
 	if err != nil {
 		t.Fatal(err)
 	}

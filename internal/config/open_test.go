@@ -174,7 +174,7 @@ func TestAutoUpdateDefaultsOnForNewInstallsOnly(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return s.Get()
+		return s.Read()
 	}
 	if !open("").Updates.AutoUpdate {
 		t.Fatal("new install: automatic updates off")

@@ -137,3 +137,50 @@ func (f fakeCollectionLibraries) MemberOf(_ context.Context, lib core.Library, k
 	// catalogue's business, membership is just "a collection is bound".
 	return lib.CollectionID > 0 && key.Kind() == core.KindMovie, nil
 }
+
+func TestFixedLibraryFacetsUseTheBrowseMembership(t *testing.T) {
+	viewer := &core.User{ID: 1, IsOwner: true}
+	s := &Service{d: ServiceDeps{
+		Active: func(context.Context, int64) (*core.User, error) { return viewer, nil },
+		PluginLibraries: fakeCollectionLibraries{
+			{ID: 1, Source: core.LibraryBuiltin, MediaType: core.TypeMovie},
+			{ID: 9, Source: core.LibraryCollection, MediaType: core.TypeMovie, CollectionID: 42},
+			{ID: 10, Source: core.LibraryCollection, MediaType: core.TypeMovie},
+		},
+		Libraries: []Library{{ID: 1, Type: core.TypeMovie}},
+		PageExclusions: func(context.Context, *core.User, core.MediaType) LibraryPageExclusions {
+			return LibraryPageExclusions{AvailabilityInSQL: true}
+		},
+		FacetFilter: func(_ context.Context, f core.Filter, facet string) ([]core.FacetValue, error) {
+			if f.Type != core.TypeMovie || (f.CollectionMembers != 42 && f.CollectionMembers != 0) {
+				t.Fatalf("invalid scope for %s: %+v", facet, f)
+			}
+			values := []core.FacetValue{{Key: "Inside", Title: "Inside"}}
+			if f.CollectionMembers == 0 {
+				values = append(values, core.FacetValue{Key: "Outside", Title: "Outside"})
+			}
+			return values, nil
+		},
+	}}
+	for _, method := range []struct {
+		name string
+		read func(context.Context, *core.Viewer, core.Device, string, string) ([]core.FacetValue, error)
+	}{
+		{"separate facet", s.Facets},
+		{"filters", s.FilterFacets},
+	} {
+		for _, scope := range []struct {
+			view string
+			want int
+		}{{"", 2}, {"1", 2}, {"9", 1}, {"10", 0}} {
+			t.Run(method.name+"/"+scope.view, func(t *testing.T) {
+				for _, kind := range []string{"genre", "studio", "year"} {
+					got, err := method.read(t.Context(), viewer, core.Device{}, scope.view, kind)
+					if err != nil || len(got) != scope.want {
+						t.Fatalf("%s: got %v, %v, want %d values", kind, got, err, scope.want)
+					}
+				}
+			})
+		}
+	}
+}

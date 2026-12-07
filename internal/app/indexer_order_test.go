@@ -73,7 +73,7 @@ func TestSourcesFileUsesUnifiedOrderAlongsideProwlarr(t *testing.T) {
 	if err := store.Update(func(c *config.Config) error { return c.SetIndexerOrder(want) }); err != nil {
 		t.Fatal(err)
 	}
-	if got := indexerOrder(store.Get(), recs).Order; !slices.Equal(got, want) {
+	if got := indexerOrder(store.Read(), recs).Order; !slices.Equal(got, want) {
 		t.Fatalf("unified order = %v, want %v", got, want)
 	}
 	if err := store.Update(func(c *config.Config) error {
@@ -88,7 +88,7 @@ func TestSourcesFileUsesUnifiedOrderAlongsideProwlarr(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := restarted.Get()
+	got := restarted.Read()
 	if order := indexerOrder(got, recs).Order; !slices.Equal(order, want) {
 		t.Fatalf("order after sync and restart = %v, want %v", order, want)
 	}

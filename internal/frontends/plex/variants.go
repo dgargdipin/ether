@@ -287,6 +287,7 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 				active = ps
 			}
 			sel := s.mediaTrackSelection(ctx, pr, t, active, info, partSelection)
+			sel = languageVersionSelection(sel, info, v.ID)
 			m.Part[0].Stream = s.issuedStreams(t.Key, ik, m.ID, info, sel, pr.User, pr)
 		}
 		// The admitted version stays selected while its probe is pending,
@@ -376,8 +377,8 @@ func buildMediaVariant(t *frontend.Title, v frontend.ReleaseVariant, stamp, id i
 		m.Part[0].ID = id
 		m.Part[0].Key = mediaPartKey(id, stamp, v.Info)
 	}
-	if v.Label != "" {
-		m.Extra = []model.Attr{model.A("title", v.Label)}
+	if label := quality.WithStereoLabel(v.Label, quality.StereoLayout(v.Release, v.Info)); label != "" {
+		m.Extra = []model.Attr{model.A("title", label)}
 	}
 	return m
 }
@@ -592,6 +593,7 @@ func probedAutoTitle(rel frontend.Release, claimed, probed frontend.MediaInfo) s
 
 func probedVariantTitle(auto bool, rel frontend.Release, claimed, probed frontend.MediaInfo) string {
 	rel.Info = probedReleaseInfo(rel, claimed, probed)
+	rel.Info.Stereo3D = quality.StereoLayout(rel, probed)
 	if auto {
 		return "Auto · " + quality.VersionLabel(rel, 0)
 	}
@@ -667,38 +669,74 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 	}
 	p.mediaID = mediaID
 	// A restart after a track change keeps the release being watched.
-	ps, err := s.prepareIssuedVersion(p.sourceDecisionContext(ctx), pr, p.key, p.sourceSelectionCaps(), p.variantRelease, p.audioStream)
+	ps, err := s.prepareIssuedVersion(p.sourceDecisionContext(ctx), pr, p.key, p.sourceSelectionCaps(), p.variantRelease, p.audioStream, true)
 	if err != nil {
 		s.endVersionFlow(ctx, s.playIdentityFor(pr, p.key))
 	}
 	return ps, err
 }
 
-// prepareIssuedVersion binds both decision and direct Part reads to the
-// offer behind the device's slot. If a track restart cannot reopen its
-// previous release, let the logical slot find another eligible source.
-func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string, audio *frontend.StreamInfo) (*frontend.PlaySession, error) {
-	ik := s.playIdentityFor(pr, key)
-	releaseID, exact := s.restartRelease(ik, selector)
-	if frontend.IsExplicitVersionSlotSelector(selector) {
-		now := s.now()
-		for _, v := range s.playIDs.pinned(ik, s.trackRestarts.pending(ik, now), now).variants {
-			if versionIdentity(v) == selector {
-				language := ""
-				if audio != nil {
-					language = audio.Language
-				}
-				ctx = frontend.WithVersionVariantOffer(ctx, selector, v, language)
-				break
-			}
+// issuedVersion reads the offer that gave this client's logical slot its
+// label and stream list. A cold slot can be issued before it has a release.
+func (s *Server) issuedVersion(ik playIdentityKey, selector string) (frontend.ReleaseVariant, bool) {
+	now := s.now()
+	for _, v := range s.playIDs.pinned(ik, s.trackRestarts.pending(ik, now), now).variants {
+		if versionIdentity(v) == selector {
+			return v, true
 		}
 	}
-	ps, err := s.prepareForRelease(ctx, pr.User, key, caps, releaseID, exact)
-	if exact && frontend.IsExplicitVersionSlotSelector(selector) && ctx.Err() == nil &&
-		(errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, frontend.ErrSourceChanged) || errors.Is(err, frontend.ErrNotFound)) {
-		return s.prepareForRelease(ctx, pr.User, key, caps, selector, false)
+	return frontend.ReleaseVariant{}, false
+}
+
+func versionSourceUnavailable(err error) bool {
+	return errors.Is(err, frontend.ErrVersionUnavailable) || errors.Is(err, frontend.ErrNotAvailable) ||
+		errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrSourceChanged) ||
+		errors.Is(err, frontend.ErrNotCached) || errors.Is(err, frontend.ErrReleaseRejected) ||
+		errors.Is(err, frontend.ErrArticleMissing) || errors.Is(err, frontend.ErrArchiveUnstreamable)
+}
+
+func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string, audio *frontend.StreamInfo, allowFallback bool) (*frontend.PlaySession, error) {
+	ik := s.playIdentityFor(pr, key)
+	slot := frontend.IsExplicitVersionSlotSelector(selector)
+	var offer frontend.ReleaseVariant
+	var issued bool
+	if slot {
+		offer, issued = s.issuedVersion(ik, selector)
 	}
-	return ps, err
+	release := frontend.ExactVersionRelease(selector, offer)
+	restart, pinned := s.restartRelease(ik, selector)
+	if pinned {
+		ps, err := s.prepareForRelease(ctx, pr.User, key, caps, restart, true)
+		if !allowFallback || !versionSourceUnavailable(err) || ctx.Err() != nil {
+			return ps, err
+		}
+	}
+	if release != "" && (!pinned || release != restart) {
+		if !key.IsPluginKey() {
+			if _, ok := s.playback().(frontend.ExactVariantPlayback); !ok {
+				return nil, frontend.ErrVersionUnavailable
+			}
+		}
+		ps, err := s.prepareForRelease(frontend.WithExplicitPlay(ctx), pr.User, key, caps, release, true)
+		if !allowFallback || !versionSourceUnavailable(err) || ctx.Err() != nil {
+			return ps, err
+		}
+	}
+	if slot && issued {
+		if !allowFallback {
+			return nil, frontend.ErrVersionUnavailable
+		}
+		language := ""
+		if audio != nil {
+			language = audio.Language
+		}
+		ctx = frontend.WithVersionVariantOffer(ctx, selector, offer, language)
+		return s.prepareForRelease(frontend.WithExplicitPlay(ctx), pr.User, key, caps, selector, false)
+	}
+	if slot && !allowFallback {
+		return nil, frontend.ErrVersionUnavailable
+	}
+	return s.prepareForRelease(ctx, pr.User, key, caps, "", false)
 }
 
 // admittedMedia is the Media id a prepared request plays: the Part it

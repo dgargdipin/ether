@@ -1,3 +1,4 @@
+import { collectionStatus, previewCount, previewScores } from "./collectionStatus";
 import { SubtabNav } from "../../components/layout";
 import {
   Alert,
@@ -8,15 +9,17 @@ import {
   EmptyState,
   Input,
   Spinner,
-  confirmDialog,
+  SearchSelect,
   toast,
   cn,
 } from "@braedonsaunders/appkit-ui";
 import {
   Copy,
   Eye,
-  Globe2,
   History,
+  LayoutTemplate,
+  Plus,
+  ListPlus,
   PencilRuler,
   Redo2,
   RefreshCw,
@@ -25,20 +28,28 @@ import {
   Sparkles,
   Trash2,
   Undo2,
-  EyeOff,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { ActionMenu } from "../../components/ActionMenu";
 import { Artwork } from "../../components/Artwork";
 import { ErrorPanel, PosterSkeletons } from "../../components/feedback";
+import { useViewers } from "../../components/pickers";
 import { Segmented } from "../../components/fields";
-import { PosterGrid } from "../../components/Poster";
+import { PosterGrid, Shelf } from "../../components/Poster";
+import {
+  addToPageHref,
+  recommendationContext,
+  designerAddCollectionHref,
+  pageFitsCollection,
+} from "../../lib/recommendations";
 import { api, ApiError, errorMessage, isAbort } from "../../lib/api";
 import { usePageTitle } from "../../lib/document-title";
 import { t, tn } from "../../i18n";
+import { useLocale } from "../../i18n/react";
 import type { CollectionPreview, CollectionSpec, Source } from "../../lib/contract";
-import { formatNumber, relativeTime } from "../../lib/format";
+import { canonicalRating } from "../../lib/contentRatings";
+import { relativeTime } from "../../lib/format";
 import {
   clearDraft,
   draftKey,
@@ -48,14 +59,24 @@ import {
   type StoredDraft,
 } from "../../lib/history";
 import { useAsync, useDebouncedValue, useMediaQuery } from "../../lib/hooks";
-import { blankSpec, normalizeSpec, previewableSpec, specProblems } from "../../lib/rules";
+import {
+  blankSpec,
+  describeRule,
+  excludesUnrated,
+  isRuleComplete,
+  isSourceComplete,
+  normalizeSpec,
+  previewableSpec,
+  specProblems,
+} from "../../lib/rules";
+import { confirmCollectionDeletion } from "./bulk";
 import { BuildPanel } from "./BuildPanel";
 import { DescribeDialog } from "./DescribeDialog";
 import { isBlankCollectionSpec, newCollectionHref, studioBackLink } from "./links";
 import { ArtworkPanel, ArtworkPreview, SchedulePanel, UsedOnPanel } from "./SettingsPanels";
 import { useCollectionUsage, usedOnSummary } from "./UsedOn";
 
-type Tab = "build" | "schedule" | "artwork" | "used";
+type Tab = "build" | "artwork" | "used";
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -63,7 +84,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 function refreshBadge(refresh: CollectionSpec["refresh"]): string {
   switch (refresh) {
     case "live":
-      return t("Refresh live");
+      return t("Always up to date");
     case "hourly":
       return t("Refresh hourly");
     case "daily":
@@ -88,13 +109,31 @@ function isTextTarget(target: EventTarget | null): boolean {
 
 export default function CollectionEditor() {
   const { id } = useParams();
+  const { locale } = useLocale();
   const [search, setSearch] = useSearchParams();
   const location = useLocation();
   const navigate = useNavigate();
   const templateId = search.get("template");
   const pluginSource = search.get("pluginSource");
   const pluginName = search.get("name") ?? "";
-  const incoming = (location.state as { spec?: CollectionSpec } | null)?.spec;
+  const incoming = (location.state as { spec?: CollectionSpec; name?: string } | null)?.spec;
+  const [summary, setSummary] = useState(location.state?.described === true);
+  const fromTemplates = location.state?.fromTemplates === true;
+  const returnParams = new URLSearchParams(search.get("returnTo")?.split("?")[1]);
+  const originPage = returnParams.get("page");
+  const originLibrary = search.get("fromLibrary");
+  const browseByDefault = !returnParams.get("editing");
+  const [browseChoice, setBrowseChoice] = useState(false);
+  const templateName = (location.state as { name?: string } | null)?.name;
+  const [buildChosen, setBuildChosen] = useState(false);
+  const includeEverything = search.has("allTitles");
+  const includeAllTitles = () => {
+    setBuildChosen(true);
+    const next = new URLSearchParams(search);
+    next.set("allTitles", "1");
+    setSearch(next, { replace: true, state: location.state });
+  };
+  const [sortChosen, setSortChosen] = useState(false);
   const [newDraftId] = useState(() => search.get("draft") ?? `new-${Date.now().toString(36)}`);
 
   // Keep the draft id in the URL so a reload of a new collection restores it.
@@ -109,24 +148,46 @@ export default function CollectionEditor() {
   const source = useAsync(async () => {
     if (id) return normalizeSpec(await api.collection(id));
     if (incoming)
-      return normalizeSpec({ ...incoming, id: undefined, enabled: incoming.enabled ?? false });
+      return normalizeSpec({ ...incoming, id: undefined, browseInApps: browseByDefault });
     if (templateId) {
       const tpl = (await api.templates()).find((x) => x.id === templateId);
       if (!tpl) throw new ApiError(404, "not_found", t("That template no longer exists."));
       return normalizeSpec({
         ...tpl.spec,
-        name: t(tpl.spec.name),
+        name: templateName?.trim() || t(tpl.spec.name),
         description: t(tpl.spec.description ?? tpl.description),
         id: undefined,
-        enabled: false,
+        browseInApps: browseByDefault,
         templateId: tpl.id,
       });
     }
+    const page =
+      originPage || originLibrary
+        ? (await api.pages().catch(() => [])).find((page) =>
+            originPage ? page.key === originPage : String(page.library) === originLibrary,
+          )
+        : undefined;
+    const initialMedia = page?.mediaType ?? (originPage === "tv" ? "show" : "movie");
     if (pluginSource?.startsWith("plugin:")) {
-      return { ...blankSpec(), name: pluginName, sources: [{ kind: pluginSource } as Source] };
+      return {
+        ...blankSpec(initialMedia),
+        browseInApps: browseByDefault,
+        name: pluginName,
+        sources: [{ kind: pluginSource } as Source],
+      };
     }
-    return blankSpec();
-  }, [id, templateId, pluginSource, pluginName]);
+    return { ...blankSpec(initialMedia), browseInApps: browseByDefault };
+  }, [
+    id,
+    templateId,
+    pluginSource,
+    pluginName,
+    incoming,
+    templateName,
+    originPage,
+    originLibrary,
+    browseByDefault,
+  ]);
 
   const config = useAsync(() => api.getConfig(), []);
   const region = config.data?.catalog.region || "US";
@@ -183,6 +244,7 @@ export default function CollectionEditor() {
   useEffect(() => {
     if (
       !ready ||
+      !userEdited ||
       debouncedDraft.dKey !== dKey ||
       debouncedDraft.rev !== hydration.rev ||
       !debouncedDraft.userEdited
@@ -199,7 +261,7 @@ export default function CollectionEditor() {
       clearDraft(dKey);
       setSavedLocallyAt(null);
     }
-  }, [debouncedDraft, baseline, dKey, hydration.rev, isNew, ready]);
+  }, [debouncedDraft, baseline, dKey, hydration.rev, isNew, ready, userEdited]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -213,9 +275,51 @@ export default function CollectionEditor() {
   const update = useCallback(
     (patch: Partial<CollectionSpec>, key?: string) => {
       setUserEdited(true);
+      if ("browseInApps" in patch) setBrowseChoice(true);
       history.set({ ...history.value, ...patch }, key);
     },
     [history],
+  );
+
+  const choosingStart =
+    isNew &&
+    !templateId &&
+    !incoming &&
+    !pluginSource &&
+    !buildChosen &&
+    !includeEverything &&
+    isBlankCollectionSpec({ ...spec, name: "", browseInApps: true });
+  const focusWork = useRef<"rules" | "titles" | null>(null);
+  useEffect(() => {
+    if (choosingStart || !focusWork.current) return;
+    const picking = focusWork.current === "titles";
+    const section = document.getElementById(picking ? "sources-section" : "rules-section");
+    section?.scrollIntoView?.({ block: "start" });
+    section
+      ?.querySelector<HTMLElement>(picking ? "input[aria-label]" : "button[aria-expanded]")
+      ?.focus({ preventScroll: true });
+    focusWork.current = null;
+  }, [choosingStart]);
+  const incompleteSource = !spec.sources.some(isSourceComplete);
+  const emptyPicked = incompleteSource && spec.sources.some((s) => s.kind === "titles");
+  const missingPerson = spec.sources.some((s) => s.kind === "tmdbPerson" && !isSourceComplete(s));
+  const needsRule =
+    isNew &&
+    !templateId &&
+    !incoming &&
+    !includeEverything &&
+    (!spec.releaseMode || spec.releaseMode === "released") &&
+    spec.sources.length === 1 &&
+    spec.sources[0]?.kind === "catalog" &&
+    ![...spec.rules, ...spec.exclude].some(isRuleComplete);
+  const hidePreview = choosingStart || incompleteSource || needsRule;
+  const usagePages = [
+    ...new Map(
+      usage.data?.map((use) => [use.page, use.pageName.split(" › ")[0] ?? use.pageName]),
+    ).values(),
+  ];
+  const pages = new Intl.ListFormat(locale, { style: "long", type: "conjunction" }).format(
+    usagePages,
   );
 
   // ---- Live preview ---------------------------------------------------------
@@ -229,15 +333,23 @@ export default function CollectionEditor() {
     : hydration.key;
   const [preview, setPreview] = useState<CollectionPreview | null>(null);
   const [previewError, setPreviewError] = useState<unknown>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
+  const [resolvedRequest, setResolvedRequest] = useState("");
   const [previewNonce, setPreviewNonce] = useState(0);
+  const activeRequest = JSON.stringify([previewPrefix, activePreviewKey, previewNonce]);
+  const previewCurrent = activePreviewKey === previewKey && resolvedRequest === activeRequest;
+  const previewLoading = !hidePreview && !previewCurrent;
   useEffect(() => {
-    if (!ready || !activePreviewKey) return;
+    if (!ready || !activePreviewKey || hidePreview) {
+      setPreview(null);
+      setPreviewError(null);
+      setResolvedRequest("");
+      return;
+    }
     const ctl = new AbortController();
-    setPreviewLoading(true);
     api
       .previewCollection(JSON.parse(activePreviewKey) as CollectionSpec, ctl.signal)
       .then((p) => {
+        if (ctl.signal.aborted) return;
         setPreview(p);
         setPreviewError(null);
       })
@@ -245,27 +357,97 @@ export default function CollectionEditor() {
         if (!isAbort(e) && !ctl.signal.aborted) setPreviewError(e);
       })
       .finally(() => {
-        if (!ctl.signal.aborted) setPreviewLoading(false);
+        if (!ctl.signal.aborted) setResolvedRequest(activeRequest);
       });
     return () => ctl.abort();
-  }, [activePreviewKey, ready, previewNonce]);
+  }, [activePreviewKey, activeRequest, ready, hidePreview]);
 
   // ---- Persistence ------------------------------------------------------------
   const [saving, setSaving] = useState(false);
   const [problems, setProblems] = useState<string[]>([]);
   const [rebuilding, setRebuilding] = useState(false);
-  const [describeOpen, setDescribeOpen] = useState(false);
+  const describePrompt = search.get("describe");
+  const [describeOpen, setDescribeOpen] = useState(Boolean(describePrompt));
   const [tab, setTab] = useState<Tab>(() => {
     const section = search.get("section");
     return section === "artwork" || section === "used" ? section : "build";
   });
   const wide = useMediaQuery("(min-width: 1024px)");
+  const savedId = location.state?.savedCollection as string | undefined;
+  const origin = studioBackLink(search) ?? search.get("returnTo");
+  const originParams = new URLSearchParams(origin?.split("?")[1]);
+  const placementPage =
+    (location.state?.placementPage as string | undefined) ??
+    originParams.get("page") ??
+    recommendationContext()?.page ??
+    "home";
+  const placementViewer =
+    (location.state?.placementViewer as string | undefined) ??
+    originParams.get("editing") ??
+    (origin ? "" : String(recommendationContext()?.viewer ?? ""));
+  const placementPosition =
+    (location.state?.placementPosition as string | undefined) ??
+    originParams.get("position") ??
+    undefined;
+  const [viewerOverride, setViewerOverride] = useState<string | null>(null);
+  const viewerId = viewerOverride ?? placementViewer;
+  const { viewers } = useViewers();
+  const placementPages = useAsync(
+    () => (savedId || (summary && placementPage !== "home") ? api.pages() : Promise.resolve([])),
+    [savedId, summary, placementPage],
+  );
+  const destination = placementPages.data?.find(
+    (page) => page.key === placementPage && pageFitsCollection(page, spec),
+  );
+  const placementKey = destination?.key ?? "home";
+  const placementName = destination?.name ?? t("Home");
+  const placementHref = (collectionId: string) => {
+    const href = designerAddCollectionHref(placementKey, collectionId);
+    const context = new URLSearchParams();
+    if (viewerId) context.set("editing", viewerId);
+    if (placementPosition && placementKey === placementPage)
+      context.set("position", placementPosition);
+    return context.size ? `${href}&${context}` : href;
+  };
+  const privatePlacement = Boolean(
+    viewerId && location.state?.defaultPublished && spec.browseInApps && !browseChoice,
+  );
+  const placeSaved = async (collectionId: string, choosePage = false) => {
+    if (saving) return;
+    if (privatePlacement) {
+      setSaving(true);
+      try {
+        await api.updateCollection(collectionId, { ...spec, browseInApps: false });
+      } catch (error) {
+        toast.error(t("Couldn't save"), { description: errorMessage(error) });
+        return;
+      } finally {
+        setSaving(false);
+      }
+    }
+    navigate(
+      choosePage
+        ? addToPageHref(collectionId, {
+            viewer: viewerId,
+            page: placementPage,
+            position: placementPosition,
+          })
+        : placementHref(collectionId),
+    );
+  };
   const [pane, setPane] = useState<"edit" | "preview">("edit");
 
   const save = useCallback(
-    async (publish?: boolean) => {
-      const next = publish === undefined ? spec : { ...spec, enabled: publish };
+    async (addToPage = false) => {
+      if (saving) return;
+      const next =
+        addToPage && viewerId && !id && !browseChoice ? { ...spec, browseInApps: false } : spec;
       const found = specProblems(next);
+      if (!found.length && needsRule) {
+        setTab("build");
+        setBuildChosen(true);
+        found.push(t("Add a rule to choose titles"));
+      }
       setProblems(found);
       if (found.length) {
         toast.error(t("Not saved yet"), { description: found[0] });
@@ -286,46 +468,99 @@ export default function CollectionEditor() {
           rev: prev.rev + 1,
           key: JSON.stringify(previewableSpec(saved)),
         }));
-        toast.success(
-          publish === true ? t("Published") : publish === false ? t("Unpublished") : t("Saved"),
-          {
-            description: saved.enabled
-              ? t("{name} is live.", { name: saved.name })
-              : t("{name} is saved as a draft. Publish it when you're ready.", {
-                  name: saved.name,
+        toast.success(t("Collection saved"));
+        if (addToPage && saved.id)
+          navigate(
+            summary
+              ? placementHref(saved.id)
+              : addToPageHref(saved.id, {
+                  viewer: viewerId,
+                  page: placementPage,
+                  position: placementPosition,
                 }),
-          },
-        );
-        // "New collection…" from a Recommendations row picker: back to the
-        // page, with the new collection as the row's source.
-        const back = search.get("returnTo");
-        if (!id && saved.id && back?.startsWith("/recommendations?"))
-          navigate(`${back}${encodeURIComponent(saved.id)}`, { replace: true });
-        else if (!id && saved.id)
-          navigate(`/collections/${encodeURIComponent(saved.id)}`, { replace: true });
+            { replace: true },
+          );
+        else if (fromTemplates)
+          navigate("/collections/templates", {
+            replace: true,
+            state: { ...location.state?.templateStart, addedCollection: saved },
+          });
+        else if (!id && saved.id) {
+          const returnTo = search.get("returnTo");
+          const backParams = new URLSearchParams(returnTo?.split("?")[1]);
+          backParams.delete("add");
+          const back = returnTo?.startsWith("/recommendations?")
+            ? `?${new URLSearchParams({ back: `/recommendations?${backParams}` })}`
+            : "";
+          navigate(`/collections/${encodeURIComponent(saved.id)}${back}`, {
+            replace: true,
+            state: {
+              savedCollection: saved.id,
+              described: summary,
+              defaultPublished: saved.browseInApps && !browseChoice,
+              placementPage,
+              placementViewer: viewerId,
+              placementPosition,
+            },
+          });
+        }
         // "Edit collection" from a Recommendations row: back to that row.
         else if (studioBackLink(search)) navigate(studioBackLink(search)!);
+        else if (saved.id)
+          navigate(location.pathname + location.search, {
+            replace: true,
+            state: {
+              savedCollection: saved.id,
+              described: summary,
+              placementPage,
+              placementViewer: viewerId,
+              placementPosition,
+            },
+          });
       } catch (e) {
         toast.error(t("Couldn't save"), { description: errorMessage(e) });
       } finally {
         setSaving(false);
       }
     },
-    [spec, id, dKey, history, navigate, search],
+    [
+      summary,
+      spec,
+      id,
+      dKey,
+      history,
+      navigate,
+      search,
+      saving,
+      browseChoice,
+      needsRule,
+      placementPage,
+      placementKey,
+      viewerId,
+      placementPosition,
+      location.pathname,
+      location.search,
+      location.state,
+      fromTemplates,
+    ],
   );
 
   const rebuild = async () => {
     if (!id) return;
     setRebuilding(true);
+    const progress = toast.loading(t("Rebuilding…"));
     try {
       const r = await api.rebuildCollection(id);
       setBaseline((b) => (b ? { ...b, itemCount: r.itemCount, lastBuiltAt: r.lastBuiltAt } : b));
       history.reset({ ...spec, itemCount: r.itemCount, lastBuiltAt: r.lastBuiltAt });
       toast.success(t("Rebuilt"), {
-        description: tn(r.itemCount, "{count} title.", "{count} titles."),
+        id: progress,
+        description: spec.updates
+          ? collectionStatus(spec)
+          : tn(r.itemCount, "{count} title.", "{count} titles."),
       });
     } catch (e) {
-      toast.error(t("Rebuild failed"), { description: errorMessage(e) });
+      toast.error(t("Rebuild failed"), { id: progress, description: errorMessage(e) });
     } finally {
       setRebuilding(false);
     }
@@ -333,16 +568,8 @@ export default function CollectionEditor() {
 
   const remove = async () => {
     if (!id) return;
-    const ok = await confirmDialog({
-      title: t("Delete collection?"),
-      message: t("“{name}” disappears from Plex for everyone. This can't be undone.", {
-        name: spec.name,
-      }),
-      confirmLabel: t("Delete"),
-      tone: "danger",
-    });
-    if (!ok) return;
     try {
+      if (!(await confirmCollectionDeletion([spec]))) return;
       await api.deleteCollection(id);
       clearDraft(dKey);
       toast.success(t("Collection deleted"));
@@ -352,14 +579,28 @@ export default function CollectionEditor() {
     }
   };
 
+  const resetBuiltIn = async () => {
+    if (!id) return;
+    try {
+      const saved = await api.resetEtherCollection(id);
+      clearDraft(dKey);
+      source.setData(saved);
+      toast.success(t("Ether’s default restored"));
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  };
+
   const duplicate = () =>
     navigate(newCollectionHref(), {
       state: {
         spec: {
           ...spec,
           id: undefined,
+          addonSync: undefined,
+          builtIn: false,
           name: t("{name} (copy)", { name: spec.name }),
-          enabled: false,
+          browseInApps: true,
         },
       },
     });
@@ -367,6 +608,7 @@ export default function CollectionEditor() {
   const discardLocal = () => {
     if (!baseline) return;
     clearDraft(dKey);
+    setProblems([]);
     setRestored(null);
     setSavedLocallyAt(null);
     setUserEdited(false);
@@ -417,7 +659,30 @@ export default function CollectionEditor() {
       </div>
     );
 
-  const showEdit = wide || pane === "edit";
+  const applyRules = (draft: CollectionSpec) => {
+    setBuildChosen(true);
+    setSummary(true);
+    update({
+      sources: draft.sources,
+      rules: draft.rules,
+      exclude: draft.exclude,
+      match: draft.match,
+      sort: draft.sort,
+      sortDesc: draft.sortDesc,
+      ...(isNew
+        ? {
+            limit: draft.limit,
+            releaseMode: draft.releaseMode,
+            lookaheadDays: draft.lookaheadDays,
+            localOnly: draft.localOnly,
+          }
+        : {}),
+      mediaType: draft.mediaType,
+      name: spec.name.trim() ? spec.name : draft.name,
+      description: spec.description || draft.description,
+    });
+  };
+  const showEdit = !summary && (wide || pane === "edit");
   const showPreview = wide || pane === "preview";
 
   return (
@@ -425,123 +690,278 @@ export default function CollectionEditor() {
       <header className="shrink-0 border-b border-border bg-surface px-3 py-3 sm:px-6">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <span className="flex flex-wrap gap-1.5">
-            {spec.enabled ? (
-              <Badge variant="success">
-                <Globe2 size={11} /> {t("Published")}
-              </Badge>
-            ) : (
-              <Badge variant="secondary">{t("Draft")}</Badge>
-            )}
-            {isNew ? <Badge variant="info">{t("New")}</Badge> : null}
+            {spec.updates ? (
+              <span className="text-xs text-fg-muted">{collectionStatus(spec)}</span>
+            ) : null}
             {dirty ? <Badge variant="warning">{t("Unsaved changes")}</Badge> : null}
           </span>
           <span className="ml-auto text-xs text-fg-subtle" aria-live="polite">
             {savedLocallyAt && dirty ? (
               <>
                 <History size={11} className="mr-1 inline" />
-                {t("Draft kept on this device · {when}", { when: relativeTime(savedLocallyAt) })}
+                {t("Unsaved changes kept on this device · {when}", {
+                  when: relativeTime(savedLocallyAt),
+                })}
               </>
             ) : null}
           </span>
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          <Input
-            value={spec.name}
-            onChange={(e) => update({ name: e.currentTarget.value }, "name")}
-            placeholder={t("Name your collection")}
-            aria-label={t("Collection name")}
-            className="h-11 min-w-0 flex-1 basis-full border-transparent sm:min-w-64 sm:basis-0 bg-transparent px-1 text-xl font-semibold shadow-none hover:border-border focus-visible:border-primary sm:text-xl"
-          />
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-9"
-              onClick={() => {
-                setUserEdited(true);
-                history.undo();
-              }}
-              disabled={!history.canUndo}
-              aria-label={t("Undo")}
-              title={t("Undo (⌘Z)")}
-            >
-              <Undo2 size={16} />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-9"
-              onClick={() => {
-                setUserEdited(true);
-                history.redo();
-              }}
-              disabled={!history.canRedo}
-              aria-label={t("Redo")}
-              title={t("Redo (⇧⌘Z)")}
-            >
-              <Redo2 size={16} />
-            </Button>
-            <Button variant="ghost" size="sm" onClick={() => setDescribeOpen(true)}>
-              <Sparkles size={15} /> {t("Describe it")}
-            </Button>
-            <ActionMenu
-              label={t("Collection actions")}
-              variant="outline"
-              size="icon"
-              className="size-9"
-              items={[
-                { key: "dup", label: t("Duplicate"), icon: Copy, onSelect: duplicate },
-                {
-                  key: "rebuild",
-                  label: t("Rebuild now"),
-                  icon: RefreshCw,
-                  onSelect: () => void rebuild(),
-                  disabled: isNew || dirty,
-                },
-                {
-                  key: "unpublish",
-                  label: t("Unpublish"),
-                  icon: EyeOff,
-                  onSelect: () => void save(false),
-                  disabled: isNew || !baseline?.enabled,
-                },
-                {
-                  key: "discard",
-                  label: t("Discard unsaved changes"),
-                  icon: Undo2,
-                  onSelect: discardLocal,
-                  disabled: !dirty,
-                },
-                { key: "sep", separator: true },
-                {
-                  key: "delete",
-                  label: t("Delete"),
-                  icon: Trash2,
-                  onSelect: () => void remove(),
-                  danger: true,
-                  disabled: isNew,
-                },
-              ]}
+          <label className="min-w-0 flex-1 basis-full text-sm font-medium sm:min-w-64 sm:basis-0">
+            {t("Name")}
+            <Input
+              value={spec.name}
+              onChange={(e) => update({ name: e.currentTarget.value }, "name")}
+              placeholder={t("Name your collection")}
+              aria-label={t("Collection name")}
+              className="mt-1 h-11 w-full text-xl font-semibold"
             />
-            <>
+          </label>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {summary ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setPane("edit");
+                  setTab("build");
+                  setSummary(false);
+                }}
+              >
+                {t("Fine-tune")}
+              </Button>
+            ) : (
+              <>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-9"
+                  onClick={() => {
+                    setUserEdited(true);
+                    history.undo();
+                  }}
+                  disabled={!history.canUndo}
+                  aria-label={t("Undo")}
+                  title={t("Undo (⌘Z)")}
+                >
+                  <Undo2 size={16} />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-9"
+                  onClick={() => {
+                    setUserEdited(true);
+                    history.redo();
+                  }}
+                  disabled={!history.canRedo}
+                  aria-label={t("Redo")}
+                  title={t("Redo (⇧⌘Z)")}
+                >
+                  <Redo2 size={16} />
+                </Button>
+                {!choosingStart && (
+                  <Button variant="ghost" size="sm" onClick={() => setDescribeOpen(true)}>
+                    <Sparkles size={15} /> {t("Describe it")}
+                  </Button>
+                )}
+                <ActionMenu
+                  label={t("Collection actions")}
+                  variant="outline"
+                  size="icon"
+                  className="size-9"
+                  items={[
+                    { key: "dup", label: t("Duplicate"), icon: Copy, onSelect: duplicate },
+                    {
+                      key: "rebuild",
+                      label: t("Rebuild now"),
+                      icon: RefreshCw,
+                      onSelect: () => void rebuild(),
+                      disabled: isNew || dirty || rebuilding,
+                    },
+                    {
+                      key: "discard",
+                      label: t("Discard unsaved changes"),
+                      icon: Undo2,
+                      onSelect: discardLocal,
+                      disabled: !dirty,
+                    },
+                    { key: "sep", separator: true },
+                    ...(spec.builtIn && id?.startsWith("ether-row-")
+                      ? [
+                          {
+                            key: "reset-built-in",
+                            icon: Undo2,
+                            label: t("Reset to Ether’s default"),
+                            onSelect: () => void resetBuiltIn(),
+                          },
+                        ]
+                      : [
+                          {
+                            key: "delete",
+                            label: t("Delete"),
+                            icon: Trash2,
+                            onSelect: () => void remove(),
+                            danger: true,
+                            disabled: isNew || spec.builtIn,
+                          },
+                        ]),
+                  ]}
+                />
+              </>
+            )}
+            <Button
+              size="sm"
+              className="h-9"
+              onClick={() => void save()}
+              disabled={saving || (!dirty && !isNew)}
+            >
+              <Save size={15} />{" "}
+              {saving ? t("Saving…") : fromTemplates ? t("Save & back to Templates") : t("Save")}
+            </Button>
+            {summary && (!savedId || dirty) && (
               <Button
                 variant="outline"
                 size="sm"
                 className="h-9"
-                onClick={() => void save()}
-                disabled={saving || (!dirty && !isNew)}
+                disabled={saving}
+                onClick={() => void save(true)}
               >
-                <Save size={15} /> {saving ? t("Saving…") : t("Save")}
+                <Plus size={15} /> {t("Put on {page}", { page: placementName })}
               </Button>
-              {!spec.enabled || dirty || isNew ? (
-                <Button size="sm" className="h-9" onClick={() => void save(true)} disabled={saving}>
-                  <Globe2 size={15} /> {spec.enabled && !isNew ? t("Save & publish") : t("Publish")}
-                </Button>
-              ) : null}
-            </>
+            )}
           </div>
         </div>
+        {usagePages.length > 1 && (
+          <p className="mt-2 text-sm text-fg-muted">
+            {t("Used on {pages}. Changes apply to all of them.", { pages })}
+          </p>
+        )}
       </header>
+      {savedId === id && savedId && !dirty && (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-surface px-3 py-3 sm:px-6">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              onClick={() => void placeSaved(savedId)}
+              disabled={saving || (placementPage !== "home" && placementPages.loading)}
+            >
+              <Plus size={15} /> {t("Put on {page}", { page: placementName })}
+            </Button>
+            <div className="min-w-44">
+              <SearchSelect
+                value={viewerId || "everyone"}
+                onChange={(value) => setViewerOverride(value === "everyone" ? "" : value)}
+                ariaLabel={t("Who sees this row?")}
+                options={[
+                  { value: "everyone", label: t("Everyone") },
+                  ...(viewers ?? []).map((viewer) => ({
+                    value: String(viewer.id),
+                    label: t("Just for {viewer}", { viewer: viewer.title || viewer.username }),
+                  })),
+                ]}
+              />
+            </div>
+          </div>
+          <Button variant="ghost" disabled={saving} onClick={() => void placeSaved(savedId, true)}>
+            {t("Choose another page")}
+          </Button>
+          {privatePlacement ? (
+            <p className="w-full text-sm text-fg-muted">
+              {t("This also turns off showing the collection in everyone’s Collections tab.")}
+            </p>
+          ) : null}
+        </div>
+      )}
+      {choosingStart && tab === "build" && (
+        <div className="mx-auto w-full max-w-3xl space-y-5 p-4 sm:px-6 sm:py-10">
+          <Segmented
+            ariaLabel={t("Media type")}
+            value={spec.mediaType}
+            onChange={(mediaType) => update({ mediaType })}
+            options={[
+              { value: "movie", label: t("Movies") },
+              { value: "show", label: t("TV shows") },
+              { value: "mixed", label: t("Both") },
+            ]}
+          />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Button
+              variant="default"
+              aria-labelledby="start-describe-label"
+              aria-describedby="start-describe-description"
+              className="h-auto min-h-16 flex-col gap-1 py-3 whitespace-normal"
+              onClick={() => setDescribeOpen(true)}
+            >
+              <span id="start-describe-label" className="flex items-center gap-2">
+                <Sparkles size={17} /> {t("Describe it")}
+              </span>
+              <span id="start-describe-description" className="text-xs font-normal">
+                {t("Tell Ether what you want to watch.")}
+              </span>
+            </Button>
+            <Button
+              variant="outline"
+              aria-labelledby="start-template-label"
+              aria-describedby="start-template-description"
+              className="h-auto min-h-16 flex-col gap-1 py-3 whitespace-normal"
+              onClick={() => {
+                if (dirty) saveDraft(dKey, spec, baseline?.updatedAt);
+                navigate("/collections/templates", {
+                  state: {
+                    name: spec.name,
+                    draftKey: dKey,
+                    returnTo: search.get("returnTo"),
+                    fromLibrary: originLibrary,
+                    mediaType: spec.mediaType,
+                  },
+                });
+              }}
+            >
+              <span id="start-template-label" className="flex items-center gap-2">
+                <LayoutTemplate size={17} /> {t("Start from a template")}
+              </span>
+              <span id="start-template-description" className="text-xs font-normal">
+                {t("Pick a ready-made list and make it your own.")}
+              </span>
+            </Button>
+            <Button
+              variant="outline"
+              aria-labelledby="start-titles-label"
+              aria-describedby="start-titles-description"
+              className="h-auto min-h-16 flex-col gap-1 py-3 whitespace-normal"
+              onClick={() => {
+                focusWork.current = "titles";
+                setBuildChosen(true);
+                update({ sources: [{ kind: "titles", keys: [] }], sort: "source", limit: 0 });
+              }}
+            >
+              <span id="start-titles-label" className="flex items-center gap-2">
+                <ListPlus size={17} /> {t("Hand-pick titles")}
+              </span>
+              <span id="start-titles-description" className="text-xs font-normal">
+                {t("Search for and add each title yourself.")}
+              </span>
+            </Button>
+            <Button
+              variant="outline"
+              aria-labelledby="start-rules-label"
+              aria-describedby="start-rules-description"
+              className="h-auto min-h-16 flex-col gap-1 py-3 whitespace-normal"
+              onClick={() => {
+                focusWork.current = "rules";
+                setBuildChosen(true);
+              }}
+            >
+              <span id="start-rules-label" className="flex items-center gap-2">
+                <PencilRuler size={17} /> {t("Build with rules")}
+              </span>
+              <span id="start-rules-description" className="text-xs font-normal">
+                {t("Choose which titles to include or leave out.")}
+              </span>
+            </Button>
+          </div>
+        </div>
+      )}
 
       {restored || problems.length ? (
         <div className="shrink-0 space-y-2 border-b border-border bg-surface px-3 py-2 sm:px-6">
@@ -574,7 +994,7 @@ export default function CollectionEditor() {
         </div>
       ) : null}
 
-      {!wide ? (
+      {!summary && !wide && !choosingStart ? (
         <div className="shrink-0 border-b border-border bg-surface px-3 py-2">
           <Segmented
             ariaLabel={t("Show")}
@@ -585,7 +1005,7 @@ export default function CollectionEditor() {
               { value: "edit", label: t("Edit"), icon: <PencilRuler size={14} /> },
               {
                 value: "preview",
-                label: preview ? t("Preview · {count}", { count: preview.total }) : t("Preview"),
+                label: t("Preview"),
                 icon: <Eye size={14} />,
               },
             ]}
@@ -594,7 +1014,7 @@ export default function CollectionEditor() {
       ) : null}
 
       <div className="flex min-h-0 flex-1">
-        {showEdit ? (
+        {showEdit && (!choosingStart || tab !== "build") ? (
           <aside
             className={cn(
               "app-scroll min-h-0 overflow-y-auto bg-surface",
@@ -608,32 +1028,112 @@ export default function CollectionEditor() {
                 active={tab}
                 onSelect={(k) => setTab(k as Tab)}
                 tabs={[
-                  { key: "build", label: t("Build") },
-                  { key: "schedule", label: t("Refresh") },
-                  { key: "artwork", label: t("Artwork") },
-                  { key: "used", label: t("Used on") },
+                  { key: "build", label: t("What’s in it") },
+                  { key: "artwork", label: t("Look") },
+                  { key: "used", label: t("Where it shows") },
                 ]}
               />
+              {tab === "build" && !choosingStart && (
+                <nav
+                  aria-label={t("Jump to a section")}
+                  className="flex flex-wrap gap-x-3 gap-y-1 py-2 text-xs font-medium"
+                >
+                  {(
+                    [
+                      ["sources-section", t("Sources")],
+                      ["rules-section", t("Rules")],
+                      ["sort-section", t("Sort and limit")],
+                    ] as const
+                  ).map(([target, label]) => (
+                    <button
+                      key={target}
+                      type="button"
+                      className="text-primary hover:underline"
+                      onClick={() =>
+                        document.getElementById(target)?.scrollIntoView({ block: "start" })
+                      }
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </nav>
+              )}
             </div>
             <div className="min-w-0 p-3 sm:p-5">
-              {tab === "build" ? <BuildPanel spec={spec} update={update} region={region} /> : null}
-              {tab === "schedule" ? (
-                <SchedulePanel
-                  spec={spec}
-                  update={update}
-                  onRebuild={!isNew && !dirty ? () => void rebuild() : undefined}
-                  rebuilding={rebuilding}
-                />
+              {tab === "build" && !choosingStart ? (
+                <div className="space-y-6">
+                  <BuildPanel
+                    spec={spec}
+                    update={update}
+                    region={region}
+                    kidContext={["G", "PG"].includes(
+                      canonicalRating(
+                        viewers?.find((viewer) => String(viewer.id) === viewerId)?.ageLimit ?? "",
+                      ),
+                    )}
+                    defaultPickedOrder={
+                      isNew &&
+                      !sortChosen &&
+                      spec.sort === blankSpec().sort &&
+                      !templateId &&
+                      !incoming
+                    }
+                    onChooseSort={() => setSortChosen(true)}
+                    popularityRange={previewCurrent ? preview?.popularityRange : undefined}
+                    previewTotal={preview?.matchedTotal ?? preview?.total}
+                    onIncludeEverything={needsRule ? includeAllTitles : undefined}
+                    previewCurrent={previewCurrent && !previewError}
+                  />
+                  <SchedulePanel spec={spec} update={update} />
+                </div>
               ) : null}
               {tab === "artwork" ? (
                 <ArtworkPanel spec={spec} update={update} preview={preview?.items ?? []} />
               ) : null}
-              {tab === "used" ? <UsedOnPanel spec={spec} update={update} usage={usage} /> : null}
+              {tab === "used" ? (
+                <UsedOnPanel
+                  spec={spec}
+                  update={update}
+                  usage={usage}
+                  action={
+                    !spec.id ? (
+                      <Button disabled={saving} onClick={() => void save(true)}>
+                        <Plus size={15} /> {t("Save and add to a page…")}
+                      </Button>
+                    ) : undefined
+                  }
+                />
+              ) : null}
             </div>
           </aside>
         ) : null}
 
-        {showPreview ? (
+        {summary ? (
+          <section
+            className="app-scroll min-h-0 min-w-0 flex-1 overflow-y-auto bg-bg-subtle"
+            aria-label={t("Preview")}
+          >
+            <div className="mx-auto max-w-6xl space-y-5 p-4 sm:p-6">
+              <DescribeSummary spec={spec} locale={locale} />
+              {previewCurrent && previewError ? (
+                <ErrorPanel error={previewError} onRetry={() => setPreviewNonce((n) => n + 1)} />
+              ) : previewLoading ? (
+                <PosterSkeletons count={6} />
+              ) : preview?.items.length ? (
+                <Shelf items={preview.items} ariaLabel={t("Collection posters")} />
+              ) : (
+                <EmptyState icon={<SearchX />} title={t("No titles match")} />
+              )}
+              {previewCurrent &&
+                !previewError &&
+                preview?.warnings?.map((warning) => (
+                  <Alert key={warning} variant="warning">
+                    <AlertDescription>{warning}</AlertDescription>
+                  </Alert>
+                ))}
+            </div>
+          </section>
+        ) : showPreview && (!choosingStart || tab !== "build") ? (
           <section
             className="app-scroll min-h-0 min-w-0 flex-1 overflow-y-auto bg-bg-subtle"
             aria-label={t("Live preview")}
@@ -654,7 +1154,7 @@ export default function CollectionEditor() {
                 ) : (
                   <ArtworkPreview
                     spec={spec}
-                    items={preview?.items ?? []}
+                    items={emptyPicked ? [] : (preview?.items ?? [])}
                     size="sm"
                     className="w-20 shrink-0 sm:w-24"
                   />
@@ -671,7 +1171,7 @@ export default function CollectionEditor() {
                   ) : null}
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     {spec.browseInApps ? (
-                      <Badge variant="default">{t("Browse in apps")}</Badge>
+                      <Badge variant="default">{t("Show in Collections")}</Badge>
                     ) : null}
                     {spec.id ? (
                       <Badge variant="secondary">
@@ -693,40 +1193,66 @@ export default function CollectionEditor() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 text-sm font-semibold text-fg">
                   {t("Preview")}
-                  <span className="font-normal text-fg-muted" aria-live="polite">
-                    {preview ? tn(preview.total, "{count} title", "{count} titles") : ""}
-                  </span>
-                  {previewLoading ? <Spinner size={14} label={t("Updating preview")} /> : null}
                 </h2>
-                {preview ? (
-                  <span className="text-xs text-fg-subtle">
-                    {preview.items.length < preview.total
-                      ? t("Showing the first {count} · {ms} ms", {
-                          count: formatNumber(preview.items.length),
-                          ms: preview.tookMs,
-                        })
-                      : `${preview.tookMs} ms`}
-                  </span>
-                ) : null}
+                <span className="text-xs text-fg-muted" role="status">
+                  {!hidePreview &&
+                    (previewLoading
+                      ? t("Updating preview")
+                      : previewCurrent && preview && !previewError && previewCount(preview))}
+                </span>
               </div>
-              {preview?.warnings?.map((w) => (
-                <Alert key={w} variant="warning">
-                  <AlertDescription>{w}</AlertDescription>
+              {missingPerson && !incompleteSource && (
+                <Alert variant="info">
+                  <AlertDescription>{t("Pick a person")}</AlertDescription>
                 </Alert>
-              ))}
-              {previewError ? (
+              )}
+              {!hidePreview &&
+                previewCurrent &&
+                !previewError &&
+                preview?.warnings?.map((w) => (
+                  <Alert key={w} variant="warning">
+                    <AlertDescription>{w}</AlertDescription>
+                  </Alert>
+                ))}
+              {needsRule ? (
+                <EmptyState
+                  icon={<SearchX />}
+                  title={t("Add a rule to choose titles")}
+                  action={
+                    !wide ? (
+                      <Button variant="outline" onClick={includeAllTitles}>
+                        {t("Include everything")}
+                      </Button>
+                    ) : undefined
+                  }
+                />
+              ) : emptyPicked ? (
+                <EmptyState icon={<SearchX />} title={t("Add titles to see them here")} />
+              ) : incompleteSource ? (
+                <EmptyState
+                  icon={<SearchX />}
+                  title={
+                    missingPerson
+                      ? t("Pick a person")
+                      : t("Finish or remove the incomplete source.")
+                  }
+                />
+              ) : previewCurrent && previewError ? (
                 <ErrorPanel error={previewError} onRetry={() => setPreviewNonce((n) => n + 1)} />
               ) : !preview ? (
                 <PosterSkeletons count={18} />
-              ) : preview.items.length === 0 ? (
+              ) : preview.items.length === 0 && !previewLoading ? (
                 <EmptyState
                   icon={<SearchX />}
                   title={t("No titles match")}
                   description={t("Loosen a rule, switch “all” to “any”, or add another source.")}
                 />
               ) : (
-                <div className={cn("transition-opacity", previewLoading && "opacity-60")}>
-                  <PosterGrid items={preview.items} />
+                <div
+                  className={cn("relative transition-opacity", previewLoading && "opacity-35")}
+                  aria-hidden={previewLoading || undefined}
+                >
+                  <PosterGrid items={preview.items} caption={(item) => previewScores(item, spec)} />
                 </div>
               )}
             </div>
@@ -736,26 +1262,71 @@ export default function CollectionEditor() {
 
       <DescribeDialog
         open={describeOpen}
-        onClose={() => setDescribeOpen(false)}
-        applyLabel={t("Replace rules")}
-        onApply={(g) =>
-          update({
-            sources: g.sources,
-            rules: g.rules,
-            exclude: g.exclude,
-            match: g.match,
-            sort: g.sort,
-            sortDesc: g.sortDesc,
-            mediaType: g.mediaType,
-            name: spec.name.trim() ? spec.name : g.name,
-            description: spec.description || g.description,
-          })
-        }
-        secondary={{
-          label: t("Open as new collection"),
-          onApply: (g) => navigate(newCollectionHref(), { state: { spec: g } }),
+        initialMedia={spec.mediaType}
+        initialPrompt={describePrompt ?? undefined}
+        onClose={() => {
+          setDescribeOpen(false);
+          if (describePrompt) {
+            const next = new URLSearchParams(search);
+            next.delete("describe");
+            setSearch(next, { replace: true, state: location.state });
+          }
         }}
+        prepareSave={
+          describePrompt ? (draft) => ({ ...draft, browseInApps: browseByDefault }) : undefined
+        }
+        onSaved={
+          describePrompt && origin?.startsWith("/recommendations?")
+            ? (saved) => {
+                const query = new URLSearchParams(origin.split("?")[1]);
+                query.set("add", `collection:${saved.id}`);
+                navigate(`/recommendations?${query}`, { replace: true });
+              }
+            : undefined
+        }
+        applyLabel={isNew ? t("Use this list") : t("Create a new collection")}
+        onApply={
+          isNew
+            ? applyRules
+            : (draft) => navigate(newCollectionHref(), { state: { spec: draft, described: true } })
+        }
+        secondary={
+          isNew ? undefined : { label: t("Replace rules in this collection"), onApply: applyRules }
+        }
       />
     </section>
+  );
+}
+
+function DescribeSummary({ spec, locale }: { spec: CollectionSpec; locale: string }) {
+  const list = (rules: CollectionSpec["rules"], type: "conjunction" | "disjunction") =>
+    new Intl.ListFormat(locale, { type }).format(rules.map((rule) => describeRule(rule, true)));
+  const rules = spec.rules.filter(isRuleComplete);
+  const exclusions = spec.exclude.filter(isRuleComplete);
+  const required = exclusions
+    .filter((rule) => rule.op === "notIn" || rule.op === "isNot")
+    .map((rule) => ({ ...rule, op: rule.op === "notIn" ? ("in" as const) : ("is" as const) }));
+  const blocked = exclusions.filter((rule) => rule.op !== "notIn" && rule.op !== "isNot");
+  const any = spec.match === "any";
+  return (
+    <div className="space-y-2 rounded-xl border border-border bg-surface p-4 text-sm text-fg">
+      {!rules.length && !exclusions.length && spec.description ? <p>{spec.description}</p> : null}
+      {rules.length ? (
+        <p>
+          {t("Keep titles when {rules}.", {
+            rules: list(rules, any ? "disjunction" : "conjunction"),
+          })}
+        </p>
+      ) : null}
+      {required.length ? (
+        <p>{t("Keep titles when {rules}.", { rules: list(required, "conjunction") })}</p>
+      ) : null}
+      {blocked.length ? (
+        <p>{t("Leave titles out when {rules}.", { rules: list(blocked, "disjunction") })}</p>
+      ) : null}
+      {excludesUnrated(spec) ? (
+        <p className="text-fg-muted">{t("Unrated titles are left out")}</p>
+      ) : null}
+    </div>
   );
 }

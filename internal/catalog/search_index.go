@@ -245,6 +245,68 @@ func (c *Catalog) matchPeopleSQL(terms []string, limit int) (string, []any) {
 	return q, args
 }
 
+// MatchLibraryPeople selects people from indexed credits on titles matching
+// the same catalogue predicate as a library page. The returned key is a
+// representative in-scope credit, chosen deterministically for each person.
+func (c *Catalog) MatchLibraryPeople(ctx context.Context, f core.Filter, terms []string, limit int) ([]core.LibraryPersonCredit, error) {
+	if err := c.ensureCatalogueSources(ctx, f); err != nil {
+		return nil, err
+	}
+	where, args, err := c.browseWhere(c.viewerPaging(ctx, f))
+	if err != nil {
+		return nil, err
+	}
+	var query string
+	if f.CollectionMembers != 0 || f.IncludeKeys != nil {
+		// Join the fixed membership or the personal shelf's title keys
+		// against indexed credits before applying the person limit.
+		nameMatch := ""
+		if len(terms) > 0 {
+			names, nameArgs := c.matchPeopleSQL(terms, limit)
+			nameMatch = " AND cr.person_tmdb IN (SELECT names.person_tmdb FROM (" + strings.TrimSuffix(names, " LIMIT ?") + ") names)"
+			args = append(args, nameArgs[:len(nameArgs)-1]...)
+		}
+		query = `SELECT cr.person_tmdb, MIN(t.key)
+			FROM catalog_titles t JOIN catalog_credits cr ON cr.key=t.key
+			WHERE ` + where + ` AND cr.person_tmdb>0 AND cr.name<>''` + nameMatch + `
+			GROUP BY cr.person_tmdb ORDER BY COUNT(DISTINCT t.key) DESC, cr.person_tmdb LIMIT ?`
+	} else {
+		// As with global people search, bound the name-index candidate
+		// window independently of the number of titles in the library.
+		const candidateLimit = 500
+		names := `SELECT person_tmdb, name, credits FROM catalog_person_names
+			WHERE credits>0 ORDER BY credits DESC, person_tmdb LIMIT ?`
+		nameArgs := []any{candidateLimit}
+		if len(terms) > 0 {
+			names, nameArgs = c.matchPeopleSQL(terms, candidateLimit)
+		}
+		query = `WITH names AS (` + names + `), proofs AS (
+			SELECT names.person_tmdb, names.credits, (
+				SELECT cr.key FROM catalog_credits cr JOIN catalog_titles t ON t.key=cr.key
+				WHERE cr.person_tmdb=names.person_tmdb AND cr.name<>'' AND ` + where + `
+				ORDER BY cr.key LIMIT 1
+			) AS credit_key FROM names
+		) SELECT person_tmdb, credit_key FROM proofs WHERE credit_key IS NOT NULL
+		ORDER BY credits DESC, person_tmdb LIMIT ?`
+		args = append(nameArgs, args...)
+	}
+	args = append(args, limit)
+	rows, err := c.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.LibraryPersonCredit
+	for rows.Next() {
+		var credit core.LibraryPersonCredit
+		if err := rows.Scan(&credit.PersonID, &credit.Key); err != nil {
+			return nil, err
+		}
+		out = append(out, credit)
+	}
+	return out, rows.Err()
+}
+
 // SearchPeople returns up to limit credited people matching terms, most credited first.
 func (c *Catalog) SearchPeople(ctx context.Context, terms []string, limit int) ([]core.Person, error) {
 	if len(terms) == 0 {

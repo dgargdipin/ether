@@ -6,6 +6,7 @@ import (
 	"mime"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -176,15 +177,24 @@ func preserveProfiles(p DeviceProfile) *core.ClientCapabilityProfiles {
 func (b Builder) Build(ctx context.Context, device DeviceInfo, profile DeviceProfile, protocolInfo []string, userAgent string) (core.ClientCaps, error) {
 	c := core.ClientCaps{Protocol: device.Protocol, Product: device.Product, Platform: device.Platform, Version: device.Version, Device: device.Device, DeviceName: device.DeviceName, ClientID: device.ClientID, MaxHeight: device.MaxHeight, MaxBitrateKbps: device.MaxBitrateKbps, HDR10: device.HDR10, DolbyVision: device.DolbyVision}
 	c.Profiles = preserveProfiles(profile)
+	normalizeRokuStereoHLS(c.Protocol, c.Product, c.Profiles)
 	c.Remote, c.Download = device.Remote, device.Download
 	c.SubtitleCodecs = append([]string(nil), device.SubtitleCodecs...)
 	if device.SubtitleCodecs != nil && c.SubtitleCodecs == nil {
 		c.SubtitleCodecs = []string{}
 	}
 	c.DVProfiles = append([]int(nil), device.DVProfiles...)
-	deriveVideo(&c, profile)
 	if c.Product == "" {
 		c.Product = userAgent
+	}
+	android := clientreg.AndroidMobile(c)
+	if android && device.MaxHeight > 0 {
+		c.ExplicitMaxHeight = true
+		c.MaxHeightSource = "device capability declaration"
+	}
+	deriveVideo(&c, profile, android)
+	if android && c.MaxHeight == 0 {
+		c.MaxHeight, c.MaxHeightSource = 1080, "Android mobile fallback"
 	}
 	for _, s := range device.VideoCodecs {
 		c.VideoCodecs = add(c.VideoCodecs, s)

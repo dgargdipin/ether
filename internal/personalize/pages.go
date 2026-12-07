@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -36,6 +38,13 @@ INSERT INTO personalize_meta(k, v) SELECT 'rows-pages-v1-backup', document FROM 
 DROP TABLE personalize_home_layout;`)
 	store.Register("personalize", 9, `SELECT 1;`)
 	store.RegisterApply("personalize", 9, migrateAvailabilityRows)
+	store.RegisterAfter("personalize", "libraries")
+	store.Register("personalize", 11, `SELECT 1;`)
+	store.RegisterApply("personalize", 11, migratePagePlacement)
+	store.Register("personalize", 12, `SELECT 1;`)
+	store.RegisterApply("personalize", 12, migratePagePinOrder)
+	store.Register("personalize", 13, `SELECT 1;`)
+	store.RegisterApply("personalize", 13, migrateFeaturedBanner)
 }
 
 // MigrationState reads a one-time migration's state ("" not run).
@@ -78,7 +87,11 @@ func (s *sqlStore) loadPages(ctx context.Context) (map[core.PageKey]core.RowPage
 		if !p.Key.Valid() {
 			continue
 		}
-		out[p.Key], _ = splitAvailabilityRows(p)
+		p, _ = splitAvailabilityRows(p)
+		if len(p.ScopeRevisions) == 0 {
+			p.NormalizePins()
+		}
+		out[p.Key] = p
 	}
 	return out, rows.Err()
 }
@@ -122,12 +135,14 @@ func NewRowID() string {
 	return string(out)
 }
 
-// DefaultPage is the page Ether serves before the owner saves one:
-// Personalized with Ether's picks, no rows of its own (Home and catalogue
-// libraries). Plugin libraries are Curated over their declared shelves;
-// that page is built from the library's sources (PluginDefaultPage).
+// DefaultPage starts unsaved pages with suggested rows.
 func DefaultPage(key core.PageKey) core.RowPage {
-	return core.RowPage{Key: key, Mode: core.PagePersonalized, Picks: true, Rows: []core.Row{}}
+	p := core.RowPage{Key: key, Rows: []core.Row{}}
+	if key == core.PageHome {
+		p.Rows = starterRows(key, homeTemplate)
+		addFeaturedBanner(&p)
+	}
+	return p
 }
 
 // Pages returns every saved page.
@@ -157,32 +172,69 @@ func (e *Engine) Page(ctx context.Context, key core.PageKey) (core.RowPage, bool
 	return d, false
 }
 
-// HasSavedHomePage reports whether the Home layout has been configured.
-func (e *Engine) HasSavedHomePage() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	_, saved := e.pages[core.PageHome]
-	return saved
-}
-
 // SavePage validates and stores a page. Rows without an id get one. The
 // page's Revision must match the saved one (0 for a page never saved);
 // otherwise ErrPageConflict.
 func (e *Engine) SavePage(ctx context.Context, p core.RowPage) (core.RowPage, error) {
+	e.saveMu.Lock()
+	defer e.saveMu.Unlock()
+	return e.savePage(ctx, p, nil)
+}
+
+// SavePageVariant merges one edit scope under the same lock as whole-page saves.
+func (e *Engine) SavePageVariant(ctx context.Context, p core.RowPage, viewer int64) (core.RowPage, error) {
+	e.saveMu.Lock()
+	defer e.saveMu.Unlock()
+	return e.savePage(ctx, p, &viewer)
+}
+
+func (e *Engine) savePage(ctx context.Context, p core.RowPage, scope *int64) (core.RowPage, error) {
+	cur, saved := e.Page(ctx, p.Key)
+	if scope == nil {
+		if cur.Revision != p.Revision {
+			return p, ErrPageConflict
+		}
+		p.ScopeRevisions = nil
+		p.ScopeBaseRevision = cur.Revision + 1
+	} else {
+		if !saved {
+			cur = e.editableDefaultPage(ctx, cur)
+		}
+		var err error
+		p, err = mergePageVariant(cur, p, *scope)
+		if err != nil {
+			return p, err
+		}
+	}
+	hideNewSharedRows(cur, &p)
 	p, err := e.NormalizePage(ctx, p)
 	if err != nil {
 		return p, err
 	}
-	e.saveMu.Lock()
-	defer e.saveMu.Unlock()
-	e.mu.Lock()
-	cur, had := e.pages[p.Key]
-	e.mu.Unlock()
-	if had && cur.Revision != p.Revision || !had && p.Revision != 0 {
-		return p, ErrPageConflict
+	if scope != nil && *scope > 0 {
+		oldRows := make(map[string]core.RowPlacement, len(cur.Rows))
+		for _, row := range cur.Rows {
+			if pageRowScope(row) != *scope {
+				oldRows[row.ID] = row.Placement
+			}
+		}
+		for i := range p.Rows {
+			if placement, ok := oldRows[p.Rows[i].ID]; ok {
+				p.Rows[i].Placement = placement
+			}
+		}
 	}
-	if had && cur.Picks && !p.Picks {
-		e.carryAutomaticRowHides(ctx, cur, &p)
+	for _, row := range p.Rows {
+		if row.Source.Kind == SourceCollection {
+			if _, supported := e.opts.Collections.(interface {
+				GetSpec(context.Context, string) (*core.CollectionSpec, error)
+			}); supported && e.collectionSpec(ctx, row.Source.Param("collection", "")) == nil {
+				return p, &ValidationError{Problems: []Problem{{"rows.source", "This collection no longer exists"}}}
+			}
+		}
+	}
+	if _, err := e.bindEtherCollections(ctx, &p); err != nil {
+		return p, err
 	}
 	p.Revision++
 	p.UpdatedAt = e.now()
@@ -195,6 +247,160 @@ func (e *Engine) SavePage(ctx context.Context, p core.RowPage) (core.RowPage, er
 	e.mu.Unlock()
 	e.notify("layout")
 	return clonePage(p), nil
+}
+
+// hideNewSharedRows records an ordinary viewer override so the owner can
+// explicitly add the row later, including after turning automatic rows back on.
+func hideNewSharedRows(previous core.RowPage, next *core.RowPage) {
+	if next.Key != core.PageHome {
+		return
+	}
+	next.Rows = slices.Clone(next.Rows)
+	next.Variants = slices.Clone(next.Variants)
+	for i := range next.Variants {
+		v := &next.Variants[i]
+		if v.OnlyFixed == nil || !*v.OnlyFixed {
+			continue
+		}
+		v.Rows = slices.Clone(v.Rows)
+		for j := range next.Rows {
+			row := &next.Rows[j]
+			if !newSharedRow(previous, *row) || row.Placement.Mode == core.PlacementHide {
+				continue
+			}
+			if row.ID == "" {
+				row.ID = NewRowID()
+			}
+			i := slices.IndexFunc(v.Rows, func(o core.RowOverride) bool { return o.Row == row.ID })
+			if i < 0 {
+				v.Rows = append(v.Rows, core.RowOverride{Row: row.ID})
+				i = len(v.Rows) - 1
+			}
+			if v.Rows[i].Placement == nil {
+				v.Rows[i].Placement = &core.RowPlacement{Mode: core.PlacementHide}
+			}
+		}
+	}
+}
+
+func newSharedRow(previous core.RowPage, row core.Row) bool {
+	if mode := row.Placement.Audience.Mode; mode != "" && mode != core.AudienceEveryone {
+		return false
+	}
+	old := previous.RowByID(row.ID)
+	return old == nil || (old.Placement.Audience.Mode != "" && old.Placement.Audience.Mode != core.AudienceEveryone)
+}
+
+// Rows added in the viewer editor carry an audience of exactly that viewer.
+func pageRowScope(r core.Row) int64 {
+	a := r.Placement.Audience
+	if a.Mode == core.AudienceOnly && len(a.Viewers) == 1 {
+		return a.Viewers[0]
+	}
+	return 0
+}
+
+func mergePageVariant(cur, draft core.RowPage, viewer int64) (core.RowPage, error) {
+	base := cur.ScopeBaseRevision
+	latest := base
+	for _, revision := range cur.ScopeRevisions {
+		latest = max(latest, revision)
+	}
+	if latest != cur.Revision {
+		base = cur.Revision // Legacy documents and writes outside the scoped API.
+	}
+	match := draft.Revision
+	if match > cur.Revision || match < max(base, cur.ScopeRevisions[viewer]) {
+		return draft, ErrPageConflict
+	}
+	revisions := maps.Clone(cur.ScopeRevisions)
+	if revisions == nil {
+		revisions = make(map[int64]int64)
+	}
+	revisions[viewer] = cur.Revision + 1
+
+	p := cur
+	if viewer == 0 {
+		p.Length, p.Tuning, p.SkipHome, p.OnlyFixed = draft.Length, draft.Tuning, draft.SkipHome, draft.OnlyFixed
+	}
+	p.Rows = make([]core.Row, 0, len(cur.Rows)+len(draft.Rows))
+	incoming := make(map[string]core.Row, len(draft.Rows))
+	for _, row := range draft.Rows {
+		if row.ID != "" {
+			incoming[row.ID] = row
+		}
+	}
+	current := make(map[string]core.Row, len(cur.Rows))
+	for _, row := range cur.Rows {
+		current[row.ID] = row
+	}
+	if viewer > 0 {
+		for _, row := range draft.Rows {
+			if pageRowScope(row) != viewer {
+				continue
+			}
+			if old, found := current[row.ID]; found && pageRowScope(old) != viewer {
+				continue
+			}
+			p.Rows = append(p.Rows, row)
+		}
+		for _, row := range cur.Rows {
+			if pageRowScope(row) != viewer {
+				p.Rows = append(p.Rows, row)
+			}
+		}
+	} else {
+		for _, row := range draft.Rows {
+			to := pageRowScope(row)
+			from := pageRowScope(current[row.ID])
+			if cur.ScopeRevisions[to] > match || cur.ScopeRevisions[from] > match {
+				continue
+			}
+			p.Rows = append(p.Rows, row)
+			if !reflect.DeepEqual(current[row.ID], row) {
+				revisions[to], revisions[from] = cur.Revision+1, cur.Revision+1
+			}
+		}
+		for _, row := range cur.Rows {
+			from := pageRowScope(row)
+			to := pageRowScope(incoming[row.ID])
+			if cur.ScopeRevisions[from] > match || cur.ScopeRevisions[to] > match {
+				p.Rows = append(p.Rows, row)
+			} else if _, found := incoming[row.ID]; !found {
+				revisions[from] = cur.Revision + 1
+			}
+		}
+	}
+	p.Variants = slices.DeleteFunc(slices.Clone(cur.Variants), func(v core.PageVariant) bool { return viewer > 0 && v.Viewer == viewer })
+	if v := draft.VariantFor(viewer); v != nil {
+		merged := *v
+		if prior := cur.VariantFor(viewer); prior != nil {
+			merged.Rows = slices.Clone(v.Rows)
+			for _, o := range prior.Rows {
+				_, inDraft := incoming[o.Row]
+				if o.Row != "" && !inDraft && current[o.Row].ID != "" {
+					merged.Rows = append(merged.Rows, o)
+				}
+			}
+		}
+		p.Variants = append(p.Variants, merged)
+	}
+	// A concurrent shared edit can remove a row referenced by a viewer draft.
+	// Preserve every override that still has a row (or binds to a runtime hub).
+	rowIDs := make(map[string]bool, len(p.Rows))
+	for _, row := range p.Rows {
+		rowIDs[row.ID] = true
+	}
+	for i := range p.Variants {
+		v := &p.Variants[i]
+		v.Rows = slices.DeleteFunc(slices.Clone(v.Rows), func(o core.RowOverride) bool {
+			_, known := incoming[o.Row]
+			_, existed := current[o.Row]
+			return o.Row != "" && !rowIDs[o.Row] && (known || existed)
+		})
+	}
+	p.ScopeRevisions, p.ScopeBaseRevision = revisions, base
+	return p, nil
 }
 
 // ResetPage deletes a saved page; the seeded default applies again.
@@ -239,7 +445,7 @@ func (e *Engine) ImportPages(ctx context.Context, pages []core.RowPage) error {
 
 // OfferOnce adds a plugin row to a page the first time its source becomes
 // available (a plugin's Home-row surface, a new plugin library's shelves),
-// recording it in Page.Offered so an owner's later Hide or removal sticks.
+// recording it in Page.Offered so an owner's later removal sticks.
 // It returns whether the page changed. Pages never saved get it from their
 // default at read time, so they are left alone.
 func (e *Engine) OfferOnce(ctx context.Context, key core.PageKey, offerID string, row core.Row) (bool, error) {
@@ -257,13 +463,10 @@ func (e *Engine) OfferOnce(ctx context.Context, key core.PageKey, offerID string
 	if row.Placement.Mode == core.PlacementPinned {
 		for _, r := range p.Rows {
 			if r.Placement.Mode == core.PlacementPinned && r.Placement.Position == row.Placement.Position {
-				row.Placement.Mode, row.Placement.Position = core.PlacementShow, 0
+				row.Placement.Mode, row.Placement.Position = core.PlacementAuto, 0
 				break
 			}
 		}
-	}
-	if p.Mode == core.PageCurated && row.Placement.Mode != core.PlacementHide {
-		row.Placement.Mode, row.Placement.Position = core.PlacementShow, 0
 	}
 	p.Rows = append(p.Rows, row)
 	_, err := e.SavePage(ctx, p)
@@ -291,6 +494,7 @@ func (e *Engine) NormalizePage(ctx context.Context, p core.RowPage) (core.RowPag
 	if err := p.ValidateStructure(); err != nil {
 		return p, &ValidationError{Problems: []Problem{{"page", err.Error()}}}
 	}
+	resolved := e.resolveEtherOptions(ctx, p)
 	for i, r := range p.Rows {
 		if err := normalizeCollectionPage(p.Key, &p.Rows[i]); err != nil {
 			return p, &ValidationError{Problems: []Problem{{fmt.Sprintf("rows[%d].collectionPage", i), err.Error()}}}
@@ -304,11 +508,20 @@ func (e *Engine) NormalizePage(ctx context.Context, p core.RowPage) (core.RowPag
 		if !ok {
 			return p, &ValidationError{Problems: []Problem{{fmt.Sprintf("rows[%d].source", i), fmt.Sprintf("%q is not a row source", r.Source.Kind)}}}
 		}
-		if err := src.ValidateParams(r.Source.Params); err != nil {
+		if err := src.ValidateParams(resolved.Rows[i].Source.Params); err != nil {
 			return p, &ValidationError{Problems: []Problem{{fmt.Sprintf("rows[%d].source", i), err.Error()}}}
 		}
 		if r.Scope.PerLibrary && !src.Split {
 			return p, &ValidationError{Problems: []Problem{{fmt.Sprintf("rows[%d].scope", i), "this row can't be shown as one row per library"}}}
+		}
+		if id, _, library := p.Key.Library(); library && tvLibrarySource(src.Kind) {
+			lib, found := e.pageLibraryFor(ctx, id)
+			if !found {
+				lib.MediaType, _ = e.sectionMediaType(ctx, int(id))
+			}
+			if lib.Plugin != "" || lib.MediaType != core.TypeShow {
+				return p, &ValidationError{Problems: []Problem{{fmt.Sprintf("rows[%d].source", i), "this row fits Home and TV libraries"}}}
+			}
 		}
 		if src.HomeOnly && p.Key != core.PageHome {
 			return p, &ValidationError{Problems: []Problem{{fmt.Sprintf("rows[%d].source", i), "this row only fits Home"}}}

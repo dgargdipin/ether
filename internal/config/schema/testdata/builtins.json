@@ -161,7 +161,7 @@
             },
             {
               "help": {
-                "source": "0 derives the limit from your Usenet connections."
+                "source": "With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up."
               },
               "key": "maxStreams",
               "kind": "number",
@@ -647,6 +647,16 @@
               "kind": "bool",
               "label": {
                 "source": "Offer each source at every resolution"
+              }
+            },
+            {
+              "help": {
+                "source": "After Auto, the version menu adds the best copy it can find in each of the viewer's other audio languages, up to three. Auto does not change."
+              },
+              "key": "languageVersions",
+              "kind": "bool",
+              "label": {
+                "source": "Offer a version in each audio language"
               }
             },
             {
@@ -1933,7 +1943,7 @@
             },
             {
               "help": {
-                "source": "0 derives the limit from your Usenet connections."
+                "source": "With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up."
               },
               "key": "maxStreams",
               "kind": "number",

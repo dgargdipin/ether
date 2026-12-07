@@ -59,7 +59,7 @@ func TestFacetsAndPolicyScopedFilterResolution(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	w = call("/Items?ParentId=" + view + "&GenreIds=forbidden")
-	if w.Code != 400 {
-		t.Fatal(w.Code)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"TotalRecordCount":0`) {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }

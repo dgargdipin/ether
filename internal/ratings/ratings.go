@@ -622,6 +622,22 @@ const (
 // certification (Options.Certification) reaches titles nobody opens, such
 // as ones a library rule hides. It walks the catalogue by key and wraps.
 func (s *Service) Backfill(ctx context.Context) {
+	s.backfill(ctx, s.Queue)
+}
+
+// RefreshMissing refreshes one batch within the caller's maintenance context.
+func (s *Service) RefreshMissing(ctx context.Context) error {
+	var refreshErr error
+	s.backfill(ctx, func(t core.Title) {
+		if refreshErr != nil || ctx.Err() != nil {
+			return
+		}
+		_, refreshErr = s.refresh(s.WithSettingsSnapshot(ctx), &t)
+	})
+	return errors.Join(ctx.Err(), refreshErr)
+}
+
+func (s *Service) backfill(ctx context.Context, refresh func(core.Title)) {
 	if s.o.Unrated == nil {
 		return
 	}
@@ -636,7 +652,7 @@ func (s *Service) Backfill(ctx context.Context) {
 		return
 	}
 	queued := 0
-	for scanned := 0; queued < backfillBatch && scanned < 200; {
+	for scanned := 0; ctx.Err() == nil && queued < backfillBatch && scanned < 200; {
 		s.qmu.Lock()
 		after := s.backfillAfter
 		s.qmu.Unlock()
@@ -661,7 +677,7 @@ func (s *Service) Backfill(ctx context.Context) {
 			if bs, e := s.Cached(ctx, &t); e != nil || bs != nil {
 				continue // answered within the cache interval
 			}
-			s.Queue(t)
+			refresh(t)
 			if queued++; queued == backfillBatch {
 				return
 			}
@@ -685,11 +701,18 @@ func (s *Service) Queue(t core.Title) {
 func (s *Service) Run(ctx context.Context) {
 	backfill := time.NewTicker(backfillEvery)
 	defer backfill.Stop()
+	s.run(ctx, backfill.C)
+}
+
+// RunQueue serves title-specific requests. Bulk backfill is scheduled separately.
+func (s *Service) RunQueue(ctx context.Context) { s.run(ctx, nil) }
+
+func (s *Service) run(ctx context.Context, backfill <-chan time.Time) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-backfill.C:
+		case <-backfill:
 			s.Backfill(ctx)
 		case t := <-s.queue:
 			s.qmu.Lock()

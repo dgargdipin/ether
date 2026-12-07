@@ -103,9 +103,11 @@ type Service struct {
 	personalLineup        map[int64]time.Time
 	personalClocks        map[personalKey]*personalClock
 	broadcasts            broadcastRegistry
+	broadcastReclaimMu    sync.Mutex
 	broadcastProviders    map[string]map[string]string
 	providerWait          providerWaitQueue
 	chanSnap              channelSnapshot // decoded lineup shared by request paths (channel_cache.go)
+	guideWindowSources    guideWindowSourceCache
 	guidePreviewMu        sync.Mutex
 	guidePreview          map[string]guidePreviewEntry
 	authCache             authCache  // provider credentials for the stream path (auth.go)
@@ -242,6 +244,7 @@ func New(o Options) (*Service, error) {
 	s.personalWake = make(chan struct{}, 1)
 	s.sweepWake = make(chan struct{}, 1)
 	s.broadcasts.onAcquire = s.wakeMaintenance
+	s.broadcasts.reclaimViewers = s.reclaimAbandonedBroadcastViewers
 	s.virtualGuide.wake = make(chan struct{}, 1)
 	s.appAvailability = appAvailabilityCache{entries: make(map[appAudience]*appAvailabilityEntry), work: make(chan func(), 32)}
 	s.appAvailabilityContext, s.appAvailabilityCancel = context.WithCancel(context.Background())
@@ -254,6 +257,9 @@ func New(o Options) (*Service, error) {
 	if err := o.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM livetv_channels LIMIT 1)`).Scan(&exists); err != nil {
 		cancel()
 		return nil, err
+	}
+	if tc, ok := o.Transcoder.(*transcode.Manager); ok {
+		tc.SetLiveEncoderReclaimer(s.reclaimBroadcastCapacity)
 	}
 	s.hasChannels.Store(exists)
 	s.ReconcileEnabled()
@@ -306,7 +312,7 @@ func (s *Service) ReconcileEnabled() {
 	}
 	if !enabled {
 		s.cancel()
-		s.broadcasts.close()
+		s.closeBroadcasts()
 		s.wg.Wait()
 		s.waitVirtualGuideInflight()
 		s.mu.Lock()
@@ -325,7 +331,8 @@ func (s *Service) ReconcileEnabled() {
 		s.virtualGuide.entries = nil
 		s.virtualGuide.timeline = nil
 		s.virtualGuide.lastDemand = time.Time{}
-		s.virtualGuide.timelineDemand = time.Time{}
+		s.virtualGuide.channelDemand = nil
+		s.virtualGuide.timelineDemand = nil
 		s.virtualGuide.mu.Unlock()
 		s.running = false
 		return
@@ -425,6 +432,9 @@ func (s *Service) ChannelLogoContext(ctx context.Context, c Channel, rawURL stri
 }
 func (s *Service) Close() error {
 	s.closeOnce.Do(func() {
+		if tc, ok := s.transcoder().(*transcode.Manager); ok {
+			tc.SetLiveEncoderReclaimer(nil)
+		}
 		s.searchMu.Lock()
 		s.searchClosed = true
 		s.searchMu.Unlock()
@@ -433,7 +443,7 @@ func (s *Service) Close() error {
 		close(s.lifetimeStop)
 		<-s.lifetimeDone
 		s.cancel()
-		s.broadcasts.close()
+		s.closeBroadcasts()
 		s.wg.Wait()
 		s.waitVirtualGuideInflight()
 		s.mu.Lock()
@@ -1375,9 +1385,10 @@ func (s *Service) SavePolicy(ctx context.Context, p Policy) error {
 	return err
 }
 func (s *Service) allowed(ctx context.Context, u *core.User, c Channel, p *Programme) bool {
-	if !s.Enabled() {
-		return false
-	}
+	return s.Enabled() && s.allowedWithCatalog(ctx, u, c, p)
+}
+
+func (s *Service) allowedWithCatalog(ctx context.Context, u *core.User, c Channel, p *Programme) bool {
 	var lookup func(context.Context, core.RatingKey) (*core.Title, error)
 	if s.o.Catalog != nil {
 		lookup = s.o.Catalog.Get
@@ -1824,13 +1835,17 @@ func (s *Service) PermittedChannels(ctx context.Context, u *core.User, ids []str
 
 func (s *Service) loadProgrammePolicy(ctx context.Context, programmes map[int]Programme) (*searchPolicyCache, error) {
 	policy := newSearchPolicyCache(s)
+	return policy, policy.preloadProgrammes(ctx, programmes)
+}
+
+func (policy *searchPolicyCache) preloadProgrammes(ctx context.Context, programmes map[int]Programme) error {
 	keys := make([]core.RatingKey, 0, len(programmes))
 	for _, p := range programmes {
 		if p.policyTag == nil && p.Item.Key != 0 {
 			keys = append(keys, p.Item.Key)
 		}
 	}
-	return policy, policy.preload(ctx, keys)
+	return policy.preload(ctx, keys)
 }
 
 // programmeAt reads the single programme airing at a time. The primary key
@@ -2399,7 +2414,10 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 	if u == nil || !until.After(now) {
 		return nil, nil, fmt.Errorf("invalid on-now window")
 	}
-	ctx, _, err := s.withPolicy(ctx, u)
+	if ids != nil && core.LiveApp(ctx) == "vela" {
+		ctx = context.WithValue(ctx, homeOwnerGroupsKey{}, true)
+	}
+	ctx, policy, err := s.withPolicy(ctx, u)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2408,7 +2426,7 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 		cs, err = s.Channels(ctx)
 	} else {
 		var selected map[string]Channel
-		selected, err = s.readChannelsByIDs(ctx, ids, make(map[string]Channel, len(ids)))
+		selected, _, err = s.guideWindowChannels(ctx, ids)
 		for _, id := range ids {
 			if c, ok := selected[id]; ok {
 				cs = append(cs, c)
@@ -2418,7 +2436,7 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, idx := s.getOwnerGroupCacheState(); idx != nil {
+	if _, idx := s.getOwnerGroupCacheState(); ids == nil && idx != nil {
 		ctx = contextWithOwnerGroupIndex(ctx, idx)
 	}
 	channels := make([]Channel, 0, min(len(cs), max(limit, 1)))
@@ -2436,7 +2454,7 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 		size = min(guideChunk, 2*size)
 		chunk := make([]Channel, 0, end-start)
 		for _, c := range cs[start:end] {
-			if c.Enabled {
+			if s.audienceAllowed(ctx, u, c) {
 				chunk = append(chunk, c)
 			}
 		}
@@ -2465,17 +2483,29 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 				}
 			}
 			var current *Programme
-			if len(ps) > 0 {
+			if len(ps) > 0 && !ps[0].Start.After(now) {
 				current = &ps[0]
 			}
-			if !s.allowedProgramme(ctx, u, c, current) {
+			if !s.allowedOnNow(ctx, u, c, current) {
 				continue
 			}
 			c.StreamURL = ""
 			c.redactArchiveSource()
 			c.StreamSources = nil
 			channels = append(channels, s.personalChannel(ctx, c, u))
-			programmes = append(programmes, ps...)
+			for n := range ps {
+				p := &ps[n]
+				if p != current && !s.allowedOnNow(ctx, u, c, p) {
+					continue
+				}
+				card := *p
+				if card.Item.Rating == "" && (u.MaxContentRating != "" || policy.MaxRating != "") {
+					// A channel or group default is a rating the owner
+					// assigned. Show the same rating used for admission.
+					card.Item.Rating = s.channelContentRating(ctx, c, p)
+				}
+				programmes = append(programmes, card)
+			}
 			if limit > 0 && len(channels) >= limit {
 				return channels, programmes, nil
 			}
@@ -2805,6 +2835,13 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	if err != nil {
 		return src, err
 	}
+	// Keep legacy read-modify-write owner-group edits serialized with auto-add.
+	unlockGroups := func() {}
+	if len(src.Groups) > 0 {
+		s.ownerGroupWriteMu.Lock()
+		unlockGroups = sync.OnceFunc(s.ownerGroupWriteMu.Unlock)
+	}
+	defer unlockGroups()
 	tx, err := s.o.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return src, err
@@ -3024,6 +3061,7 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 		"programmes_unchanged", writes.ProgrammesKept, "channels_written", writes.ChannelsWritten, "channels_deleted", writes.ChannelsDeleted,
 		"guide_channels_written", writes.GuideChannelsWritten, "guide_channels_deleted", writes.GuideChannelsDeleted, "source_written", sourceWritten)
 	err = tx.Commit()
+	unlockGroups()
 	s.forgetSourceAuth(src.ID)
 	if err == nil {
 		s.wakeSourceRefresh()

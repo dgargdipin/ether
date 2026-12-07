@@ -77,6 +77,40 @@ func TestClientProfilePairsAndDelivery(t *testing.T) {
 	}
 }
 
+func TestOwnerAudioOverrideAppliesToDirectProfileOnly(t *testing.T) {
+	info := core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 1920, Height: 1080},
+		{Index: 1, Type: "audio", Codec: "truehd", Channels: 8},
+	}}
+	profile := &core.ClientCapabilityProfiles{
+		DirectPlay: []core.ClientDirectPlayProfile{{MediaType: "video", Containers: []string{"mkv"}, VideoCodecs: []string{"hevc"}, AudioCodecs: []string{"aac"}}},
+		Codecs: []core.ClientCodecProfile{{MediaType: "videoaudio", Codecs: []string{"truehd"}, Conditions: []core.ClientProfileCondition{
+			{Property: "AudioChannels", Operator: "LessThanEqual", Value: "6", Required: true},
+		}}},
+		Transcoding: []core.ClientTranscodeProfile{{MediaType: "video", Delivery: "hls", Containers: []string{"mp4"}, VideoCodecs: []string{"hevc"}, AudioCodecs: []string{"aac"}, MaxAudioChannels: "2"}},
+	}
+	b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Transcoder: profileTranscoder{}}}
+	for _, proto := range []core.Protocol{"jellyfin", "emby", "vela"} {
+		caps := transcode.ApplyForcedOverrides(core.ClientCaps{
+			Protocol: proto, DeviceName: "Soundbar TV", VideoCodecs: []string{"hevc"}, AudioCodecs: []string{"aac"},
+			Containers: []string{"mkv"}, Profiles: profile,
+		}, "", []core.ClientCapabilityOverride{{Device: "Soundbar TV", AudioCodecs: []string{"truehd"}}})
+		req := frontend.PlanRequest{Protocol: proto, Caps: caps, Intent: frontend.PlayIntent{Options: core.DecideOptions{
+			DirectPlay: true, DirectStream: true, Protocol: core.ProtocolHLS, AudioStream: 1, SubtitleStream: -1,
+		}}}
+		d, err := b.decideProfile(&core.PlaySession{Info: info}, req)
+		if err != nil || d.Kind != core.DecisionDirectPlay || d.AudioCodec != "truehd" {
+			t.Fatalf("%s: owner edit failed: %+v, %v", proto, d, err)
+		}
+		if profileDirectAllowed(profile, info, d) {
+			t.Fatalf("%s: the request profile was mutated", proto)
+		}
+		if profileDeliveryAllowed(profile, core.Decision{Container: "fmp4", VideoCodec: "hevc", AudioCodec: "truehd", AudioStream: 1, AudioCopy: true}, info, "hls") {
+			t.Fatalf("%s: the owner edit leaked into the output profile", proto)
+		}
+	}
+}
+
 func TestProfileDecisionChoosesDeclaredFallbackAndSubtitle(t *testing.T) {
 	info := core.MediaInfo{Container: "mp4", Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "hevc", Width: 1920, Height: 1080}, {Index: 1, Type: "audio", Codec: "aac"}, {Index: 2, Type: "subtitle", Codec: "hdmv_pgs_subtitle"}}}
 	profiles := &core.ClientCapabilityProfiles{DirectPlay: []core.ClientDirectPlayProfile{{MediaType: "video", Containers: []string{"mkv"}, VideoCodecs: []string{"hevc"}, AudioCodecs: []string{"aac"}}}, Transcoding: []core.ClientTranscodeProfile{{MediaType: "video", Delivery: "hls", Containers: []string{"mpegts"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}}}, Subtitles: []core.ClientSubtitleProfile{}}
@@ -901,6 +935,54 @@ func TestProfileDecisionNegotiatesAnotherAudioCodecForTrueHD(t *testing.T) {
 	d, err := b.decideProfile(&core.PlaySession{Info: info}, req)
 	if err != nil || d.VideoCopy || d.MaxHeight > 1080 || d.AudioCopy || d.AudioCodec != "ac3" || !profileDeliveryAllowed(profiles, d, info, "hls") {
 		t.Fatalf("decision %+v err=%v", d, err)
+	}
+}
+
+func TestRokuTranscodeWithRequiredOutputBitrate(t *testing.T) {
+	info := core.MediaInfo{Container: "mkv", BitrateKbps: 48000, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, FrameRate: 24, BitrateKbps: 43000,
+			DolbyVision: true, DolbyVisionProfile: 8, DolbyVisionCompatibilityID: 1, ColorTransfer: "smpte2084"},
+		{Index: 1, Type: "audio", Codec: "truehd", Channels: 8, BitrateKbps: 5000},
+		{Index: 2, Type: "subtitle", Codec: "pgs"},
+	}}
+	profiles := &core.ClientCapabilityProfiles{
+		DirectPlay: []core.ClientDirectPlayProfile{{MediaType: "video", Containers: []string{"mkv"}, VideoCodecs: []string{"hevc"}, AudioCodecs: []string{"aac"}}},
+		Transcoding: []core.ClientTranscodeProfile{
+			{MediaType: "audio", Delivery: "http", Containers: []string{"aac"}, AudioCodecs: []string{"aac"}},
+			{MediaType: "video", Delivery: "hls", Containers: []string{"ts"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac"}, MaxAudioChannels: "2",
+				Conditions: []core.ClientProfileCondition{{Property: "Height", Operator: "LessThanEqual", Value: "1080", Required: true}}},
+		},
+		Codecs: []core.ClientCodecProfile{
+			{MediaType: "video", Codecs: []string{"h264"}, Conditions: []core.ClientProfileCondition{
+				{Property: "VideoBitrate", Operator: "LessThanEqual", Value: "4000000", Required: true},
+			}},
+			{MediaType: "videoaudio", Codecs: []string{"aac"}, Conditions: []core.ClientProfileCondition{
+				{Property: "AudioProfile", Operator: "NotEquals", Value: "Main", Required: true},
+			}},
+		},
+	}
+	req := frontend.PlanRequest{Protocol: "jellyfin",
+		Caps: core.ClientCaps{Protocol: "jellyfin", Product: "Jellyfin Roku", Profiles: profiles,
+			Containers: []string{"mkv"}, VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac"}},
+		Intent: frontend.PlayIntent{Options: core.DecideOptions{
+			DirectPlay: true, DirectStream: true, AudioStream: 1, SubtitleStream: 2,
+		}},
+	}
+	b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Transcoder: profileTranscoder{}}}
+	d, err := b.decideProfile(&core.PlaySession{Info: info}, req)
+	videoKbps, _ := transcode.EncodedBitrates(info, d)
+	if err != nil || d.Kind != core.DecisionTranscode || d.VideoCodec != "h264" || d.AudioCodec != "aac" ||
+		d.AudioChannels != 2 || !d.BurnSubtitles || !d.ToneMap || d.MaxHeight > 1080 || videoKbps > 4000 {
+		t.Fatalf("decision %+v err=%v", d, err)
+	}
+
+	// Roku's disallow-remux mode removes h264 from its declarations but
+	// leaves the same decoder under its MPEG4 AVC name.
+	profiles.Transcoding[1].VideoCodecs = []string{"mpeg4 avc"}
+	req.Intent.Options.DirectPlay, req.Intent.Options.DirectStream = false, false
+	d, err = b.decideProfile(&core.PlaySession{Info: info}, req)
+	if err != nil || d.Kind != core.DecisionTranscode || d.VideoCodec != "h264" || !profileDeliveryAllowed(profiles, d, info, "hls") {
+		t.Fatalf("MPEG4 AVC alias: decision %+v err=%v", d, err)
 	}
 }
 

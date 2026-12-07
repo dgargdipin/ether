@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -69,6 +70,12 @@ func (c *Catalog) RecentPage(ctx context.Context, q core.BrowseQuery, kinds []co
 	keys := `SELECT key,stamp FROM (` + strings.Join(branches, ` UNION ALL `) + `) recent ORDER BY stamp DESC,key ASC LIMIT ? OFFSET ?`
 	rows, err := c.queryTitles(ctx, `SELECT `+prefixedCols("t")+` FROM (`+keys+`) page JOIN catalog_titles t ON t.key=page.key ORDER BY page.stamp DESC,t.key ASC`, args...)
 	return core.Page{Items: rows, Total: total}, err
+}
+
+// continueFinishedSQL mirrors the watch-state eligibility rule for
+// catalogue queries that select and page resume candidates in SQL.
+func continueFinishedSQL(alias string) string {
+	return fmt.Sprintf("(%[1]s.view_count>0 OR (%[1]s.duration_ns>0 AND %[1]s.view_offset_ns >= %[2]g*%[1]s.duration_ns))", alias, core.WatchedThreshold)
 }
 
 // PlexOnDeckPage starts with the viewer's indexed watch rows, chooses one
@@ -148,17 +155,20 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 )`
 		args = append([]any{uid, since.UnixNano(), uid, since.Unix(), uid}, visibleArgs...)
 	}
-	const rest = `, ranked AS (
- SELECT active.*,ROW_NUMBER() OVER(PARTITION BY entity ORDER BY CASE WHEN view_offset_ns>0 AND view_count=0 THEN 0 ELSE 1 END,last_viewed_at DESC,rating_key DESC) AS n,
+	resumable := "view_offset_ns>0 AND NOT " + continueFinishedSQL("active")
+	rest := `, ranked AS (
+ SELECT active.*,(` + resumable + `) AS resumable,
+ ROW_NUMBER() OVER(PARTITION BY entity ORDER BY CASE WHEN ` + resumable + ` THEN 0 ELSE 1 END,last_viewed_at DESC,
+ CASE WHEN ` + resumable + ` THEN updated_at ELSE 0 END DESC,rating_key DESC) AS n,
  MAX(last_viewed_at) OVER(PARTITION BY entity) AS latest
  FROM active
 ), chosen AS MATERIALIZED (
- SELECT CASE WHEN entity<2000000000000000 OR (view_offset_ns>0 AND view_count=0) THEN rating_key ELSE (
+ SELECT CASE WHEN entity<2000000000000000 OR resumable THEN rating_key ELSE (
  SELECT e.key FROM catalog_titles e CROSS JOIN catalog_titles t WHERE t.key=e.show_key AND e.show_key=ranked.entity AND e.type='episode' AND e.season>0 AND e.episode>0 AND e.key>ranked.rating_key
  AND (e.released_ts=0 OR e.released_ts<=?)
- AND NOT EXISTS(SELECT 1 FROM state_watch watched WHERE watched.user_id=? AND watched.rating_key=e.key AND watched.view_count>0)
+ AND NOT EXISTS(SELECT 1 FROM state_watch watched WHERE watched.user_id=? AND watched.rating_key=e.key AND ` + continueFinishedSQL("watched") + `)
  AND /*nextVisible*/ ORDER BY e.key LIMIT 1) END AS key,last_viewed_at AS stamp,updated_at AS updated,entity,latest
- FROM ranked WHERE n=1 AND (entity>=2000000000000000 OR view_offset_ns>0)
+ FROM ranked WHERE n=1 AND (entity>=2000000000000000 OR resumable)
  AND NOT EXISTS(SELECT 1 FROM state_continue_hidden hidden WHERE hidden.user_id=? AND hidden.item_key=ranked.entity)
  AND NOT EXISTS(SELECT 1 FROM personalize_discovery_hidden hidden WHERE hidden.user_id=? AND hidden.item_key=ranked.entity)
 )`

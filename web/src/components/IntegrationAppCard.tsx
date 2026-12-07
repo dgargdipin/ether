@@ -1,5 +1,5 @@
 import { buttonVariants, cn, Switch } from "@braedonsaunders/appkit-ui";
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, Plug } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { t } from "../i18n";
@@ -21,6 +21,7 @@ import { t } from "../i18n";
  *   identity: IntegrationAppIdentity;
  *   logo?: ReactNode;
  *   description: string;
+  sourceLabel?: string;
   details?: ReactNode;
  *   status?: ReactNode;
  *   enabled?: boolean;
@@ -28,6 +29,7 @@ import { t } from "../i18n";
  *   configureHref?: string;
  *   onConfigure?: () => void;
  *   configureLabel?: string;
+  configureDisabled?: boolean;
  *   toggleLabel?: string;
  *   label?: string;
  *   disabled?: boolean;
@@ -48,10 +50,11 @@ interface IntegrationAppCardProps {
   /**
    * Caller-supplied brand mark. Never derived from `identity.id`.
    * Omit it only when no real mark exists; the card then shows a neutral
-   * monogram of `identity.name`, not a drawn logo.
+   * plug icon.
    */
   logo?: ReactNode;
   description: string;
+  sourceLabel?: string;
   details?: ReactNode;
   /** Caller-owned live status (a Badge, health, or text). Not interpreted. */
   status?: ReactNode;
@@ -71,6 +74,7 @@ interface IntegrationAppCardProps {
   onConfigure?: () => void;
   /** Visible configure label. Defaults to "Configure". */
   configureLabel?: string;
+  configureDisabled?: boolean;
   /**
    * Accessible name of the switch. Defaults to "{app} enabled" with
    * `identity.name`.
@@ -86,16 +90,6 @@ interface IntegrationAppCardProps {
   action?: ReactNode;
 }
 
-function monogram(name: string) {
-  return name
-    .trim()
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((part) => part[0] ?? "")
-    .join("")
-    .toUpperCase();
-}
-
 const configureClass = buttonVariants({ variant: "outline", size: "sm" });
 
 /** One branded product card. Render inside a list item or a grid cell. */
@@ -103,6 +97,7 @@ export function IntegrationAppCard({
   identity,
   logo,
   description,
+  sourceLabel,
   details,
   status,
   enabled,
@@ -110,6 +105,7 @@ export function IntegrationAppCard({
   configureHref,
   onConfigure,
   configureLabel,
+  configureDisabled,
   toggleLabel,
   label,
   disabled,
@@ -130,14 +126,15 @@ export function IntegrationAppCard({
       aria-busy={busy || undefined}
       data-app-id={identity.id}
       data-setting={identity.id}
-      className="flex h-full flex-col rounded-xl border border-border bg-surface p-5"
+      className="flex h-full min-w-0 flex-col rounded-xl border border-border bg-surface p-5"
     >
       <div className="flex items-start gap-3">
         <span className="flex size-11 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-bg-subtle text-sm font-semibold text-fg-muted [&_img]:size-7 [&_img]:object-contain [&_svg]:size-7">
-          {logo ?? monogram(identity.name)}
+          {logo ?? <Plug aria-hidden />}
         </span>
         <div className="min-w-0 flex-1 space-y-1">
-          <h3 className="font-semibold text-fg">{identity.name}</h3>
+          <h3 className="font-semibold text-fg [overflow-wrap:anywhere]">{identity.name}</h3>
+          {sourceLabel ? <p className="text-xs text-fg-muted">{sourceLabel}</p> : null}
           {status ? <div className="flex flex-wrap gap-1">{status}</div> : null}
         </div>
         {showSwitch ? (
@@ -151,7 +148,9 @@ export function IntegrationAppCard({
         ) : null}
       </div>
       <div className="mt-3 flex-1 space-y-1 text-sm text-fg-muted">
-        <p>{description}</p>
+        <p className="sm:truncate" title={description}>
+          {description}
+        </p>
         {details}
       </div>
       {configureContent || action ? (
@@ -165,7 +164,7 @@ export function IntegrationAppCard({
             <button
               type="button"
               className={cn(configureClass)}
-              disabled={busy}
+              disabled={busy || configureDisabled}
               onClick={onConfigure}
             >
               {configureContent}

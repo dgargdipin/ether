@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/logredact"
@@ -11,8 +12,17 @@ import (
 
 // rescueCandidates is the single discovery/ranking path for both empty-search
 // and failed-health rescues. It never reconsiders already observed releases.
-func (s *Service) rescueCandidates(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, seen []core.Release, trace *Trace, pinID string) ([]candidate, []core.Release, bool, error) {
-	rescued, path := s.searchRescue(ctx, search)
+func (s *Service) rescueCandidates(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, seen []core.Release, trace *Trace, pinID, trigger string) ([]candidate, []core.Release, bool, error) {
+	started := time.Now()
+	rescueCtx := ctx
+	if pool, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool); pool != nil && !pool.playDeadline.IsZero() {
+		var cancel context.CancelFunc
+		rescueCtx, cancel = context.WithDeadline(ctx, pool.playDeadline)
+		defer cancel()
+	}
+	rescued, path := s.searchRescue(rescueCtx, search)
+	trace.RescueTrigger = trigger
+	trace.RescueDuration = time.Since(started)
 	if path != "" {
 		trace.Discovery = append(trace.Discovery, DiscoveryTrace{Path: path, Count: len(rescued), Rescue: true})
 	}

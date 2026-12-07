@@ -37,6 +37,7 @@ export function ToolbarPicker<T extends string>({
   footer,
   side,
   matchWidth,
+  maxHeight = 352,
 }: {
   id?: string;
   value: T;
@@ -57,6 +58,8 @@ export function ToolbarPicker<T extends string>({
   side?: "top" | "bottom";
   /** Make the menu exactly as wide as a full-width trigger. */
   matchWidth?: boolean;
+  /** Maximum menu height in pixels (defaults to 352). */
+  maxHeight?: number;
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
@@ -65,7 +68,7 @@ export function ToolbarPicker<T extends string>({
     align: "start" | "end";
     side: "top" | "bottom";
     height: number;
-  }>({ align: "start", side: side ?? "bottom", height: 352 });
+  }>({ align: "start", side: side ?? "bottom", height: maxHeight });
   // The menu is portalled to <body>, so a full-width trigger hands its width
   // over as a custom property the menu's width class reads.
   const measure = () => {
@@ -74,12 +77,12 @@ export function ToolbarPicker<T extends string>({
       const width = matchWidth ? rect.width : Math.min(288, window.innerWidth - 16);
       const above = rect.top - 12;
       const below = window.innerHeight - rect.bottom - 12;
-      const expected = Math.min(352, options.length * 44 + (showSearch ? 44 : 0));
+      const expected = Math.min(maxHeight, options.length * 44 + (showSearch ? 44 : 0));
       const nextSide = side ?? (below < expected && above > below ? "top" : "bottom");
       const next = {
         align: rect.left + width > window.innerWidth - 8 ? ("end" as const) : ("start" as const),
         side: nextSide,
-        height: Math.max(48, Math.min(352, nextSide === "top" ? above : below)),
+        height: Math.max(48, Math.min(maxHeight, nextSide === "top" ? above : below)),
       };
       setPlacement((previous) =>
         previous.align === next.align &&
@@ -109,7 +112,7 @@ export function ToolbarPicker<T extends string>({
       window.removeEventListener("resize", measure);
       window.removeEventListener("scroll", measure, true);
     };
-  }, [open, side, matchWidth, options.length, showSearch]);
+  }, [open, side, matchWidth, maxHeight, options.length, showSearch]);
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase();
     if (!needle) return options;
@@ -177,7 +180,7 @@ export function ToolbarPicker<T extends string>({
       <div
         role="menu"
         aria-label={ariaLabel}
-        className="max-h-[22rem] overflow-y-auto"
+        className="overflow-y-auto"
         style={{ maxHeight: placement.height }}
       >
         {showSearch ? (

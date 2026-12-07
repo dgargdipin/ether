@@ -39,8 +39,10 @@ type encoderConfig struct {
 }
 
 type videoSpec struct {
-	URL  string
-	Loop bool
+	URL      string
+	Loop     bool
+	Still    bool
+	StillPTS float64 // absolute clip timestamp for the warm popup frame
 	// Audio is true when the clip carries an audio stream (FFmpeg's 0:a:0).
 	// Without it the encoder substitutes silence.
 	Audio bool
@@ -533,6 +535,9 @@ func buildFFmpegArgs(cfg encoderConfig, accel string, canvasW, canvasH int, v vi
 			"-flags", "low_delay",
 			"-re",
 		)
+		if v.Still {
+			args = append(args, "-seek_timestamp", "1", "-ss", strconv.FormatFloat(v.StillPTS, 'f', 6, 64))
+		}
 		if v.Loop {
 			args = append(args, "-stream_loop", "-1")
 		}
@@ -575,8 +580,12 @@ func buildFFmpegArgs(cfg encoderConfig, accel string, canvasW, canvasH int, v vi
 		// 2048:2049 sample aspect, and the overlay filter then emits a 1367
 		// pixel wide frame that libx264 refuses; the run failed and fell back
 		// to overlay-only output, which is solid black.
-		bgChain := fmt.Sprintf("[0:v]fps=%d:start_time=0,scale=%d:%d:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[bg]",
-			cfg.FPS, cfg.OutWidth, cfg.OutHeight, cfg.OutWidth, cfg.OutHeight)
+		background := "[0:v]"
+		if v.Still {
+			background += "trim=end_frame=1,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=-1,"
+		}
+		bgChain := fmt.Sprintf("%sfps=%d:start_time=0,scale=%d:%d:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[bg]",
+			background, cfg.FPS, cfg.OutWidth, cfg.OutHeight, cfg.OutWidth, cfg.OutHeight)
 		var filterGraph string
 		if canvasW == cfg.OutWidth && canvasH == cfg.OutHeight {
 			filterGraph = bgChain + ";[1:v]setsar=1[ov];[bg][ov]overlay=0:0:eof_action=repeat:shortest=0,format=yuv420p[v]"

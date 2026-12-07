@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/json"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,15 +44,16 @@ type detailVariantUserKey struct {
 }
 
 type detailVariantCacheKey struct {
-	Title          detailVariantTitleKey
-	User           *detailVariantUserKey
-	Client         core.ClientCaps
-	PlayedRelease  string
-	PlayedSelector string
-	Prefer         string
-	Exclude        []string
-	Limit          int
-	Slots          bool
+	Title                   detailVariantTitleKey
+	User                    *detailVariantUserKey
+	Client                  core.ClientCaps
+	PlayedRelease           string
+	PlayedSelector          string
+	PresentedAudioLanguages []string
+	Prefer                  string
+	Exclude                 []string
+	Limit                   int
+	Slots                   bool
 
 	ClientDeliveryBudgetKbps int
 }
@@ -66,13 +69,14 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 			Countries: req.Title.Countries,
 			Search:    searchRequestFor(req.Title),
 		},
-		Client:         req.Client,
-		PlayedRelease:  req.PlayedRelease,
-		PlayedSelector: req.PlayedSelector,
-		Prefer:         req.Prefer,
-		Exclude:        req.Exclude,
-		Limit:          limit,
-		Slots:          slots,
+		Client:                  req.Client,
+		PlayedRelease:           req.PlayedRelease,
+		PlayedSelector:          req.PlayedSelector,
+		PresentedAudioLanguages: req.PresentedAudioLanguages,
+		Prefer:                  req.Prefer,
+		Exclude:                 req.Exclude,
+		Limit:                   limit,
+		Slots:                   slots,
 	}
 	if req.User != nil {
 		ck.User = &detailVariantUserKey{
@@ -84,16 +88,76 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 			SubtitleLanguages: req.User.SubtitleLanguages,
 		}
 	}
+	// Gob preserves server-only caps, but walks maps in random order.
+	// Put the decoder maps in the deterministic JSON portion of the key.
+	decoderMaps := []any{ck.Client.VideoProfiles, ck.Client.VideoLevels, ck.Client.VideoMaxHeights}
+	ck.Client.VideoProfiles, ck.Client.VideoLevels, ck.Client.VideoMaxHeights = nil, nil, nil
 	var keyBuf bytes.Buffer
 	if err := gob.NewEncoder(&keyBuf).Encode(ck); err != nil {
 		return [32]byte{}, err
 	}
 	videoOff, remoteCap := s.transcodeSettingsFor(req.Client)
-	encoded, err := json.Marshal([]any{keyBuf.Bytes(), s.qualityCfg(), s.resolverCfg(), videoOff, remoteCap})
+	encoded, err := json.Marshal([]any{keyBuf.Bytes(), decoderMaps, s.qualityCfg(), s.resolverCfg(), videoOff, remoteCap})
 	if err != nil {
 		return [32]byte{}, err
 	}
 	return sha256.Sum256(encoded), nil
+}
+
+// Playback can hand its strict ranking to the menu when both read the same
+// pool and policy. Admission and the relaxed higher-version pool stay separate.
+type versionRanking struct {
+	results []core.Release
+	ranked  []candidate
+	until   time.Time
+}
+
+func (s *Service) versionRankingKey(req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, pinID string) ([32]byte, bool) {
+	videoOff, _ := s.transcodeSettingsFor(req.Client)
+	if videoOff || req.Client.Protocol != "vela" || req.Client.Download || !core.IsAutoVersionSelector(req.Prefer) ||
+		req.PreferredOnly || pinID != "" || len(req.Exclude)+len(req.ExcludeReleases) != 0 {
+		return [32]byte{}, false
+	}
+	req.Prefer, req.PlayedRelease, req.PlayedSelector, req.PresentedAudioLanguages = "", "", "", nil
+	detail, err := s.detailVariantKey(req, 0, true)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	// Normalize transient request flags. Search results themselves are
+	// checked separately, including their targets and metadata.
+	search.Fresh = false
+	raw, err := json.Marshal([]any{detail, search, profile})
+	return sha256.Sum256(raw), err == nil
+}
+
+func (s *Service) readVersionRanking(key [32]byte, results []core.Release) ([]candidate, bool) {
+	s.bgMu.Lock()
+	rank, ok := s.versionRankings[key]
+	s.bgMu.Unlock()
+	if !ok || !s.now().Before(rank.until) || !reflect.DeepEqual(rank.results, results) {
+		return nil, false
+	}
+	return slices.Clone(rank.ranked), true
+}
+
+func (s *Service) storeVersionRanking(key [32]byte, results []core.Release, ranked []candidate) {
+	now := s.now()
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if s.bgClosed {
+		return
+	}
+	if s.versionRankings == nil {
+		s.versionRankings = make(map[[32]byte]versionRanking)
+	}
+	for k, rank := range s.versionRankings {
+		if !now.Before(rank.until) {
+			delete(s.versionRankings, k)
+		}
+	}
+	if len(s.versionRankings) < 16 {
+		s.versionRankings[key] = versionRanking{slices.Clone(results), slices.Clone(ranked), now.Add(15 * time.Second)}
+	}
 }
 
 func (s *Service) detailVariantTTL(versions []core.ReleaseVariant) time.Duration {
@@ -150,6 +214,25 @@ func (s *Service) cacheDetailVariants(req core.ResolveRequest, limit int, slots 
 		variants:  cloneDetailVariants(versions),
 		until:     now.Add(ttl),
 	}
+}
+
+// cachedSlotMenu reuses a ranked menu on cheap list reads without running
+// ranking or scheduling one worker per listed title.
+func (s *Service) cachedSlotMenu(req core.ResolveRequest, limit int) []core.ReleaseVariant {
+	if req.Title == nil || !s.resolverCfg().LanguageVersions {
+		return nil
+	}
+	key, err := s.detailVariantKey(req, limit, true)
+	if err != nil {
+		return nil
+	}
+	now := s.now()
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if entry := s.detailVariants[key]; entry != nil && now.Before(entry.until) {
+		return cloneDetailVariants(entry.variants)
+	}
+	return nil
 }
 
 func (s *Service) detailVariantRead(req core.ResolveRequest, limit int, slots bool) ([]core.ReleaseVariant, error) {
@@ -270,6 +353,7 @@ func (s *Service) RefreshDetailVariants() {
 		return
 	}
 	s.bgMu.Lock()
+	clear(s.versionRankings)
 	for _, v := range s.detailVariants {
 		if !v.pending {
 			v.until = time.Time{}
@@ -285,6 +369,7 @@ func (s *Service) InvalidateDetailVariants() {
 		return
 	}
 	s.bgMu.Lock()
+	clear(s.versionRankings)
 	for k, v := range s.detailVariants {
 		if !v.pending {
 			delete(s.detailVariants, k)

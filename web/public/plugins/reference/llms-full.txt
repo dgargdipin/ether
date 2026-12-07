@@ -129,7 +129,7 @@ See the complete content-kind guide below. Start with a bounded browse page, sta
 
 ### Reporting a route failure
 
-Return a non-2xx response with a body such as `{"error":{"code":"rate_limited","message":"The catalogue service is rate limiting requests","retryAfterSeconds":300}}`. Ether recognizes `auth`, `rate_limited`, `upstream_unavailable`, `not_found` and `invalid_settings`. Use one owner-facing sentence and omit credentials and URLs. Map upstream 401/403 to `auth` even if the route itself returns 502. Send `Retry-After` or a positive `retryAfterSeconds` when known. Return 501 if the optional changes route is unimplemented.
+Return a non-2xx response with a body such as `{"error":{"code":"rate_limited","message":"The catalogue service is rate limiting requests","retryAfterSeconds":300}}`. Ether recognizes `auth`, `rate_limited`, `upstream_unavailable`, `not_found` and `invalid_settings`. Use one owner-facing sentence and omit credentials and URLs. Map upstream 401/403 to `auth` even if the route itself returns 502. HTTP 429, HTTP 503, either upstream code, or `error.retryable: true` marks a temporary upstream failure. Ether shows the message in plugin health and backs off without counting the response toward auto-disable. Send `Retry-After` (seconds or HTTP date) or a positive `error.retryAfterSeconds` when known. Ether caps the backoff at five minutes. Return 501 if the optional changes route is unimplemented.
 
 ## Screens and surfaces
 
@@ -326,7 +326,7 @@ Generated validators, transport error mapping, and runtime fault definitions bel
 
 ## Key/value storage
 
-Plugin-scoped string values survive instance restarts. Missing get returns null in JS; Go also returns a found flag. Use prefixes for list, and call usage() to inspect `{bytes, keys, quotaBytes, quotaKeys}` (values plus 256 bytes per key, capped at 50 MiB and 10,000 keys) before writing user state such as game saves alongside a catalogue index. Remote values are capped at 5 MiB, with the per-plugin quota also enforced. Never store secrets here.
+Plugin-scoped string values survive instance restarts. Missing get returns null in JS; Go also returns a found flag. Use prefixes for list, and call usage() to inspect `{bytes, keys, quotaBytes, quotaKeys}` (values plus 256 bytes per key, capped at 50 MiB and 10,000 keys) before writing viewer state such as bookmarks alongside a catalogue index. Remote values are capped at 5 MiB, with the per-plugin quota also enforced. Never store secrets here.
 
 ```ts
 const usage = ether.kv.usage();
@@ -623,7 +623,7 @@ This index includes every generated declaration, schema field table, runtime bin
 
 Hosted and remote clients can keep large data in the host's existing library
 blob cache, reading only the metadata or descriptor bytes the plugin itself must parse.
-Big media (streams, ROMs, disc images, firmware downloads) never goes through
+Big media (streams, archive downloads, disc images) never goes through
 `cache.read`, `archive.open`, or `archive.read` — Ether streams cached blobs and archive
 members directly to clients itself (for example via frontend `{ blob: { libraryKey, ref, memberIndex } }`
 descriptors in `internal/plugins/frontend_blob.go` and `frontend.streamURL`); these calls
@@ -634,7 +634,7 @@ const limits = await ctx.ether.runtime!.limits();
 const readBudget = limits.readBytes ?? 8 * 1024 * 1024; // clamp(memoryBytes / 4, 8 MiB, 512 MiB)
 const cached = await ctx.ether.http.fetchToCache!({
   url: "https://datasets.example/platform.zip",
-  libraryKey: "pk-community-example-library-games", // this plugin's own library
+  libraryKey: "pk-community-example-library-assets", // this plugin's own library
   name: "platform.zip",
 });
 const members = await ctx.ether.archive!.list(cached.blob);
@@ -967,7 +967,7 @@ the `catalog_provider` / `kind_resolver` capabilities (plus optional
 ```
 
 Rules that will bite if ignored: at least one level must be
-`playable`; facet fields must be `indexed` (except `people`, which is
+`playable` or `launchable`. Facet fields must be `indexed` (except `people`, which is
 always indexed); `enum` fields declare a closed `enum` list, while
 `strings` fields may declare an optional `values` vocabulary shown in the
 rules editor even before any item carries them; field keys may not reuse
@@ -1002,6 +1002,51 @@ uses the existing numeric field index for the ordered browse. Use
 filtered count. Field sorts are available to frontend adapters, the console,
 and Vela. Text search uses relevance order, and Plex clients continue to use
 their existing sort options.
+
+### Per-level presentation
+
+A level can declare how cards and detail pages present its items.
+
+```json
+{
+  "key": "album",
+  "label": "Album",
+  "container": true,
+  "presentation": {
+    "cardShape": "square",
+    "viewerActions": ["favorite", "playlist"],
+    "detailFacts": [
+      { "field": "year", "label": "Year" },
+      { "field": "labelName", "label": "Record label" }
+    ]
+  }
+}
+```
+
+- `cardShape` overrides the library card shape for items at this level.
+  Values are `poster`, `landscape`, and `square`. Landscape artwork uses
+  the item's `thumb` or `backdrop` when available and keeps a supplied
+  `poster` available separately. Omit the field to inherit the library
+  defaults.
+- `viewerActions` is an allowlist of `watched`, `favorite`, `watchlist`,
+  `rating`, `resume`, `playlist`, and `download`. Rating includes both thumbs.
+  Resume refers to removing an item from Continue, independently of playback.
+  An omitted list keeps the client's defaults. An empty list hides all of
+  these actions. Client capabilities and viewer permissions still apply.
+- `detailFacts` lists declared item fields, `year`, or `released` in display
+  order. Each label can be a literal or a `$t:` translation key. Ether omits
+  missing values and formats present values as strings. An omitted list keeps
+  the existing field-level `fact` behavior. An empty list hides those facts
+  at this level.
+
+Vela library responses expose `levels[]` with each level's `key`, `label`,
+effective `media`, optional `role`, effective `parent` when applicable,
+and optional `presentation`. Plugin titles carry `libraryId` (the owning
+library's string ID), `level` (the level key) and optional `presentation`.
+On a title, `presentation.detailFacts` contains ordered
+`{field,label,value}` entries. Plex, Jellyfin, and Emby keep their native
+layouts and controls. Existing thumb and backdrop slots can carry landscape
+art, including a landscape fallback when there is no poster.
 
 ### Library presentation, sub-tabs, sorts and facets in Vela
 
@@ -1046,6 +1091,7 @@ their existing sort options.
       ]
     }
     ```
+- The owner console names facet filters and custom sorts using the corresponding `fields[].label`. Use literal text or a `$t:<key>` reference in the plugin’s strings. The console uses its selected language, falls back to the plugin’s English, and humanizes the field key when no label resolves.
 - `browse.sorts` and `browse.facets`: surfaced directly on `GET /vela/v0/libraries` under `browse.sorts` and `browse.filters.facets` (with `"lastViewed"` always available for recently watched ordering). Facet values are paged at `GET /vela/v0/libraries/{id}/facets/{field}` (`int`, `date`, and `duration` fields are served as discrete buckets — years for `date`, duration ranges for `duration`, and distinct integers up to 50 or ranges above 50) and filtered with repeatable `facet.<field>=<bucketId>` on `GET /vela/v0/libraries/{id}/items` alongside in-library `query=`.
 - Recommended rows (`GET /vela/v0/libraries/{id}/rows`):
   - Accepts optional `?tab=<tabKey>` to query a specific `"recommended"` tab's shelves. An unknown `tab` id answers `404` (`not_found`), and a tab whose `kind` is not `"recommended"` answers `400` (`unsupported_library_query`).
@@ -1070,6 +1116,33 @@ their existing sort options.
     - `purpose` (optional): what the shelf is for, so apps can draw it their own way and keep its titles out of other rows: `recentContexts` (a "Jump back in" of albums, playlists and artists the viewer played) or `liked` (the viewer's liked items, such as Liked songs with `filters: [{ "field": "viewer", "value": { "favorite": true } }]`). Omitted, the shelf is a plain recommendation.
     - Use separate `viewer` rules with `{"favorite":true}` and `{"ratingAtLeast":8}` in a filter with `"match":"any"` to include favourites and tracks rated 4 or 5 stars. `ratingAtLeast` compares the viewer's own rating on the 0–10 scale and requires a threshold greater than 0 and at most 10.
     - `layout` (optional): the shelf's default look, `standard`, `hero`, `wide`, `tiles` or `tracks` (a track list, for track-level shelves in listening libraries). An owner's look for the row on a Recommendations page wins.
+
+## Global search
+
+A plugin catalogue participates in All-libraries search by default. To keep
+a catalogue out of global search, declare `"search": {"global": false}`
+inside the manifest's `ether` object. Searches inside the plugin's own library
+still work.
+
+To let a plugin setting control participation, declare
+`"search": {"globalSetting": "includeInSearch"}` and define
+`includeInSearch` as a boolean setting in the plugin's settings schema.
+A games plugin can use the following manifest fragment.
+
+```json
+{
+  "search": {"globalSetting": "includeInSearch"},
+  "settings": {
+    "fields": [
+      {"key": "includeInSearch", "kind": "bool", "label": "Include in global search", "default": true}
+    ]
+  }
+}
+```
+
+The saved value takes precedence over the setting's default. An unset
+boolean with no default resolves to false. Use one of `global` or
+`globalSetting` in the declaration.
 
 ## The item envelope
 
@@ -1158,6 +1231,13 @@ message. The hosted ABI uses the same JSON as the response's `body`.
 | `not_found` | The requested resource does not exist. |
 | `invalid_settings` | The owner needs to correct plugin settings. |
 
+HTTP 429, HTTP 503, `error.code` of `rate_limited` or `upstream_unavailable`,
+or `error.retryable: true` marks a temporary upstream failure. The JSON flag
+can also be set at the top level. Ether marks plugin health as degraded with
+the redacted message and applies a retry delay capped at five minutes.
+`Retry-After` takes precedence over `error.retryAfterSeconds`. Temporary
+upstream responses do not count toward auto-disable.
+
 Ether displays the redacted message to owners and keeps bounded diagnostic
 details. Keep the message to one sentence and leave credentials, URLs and
 response dumps out of it. See the [SDK guide](../sdk/AGENTS.md#report-route-failures-to-the-owner)
@@ -1192,7 +1272,7 @@ results stay findable locally.
 
 ### On-demand facet, person, and container expansion (`browse.expand`)
 
-When a plugin seeds a starter catalogue (for example top games across studios,
+When a plugin seeds a starter catalogue (for example popular titles across publishers,
 or artists with 1–4 featured albums out of 80+) and wants to fetch the full
 back-catalogue of a developer, person, or container only when someone actually
 opens it, declare `browse.expand`:
@@ -1321,7 +1401,7 @@ Patterns:
   debrid/Usenet/torrent pipeline opens it. For torrents, set
   `release.fileIndex` (zero-based index in the provider's complete file list),
   `release.candidate.fileIndex`, or `release.file` (exact path or unique
-  basename) to open audio, books, comics, ROMs or other non-video files.
+  basename) to open audio, books, comics or other non-video files.
   A top-level `fileIndex` overrides the candidate's index. If both index and
   `file` are supplied they must identify the same file. Empty files,
   invalid indices and missing or ambiguous names fail without fallback.
@@ -1353,7 +1433,7 @@ Patterns:
   TorBox) ignore a `checkcached` miss, probe with a cached-only add, and
   read the named file directly from inside the server-side ZIP over HTTP
   range requests (stored or deflate members). If that member is itself an
-  archive (for example a ROM `.zip`) and the source also sets `container`,
+  archive (for example a `.zip`) and the source also sets `container`,
   Ether unwraps the inner member transparently and checks declared digests
   against the final bytes served.
 
@@ -1627,8 +1707,15 @@ A candidate with `pluginRelease: {plugin, id}` came from a source plugin's
 category search (below). It has no `infoHash` or `nzbUrl`: hand the candidate
 back to `release_files` (Ether asks the plugin for its files) and return it in
 a `release` source with `release.file` or `release.fileIndex`; Ether opens it
-through that plugin. It is never cached on debrid, so skip `debrid_check` and
-`usenet_check` for it.
+through that plugin. A candidate whose `pluginRelease.id` starts with
+`ether-file:` is the same idea for one file the plugin keeps in a folder the
+owner granted it: the id is an opaque Ether reference (the file's path never
+leaves Ether — hand the candidate back unchanged), `release_files` lists
+that one file by name, and Ether opens it directly, checking the plugin's
+folder grants again each time, so a revoked grant or an unmounted folder
+makes the candidate unavailable and your other candidates take over.
+Neither is ever cached on debrid, so skip `debrid_check` and
+`usenet_check` for them.
 
 ### Source plugins that answer category searches
 
@@ -1659,9 +1746,30 @@ every other add-on keeps refusing scoped searches:
   `{streams: [...]}`: a lazy stream (`ether: {lazy: true, id, releaseName,
   size?, languages?}`) becomes a candidate with `pluginRelease`; a torrent
   (`infoHash`) or NZB stream becomes an ordinary torrent or Usenet candidate.
-  Plain `url` streams and owner-folder `file` streams are skipped there. The
-  answer goes through Ether's search cache, the plugin's search limits and
-  the caller's quality profile like any indexer result.
+  Plain `url` streams are skipped there. The answer goes through Ether's
+  search cache, the plugin's search limits and the caller's quality profile
+  like any indexer result.
+- A file you already keep on disk can be a candidate too: with
+  `permissions.folders: "read"`, answer `ether: {file: "<path inside a
+  granted folder>", releaseName, size?, languages?}`. The release name,
+  size and languages you give are what ranking and the caller see; when
+  `size` is missing Ether reads the file's own size for hosted files.
+  Ether checks the file is inside a folder the owner granted you (links
+  included) before it becomes a candidate, and checks again when the file
+  is listed and when it is opened. A file outside your grants, a missing
+  file or a grant the owner has since revoked is skipped or reported
+  unavailable — never an error for the caller, who falls back to their
+  other candidates; nothing is remembered against the file, so it simply
+  works again when the folder is back. You do not need `/ether/files/{id}`
+  or `/ether/open/{id}` for it: the candidate carries
+  `pluginRelease: {plugin, id: "ether-file:..."}` — an opaque reference
+  Ether maps back to the file itself, so the path never appears in a
+  candidate, a payload or an event that other plugins (or apps) can read —
+  `release_files` lists the one file by name, and Ether opens it the same
+  way it opens a Radarr or Sonarr file already on disk. There is no scanning
+  and no library: you answer one search at a time, and matching titles to
+  files stays your job (the `sdk/examples/local-folders` example does this
+  for films and episodes).
 - `GET /ether/files/{id}` answers `release_files` for a lazy release:
   `{files: [{path, size?}]}` in the order `fileIndex` counts (at most 2,000).
 - `GET /ether/open/{id}?file=&fileIndex=` opens the chosen file, answering
@@ -1824,15 +1932,15 @@ zero-based `partIndex`:
 
 ```json
 {
-  "id": "ff7",
-  "level": "game",
-  "title": "Final Fantasy VII",
+  "id": "field-recordings",
+  "level": "item",
+  "title": "Field Recordings",
   "playable": true,
   "hints": {
     "parts": [
-      { "name": "Disc 1.chd", "mime": "application/octet-stream", "size": 524288000 },
-      { "name": "Disc 2.chd", "mime": "application/octet-stream", "size": 512000000 },
-      { "name": "Disc 3.chd", "mime": "application/octet-stream", "size": 498000000 }
+      { "name": "Part 1.bin", "mime": "application/octet-stream", "size": 524288000 },
+      { "name": "Part 2.bin", "mime": "application/octet-stream", "size": 512000000 },
+      { "name": "Part 3.bin", "mime": "application/octet-stream", "size": 498000000 }
     ]
   }
 }
@@ -2292,7 +2400,7 @@ the Studio template are hosted. In hosted JS, read settings with
 ### Granted local files (hosted runtime)
 
 A resolver can return a source such as
-`{"id":"local","pattern":"file","path":"/picked/library/Game.nds","mime":"application/octet-stream"}`.
+`{"id":"local","pattern":"file","path":"/picked/library/Asset.bin","mime":"application/octet-stream"}`.
 This requires `folders: read` and an owner-picked, non-revoked folder grant.
 Ether uses the same `validateLocalFile` and `openGrantedLocalFile` path as
 Stremio `ether.file`: it rejects `..`, resolves symlinks, checks containment at
@@ -2401,7 +2509,7 @@ reason does not grant playback to a nonplayable level.
 
 Hosted and remote clients can keep large data in the host's existing library
 blob cache, reading only the metadata or descriptor bytes the plugin itself must parse.
-Big media (video/audio streams, ROMs, disc images, firmware downloads) never goes through
+Big media (video/audio streams, archive downloads, disc images) never goes through
 `cache.read`, `archive.open`, or `archive.read` — Ether streams cached blobs and archive
 members directly to clients itself (for example via frontend `{ blob: { libraryKey, ref, memberIndex } }`
 descriptors in `internal/plugins/frontend_blob.go`, `frontend.streamURL`, and playable container sources):
@@ -2411,7 +2519,7 @@ const limits = await ctx.ether.runtime!.limits();
 const readBudget = limits.readBytes ?? 8 * 1024 * 1024; // clamp(memoryBytes / 4, 8 MiB, 512 MiB)
 const cached = await ctx.ether.http.fetchToCache!({
   url: "https://datasets.example/platform.zip",
-  libraryKey: "pk-community-example-library-games", // this plugin's own library
+  libraryKey: "pk-community-example-library-assets", // this plugin's own library
   name: "platform.zip",
 });
 const members = await ctx.ether.archive!.list(cached.blob);
@@ -2676,6 +2784,474 @@ optional `surface` identifies the app or writing plugin. Use `itemRef` for your
 own plugin's items. Catalogue events include available `tmdbId`, `tvdbId` and
 `imdbId` fields. For episodes these are the series IDs, paired with `season`
 and `episode`. Season zero represents specials.
+
+### Client runtime launches
+
+A hosted content plugin can declare `launchable: true` on a leaf instead of
+`playable: true`. The item participates in ordinary browse. Stream endpoints
+only accept the standard playable levels. Titles projected from a launchable
+level carry `clientLaunch: {version: 1}` in the Vela API. Clients use that fact
+to select the launch route.
+
+Vela starts a runtime through `POST /vela/v0/titles/{id}/launch`. After
+checking viewer access, Ether sends `POST /ether/v1/kinds/{kind}/resolve`
+with `{item, clientLaunch: true, titleId}`. The usual pending-resolver job
+contract applies. A resolver 4xx can include `{"error":{"code":"setup_required",
+"message":"Add the required file."}}`. Ether returns HTTP 409 with the supplied
+code if it matches `^[a-z][a-z0-9_]{0,63}$` and has a nonempty message. Clients
+display the message as plain text. Ether normalizes whitespace, removes control
+characters and limits the message to 512 Unicode characters. Other resolver
+failures use `runtime_unavailable`; preparation still uses `preparing`.
+
+A ready plugin returns `{launch: {descriptor, script,
+modules?, resources, storage?, controller?, padDir?, companion?, menuActions?}}`:
+
+- `descriptor` is a JSON object for the client. Ether replaces string values
+  beginning with `{launch}/` with ticket-scoped URLs and adds `expiresAt`.
+  The player document is available at `{launch}/player/`. It loads the
+  package-relative `script` as a module and exposes the descriptor as
+  `window.ETHER_LAUNCH` and provides a `#player` mount element. Additional ES module imports may be exposed as
+  `modules: {"relative.mjs":"package/path.mjs"}`.
+- `resources` maps relative paths to `{path?, ref?, text?, name?, mime?,
+  size?, mtime?, unzip?}`. Supply one of an owner-granted local file
+  (`path`), a cache reference in this item's library (`ref`), or bounded
+  inline JSON (`text`). `size` and Unix-second `mtime` pin a local file
+  to the scan result when size is nonzero. `unzip` requests extraction of
+  one regular ZIP member into the same library cache. Files support GET,
+  HEAD and byte ranges.
+- `storage` is an array of `{path, slots, maxBytes, compatibility?}`.
+  A zero slot count denotes a single binary object. Positive counts allow
+  GET of the collection and binary GET, HEAD, PUT and DELETE for each
+  numbered object. Ether scopes storage to the viewer and item, checks
+  HTTP write preconditions and enforces up to ten slots and 32 MiB per
+  object. Optional compatibility is checked against
+  `X-Ether-State-Compatibility` on writes and against the stored revision
+  on reads.
+- `controller` and `padDir` opt in to local controller pairing. The latter
+  names a package directory containing `index.html`, `pad.css` and
+  `pad.js`. The controller shape is `{players, buttons, analog, touchscreen}`.
+  The runtime hosts the relay through its ticket and distributes separate,
+  single-use phone pairing URLs.
+- `companion` declares `{firstSlot, lastSlot, dir, assets, configuration?}`
+  for a companion bundle that the embedder can serve locally. Slots are
+  inclusive and within 2–8. `dir` is the package directory containing
+  `index.html`. List up to 16 sibling `.js`, `.mjs`, `.css` or `.json`
+  files in `assets`. Each name must start with an ASCII letter or digit,
+  contain only ASCII letters, digits, dots, underscores and hyphens, and fit
+  within 64 characters. `configuration` is opaque JSON up to 8 KiB.
+- `menuActions` declares up to 16 actions with
+  `{id, label, successLabel?, parameter?}`. IDs are unique and match
+  `^[a-z][a-z0-9_]{0,63}$`. The plugin supplies localized plain-text labels
+  up to 480 UTF-8 bytes each. An optional `parameter` is
+  `{label, min, max, default}` with signed 32-bit integer values. The range
+  is inclusive, spans at most 1000 increments and contains the default.
+
+The launch endpoint returns `{version: 1, titleId, expiresAt, playerUrl,
+companion?, menuActions?, payload}`. The host supplies the version, canonical
+title ID, RFC 3339 expiry, and scoped player URL ending in `/player/`.
+The opaque `payload` is the resolved descriptor exposed to the player as
+`window.ETHER_LAUNCH`. Renew by calling the launch endpoint again and sending
+the new response's `payload` as the bridge `renew` command payload.
+
+An optional `companion` response supplies
+`{firstSlot, lastSlot, pageUrl, assets, configuration?}`. `pageUrl` ends
+in `/companion/index.html` under the same launch ticket as `playerUrl`.
+The embedder fetches that page and its listed relative asset names with
+credentials omitted. Companion asset requests are GET or HEAD, with CORS
+granted to the authorized parent origin. On the companion socket, the
+assigned viewer receives `{type: "joined", slot, configuration?}`. The
+same configuration is used when paired through Ether's relay. The relay
+redirects `/vela/v0/companion/{token}` to the companion's canonical page at
+`/vela/v0/companion/{token}/`. The page connects to its relative `socket`
+endpoint.
+
+The player response uses a script-only CSP sandbox. Runtime requests use
+the ticket, with credential-free opaque-origin CORS. Ether rechecks
+viewer and item access on each ticket request.
+
+### Player bridge
+
+The player and its embedder exchange JSON strings using `window.postMessage`.
+Each message has `{protocol: "ether.clientLaunch", version: 1, type, nonce?,
+id?, payload?}`. Receivers accept only the message types for their direction.
+
+- In a frame, the player accepts commands only from `window.parent` at
+  `window.ETHER_PARENT_ORIGIN` and sends events to that exact origin. The
+  embedder checks that events come from its mounted frame. The sandbox gives
+  the player an opaque origin, so the embedder targets the specific frame window
+  with `"*"`.
+- In a top-level web view, both directions use the page's own window. Require
+  `event.source === window` and use the same envelope and direction checks.
+  The embedder owns any translation to native APIs.
+- The player repeats `hello` until `init` supplies a fresh 32-character
+  lowercase hexadecimal mount nonce. All subsequent messages are bound to
+  that nonce. The player may emit `startRequired` while it waits for a user
+  gesture and emits `ready` when startup completes.
+- After `init`, a player may emit `startupProgress` with `{phase}`, where
+  `phase` is `loading` while assets are being loaded, `downloading` while
+  a scoped request is acquiring content, `queued` when the source confirms
+  it is waiting behind active downloads, or `starting` while the runtime
+  initializes. The embedder can show localized status until `ready`.
+- A player may emit `controls` with `{keyboard: [{code, key, label}]}`.
+  Each `code` is a DOM KeyboardEvent code. The short plain-text `key` and
+  `label` describe that input for the embedder's controls help.
+- `init` may carry `reserved`: up to five `{x, y, width, height}` rectangles
+  in CSS pixels from the player frame's top-left, with finite nonnegative
+  values. They cover the screen's safe-area edges and embedder controls such
+  as its menu button. The player keeps its on-screen controls outside every
+  reserved rectangle. After a resize or rotation, the embedder sends a
+  nonce-bound `layout` message without an `id` and with `{reserved}`, which
+  replaces the list. An empty list clears it, and the player does not
+  acknowledge it. A player that ignores `reserved` keeps its normal layout.
+- Commands carry a string `id` for correlation. The player replies with
+  `ack` or `error` and the same ID after processing the command. Commands
+  include `init` (optional `{muted}`), `pause`, `resume`, `renew` (the
+  opaque replacement payload), and `quit`. A player with persistent state
+  flushes it before acknowledging pause or quit. It emits a `quit` event
+  when it closes.
+- To run a declared menu action, the embedder sends `invoke` with
+  `{actionId, value?}`, including the integer value for an action with a
+  parameter. The player checks the action and value and answers with
+  `ack` or `error`.
+- An error may include `confirmation: {label, token}` in its payload.
+  Display the label as plain text. On confirmation, retry the same command
+  and payload with `confirmationToken: token` and a fresh command ID.
+  The player binds the token to the pending operation and consumes it on use.
+- The embedder renders the menu and manages application visibility. The
+  player may emit a nonce-bound `menu` event for an in-frame menu key such
+  as Escape. The embedder treats it as a request to open its own menu. The menu
+  can send `pause` while retaining pairings. When the app is hidden, the embedder
+  stops its input sources and sends `pause` with `{background: true}`.
+  That pause releases held input and closes player-side controller pairings.
+- `reserveController` and `revokeController` take `{slot}`. The player
+  reports `controllerReserved` with `{slot, url}`, and `controllerJoined`
+  or `controllerLeft` with `{slot}`.
+- For relay pairing, send `reserveController` or `revokeController` with
+  `{slot}`. The player emits `controllerReserved` with `{slot, url}` and
+  `controllerJoined` or `controllerLeft` with `{slot}`.
+- `controllerInput` is a nonce-bound command with no ID and no acknowledgement.
+  For slot 1, accepted payloads are
+  `{slot: 1, type: "standardButton", index, down}` with a W3C standard Gamepad
+  index from 0 through 16 and a boolean `down`,
+  `{slot: 1, type: "axis", axis, value}` where `axis` is `lx`, `ly`, `rx`
+  or `ry` and `value` is finite and between −1 and 1, or
+  `{slot: 1, type: "reset"}` to release held inputs. An embedder forwarding
+  keyboard input can also send `{slot: 1, type: "key", code, down}` for a
+  DOM code advertised by the player, with a boolean `down`. Companion slots use the
+  declared controller layout. Send `joined` before input and `left` on
+  disconnect. For `button` and `axis` events, send a strictly increasing
+  integer `seq` within the join, and use the declared `button` label and
+  boolean `down` or the axis fields above.
+
+#### Automatic resume
+
+A launch plan can opt in with `resume: {format, compatibilityKey, maxStateBytes}`.
+The format identifies the runtime's state format. The compatibility key identifies
+a build and item that can restore those bytes. Both are nonempty plain strings up
+to 128 UTF-8 bytes. The state limit is at most 32 MiB. The launch response
+advertises `supportsSuspend: true`. The plugin exposes the scoped URLs it uses in
+its opaque descriptor. Renew those URLs with the ordinary launch renewal flow.
+
+The same viewer and title share a single committed checkpoint across devices.
+These routes are relative to the launch ticket and separate from ordinary
+storage. Requests omit credentials and use the player ticket.
+
+- `GET resume` returns `{generation, format, compatibilityKey, savedAt,
+  deviceName?}` and an `ETag`, or 404 before the first commit. `savedAt` is
+  RFC 3339 and assigned by Ether at commit. A generation is a 32-character
+  lowercase hexadecimal string.
+- `GET resume/state` requires the committed `If-Match` ETag and returns
+  `application/octet-stream`. Ether returns 412 for a stale revision and 409
+  for a state incompatible with this launch. The player falls back to
+  ordinary startup with a brief notice if the state cannot load.
+- `PUT resume/staging/{generation}` takes multipart form data with a JSON
+  `metadata` part (`{format, compatibilityKey, deviceName?}`), a binary
+  `state` part, and an optional JPEG `thumbnail` part of at most 256 KiB and
+  640×360 pixels. Device names are plain text of up to 80 Unicode characters.
+  The state declarations must match the ticket. Success returns 204 and leaves
+  the committed state available. If a new thumbnail is unavailable, Ether
+  carries forward the last committed thumbnail for the same format and
+  compatibility key. Keep at most one staged generation.
+- `POST resume/commit` takes JSON `{generation}` with `If-Match` for the
+  old revision or `If-None-Match: *` for the first. Success returns 204 and
+  the new ETag. Repeating a commit of the already committed generation
+  returns the same ETag. A stale precondition returns 412 and preserves the
+  committed checkpoint. Ether publishes state and thumbnail together.
+
+A Vela title can expose `clientLaunch: {version: 1, resume?: {savedAt,
+deviceName?, thumbnail?}}`. The thumbnail is one ordinary authenticated
+`ArtworkRef` with kind `resume`. The host can show titles with committed
+checkpoints in its existing Home rows. On title launch, `init` may include
+`resumeMode: "resume" | "restart"` (default `resume`) and optional
+`deviceName`. Restore before revealing the runtime's first visible frame.
+Starting over keeps the saved checkpoint until the new session commits one.
+
+If `supportsSuspend` is present, the embedder sends `suspend` with
+`{reason, close}`; reasons are `quit`, `back`, `background`, `hidden`, or
+`pagehide`. For a regular suspend, the player checkpoints and flushes its
+other persistent data, then answers with `ack` or `error`. `close: true`
+closes the player. Otherwise the player pauses and accepts `resume`.
+An embedder can leave after a bounded wait for the acknowledgement. On
+`pagehide`, only the small commit of a successfully staged generation may
+use keepalive. While active, checkpoint changed state at least every 60
+seconds and before ticket expiry. Skip a checkpoint while the previous one
+is in flight. An interrupted or failed checkpoint leaves the last committed
+generation usable. The player may emit `notice` with
+`{code: "resume_incompatible" | "checkpoint_failed", message}` for a quiet
+plain-text status message. The host uses the title's resume mode to show
+resuming progress while the player initializes.
+
+#### Launch intent and selected releases
+
+The launch POST accepts optional `intent: "play" | "prefetch"` and passes it to
+the resolver. The default is `play`. A prefetch can prepare a ticket for
+existing local bytes only. Its resolve cannot use network or indexed source
+services. It can return a successful normal ticket and set `prefetchOnly: true`
+when essential content is missing. A resource with `playRequired: true` answers
+409 with `{"error":{"code":"play_required","message":"…"}}`. The embedder makes
+a fresh Play-intent request for a prefetch-only response. A complete prefetch
+ticket can be used for Play. Renew by passing the same intent.
+
+With the `kind_resolver` capability and source acquisition permission, a
+plugin can declare a resource with a single `release` source. Use
+`{nzbRef?, torrentRef?, infoHash?, file, member?, fileCount?, maxBytes}`.
+Pass the vault reference returned by `nzb_request` or the torrent reference
+or info hash from the host source resolver. `file` is the exact selected
+payload file listed by `release_files`. For an archived payload, pass the
+exact `member` too. If the provider lists a ZIP without its member names,
+`zipMemberExtension` can select the single member with that lowercase file
+extension; zero or multiple matches fail. Set a positive `maxBytes` within the plugin's download
+and member limits. Ether uses its ordinary owner-configured release opener
+and archive readers. Provider URLs and credentials remain on the server.
+
+For a cached debrid result, `release_files` accepts an optional
+`archiveFile` with the exact outer path returned by a prior file listing.
+The named ZIP, 7z or supported RAR file receives a `members` list under the
+plugin's archive grants. Other entries and their indices stay the same.
+Send the selected member path back in the release declaration.
+
+If a listing is unavailable, a launch release may instead specify
+`archiveMemberExtensions` (up to 16 lowercase extensions without dots),
+`archiveMemberName` (an exact path or unique basename), or both. The host
+serves a member only when exactly one safe, nonempty entry passes all declared
+selectors and fits the byte cap. The archive itself remains subject to the
+plugin's fetch and extraction grants.
+
+For a torrent with no available file list, use `fileSelector` in place
+of `file` and `member`. It contains a normalized `title`, allowed
+`extensions`, and optional ranked `preferredTags` and `excludedTags`.
+The title and up to eight optional `alternateTitles` use lowercase letters and
+numbers with single spaces between words. A primary title match outranks an
+alternate. Comma-separated components of a filename tag are evaluated
+individually for preference and exclusion.
+Ether applies normal debrid admission on the first scoped Play byte request,
+matches against the actual file list, and checks the contents of a selected
+archive if necessary. It returns `503 preparing` while a provider downloads
+and `409 no_matching_file` when the selection is absent or ambiguous.
+
+A release may declare `queue: {size, limit}` to bound its uncached torrent
+admission. A zero limit requires a ready release. A positive limit requires
+a deferred file selector, a positive indexer size no greater than the limit,
+and a limit no greater than `maxBytes`. If resolved metadata indicates a
+larger or multi-file release, Ether refuses the add. Ether deduplicates these
+admissions by the scoped item identity and keeps at most one outstanding
+scoped admission across providers in the running server. Further titles can
+use ready releases while that admission waits.
+
+On the first byte GET under a Play ticket, Ether materializes the selected
+payload into a quota-bound blob in the item's library, reusing existing
+cached bytes when available. Cancelling the request cancels the open or copy.
+The player can emit `startupProgress` with phase `loading` while it waits for
+these bytes. A HEAD probe does not start materialization. Prefetch tickets
+can use only already cached materializations and return 409
+`play_required` if they are missing or have since been evicted. The player
+replies to `init` with an error code `play_required` in that case so the
+embedder can retry once under a new Play ticket. A payload that cannot fit
+in the media cache returns `source_too_large`.
+
+A materialized release can declare an opaque `candidateRef`. Reusing that
+identifier for the same candidate does not alter its media cache key. If a
+scoped GET reported HTTP 503 with `preparing` or `source_queued` for that
+candidate and the player reaches
+its download deadline, the player can reply to `init` with
+`source_download_timeout`. The embedder may make one new Play POST with
+`retry: {ticket, reason: "source_download_timeout"}`, using the 48-character
+ticket from the previous scoped player URL. It sends the same retry object
+with any further preparation polls for this one attempt.
+
+Ether checks the previous ticket's lifetime, viewer, authenticated device
+and title and admits one logical retry per ticket. The plugin receives only
+`previousAttempt: {candidateRef, reason}` on its resolve and preparation
+routes. It excludes the previous candidate and can select a ready alternate.
+The replacement ticket cannot enqueue another uncached acquisition. This
+leaves a previously accepted download under the source provider’s control
+when the player leaves. A retry with no ready alternate returns an actionable
+error. The
+replacement launch keeps the title identity and declares compatibility for
+the newly selected content, so older checkpoints remain available when
+compatible.
+
+## Integrations
+
+A kind can opt in to selecting individual catalogues by setting
+`library.catalogueField` to a declared indexed `string` or `strings` field.
+Write the contributing integration keys into that field on each item.
+The library selects one or more of its kind's catalogue integrations through
+**Titles come from**. Containers also appear when a descendant belongs to a
+chosen catalogue and passes the library's rules. Existing libraries that only
+named the kind are initialized with its default-on catalogues. Explicit owner
+selections survive plugin upgrades.
+
+A catalogue integration can declare a same-plugin `job` such as
+`/ether/job/prepare-catalogue`. Ether starts it when someone browses a library
+using that integration, and uses the runner's status for an active or failed
+first import. Keep resumable cursors in plugin storage. Scheduled refreshes
+continue to yield during playback.
+
+A content plugin can use `ether.contributes.integrations` to declare
+catalogues and enrichment providers alongside built-in metadata integrations.
+Each service has a unique `key`, a `role` of `catalog` or `enrichment`, a
+`label`, a one-line `description`, and the plugin's declared `mediaKinds`.
+A `logo` may name a package-relative image. Use `requiredFields` and
+`settings` to reference keys in the plugin's settings schema. Set a field's
+kind to `secret` and declare it under `permissions.secrets` for credentials.
+These fields appear only under Integrations. An optional `testRoute` under
+`/ether/v1/setup/` can test the saved connection and returns `{ok: boolean}`.
+
+Set `defaultEnabled: true` for a keyless source enabled on install.
+A credentialed source becomes eligible when all its required fields have
+values. The host publishes effective state as the boolean setting
+`integration.<key>.enabled`. The normal plugin settings and secret APIs
+continue to supply the values to the plugin. A local source, such as a
+granted folder, can use `local: true` to appear only in the library source
+picker. Enrichment providers do not appear in that picker.
+
+An operator may set an environment override using
+`ETHER_PLUGIN_<PLUGIN_ID>_<SETTING_KEY>`. Ether uppercases both segments
+and replaces dots with `_DOT_` and hyphens with `_DASH_`. This also works
+for the enable setting. Environment values take precedence, are marked as
+locked in the console, and are never returned for secrets.
+
+A plugin can publish an optional compact JSON object in its own KV key
+`integration.<key>.status` with `count`, `lastSync` (RFC 3339), and
+`health` (`loading`, `ok`, or `error`). Record completion at the end of
+the catalogue job, then refresh on the normal schedule. For viewer-driven
+initial loading, see [first-open catalogue preparation](plugin-screens.md#first-open-catalogue-preparation).
+
+A media kind may declare `searchCategories` (up to 16 standard numeric
+indexer categories). The owner's indexer category controls show the kind
+and its defaults. In an `indexer_search` query, pass `mediaKind` (the key
+of this plugin's kind) in place of `category` to apply the kind defaults
+and the owner's per-indexer override. These controls do not invoke providers
+or change the behaviour of movie and TV categories.
+
+
+## Source: docs/plugin-screens.md
+
+# Plugin screen navigation
+
+A plugin with the `screens` capability can contribute document-backed screens
+under `ether.contributes.screens`. A navigation screen opens the document at
+`pages.index`. Omit `placement` to use the default `navigation`, or set it to
+`hidden` to make the screen reachable only through a navigate action.
+
+To use a library's navigation slot in Vela, set `libraryKind` to the key of one
+of the same plugin's `ether.contributes.mediaKinds`. Each kind can be bound to
+one screen, and that screen must use navigation placement. For example, a plugin
+that declares the `recordings` kind can contribute:
+
+```json
+{
+  "id": "recordings",
+  "title": "Recordings",
+  "placement": "navigation",
+  "libraryKind": "recordings",
+  "pages": {"index": "screens/recordings.json"}
+}
+```
+
+When the kind has an active library that is published to Vela and visible to the
+viewer, the screen entry in Vela bootstrap has a `library` property such as
+`"library": "42"`. The value is the same decimal string as the library's `id`
+in `GET /vela/v0/libraries`.
+
+Vela clients that support library slots send `X-Vela-Screen-Renderer: 27` or
+higher on bootstrap and every page of the library list. Ether returns both the
+screen and the library for those clients. Vela opens the screen from the
+library's navigation slot, using the viewer's existing order and hidden state.
+
+For a library list request below renderer 27, Ether omits a library tab when
+its screen is available to the viewer and has a compatible document. A library
+list request without the header uses renderer 26 for this check because Vela
+0.2.90 sends its renderer only on bootstrap and screen requests. The screen
+provides the navigation entry, and the library remains available for cards,
+direct browsing, title pages, search and launches.
+
+If the library is missing, unpublished or inaccessible to the viewer, Ether
+omits `library` and the screen remains a standalone navigation entry.
+
+## Viewer-scoped history
+
+A hosted plugin can use a `from: "plugin", scope: "viewer"` source to
+show the current viewer's activity from that plugin. Declare
+`ether.permissions.viewers.watch_history: "own_items"` and call
+`ether.viewers.history(viewerId, limit, offset)`, using the authenticated
+`X-Ether-Viewer` header on the screen source request. This revocable
+permission requires no list of viewer grants. The call returns an array
+whose entries have `id` (the kind's external item ID), `kind`, `level`, and
+`watchedAt` (an RFC 3339 timestamp). Return a `$item` envelope using that
+`kind` and `id` to project a viewer-authorized title card.
+
+Each visible item appears once, ordered by the most recent player launch,
+watch position or committed automatic resume checkpoint. Continue playing
+uses the same order for client-launch titles. Loading a ticket for prefetch
+and staging a checkpoint do not record activity. Client-launch activity is
+only exposed through this scoped plugin history and Continue playing. It
+does not write media watch positions, watched flags, or scrobble events.
+Other watch-history permission levels and their response shape are unchanged.
+## First-open catalogue preparation
+
+An authenticated screen source may return an optional top-level
+`job: "/ether/job/prepare-catalogue"` beside its `value` and
+`nextRefreshSec`. A plugin management page can return the same fields
+beside `spec` and `data`. Ether accepts a local job name beginning with a
+lowercase letter, with up to 64 lowercase letters, digits, and hyphens.
+The normal per-plugin action runner deduplicates the job route. A view request advances an existing queued job even while playback is active, with each step bounded to one minute. The runner enforces
+its existing concurrency and execution limits. This hook runs on view reads,
+not on installation or bootstrap. Keep the view useful during preparation
+by returning an explicit loading state and a refresh interval.
+
+An authenticated `scope: "viewer"` source may also use
+`ether.kinds.browse(kind, query)` to page through a declared kind it owns.
+For example, set `parentId` and pass the returned `nextCursor` to paginate
+children through the same indexed, viewer-authorized library projection.
+
+## Paged plugin sources
+
+From renderer 28, a `from: "plugin"` source can be paged. Declare which page
+param carries the cursor and which response keys hold the items and the next
+cursor:
+
+```json
+{
+  "params": { "after": { "type": "string" } },
+  "sources": {
+    "list": {
+      "from": "plugin",
+      "route": "system-games",
+      "args": { "after": "{param.after}" },
+      "paging": { "cursorParam": "after", "itemsKey": "items", "nextKey": "next" }
+    }
+  }
+}
+```
+
+`cursorParam` must be a declared string param, and the source's `args` must
+pass it as `{param.<cursorParam>}`. Each name uses the camelCase param rule.
+Paging applies only to plugin sources. Return `items` as an array and `next` as
+an opaque cursor, or omit `next` on the last page. When a grid bound to
+`src.list.items` reaches its end, Vela re-runs only this source with the cursor
+set and appends the new items. It stops when the cursor is missing or repeats.
 
 
 ## Source: internal/config/plugins.go#OfficialCatalogueURL
@@ -3564,6 +4140,7 @@ type KindMatchResponse struct {
 | `kind` | `string` | emitted (validation may require a value) | indexer_search\|indexer_search_results\|indexer_search_cancel\|indexers\|debrid\|debrid_check\|debrid_acquire\|release_files\|usenet_check\|nzb_request |
 | `query` | `string` | may be omitted (see validation for conditions) |  |
 | `category` | `string` | may be omitted (see validation for conditions) | Category accepts comma-separated Newznab IDs or standard family names. When set with an empty Query, indexer_search requests recent releases. |
+| `mediaKind` | `string` | may be omitted (see validation for conditions) |  |
 | `lookup` | `*SourceLookup` | may be omitted (see validation for conditions) | Lookup, on an indexer_search with a Category, adds a typed lookup (e.g. {type: "album", fields: {artist, title}}) for plugin sources that declared it. Every other indexer searches Query alone. |
 | `profile` | `string` | may be omitted (see validation for conditions) | Profile names the quality profile to score video release names against on indexer_search; empty uses the owner's default profile. |
 | `infoHashes` | `[]string` | may be omitted (see validation for conditions) |  |
@@ -3578,6 +4155,7 @@ type KindMatchResponse struct {
 | `probe` | `bool` | may be omitted (see validation for conditions) | Probe asks usenet_check to read container facts after the article check passes, using the candidate's fileIndex when present. |
 | `fileCount` | `int` | may be omitted (see validation for conditions) | FileCount optionally hints how many files a torrent contains when Ether has not seen its file list yet (e.g. a magnet for a large collection), so zip-only debrid caches are checked via cached-only add. |
 | `skipProbe` | `bool` | may be omitted (see validation for conditions) | SkipProbe (release_files, Usenet releases only) skips the PAR2/yEnc content probe when every file name in the NZB is readable. A file whose size is already known keeps it; any other file gets a size estimated from the NZB and marked SizeApproximate. If any name is obfuscated the probe still runs. The answer's ProbeSkipped says which happened. Older hosts ignore the field and probe as usual. |
+| `archiveFile` | `string` | may be omitted (see validation for conditions) | ArchiveFile asks release_files to list members of this exact outer file in a cached release. Large archives are read within the plugin's data grants. The default returns the provider's file list unchanged. |
 | `stream` | `bool` | may be omitted (see validation for conditions) | Stream, when true on indexer_search, starts the indexer fan-out and returns immediately with a searchId handle to poll via indexer_search_results or stop via indexer_search_cancel. |
 | `searchId` | `string` | may be omitted (see validation for conditions) | SearchID identifies a streaming search started by indexer_search with stream:true; required on indexer_search_results and indexer_search_cancel. |
 | `waitMs` | `int` | may be omitted (see validation for conditions) | WaitMS sets how long indexer_search_results waits (in milliseconds, capped at 10000 ms) for at least one new arrival or search completion before returning. Zero returns immediately with arrivals buffered so far. |
@@ -3599,7 +4177,9 @@ type SourceQuery struct {
 	Query string `json:"query,omitempty"`
 	// Category accepts comma-separated Newznab IDs or standard family names.
 	// When set with an empty Query, indexer_search requests recent releases.
-	Category string `json:"category,omitempty"`
+	Category    string `json:"category,omitempty"`
+	MediaKind   string `json:"mediaKind,omitempty"`
+	CategoryKey string `json:"-"`
 	// Lookup, on an indexer_search with a Category, adds a typed lookup
 	// (e.g. {type: "album", fields: {artist, title}}) for plugin sources that
 	// declared it. Every other indexer searches Query alone.
@@ -3637,6 +4217,10 @@ type SourceQuery struct {
 	// probe still runs. The answer's ProbeSkipped says which happened.
 	// Older hosts ignore the field and probe as usual.
 	SkipProbe bool `json:"skipProbe,omitempty"`
+	// ArchiveFile asks release_files to list members of this exact outer file
+	// in a cached release. Large archives are read within the plugin's data
+	// grants. The default returns the provider's file list unchanged.
+	ArchiveFile string `json:"archiveFile,omitempty"`
 	// Stream, when true on indexer_search, starts the indexer fan-out and
 	// returns immediately with a searchId handle to poll via
 	// indexer_search_results or stop via indexer_search_cancel.
@@ -4095,7 +4679,7 @@ type DebridServiceRef struct {
 | `files` | `[]ReleaseFile` | may be omitted (see validation for conditions) | Files is populated by release_files and nzb_request: the files inside this candidate release. |
 | `fileCount` | `int` | may be omitted (see validation for conditions) | FileCount is the torrent's known file count when reported by an indexer or release_files query, allowing zip-only debrid caches to be probed by cached-only add even when Files is omitted. |
 | `usenetCheck` | `*UsenetCheckResult` | may be omitted (see validation for conditions) | UsenetCheck is populated only by a usenet_check query: the sampled article availability verdict and any recorded playback failure for this NZB release. |
-| `pluginRelease` | `*PluginReleaseRef` | may be omitted (see validation for conditions) | PluginRelease names a release a stream_source plugin answered for a category search it declared (ether.contributes.source.search). It has no info hash, magnet or NZB: release_files asks that plugin for the files and a release source opens it through the plugin's open route. |
+| `pluginRelease` | `*PluginReleaseRef` | may be omitted (see validation for conditions) | PluginRelease names a release a stream_source plugin answered for a category search it declared (ether.contributes.source.search). It has no info hash, magnet or NZB: release_files asks that plugin for the files and a release source opens it through the plugin's open route, or, for an opaque owner-folder reference (PluginFileRefPrefix), Ether lists and opens the one file itself. |
 
 
 ## Source: internal/core/kinditem.go#SourceCandidate
@@ -4157,7 +4741,9 @@ type SourceCandidate struct {
 	// PluginRelease names a release a stream_source plugin answered for a
 	// category search it declared (ether.contributes.source.search). It has
 	// no info hash, magnet or NZB: release_files asks that plugin for the
-	// files and a release source opens it through the plugin's open route.
+	// files and a release source opens it through the plugin's open route,
+	// or, for an opaque owner-folder reference (PluginFileRefPrefix),
+	// Ether lists and opens the one file itself.
 	PluginRelease *PluginReleaseRef `json:"pluginRelease,omitempty"`
 }
 ``````
@@ -4169,6 +4755,10 @@ type SourceCandidate struct {
 const (
 	PluginNZBRefPrefix     = "ether-nzb:"
 	PluginTorrentRefPrefix = "ether-torrent:"
+	// PluginFileRefPrefix marks a PluginReleaseRef ID as an opaque Ether
+	// reference to a file in a folder the owner granted the named plugin,
+	// never a filesystem path.
+	PluginFileRefPrefix = "ether-file:"
 )
 ``````
 
@@ -4202,7 +4792,11 @@ type NZBIdentity struct {
 
 ``````
 // PluginReleaseRef identifies one release of a stream_source plugin: the
-// plugin's id and the lazy stream id it answered the search with.
+// plugin's id and the lazy stream id it answered the search with. For a
+// file inside a folder the owner granted that plugin, ID is instead an
+// opaque Ether reference (PluginFileRefPrefix) that Ether maps back to
+// the file server-side: the path never leaves Ether, and the plugin's
+// grants are rechecked every time the file is listed or opened.
 type PluginReleaseRef struct {
 	Plugin string `json:"plugin"`
 	ID     string `json:"id"`
@@ -5567,6 +6161,7 @@ const (
 	ActionJobConcurrency   = 2
 	ResolverJobConcurrency = 4
 	actionJobMinDelay      = 100 * time.Millisecond
+	viewJobStepLimit       = time.Minute
 	jobErrorBodyLimit      = 300
 	jobHistoryLimit        = 16
 	jobLabelLimit          = 1024
@@ -5626,10 +6221,12 @@ type ActionJobStatus struct {
 
 ``````
 type actionJob struct {
-	mu     sync.Mutex
-	status ActionJobStatus
-	cancel context.CancelFunc
-	done   chan struct{}
+	mu          sync.Mutex
+	status      ActionJobStatus
+	cancel      context.CancelFunc
+	done        chan struct{}
+	interactive atomic.Bool
+	viewDemand  atomic.Bool
 }
 ``````
 
@@ -6103,12 +6700,52 @@ func (m *Manager) StartExpandJobPriority(pluginID, routePath, dedupKey string, i
 }
 ``````
 
+## Source: internal/plugins/action_jobs.go#*Manager.QueueViewJob
+
+``````
+// QueueViewJob admits a job requested by a successful view of this plugin.
+// It shares the action runner's same-plugin deduplication and resource limits.
+func (m *Manager) QueueViewJob(pluginID string, body json.RawMessage) {
+	if len(body) > 1<<20 {
+		return
+	}
+	var answer struct {
+		Job string `json:"job"`
+	}
+	if json.Unmarshal(body, &answer) != nil {
+		return
+	}
+	name, ok := strings.CutPrefix(answer.Job, "/ether/job/")
+	if !ok || !validViewJobName(name) {
+		return
+	}
+	if _, err := m.startPluginJob(pluginID, body, nil, "", true); err != nil {
+		m.log.Debug("plugins: view job deferred", "plugin", pluginID, "err", err)
+	}
+}
+``````
+
+## Source: internal/plugins/action_jobs.go#validViewJobName
+
+``````
+func validViewJobName(name string) bool {
+	if len(name) == 0 || len(name) > 64 {
+		return false
+	}
+	for i, ch := range name {
+		if ch >= 'a' && ch <= 'z' || i > 0 && (ch >= '0' && ch <= '9' || ch == '-') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+``````
+
 ## Source: internal/plugins/action_jobs.go#*Manager.startActionJob
 
 ``````
-// startActionJob runs owner-started work. At most ActionJobConcurrency owner or
-// scheduled jobs and ResolverJobConcurrency resolver jobs run concurrently per
-// plugin; at most sixteen route snapshots are retained per plugin.
+// startActionJob runs background work requested by a plugin view.
 func (m *Manager) startActionJob(pluginID string, body json.RawMessage) error {
 	_, err := m.startResolverJob(pluginID, body, nil, "")
 	return err
@@ -6119,6 +6756,25 @@ func (m *Manager) startActionJob(pluginID string, body json.RawMessage) error {
 
 ``````
 func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessage, suffix string) (*actionJob, error) {
+	return m.startJob(pluginID, body, initial, suffix, false, false)
+}
+``````
+
+## Source: internal/plugins/action_jobs.go#*Manager.startPluginJob
+
+``````
+func (m *Manager) startPluginJob(pluginID string, body, initial json.RawMessage, suffix string, viewDemand bool) (*actionJob, error) {
+	return m.startJob(pluginID, body, initial, suffix, false, viewDemand)
+}
+``````
+
+## Source: internal/plugins/action_jobs.go#*Manager.startJob
+
+``````
+// startJob shares route deduplication and the action job cap between scheduled
+// and manual work. Only the owner action handler can promote a background job;
+// a viewer opening a view may promote its bounded preparation job.
+func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffix string, interactive, viewDemand bool) (*actionJob, error) {
 	var out struct {
 		Job   string          `json:"job"`
 		Label json.RawMessage `json:"label"`
@@ -6146,7 +6802,14 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 	m.jobsMu.Lock()
 	defer m.jobsMu.Unlock()
 	if old, ok := m.jobs.Load(key); ok && old.(*actionJob).snapshot().State == "running" {
-		return old.(*actionJob), nil
+		job := old.(*actionJob)
+		if interactive {
+			job.interactive.Store(true)
+		}
+		if viewDemand {
+			job.viewDemand.Store(true)
+		}
+		return job, nil
 	}
 	isResolver := suffix != ""
 	resolverPrefix := pluginID + "|resolver|"
@@ -6202,6 +6865,8 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 	m.pruneJobHistory(pluginID, key, path)
 	ctx, cancel := context.WithTimeout(context.Background(), m.runtimeCeilings(pluginID).deadline)
 	j := &actionJob{cancel: cancel, done: make(chan struct{}), status: ActionJobStatus{Path: path, Label: label, State: "running", Started: time.Now().UTC(), TotalLimitMS: m.runtimeCeilings(pluginID).deadline.Milliseconds(), AttemptLimit: ActionJobAttempts}}
+	j.interactive.Store(interactive || isResolver)
+	j.viewDemand.Store(viewDemand)
 	m.jobs.Store(key, j)
 	go func() {
 		runtime.LockOSThread() // Do not unlock: this lowered-priority thread is discarded on return.
@@ -6219,11 +6884,14 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 			}
 			return m.store.redactKnown(context.Background(), pluginID, s)
 		}
+		// A manual action may promote an already queued run of the same route.
+		// Check its priority again while waiting and before dispatching each step.
+		busy := func() bool {
+			return !j.interactive.Load() && !j.viewDemand.Load() && m.deps.Busy != nil && m.deps.Busy()
+		}
 		err := runActionJobWithHook(ctx, j, ActionJobAttempts, func(ctx context.Context, token json.RawMessage) (Response, error) {
-			if !isResolver {
-				if err := wasm.WaitBackground(ctx, m.deps.Busy); err != nil {
-					return Response{}, err
-				}
+			if err := wasm.WaitBackground(ctx, busy); err != nil {
+				return Response{}, err
 			}
 			payload := map[string]json.RawMessage{}
 			_ = json.Unmarshal(initial, &payload)
@@ -6235,10 +6903,16 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 			}
 			encoded, _ := json.Marshal(payload)
 			callCtx := ctx
-			if !isResolver {
-				callCtx = WithBackgroundCall(ctx)
+			viewing := j.viewDemand.Load()
+			foreground := j.interactive.Load() || viewing
+			if viewing {
+				var cancelStep context.CancelFunc
+				callCtx, cancelStep = context.WithTimeout(callCtx, viewJobStepLimit)
+				defer cancelStep()
+			} else if !foreground {
+				callCtx = WithBackgroundCall(callCtx)
 			}
-			return m.Call(callCtx, pluginID, Request{Method: "POST", Path: path, Body: encoded, Foreground: isResolver})
+			return m.Call(callCtx, pluginID, Request{Method: "POST", Path: path, Body: encoded, Foreground: foreground})
 		}, nil, redact)
 		if err != nil {
 			state := "error"
@@ -6724,6 +7398,7 @@ type StremioExtra = stremio.Extra
 | `health` | `HealthDecl` | may be omitted (see validation for conditions) |  |
 | `permissions` | `Permissions` | may be omitted (see validation for conditions) |  |
 | `settings` | `json.RawMessage` | may be omitted (see validation for conditions) | Settings is a settings schema (SPEC §5.5), {} or {"$ref":"file"}. |
+| `search` | `*SearchDecl` | may be omitted (see validation for conditions) |  |
 | `strings` | `map[string]json.RawMessage` | may be omitted (see validation for conditions) | Strings maps a locale to a file path (string) or an inline key-to-text object. "en" is required when any $t: key is used. |
 | `schedule` | `[]ScheduleEntry` | may be omitted (see validation for conditions) |  |
 | `contributes` | `Contributes` | may be omitted (see validation for conditions) |  |
@@ -6758,11 +7433,30 @@ type EtherBlock struct {
 	Permissions Permissions `json:"permissions,omitempty"`
 	// Settings is a settings schema (SPEC §5.5), {} or {"$ref":"file"}.
 	Settings json.RawMessage `json:"settings,omitempty"`
+	Search   *SearchDecl     `json:"search,omitempty"`
 	// Strings maps a locale to a file path (string) or an inline
 	// key-to-text object. "en" is required when any $t: key is used.
 	Strings     map[string]json.RawMessage `json:"strings,omitempty"`
 	Schedule    []ScheduleEntry            `json:"schedule,omitempty"`
 	Contributes Contributes                `json:"contributes,omitempty"`
+}
+``````
+
+## Source: internal/plugins/contract.go#SearchDecl.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+| `global` | `*bool` | may be omitted (see validation for conditions) |  |
+| `globalSetting` | `string` | may be omitted (see validation for conditions) |  |
+
+
+## Source: internal/plugins/contract.go#SearchDecl
+
+``````
+// SearchDecl controls whether the plugin catalogue participates in global search.
+type SearchDecl struct {
+	Global        *bool  `json:"global,omitempty"`
+	GlobalSetting string `json:"globalSetting,omitempty"`
 }
 ``````
 
@@ -6985,7 +7679,7 @@ type Permissions struct {
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
 | `identity` | `string` | may be omitted (see validation for conditions) | none\|granted_viewers\|all |
-| `watch_history` | `string` | may be omitted (see validation for conditions) | none\|granted_viewers\|all |
+| `watch_history` | `string` | may be omitted (see validation for conditions) | none\|own_items\|granted_viewers\|all |
 | `write_watch_state` | `string` | may be omitted (see validation for conditions) | none\|granted_viewers |
 
 
@@ -6995,7 +7689,7 @@ type Permissions struct {
 // ViewerPerms holds the three viewer permission levels.
 type ViewerPerms struct {
 	Identity        string `json:"identity,omitempty" yaml:"identity,omitempty"`                   // none|granted_viewers|all
-	WatchHistory    string `json:"watch_history,omitempty" yaml:"watch_history,omitempty"`         // none|granted_viewers|all
+	WatchHistory    string `json:"watch_history,omitempty" yaml:"watch_history,omitempty"`         // none|own_items|granted_viewers|all
 	WriteWatchState string `json:"write_watch_state,omitempty" yaml:"write_watch_state,omitempty"` // none|granted_viewers
 }
 ``````
@@ -7035,6 +7729,7 @@ type PackStyle struct {
 | `events` | `*EventsMeta` | may be omitted (see validation for conditions) |  |
 | `flowActions` | `[]FlowActionMeta` | may be omitted (see validation for conditions) |  |
 | `integration` | `*IntegrationMeta` | may be omitted (see validation for conditions) |  |
+| `integrations` | `[]ContentIntegration` | may be omitted (see validation for conditions) |  |
 | `listSources` | `[]ListSourceMeta` | may be omitted (see validation for conditions) |  |
 | `rankingSteps` | `[]RankingStepMeta` | may be omitted (see validation for conditions) |  |
 | `ruleConditions` | `[]RuleConditionMeta` | may be omitted (see validation for conditions) |  |
@@ -7068,6 +7763,7 @@ type Contributes struct {
 	Events         *EventsMeta          `json:"events,omitempty"`
 	FlowActions    []FlowActionMeta     `json:"flowActions,omitempty"`
 	Integration    *IntegrationMeta     `json:"integration,omitempty"`
+	Integrations   []ContentIntegration `json:"integrations,omitempty"`
 	ListSources    []ListSourceMeta     `json:"listSources,omitempty"`
 	RankingSteps   []RankingStepMeta    `json:"rankingSteps,omitempty"`
 	RuleConditions []RuleConditionMeta  `json:"ruleConditions,omitempty"`
@@ -7783,6 +8479,7 @@ type CommandMeta struct {
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
 | `key` | `string` | emitted (validation may require a value) | ^[a-z][a-z0-9-]{0,31}$, unique in the plugin |
+| `searchCategories` | `[]int` | may be omitted (see validation for conditions) |  |
 | `label` | `string` | emitted (validation may require a value) |  |
 | `media` | `string` | may be omitted (see validation for conditions) | video\|music\|audiobook\|book\|podcast\|photo |
 | `library` | `KindLibraryDecl` | may be omitted (see validation for conditions) |  |
@@ -7804,18 +8501,19 @@ type CommandMeta struct {
 ``````
 // MediaKindMeta declares one content kind (spec §2.1).
 type MediaKindMeta struct {
-	Key     string             `json:"key"` // ^[a-z][a-z0-9-]{0,31}$, unique in the plugin
-	Label   string             `json:"label"`
-	Media   string             `json:"media,omitempty"` // video|music|audiobook|book|podcast|photo
-	Library KindLibraryDecl    `json:"library,omitzero"`
-	Levels  []KindLevel        `json:"levels"`           // 1..5, first is the root
-	Fields  []KindField        `json:"fields,omitempty"` //
-	Art     []KindArt          `json:"art,omitempty"`    // roles beyond poster/backdrop/thumb/logo
-	Present core.Presentations `json:"present,omitzero"`
-	Browse  KindBrowseDecl     `json:"browse"`
-	Sync    KindSyncDecl       `json:"sync"`
-	Cache   KindCacheDecl      `json:"cache,omitempty"`
-	Match   KindMatchDecl      `json:"match,omitempty"`
+	Key              string             `json:"key"` // ^[a-z][a-z0-9-]{0,31}$, unique in the plugin
+	SearchCategories []int              `json:"searchCategories,omitempty"`
+	Label            string             `json:"label"`
+	Media            string             `json:"media,omitempty"` // video|music|audiobook|book|podcast|photo
+	Library          KindLibraryDecl    `json:"library,omitzero"`
+	Levels           []KindLevel        `json:"levels"`           // 1..5, first is the root
+	Fields           []KindField        `json:"fields,omitempty"` //
+	Art              []KindArt          `json:"art,omitempty"`    // roles beyond poster/backdrop/thumb/logo
+	Present          core.Presentations `json:"present,omitzero"`
+	Browse           KindBrowseDecl     `json:"browse"`
+	Sync             KindSyncDecl       `json:"sync"`
+	Cache            KindCacheDecl      `json:"cache,omitempty"`
+	Match            KindMatchDecl      `json:"match,omitempty"`
 	// Related: the plugin serves POST /ether/v1/kinds/{kind}/related for its
 	// items ({item, purpose, limit} -> {label?, items: KindItem[]}): "similar"
 	// for a detail row (an artist's "Fans also like"), "continuation" for what
@@ -7846,6 +8544,7 @@ const MaxKindLibraryTabs = 50
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
+| `catalogueField` | `string` | may be omitted (see validation for conditions) | indexed string or strings field containing catalogue integration keys |
 | `name` | `string` | emitted (validation may require a value) | default name; the owner may rename it after |
 | `icon` | `string` | may be omitted (see validation for conditions) | package-relative SVG or PNG shown in Integrations and Libraries |
 | `card` | `string` | may be omitted (see validation for conditions) | poster (default)\|landscape\|square |
@@ -7860,13 +8559,14 @@ const MaxKindLibraryTabs = 50
 ``````
 // KindLibraryDecl is the optional library created for a kind on install.
 type KindLibraryDecl struct {
-	Name        string             `json:"name"`                  // default name; the owner may rename it after
-	Icon        string             `json:"icon,omitempty"`        // package-relative SVG or PNG shown in Integrations and Libraries
-	Card        string             `json:"card,omitempty"`        // poster (default)|landscape|square
-	DateDisplay string             `json:"dateDisplay,omitempty"` // year (default)|date
-	Experience  string             `json:"experience,omitempty"`  // watch|listen|read|gallery|live or another id; defaults by media class
-	Tabs        []KindLibraryTab   `json:"tabs,omitempty"`        // up to 50; defaults to Recommended + Library
-	Shelves     []KindLibraryShelf `json:"shelves,omitempty"`     // up to 40; default Recommended shelves
+	CatalogueField string             `json:"catalogueField,omitempty"` // indexed string or strings field containing catalogue integration keys
+	Name           string             `json:"name"`                     // default name; the owner may rename it after
+	Icon           string             `json:"icon,omitempty"`           // package-relative SVG or PNG shown in Integrations and Libraries
+	Card           string             `json:"card,omitempty"`           // poster (default)|landscape|square
+	DateDisplay    string             `json:"dateDisplay,omitempty"`    // year (default)|date
+	Experience     string             `json:"experience,omitempty"`     // watch|listen|read|gallery|live or another id; defaults by media class
+	Tabs           []KindLibraryTab   `json:"tabs,omitempty"`           // up to 50; defaults to Recommended + Library
+	Shelves        []KindLibraryShelf `json:"shelves,omitempty"`        // up to 40; default Recommended shelves
 }
 ``````
 
@@ -8508,11 +9208,14 @@ func (s KindLibraryShelf) EffectiveFilters() map[string][]string {
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
+| `presentation` | `*core.KindLevelPresentation` | may be omitted (see validation for conditions) |  |
 | `key` | `string` | emitted (validation may require a value) |  |
 | `label` | `string` | emitted (validation may require a value) |  |
+| `labelPlural` | `string` | may be omitted (see validation for conditions) | optional plural noun for library counts |
 | `parent` | `string` | may be omitted (see validation for conditions) | optional earlier level key; defaults to the previous level |
 | `media` | `string` | may be omitted (see validation for conditions) | optional media class override: video\|music\|audiobook\|book\|podcast\|photo |
 | `role` | `string` | may be omitted (see validation for conditions) | free-text semantic role (e.g. artist, album, track, concert) |
+| `launchable` | `bool` | may be omitted (see validation for conditions) | ticket-scoped client runtime, without a standard media source |
 | `playable` | `bool` | may be omitted (see validation for conditions) | leaves the resolver can open; at least one level |
 | `container` | `bool` | may be omitted (see validation for conditions) | item is a container other leaves are extracted from |
 | `members` | `bool` | may be omitted (see validation for conditions) | Members: a list level (a playlist, a chart). Its items are roots of their own (no parent) and carry `members`, an ordered list of other items of the kind (by external id) that are their children. It is never playable and no level names it as parent; a browse of it (level=<key>, no parentId) may return the members and their parents in the same page so they are stored together. |
@@ -8523,13 +9226,16 @@ func (s KindLibraryShelf) EffectiveFilters() map[string][]string {
 ``````
 // KindLevel is one hierarchy level of a kind.
 type KindLevel struct {
-	Key       string `json:"key"`
-	Label     string `json:"label"`
-	Parent    string `json:"parent,omitempty"`    // optional earlier level key; defaults to the previous level
-	Media     string `json:"media,omitempty"`     // optional media class override: video|music|audiobook|book|podcast|photo
-	Role      string `json:"role,omitempty"`      // free-text semantic role (e.g. artist, album, track, concert)
-	Playable  bool   `json:"playable,omitempty"`  // leaves the resolver can open; at least one level
-	Container bool   `json:"container,omitempty"` // item is a container other leaves are extracted from
+	Presentation *core.KindLevelPresentation `json:"presentation,omitempty"`
+	Key          string                      `json:"key"`
+	Label        string                      `json:"label"`
+	LabelPlural  string                      `json:"labelPlural,omitempty"` // optional plural noun for library counts
+	Parent       string                      `json:"parent,omitempty"`      // optional earlier level key; defaults to the previous level
+	Media        string                      `json:"media,omitempty"`       // optional media class override: video|music|audiobook|book|podcast|photo
+	Role         string                      `json:"role,omitempty"`        // free-text semantic role (e.g. artist, album, track, concert)
+	Launchable   bool                        `json:"launchable,omitempty"`  // ticket-scoped client runtime, without a standard media source
+	Playable     bool                        `json:"playable,omitempty"`    // leaves the resolver can open; at least one level
+	Container    bool                        `json:"container,omitempty"`   // item is a container other leaves are extracted from
 	// Members: a list level (a playlist, a chart). Its items are roots of
 	// their own (no parent) and carry `members`, an ordered list of other
 	// items of the kind (by external id) that are their children. It is
@@ -9323,7 +10029,8 @@ type Host interface {
 	CatalogSearch(ctx context.Context, query string, limit, offset int) (json.RawMessage, error)
 	CatalogGet(ctx context.Context, id string) (json.RawMessage, error)
 
-	// ViewerHistory needs viewers.watch_history for that viewer.
+	// ViewerHistory needs viewers.watch_history for that viewer. With own_items,
+	// it returns only visible items of the calling plugin, in an authenticated viewer-scoped screen source.
 	ViewerGranted(ctx context.Context) (json.RawMessage, error)
 	ViewerHistory(ctx context.Context, viewerID int64, limit, offset int) (json.RawMessage, error)
 	// SetWatchState needs viewers.write_watch_state for the requested viewer.
@@ -10630,7 +11337,7 @@ func PermissionSheet(man Manifest) (lines []string, needsViewers, needsFolders b
 		needsViewers = needsViewers || normLevel(p.Viewers.Identity) == "granted_viewers"
 	}
 	if normLevel(p.Viewers.WatchHistory) != "none" {
-		lines = append(lines, "Reads watch history")
+		lines = append(lines, watchHistoryDescription(p.Viewers.WatchHistory))
 		needsViewers = needsViewers || normLevel(p.Viewers.WatchHistory) == "granted_viewers"
 	}
 	if normLevel(p.Viewers.WriteWatchState) != "none" {
@@ -10773,8 +11480,9 @@ func (m *Manager) permissionDiff(cur, next Manifest) []string {
 	if raised(a.Viewers.Identity, b.Viewers.Identity) {
 		added = append(added, "Sees who is watching (viewers you choose)")
 	}
-	if raised(a.Viewers.WatchHistory, b.Viewers.WatchHistory) {
-		added = append(added, "Reads watch history")
+	historyLevel := map[string]int{"own_items": 1, "granted_viewers": 2, "all": 3}
+	if historyLevel[normLevel(b.Viewers.WatchHistory)] > historyLevel[normLevel(a.Viewers.WatchHistory)] {
+		added = append(added, watchHistoryDescription(b.Viewers.WatchHistory))
 	}
 	if raised(a.Viewers.WriteWatchState, b.Viewers.WriteWatchState) {
 		added = append(added, "Marks titles watched")
@@ -11027,6 +11735,17 @@ func runtimeLimitDiff(cur, next *RuntimeLimits) []string {
 }
 ``````
 
+## Source: internal/plugins/descriptors.go#watchHistoryDescription
+
+``````
+func watchHistoryDescription(level string) string {
+	if normLevel(level) == "own_items" {
+		return "See what each viewer recently played from this plugin"
+	}
+	return "Reads watch history"
+}
+``````
+
 ## Source: internal/plugins/events.go#LegacyToCanonicalEvent
 
 ``````
@@ -11140,7 +11859,8 @@ func (m *Manager) StartEventBridge(ctx context.Context) func() {
 		m.eventBridgeMu.Unlock()
 		return func() {}
 	}
-	sub := bus.SubscribeFunc(ctx, events.SubscriptionOptions{
+	bridgeCtx, cancel := context.WithCancel(ctx)
+	sub := bus.SubscribeFunc(bridgeCtx, events.SubscriptionOptions{
 		Name:   "plugins.bridge",
 		Buffer: events.DefaultSubscriberBuffer,
 	}, m.HandleBusEvent)
@@ -11152,7 +11872,9 @@ func (m *Manager) StartEventBridge(ctx context.Context) func() {
 			m.eventBridgeSub = nil
 		}
 		m.eventBridgeMu.Unlock()
+		cancel()
 		sub.Unsubscribe()
+		sub.Wait()
 	}
 }
 ``````
@@ -11692,6 +12414,30 @@ func (m *Manager) Run(ctx context.Context) {
 const stremioManifestRefresh = time.Hour
 ``````
 
+## Source: internal/plugins/events.go#*Manager.RefreshManifests
+
+``````
+// RefreshManifests rereads enabled Stremio add-ons whose endpoints may
+// change without a version bump. The host runs it during maintenance.
+func (m *Manager) RefreshManifests(ctx context.Context) error {
+	recs, err := m.store.list(ctx)
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, r := range recs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if r.Enabled && r.Manifest.IsStremioOnly() && r.SourceKind == "url" {
+			_, _, err := m.CheckUpdate(ctx, r.ID)
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+``````
+
 ## Source: internal/plugins/events.go#*Manager.runOnce
 
 ``````
@@ -11714,7 +12460,7 @@ func (m *Manager) runOnce(ctx context.Context, lastHealth map[string]time.Time) 
 	cancelRetries()
 	m.refreshOnAir(ctx, recs, now)
 	for _, r := range recs {
-		if r.Enabled && r.Manifest.IsStremioOnly() && r.SourceKind == "url" && m.isLeader() {
+		if !m.deps.ScheduleManifestRefreshExternally && r.Enabled && r.Manifest.IsStremioOnly() && r.SourceKind == "url" && m.isLeader() {
 			// Stremio add-ons change catalogs and resources without a
 			// version bump; re-read the manifest hourly (cluster leader).
 			key := "stremio-manifest|" + r.ID
@@ -11737,9 +12483,9 @@ func (m *Manager) runOnce(ctx context.Context, lastHealth map[string]time.Time) 
 			interval = d
 		}
 		if _, hasRuntime := m.factoryFor(r); hasRuntime && now.Sub(lastHealth[r.ID]) >= interval {
-			lastHealth[r.ID] = now
 			h, _ := m.store.health(ctx, r.ID)
 			if h.NextRetry.IsZero() || !now.Before(h.NextRetry) || h.Status != "error" {
+				lastHealth[r.ID] = now
 				_, _ = m.CheckHealth(ctx, r.ID)
 			}
 		}
@@ -12977,7 +13723,7 @@ func (h *host) Settings(ctx context.Context) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NonSecretSettings(row.Settings, row.Schema, settingsSecrets(r)), nil
+	return runtimeContentSettings(r, row), nil
 }
 ``````
 
@@ -13020,8 +13766,12 @@ func (h *host) checkSecretAccess(ctx context.Context, name string) (Record, erro
 
 ``````
 func (h *host) SecretGet(ctx context.Context, name string) (string, error) {
-	if _, err := h.checkSecretAccess(ctx, name); err != nil {
+	r, err := h.checkSecretAccess(ctx, name)
+	if err != nil {
 		return "", err
+	}
+	if _, value := contentEnvironment(r.Manifest, name); value != "" {
+		return value, nil
 	}
 	row, err := h.m.store.requestSettings(ctx, h.plugin)
 	if err != nil {
@@ -13661,7 +14411,8 @@ func (h *host) ViewerGranted(ctx context.Context) (json.RawMessage, error) {
 		return nil, err
 	}
 	p := r.Manifest.Ether.Permissions.Viewers
-	allowed := (!g.revoked("viewers.watch_history") && normLevel(p.WatchHistory) != "none") || (!g.revoked("viewers.identity") && normLevel(p.Identity) != "none")
+	history := normLevel(p.WatchHistory)
+	allowed := (!g.revoked("viewers.watch_history") && (history == "all" || history == "granted_viewers")) || (!g.revoked("viewers.identity") && normLevel(p.Identity) != "none")
 	if !allowed || len(g.Viewers) == 0 {
 		return json.RawMessage(`[]`), nil
 	}
@@ -13680,15 +14431,19 @@ func (h *host) ViewerHistory(ctx context.Context, viewerID int64, limit, offset 
 	if err != nil {
 		return nil, err
 	}
-	if err := h.deny(r, g, "viewers.watch_history", normLevel(r.Manifest.Ether.Permissions.Viewers.WatchHistory),
+	level := normLevel(r.Manifest.Ether.Permissions.Viewers.WatchHistory)
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	if level == "own_items" {
+		return h.ownItemHistory(ctx, r, g, viewerID, limit, offset)
+	}
+	if err := h.deny(r, g, "viewers.watch_history", level,
 		func(l string) bool { return viewerOK(g, l, viewerID) }); err != nil {
 		return nil, err
 	}
 	if h.m.deps.Backends.ViewerHistory == nil {
 		return nil, ErrUnavailable
-	}
-	if limit <= 0 || limit > 200 {
-		limit = 200
 	}
 	return h.m.deps.Backends.ViewerHistory(ctx, viewerID, limit, offset)
 }
@@ -20484,13 +21239,18 @@ func ValidKindEmptyField(decl MediaKindMeta, field string) bool {
 // authenticated viewer may call it; the viewer comes solely from the host
 // context, never from guest input.
 func (h *host) KindBrowse(ctx context.Context, kindKey string, q core.KindBrowseRequest) (core.KindPage, error) {
-	_, decl, err := h.kindCheck(ctx, kindKey, CapFrontendAdapter)
+	viewerID := screenSourceViewer(ctx, h.plugin)
+	capability := CapScreens
+	if viewerID <= 0 {
+		capability = CapFrontendAdapter
+		viewerID, _ = ViewerFromContext(ctx)
+	}
+	_, decl, err := h.kindCheck(ctx, kindKey, capability)
 	if err != nil {
 		return core.KindPage{}, err
 	}
-	viewerID, ok := ViewerFromContext(ctx)
-	if !ok || viewerID <= 0 {
-		return core.KindPage{}, fmt.Errorf("%w: kinds.browse requires an authenticated frontend adapter viewer", ErrPermissionDenied)
+	if viewerID <= 0 {
+		return core.KindPage{}, fmt.Errorf("%w: kinds.browse requires an authenticated viewer", ErrPermissionDenied)
 	}
 	if q.ParentID != "" && !ValidExternalID(q.ParentID) {
 		return core.KindPage{}, &ValidationError{Fields: []FieldError{{
@@ -20790,6 +21550,19 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 	need := "search"
 	switch q.Kind {
 	case "indexer_search":
+		if q.MediaKind != "" {
+			i := slices.IndexFunc(man.Ether.Contributes.MediaKinds, func(k MediaKindMeta) bool { return k.Key == q.MediaKind })
+			if i < 0 || len(man.Ether.Contributes.MediaKinds[i].SearchCategories) == 0 || q.Category != "" {
+				return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{Field: "mediaKind", Message: "must name a kind with declared search categories and be used without category"}}}
+			}
+			ids := man.Ether.Contributes.MediaKinds[i].SearchCategories
+			categories := make([]string, len(ids))
+			for i, id := range ids {
+				categories[i] = strconv.Itoa(id)
+			}
+			q.Category = strings.Join(categories, ",")
+			q.CategoryKey = r.ID + ":" + q.MediaKind
+		}
 		if strings.TrimSpace(q.Query) == "" && strings.TrimSpace(q.Category) == "" {
 			return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
 				Field:   "query",
@@ -22801,6 +23574,10 @@ type hostBridge struct{ h Host }
 
 ``````
 func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessage) (json.RawMessage, error) {
+	if localLaunchPrefetch(ctx) && (strings.HasPrefix(name, "http.") || name == "sources.resolve") {
+		return nil, &wasm.Fault{Code: "play_required", Message: "Network and indexed sources require playback"}
+	}
+
 	if b.h == nil {
 		return nil, wasm.Forbidden("no host services are configured for this plugin")
 	}
@@ -28039,6 +28816,15 @@ func (m Manifest) Validate() error {
 		add("ether.permissions.sources", "needs the kind_resolver capability")
 	}
 	validateSettings(e.Settings, add)
+	if search := e.Search; search != nil {
+		if (search.Global == nil) == (search.GlobalSetting == "") || strings.TrimSpace(search.GlobalSetting) != search.GlobalSetting {
+			add("ether.search", "declare either global or a globalSetting key")
+		} else if settingsRef(e.Settings) == "" {
+			if err := validateGlobalSearchSetting(m, e.Settings); err != nil {
+				add("ether.search.globalSetting", err.Error())
+			}
+		}
+	}
 	usesT := strings.HasPrefix(e.Summary, "$t:") || contributesUseT(e.Contributes)
 	if usesT {
 		if _, ok := e.Strings["en"]; !ok {
@@ -28150,7 +28936,7 @@ func validatePermissions(p Permissions, add func(string, string)) {
 	level("ether.permissions.storage", normLevel(string(p.Storage)), "none", "durable")
 	level("ether.permissions.media", normLevel(p.Media), "none", "probe")
 	level("ether.permissions.viewers.identity", normLevel(p.Viewers.Identity), "none", "granted_viewers", "all")
-	level("ether.permissions.viewers.watch_history", normLevel(p.Viewers.WatchHistory), "none", "granted_viewers", "all")
+	level("ether.permissions.viewers.watch_history", normLevel(p.Viewers.WatchHistory), "none", "own_items", "granted_viewers", "all")
 	level("ether.permissions.viewers.write_watch_state", normLevel(p.Viewers.WriteWatchState), "none", "granted_viewers")
 	for i, s := range p.Secrets {
 		if !keyRe.MatchString(s) {
@@ -28746,6 +29532,7 @@ func validateContributes(m Manifest, add func(string, string)) {
 		}
 	}
 	validateMediaKinds(m, add, label)
+	validateContentIntegrations(c, add, label)
 	validateFrontendAdapters(m, add, label)
 	validateLiveFeeds(m, add, label)
 	validateSetup(e, add, label)
@@ -29278,18 +30065,24 @@ func validateMediaKind(m Manifest, k MediaKindMeta, base string, hasProvider boo
 		}
 		levelKeys[lv.Key] = true
 		label(lbase+".label", lv.Label, 40)
+		if lv.LabelPlural != "" {
+			label(lbase+".labelPlural", lv.LabelPlural, 40)
+		}
 		if lv.Media != "" && !core.ValidMediaClass(lv.Media) {
 			add(lbase+".media", "must be video, music, audiobook, book, podcast or photo")
 		}
 		if lv.Role != "" && !validKindLevelRole(lv.Role) {
 			add(lbase+".role", "must be trimmed printable text of at most 40 characters")
 		}
-		if lv.Playable {
+		if lv.Launchable && (lv.Playable || lv.Container || lv.Members) {
+			add(lbase+".launchable", "requires a leaf without standard playback")
+		}
+		if lv.Playable || lv.Launchable {
 			playable = true
 		}
 	}
 	if len(k.Levels) > 0 && !playable {
-		add(base+".levels", "at least one level must be playable")
+		add(base+".levels", "at least one level must be playable or launchable")
 	}
 	for j, lv := range k.Levels {
 		if lv.Parent != "" {
@@ -29343,6 +30136,12 @@ func validateMediaKind(m Manifest, k MediaKindMeta, base string, hasProvider boo
 					seenValues[v] = true
 				}
 			}
+		}
+	}
+
+	for j, lv := range k.Levels {
+		if lv.Presentation != nil {
+			validateLevelPresentation(lv.Presentation, fields, fmt.Sprintf("%s.levels[%d].presentation", base, j), add, label)
 		}
 	}
 
@@ -30247,8 +31046,8 @@ func ValidateMediaKindsUpgrade(prev, next []MediaKindMeta) error {
 			if nl.Key != lv.Key {
 				add(lbase+".key", "levels cannot be removed or reordered; add new levels at the end")
 			}
-			if nl.Playable != lv.Playable || nl.Container != lv.Container {
-				add(lbase, "level "+lv.Key+" changed its playable or container flag")
+			if nl.Playable != lv.Playable || nl.Launchable != lv.Launchable || nl.Container != lv.Container {
+				add(lbase, "level "+lv.Key+" changed its playable, launchable or container flag")
 			}
 			if old.LevelParent(lv.Key) != nk.LevelParent(nl.Key) {
 				add(lbase+".parent", "level "+lv.Key+" changed its parent")
@@ -30433,6 +31232,45 @@ func (k MediaKindMeta) ListLevels() []KindLevel {
 		}
 	}
 	return out
+}
+``````
+
+## Source: internal/plugins/manifest_kinds.go#validateLevelPresentation
+
+``````
+func validateLevelPresentation(p *core.KindLevelPresentation, fields map[string]KindField, base string, add func(string, string), label func(string, string, int)) {
+	if !core.ValidCardShape(p.CardShape) {
+		add(base+".cardShape", "must be poster, landscape or square")
+	}
+	if p.ViewerActions != nil {
+		seen := make(map[string]bool)
+		for i, action := range *p.ViewerActions {
+			path := fmt.Sprintf("%s.viewerActions[%d]", base, i)
+			switch action {
+			case "watched", "favorite", "watchlist", "rating", "resume", "playlist", "download":
+				if seen[action] {
+					add(path, "is listed twice")
+				}
+				seen[action] = true
+			default:
+				add(path, "must be watched, favorite, watchlist, rating, resume, playlist or download")
+			}
+		}
+	}
+	if p.DetailFacts != nil {
+		seen := make(map[string]bool)
+		for i, fact := range *p.DetailFacts {
+			path := fmt.Sprintf("%s.detailFacts[%d]", base, i)
+			switch {
+			case seen[fact.Field]:
+				add(path+".field", "is listed twice")
+			case fields[fact.Field].Key == "" && fact.Field != "year" && fact.Field != "released":
+				add(path+".field", "must name a declared field, year or released")
+			}
+			seen[fact.Field] = true
+			label(path+".label", fact.Label, 40)
+		}
+	}
 }
 ``````
 
@@ -31068,7 +31906,7 @@ func isPendingResolverRoute(path string) bool {
 ``````
 // Call applies the total pending budget to kind resolvers and matchers.
 func (m *Manager) Call(ctx context.Context, pluginID string, req Request) (Response, error) {
-	if !isPendingResolverRoute(req.Path) {
+	if localLaunchPrefetch(ctx) || !isPendingResolverRoute(req.Path) {
 		return m.callOnce(ctx, pluginID, req)
 	}
 	parent := ctx
@@ -31078,9 +31916,12 @@ func (m *Manager) Call(ctx context.Context, pluginID string, req Request) (Respo
 	// simultaneous Plays. Include the request body when older callers do not
 	// supply an item reference.
 	var identity struct {
-		PartIndex *int   `json:"partIndex"`
-		Source    string `json:"source"`
-		Item      struct {
+		PartIndex       *int   `json:"partIndex"`
+		Source          string `json:"source"`
+		PreviousAttempt struct {
+			CandidateRef string `json:"candidateRef"`
+		} `json:"previousAttempt"`
+		Item struct {
 			Ref        string `json:"ref"`
 			ExternalID string `json:"id"`
 		} `json:"item"`
@@ -31098,6 +31939,9 @@ func (m *Manager) Call(ctx context.Context, pluginID string, req Request) (Respo
 		}
 		if identity.Source != "" {
 			item = fmt.Sprintf("%s#source:%s", item, identity.Source)
+		}
+		if identity.PreviousAttempt.CandidateRef != "" {
+			item = fmt.Sprintf("%s#previous:%s", item, identity.PreviousAttempt.CandidateRef)
 		}
 	}
 	suffix := fmt.Sprintf("|%x", sha256.Sum256([]byte(strings.TrimSuffix(strings.TrimSuffix(req.Path, "/resolve"), "/match")+"|"+item)))
@@ -36843,7 +37687,7 @@ globalThis.ether = (() => {
             fetchToCache: (req) => call("http.fetchToCache", [req]) },
     catalog: { search: (q) => call("catalog.search", [q]), get: (id) => call("catalog.get", [id]) },
     addon: { get: (route) => call("addon.get", [route]) },
-    viewers: { granted: () => call("viewers.granted", []), history: (id, page) => call("viewers.history", [id, page == null ? 0 : page]),
+    viewers: { granted: () => call("viewers.granted", []), history: (id, limit, offset) => call("viewers.history", [id, limit == null ? 0 : limit, offset == null ? 0 : offset]),
                setWatchState: (v, titleId, watched) => call("viewers.setWatchState",
                  typeof v === "object" && v !== null ? [v.viewerId, v.titleId, v.watched] : [v, titleId, watched]) },
     collections: { upsert: (c) => call("collections.upsert", [c]) },
@@ -40273,6 +41117,18 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 | `ether.contributes.integration.connect` | `any` | true | {"enum":["fields","device_code","none"]} |
 | `ether.contributes.integration.logo` | `string` | false | {} |
 | `ether.contributes.integration.test` | `boolean` | false | {} |
+| `ether.contributes.integrations` | `array` | false | {"maxItems":32} |
+| `ether.contributes.integrations[].defaultEnabled` | `boolean` | false | {} |
+| `ether.contributes.integrations[].description` | `string` | true | {"maxLength":160} |
+| `ether.contributes.integrations[].key` | `string` | true | {"pattern":"^[a-z][a-z0-9-]{0,31}$"} |
+| `ether.contributes.integrations[].label` | `string` | true | {"maxLength":40} |
+| `ether.contributes.integrations[].local` | `boolean` | false | {} |
+| `ether.contributes.integrations[].logo` | `string` | false | {} |
+| `ether.contributes.integrations[].mediaKinds` | `array` | true | {"minItems":1} |
+| `ether.contributes.integrations[].requiredFields` | `array` | false | {"maxItems":24} |
+| `ether.contributes.integrations[].role` | `any` | true | {"enum":["catalog","enrichment"]} |
+| `ether.contributes.integrations[].settings` | `array` | false | {"maxItems":24} |
+| `ether.contributes.integrations[].testRoute` | `string` | false | {} |
 | `ether.contributes.listSources` | `array` | false | {} |
 | `ether.contributes.listSources[].catalog` | `string` | true | {} |
 | `ether.contributes.listSources[].hint` | `string` | false | {"maxLength":120} |
@@ -40322,13 +41178,22 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 | `ether.contributes.mediaKinds[].levels[].container` | `boolean` | false | {} |
 | `ether.contributes.mediaKinds[].levels[].key` | `string` | false | {} |
 | `ether.contributes.mediaKinds[].levels[].label` | `string` | false | {} |
+| `ether.contributes.mediaKinds[].levels[].labelPlural` | `string` | false | {} |
+| `ether.contributes.mediaKinds[].levels[].launchable` | `boolean` | false | {} |
 | `ether.contributes.mediaKinds[].levels[].media` | `any` | false | {"enum":["video","music","audiobook","book","podcast","photo"]} |
 | `ether.contributes.mediaKinds[].levels[].members` | `boolean` | false | {} |
 | `ether.contributes.mediaKinds[].levels[].parent` | `string` | false | {} |
 | `ether.contributes.mediaKinds[].levels[].playable` | `boolean` | false | {} |
+| `ether.contributes.mediaKinds[].levels[].presentation` | `object` | false | {} |
+| `ether.contributes.mediaKinds[].levels[].presentation.cardShape` | `string` | false | {} |
+| `ether.contributes.mediaKinds[].levels[].presentation.detailFacts` | `array` | false | {} |
+| `ether.contributes.mediaKinds[].levels[].presentation.detailFacts[].field` | `string` | false | {} |
+| `ether.contributes.mediaKinds[].levels[].presentation.detailFacts[].label` | `string` | false | {} |
+| `ether.contributes.mediaKinds[].levels[].presentation.viewerActions` | `array` | false | {} |
 | `ether.contributes.mediaKinds[].levels[].role` | `string` | false | {} |
 | `ether.contributes.mediaKinds[].library` | `object` | false | {} |
 | `ether.contributes.mediaKinds[].library.card` | `any` | false | {"enum":["poster","landscape","square"]} |
+| `ether.contributes.mediaKinds[].library.catalogueField` | `string` | false | {} |
 | `ether.contributes.mediaKinds[].library.dateDisplay` | `any` | false | {"enum":["year","date"]} |
 | `ether.contributes.mediaKinds[].library.experience` | `string` | false | {"pattern":"^[a-z][a-z0-9-]{0,31}$"} |
 | `ether.contributes.mediaKinds[].library.icon` | `string` | false | {} |
@@ -40425,6 +41290,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 | `ether.contributes.mediaKinds[].related` | `object` | false | {} |
 | `ether.contributes.mediaKinds[].related.continuation` | `boolean` | false | {} |
 | `ether.contributes.mediaKinds[].related.similar` | `boolean` | false | {} |
+| `ether.contributes.mediaKinds[].searchCategories` | `array` | false | {"maxItems":16} |
 | `ether.contributes.mediaKinds[].sync` | `object` | false | {} |
 | `ether.contributes.mediaKinds[].sync.mode` | `string` | false | {} |
 | `ether.contributes.mediaKinds[].sync.refresh` | `string` | false | {} |
@@ -40470,6 +41336,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 | `ether.contributes.screens[].frontends` | `array` | false | {} |
 | `ether.contributes.screens[].icon` | `string` | false | {} |
 | `ether.contributes.screens[].id` | `string` | false | {} |
+| `ether.contributes.screens[].libraryKind` | `string` | false | {} |
 | `ether.contributes.screens[].pages` | `object` | false | {"additionalProperties":{"items":{"type":"string"},"type":"array"}} |
 | `ether.contributes.screens[].placement` | `string` | false | {} |
 | `ether.contributes.screens[].sections` | `any` | false | {} |
@@ -40515,7 +41382,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 | `ether.permissions.storage` | `any` | false | {"description":"Keep up to 1 GiB of durable blobs per plugin. Durable blobs are removed by cache.delete or plugin uninstall.","enum":["none","durable"]} |
 | `ether.permissions.viewers` | `object` | false | {} |
 | `ether.permissions.viewers.identity` | `any` | false | {"enum":["none","granted_viewers","all"]} |
-| `ether.permissions.viewers.watch_history` | `any` | false | {"enum":["none","granted_viewers","all"]} |
+| `ether.permissions.viewers.watch_history` | `any` | false | {"enum":["none","own_items","granted_viewers","all"]} |
 | `ether.permissions.viewers.write_watch_state` | `any` | false | {"enum":["none","granted_viewers"]} |
 | `ether.protocol` | `any` | true | {"const":1} |
 | `ether.repo` | `string` | false | {} |
@@ -40534,6 +41401,9 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 | `ether.runtime.limits.unitBudget` | `integer` | false | {"default":1152921504606847000,"minimum":0} |
 | `ether.runtime.module` | `string` | false | {"description":"WASM file. Hosted only."} |
 | `ether.schedule` | `any` | false | {"anyOf":[{"type":"string"},{"items":{"properties":{"call":{"pattern":"^/","type":"string"},"every":{"description":"Go duration, at least 15m.","type":"string"}},"required":["every","call"],"type":"object"},"type":"array"}]} |
+| `ether.search` | `object` | false | {"additionalProperties":false,"description":"Global search participation. The default is enabled.","oneOf":[{"required":["global"]},{"required":["globalSetting"]}]} |
+| `ether.search.global` | `boolean` | false | {"description":"Include the plugin catalogue in global search."} |
+| `ether.search.globalSetting` | `string` | false | {"description":"Key of a plugin boolean setting that controls global search participation.","minLength":1} |
 | `ether.settings` | `any` | false | {"description":"Settings schema, {} or {\"$ref\":\"file\"}."} |
 | `ether.strings` | `object` | false | {"description":"Locale to file path or inline key map. en is required when $t: keys are used."} |
 | `ether.summary` | `string` | false | {"description":"Plain text or a $t: key. Sentence case, no em dashes.","maxLength":80} |
@@ -41172,9 +42042,35 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
               ],
               "type": "object"
             },
+            "integrations": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "object",
+                "required": ["key", "role", "label", "description", "mediaKinds"],
+                "properties": {
+                  "key": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+                  "role": {"enum": ["catalog", "enrichment"]},
+                  "label": {"type": "string", "maxLength": 40},
+                  "description": {"type": "string", "maxLength": 160},
+                  "logo": {"type": "string"},
+                  "mediaKinds": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                  "requiredFields": {"type": "array", "maxItems": 24, "items": {"type": "string"}},
+                  "settings": {"type": "array", "maxItems": 24, "items": {"type": "string"}},
+                  "testRoute": {"type": "string"},
+                  "defaultEnabled": {"type": "boolean"},
+                  "local": {"type": "boolean"}
+                }
+              }
+            },
             "mediaKinds": {
               "items": {
                 "properties": {
+                  "searchCategories": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {"type": "integer", "minimum": 1000, "maximum": 8999}
+                  },
                   "art": {
                     "items": {
                       "properties": {
@@ -41345,6 +42241,12 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                         "label": {
                           "type": "string"
                         },
+                        "labelPlural": {
+                          "type": "string"
+                        },
+                        "launchable": {
+                          "type": "boolean"
+                        },
                         "media": {
                           "enum": [
                             "video",
@@ -41364,6 +42266,34 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                         "playable": {
                           "type": "boolean"
                         },
+                        "presentation": {
+                          "properties": {
+                            "cardShape": {
+                              "type": "string"
+                            },
+                            "detailFacts": {
+                              "items": {
+                                "properties": {
+                                  "field": {
+                                    "type": "string"
+                                  },
+                                  "label": {
+                                    "type": "string"
+                                  }
+                                },
+                                "type": "object"
+                              },
+                              "type": "array"
+                            },
+                            "viewerActions": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            }
+                          },
+                          "type": "object"
+                        },
                         "role": {
                           "type": "string"
                         }
@@ -41380,6 +42310,9 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                           "landscape",
                           "square"
                         ]
+                      },
+                      "catalogueField": {
+                        "type": "string"
                       },
                       "dateDisplay": {
                         "enum": [
@@ -42414,6 +43347,9 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                   "id": {
                     "type": "string"
                   },
+                  "libraryKind": {
+                    "type": "string"
+                  },
                   "pages": {
                     "additionalProperties": {
                       "items": {
@@ -42517,8 +43453,8 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                   ]
                 },
                 "fileCoverage": {
-                  "type": "boolean",
-                  "description": "Opt a hosted stream_source with folders read permission in to POST /ether/source/file-coverage. Ether sends {root, paths} with up to 32 slash-relative paths, including directories. Return {covered} with the exact requested paths already matched by the plugin. Ether keeps entries visible if the callback fails."
+                  "description": "Opt a hosted stream_source with folders read permission in to POST /ether/source/file-coverage. Ether sends {root, paths} with up to 32 slash-relative paths, including directories. Return {covered} with the exact requested paths already matched by the plugin. Ether keeps entries visible if the callback fails.",
+                  "type": "boolean"
                 },
                 "limits": true,
                 "search": {
@@ -42553,8 +43489,8 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                   "type": "object"
                 },
                 "season": {
-                  "type": "boolean",
-                  "description": "Set when the plugin can answer a whole season in one lookup: asked for the stream route of a season's first episode with the season hint and no episode hint, it returns every release of that season, single episodes and packs. The console's Pin a release for every episode then asks it once per season and fills every episode row from that answer instead of asking per episode. Play still asks per episode. Leave it unset when a season lookup returns only packs."
+                  "description": "Set when the plugin can answer a whole season in one lookup: asked for the stream route of a season's first episode with the season hint and no episode hint, it returns every release of that season, single episodes and packs. The console's Pin a release for every episode then asks it once per season and fills every episode row from that answer instead of asking per episode. Play still asks per episode. Leave it unset when a season lookup returns only packs.",
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -42716,6 +43652,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                 "watch_history": {
                   "enum": [
                     "none",
+                    "own_items",
                     "granted_viewers",
                     "all"
                   ]
@@ -42843,6 +43780,19 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
             }
           ]
         },
+        "search": {
+          "description": "Global search participation. The default is enabled.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "global": {"type": "boolean", "description": "Include the plugin catalogue in global search."},
+            "globalSetting": {"type": "string", "minLength": 1, "description": "Key of a plugin boolean setting that controls global search participation."}
+          },
+          "oneOf": [
+            {"required": ["global"]},
+            {"required": ["globalSetting"]}
+          ]
+        },
         "settings": {
           "description": "Settings schema, {} or {\"$ref\":\"file\"}."
         },
@@ -42941,6 +43891,10 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
         "category": {
           "type": "string",
           "description": "Comma-separated Newznab category IDs (1000–8999) or standard family names. Applied to generic indexer_search; when query is empty, requests recent releases. Stremio add-ons and source plugins are asked only when the plugin declared one of the categories in ether.contributes.source.search."
+        },
+        "mediaKind": {
+          "type": "string",
+          "description": "The calling plugin's media kind for indexer_search, used instead of category. Ether applies the kind's declared defaults and per-indexer owner overrides."
         },
         "lookup": {
           "type": "object",
@@ -43055,6 +44009,11 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
         "skipProbe": {
           "type": "boolean",
           "description": "release_files, Usenet releases only. Skip the PAR2/yEnc content probe when every non-PAR2 file name in the NZB is readable. A file whose size is already known keeps that exact size; every other file gets a size estimated from the NZB segment totals and marked sizeApproximate (check the flag per file, never treat an approximate size as exact). If any non-PAR2 name is obfuscated the probe still runs. The answer's probeSkipped says which happened; hosts without this field ignore it and probe as usual."
+        },
+        "archiveFile": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "release_files for cached debrid releases: list members of this exact outer archive path."
         },
         "nzbRef": {
           "type": "string",
@@ -43439,10 +44398,11 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
             },
             "id": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "The lazy stream id the plugin answered with, or an opaque ether-file: reference Ether minted for a file in a folder the owner granted that plugin. Hand it back unchanged; the file's path never appears here."
             }
           },
-          "description": "A release a stream_source plugin answered for a category it declared (ether.contributes.source.search): the plugin id and its lazy stream id. It has no infoHash, magnet or nzbUrl; release_files asks the plugin for the files and a release source opens it through the plugin's open route with the chosen file."
+          "description": "A release a stream_source plugin answered for a category it declared (ether.contributes.source.search): the plugin id and either its lazy stream id or an opaque ether-file: reference to an owner-folder file. It has no infoHash, magnet or nzbUrl; release_files lists its files (asking the plugin for a lazy release, or the one file itself) and a release source opens it, a lazy release through the plugin's open route and a folder file directly under the owner's folder grants, which Ether rechecks on list and open."
         },
         "nzbRef": {
           "type": "string",
@@ -44115,7 +45075,7 @@ SDK) inside a hosted handler returns the **effective** `deadline` and
 `unitBudget` for the current call after route and owner clamps, alongside
 `memoryBytes`, `readBytes`, `poolSize`, `fetchBytes`, `maxItems` and archive limits. If a viewer-path
 call spends its whole budget, the error names the route and limit (for example
-`used the whole 12 s budget for /ether/v1/kinds/games/resolve (120010/120000 units)`).
+`used the whole 12 s budget for /ether/v1/kinds/recordings/resolve (120010/120000 units)`).
 
 Plugins request higher memory, time, instance pool (`poolSize`, default 2, default owner ceiling 4, raisable up to 16),
 download or archive limits in `ether.runtime.limits` in `manifest.json`. With
@@ -44195,6 +45155,22 @@ To serve Music or Books searches too, declare
 the host the opened URL lives on in `permissions.network`. See
 "Source plugins that answer category searches" in docs/plugin-kinds.md.
 
+If the file is already on disk in a folder the owner granted you, skip the
+lazy round trip: with `folders:read`, answer the same searches with
+`ether: {file: "<path inside a granted folder>", releaseName, size?,
+languages?}`. Ether checks the grant and containment (links included)
+before the file becomes a candidate and again on list and open, lists the
+one file itself, and opens it like a Radarr/Sonarr file already on disk —
+no `releaseFiles` / `openStream` handlers needed. A file outside your
+grants or in a folder that is temporarily unmounted is skipped or
+unavailable and the caller's other sources take over; nothing is
+remembered against it. The candidate other plugins receive carries only
+an opaque Ether reference (`pluginRelease.id` starting `ether-file:`) that
+Ether maps back to the file server-side — the path itself never leaves
+Ether towards other plugins, apps or events, and callers hand the
+reference back unchanged. See the `sourceSearch` route in
+`sdk/examples/local-folders`.
+
 If your upstream answers a whole season in one request, set
 `contributes.source.season: true`: "Pin a release for every episode" then
 asks the season lookup (`/stream/series/{id}:{season}:1.json` with the
@@ -44234,7 +45210,7 @@ and a handler for that path. The first run happens right after install (within o
 scheduler tick once enabled); later runs keep their cadence across server restarts,
 including failed attempts. Scheduled calls run off the scheduler pass, never overlap
 for the same entry, and may return `{job:"/ether/job/import"}` to hand multi-step
-work (for example importing platform game catalogues) to a lowered-priority
+work (for example importing large catalogues) to a lowered-priority
 continuation job with progress and cancel. Store a cursor/etag in KV (`ether.kv.usage()`
 reports `{bytes, keys, quotaBytes, quotaKeys}` including the 256-byte charge per key)
 and process a bounded batch per run. Do not create timers in plugin code. Cache
@@ -44640,7 +45616,11 @@ helpful. Supported codes are `auth` (upstream rejected credentials or access),
 `rate_limited`, `upstream_unavailable`, `not_found` and `invalid_settings`.
 Report upstream 401/403 as `auth` even if your route sends a 502. Send an optional
 positive integer `retryAfterSeconds` or an HTTP `Retry-After` header for a
-temporary failure. Use 501 for an unimplemented optional catalogue changes feed.
+temporary failure. HTTP 429, HTTP 503, either upstream code, or
+`"retryable":true` in the error body marks a temporary upstream failure.
+Ether shows the message in plugin health and applies up to five minutes of
+backoff without counting the response toward auto-disable. Use 501 for an
+unimplemented optional catalogue changes feed.
 
 In TypeScript, throw `new PluginHttpError(429, "rate_limited", message, 300)`.
 In Python, raise `PluginHttpError(429, "rate_limited", message, retry_after_seconds=300)`.
@@ -51503,7 +52483,7 @@ export function handle(req: Request) {
 
 # Local folders
 
-This hosted source scans the folders you grant to the plugin, matches movies and shows against Ether's catalogue, and returns local files as direct releases. Movie folders use `Title (Year)`; shows use `Show/Season 1/S01E02` filenames. Files remain in their original folders.
+This hosted source scans the folders you grant to the plugin, matches movies and shows against Ether's catalogue, and returns local files as direct releases. Movie folders use `Title (Year)`; shows use `Show/Season 1/S01E02` filenames. Files remain in their original folders. It also declares movie and TV category searches (`contributes.source.search`), so a kind plugin searching by text gets the same folder files as candidates (`ether.file` streams): Ether checks each file is inside a granted folder before it becomes a candidate and again when it is opened, and the caller's other sources take over whenever a folder is unavailable.
 
 ## Setup
 
@@ -51520,11 +52500,11 @@ Only files under the granted roots are indexed. The scanner recognizes MKV, MP4,
 
 ``````
 {
- "id":"tv.ether.examples.local-folders", "version":"1.3.1", "name":"Local folders", "description":"Match local video files to catalogue titles.", "types":["movie","series"], "idPrefixes":["tmdb"], "resources":["stream"],
+ "id":"tv.ether.examples.local-folders", "version":"1.4.0", "name":"Local folders", "description":"Match local video files to catalogue titles.", "types":["movie","series"], "idPrefixes":["tmdb"], "resources":["stream"],
  "ether":{"protocol":1,"kind":"source","capabilities":["stream_source","ui"],"summary":"$t:summary","icon":"assets/icon.svg", "runtime":{"kind":"hosted","entry":"plugin.ts"}, "permissions":{"folders":"read","catalog":"read"},
  "strings":{"en":"i18n/en.json","fr":"i18n/fr.json"},
  "schedule":[{"every":"1h","call":"/ether/job/scan"}],
- "contributes":{"source":{"class":"direct","abilities":["file"],"fileCoverage":true},"pages":[{"key":"matches","label":"$t:page","route":"/ether/view/matches"}]}}
+ "contributes":{"source":{"class":"direct","abilities":["file"],"fileCoverage":true,"search":{"categories":[2000,5000]}},"pages":[{"key":"matches","label":"$t:page","route":"/ether/view/matches"}]}}
 }
 
 ``````
@@ -51765,6 +52745,53 @@ export function createPlugin(host?: EtherHost) {
               },
             })),
         };
+      },
+      // Category searches (manifest contributes.source.search): a kind
+      // plugin looking for a film or episode by text gets the same folder
+      // files as candidates. Ether checks each path is still inside a
+      // granted folder before it becomes a candidate and again when it is
+      // opened, so there is nothing to list or open here (no releaseFiles
+      // or openStream routes). A folder that is briefly unmounted simply
+      // drops out and the caller's other sources take over.
+      sourceSearch(req, ctx) {
+        const wanted = normTitle(req.query);
+        if (!wanted) return { streams: [] };
+        const movies = req.categories.includes(2000);
+        const series = req.categories.includes(5000);
+        const found = read<{ titles: CatalogTitleSummary[] }>(
+          ctx.ether.catalog.search(req.query, 20, 0),
+        ).titles || [];
+        const streams: any[] = [];
+        for (const t of found) {
+          if (!t.tmdbId || normTitle(t.title) !== wanted) continue;
+          if (!["movie", "show", "series"].includes(t.type)) continue;
+          const type = t.type === "movie" ? "movie" : "series";
+          if ((type === "movie" && !movies) || (type === "series" && !series))
+            continue;
+          const items = parse(
+            read<string | null>(ctx.ether.kv.get(`index:${type}:${t.tmdbId}`)),
+            [],
+          ) as Item[];
+          for (const i of items) {
+            let size: number | undefined;
+            try {
+              size = read<{ size?: number }>(
+                ctx.ether.folders.stat(i.root, i.path),
+              ).size;
+            } catch {
+              // Ether reads a hosted file's size itself when size is omitted.
+            }
+            streams.push({
+              name: ctx.t("release"),
+              ether: {
+                file: rootedPath(i.root, i.path),
+                releaseName: i.path.split(/[\\/]/).pop(),
+                ...(size ? { size } : {}),
+              },
+            });
+          }
+        }
+        return { streams };
       },
       view(_req, ctx) {
         const scanned = read<string | null>(ctx.ether.kv.get("scanned"));
@@ -61354,6 +62381,7 @@ type KindChangesRequest struct {
 | `probe` | `bool` | may be omitted (see validation for conditions) | Probe asks usenet_check to read container facts after the article check passes, using the candidate's fileIndex when present. |
 | `fileCount` | `int` | may be omitted (see validation for conditions) | FileCount optionally hints how many files a torrent contains when passing a magnet or infoHash without a file list (e.g. large collection torrents held as zip-only caches on TorBox). |
 | `skipProbe` | `bool` | may be omitted (see validation for conditions) | SkipProbe (release_files, Usenet releases only) skips the PAR2/yEnc content probe when every file name in the NZB is readable. A file whose size is already known keeps it; any other file gets a size estimated from the NZB and marked SizeApproximate. If any name is obfuscated the probe still runs. The answer's ProbeSkipped says which happened. Older hosts ignore the field and probe as usual. |
+| `archiveFile` | `string` | may be omitted (see validation for conditions) | ArchiveFile lists members of this exact outer file in a cached release. |
 
 
 ## Source: sdk/go/kinds.go#SourceQuery
@@ -61436,6 +62464,8 @@ type SourceQuery struct {
 	// probe still runs. The answer's ProbeSkipped says which happened.
 	// Older hosts ignore the field and probe as usual.
 	SkipProbe bool `json:"skipProbe,omitempty"`
+	// ArchiveFile lists members of this exact outer file in a cached release.
+	ArchiveFile string `json:"archiveFile,omitempty"`
 }
 ``````
 
@@ -61913,8 +62943,13 @@ func (c SourceCandidate) CandidateRef() string {
 ## Source: sdk/go/kinds.go#PluginReleaseRef
 
 ``````
-// PluginReleaseRef identifies a source plugin's release: the plugin and the
-// lazy stream id it answered the search with.
+// PluginReleaseRef identifies a source plugin's release: the plugin and
+// the lazy stream id it answered the search with. For a file inside a
+// folder the owner granted that plugin, ID is instead an opaque Ether
+// reference ("ether-file:...") that Ether maps back to the file
+// server-side: hand it back unchanged, never parse it. The path never
+// leaves Ether, and the plugin's grants are rechecked every time the
+// file is listed or opened.
 type PluginReleaseRef struct {
 	Plugin string `json:"plugin"`
 	ID     string `json:"id"`
@@ -68418,6 +69453,7 @@ type StremioExtraField struct {
 | `health` | `*HealthDecl` | may be omitted (see validation for conditions) |  |
 | `permissions` | `*Permissions` | may be omitted (see validation for conditions) |  |
 | `settings` | `*SettingsSchema` | may be omitted (see validation for conditions) |  |
+| `search` | `*SearchDecl` | may be omitted (see validation for conditions) |  |
 | `strings` | `map[string]any` | may be omitted (see validation for conditions) |  |
 | `schedule` | `[]ScheduleEntry` | may be omitted (see validation for conditions) |  |
 | `contributes` | `*Contributes` | may be omitted (see validation for conditions) |  |
@@ -68441,9 +69477,28 @@ type EtherManifestBlock struct {
 	Health       *HealthDecl     `json:"health,omitempty"`
 	Permissions  *Permissions    `json:"permissions,omitempty"`
 	Settings     *SettingsSchema `json:"settings,omitempty"`
+	Search       *SearchDecl     `json:"search,omitempty"`
 	Strings      map[string]any  `json:"strings,omitempty"`
 	Schedule     []ScheduleEntry `json:"schedule,omitempty"`
 	Contributes  *Contributes    `json:"contributes,omitempty"`
+}
+``````
+
+## Source: sdk/go/types.go#SearchDecl.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+| `global` | `*bool` | may be omitted (see validation for conditions) |  |
+| `globalSetting` | `string` | may be omitted (see validation for conditions) |  |
+
+
+## Source: sdk/go/types.go#SearchDecl
+
+``````
+// SearchDecl controls the plugin catalogue's participation in global search.
+type SearchDecl struct {
+	Global        *bool  `json:"global,omitempty"`
+	GlobalSetting string `json:"globalSetting,omitempty"`
 }
 ``````
 
@@ -69366,15 +70421,54 @@ type KindLibraryShelf struct {
 }
 ``````
 
+## Source: sdk/go/types.go#KindLevelPresentation.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+| `cardShape` | `string` | may be omitted (see validation for conditions) |  |
+| `viewerActions` | `*[]string` | may be omitted (see validation for conditions) | nil follows client defaults; [] suppresses all |
+| `detailFacts` | `*[]KindDetailFactDecl` | may be omitted (see validation for conditions) |  |
+
+
+## Source: sdk/go/types.go#KindLevelPresentation
+
+``````
+// KindLevelPresentation describes how clients present this level.
+type KindLevelPresentation struct {
+	CardShape     string                `json:"cardShape,omitempty"`
+	ViewerActions *[]string             `json:"viewerActions,omitempty"` // nil follows client defaults; [] suppresses all
+	DetailFacts   *[]KindDetailFactDecl `json:"detailFacts,omitempty"`
+}
+``````
+
+## Source: sdk/go/types.go#KindDetailFactDecl.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+| `field` | `string` | emitted (validation may require a value) |  |
+| `label` | `string` | emitted (validation may require a value) |  |
+
+
+## Source: sdk/go/types.go#KindDetailFactDecl
+
+``````
+type KindDetailFactDecl struct {
+	Field string `json:"field"`
+	Label string `json:"label"`
+}
+``````
+
 ## Source: sdk/go/types.go#KindLevel.fields.md
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
+| `presentation` | `*KindLevelPresentation` | may be omitted (see validation for conditions) |  |
 | `key` | `string` | emitted (validation may require a value) |  |
 | `label` | `string` | emitted (validation may require a value) |  |
 | `parent` | `string` | may be omitted (see validation for conditions) | optional earlier level key; defaults to the previous level |
 | `media` | `string` | may be omitted (see validation for conditions) | optional media class override: video\|music\|audiobook\|book\|podcast\|photo |
 | `role` | `string` | may be omitted (see validation for conditions) | free-text semantic role (e.g. artist, album, track, concert) |
+| `launchable` | `bool` | may be omitted (see validation for conditions) |  |
 | `playable` | `bool` | may be omitted (see validation for conditions) |  |
 | `container` | `bool` | may be omitted (see validation for conditions) |  |
 | `members` | `bool` | may be omitted (see validation for conditions) | Members: a list level (a playlist): a root of its own whose items name other items of the kind as their ordered children (KindItem.Members). |
@@ -69385,13 +70479,15 @@ type KindLibraryShelf struct {
 ``````
 // KindLevel is one hierarchy level of a kind.
 type KindLevel struct {
-	Key       string `json:"key"`
-	Label     string `json:"label"`
-	Parent    string `json:"parent,omitempty"` // optional earlier level key; defaults to the previous level
-	Media     string `json:"media,omitempty"`  // optional media class override: video|music|audiobook|book|podcast|photo
-	Role      string `json:"role,omitempty"`   // free-text semantic role (e.g. artist, album, track, concert)
-	Playable  bool   `json:"playable,omitempty"`
-	Container bool   `json:"container,omitempty"`
+	Presentation *KindLevelPresentation `json:"presentation,omitempty"`
+	Key          string                 `json:"key"`
+	Label        string                 `json:"label"`
+	Parent       string                 `json:"parent,omitempty"` // optional earlier level key; defaults to the previous level
+	Media        string                 `json:"media,omitempty"`  // optional media class override: video|music|audiobook|book|podcast|photo
+	Role         string                 `json:"role,omitempty"`   // free-text semantic role (e.g. artist, album, track, concert)
+	Launchable   bool                   `json:"launchable,omitempty"`
+	Playable     bool                   `json:"playable,omitempty"`
+	Container    bool                   `json:"container,omitempty"`
 	// Members: a list level (a playlist): a root of its own whose items name
 	// other items of the kind as their ordered children (KindItem.Members).
 	Members bool `json:"members,omitempty"`
@@ -70685,8 +71781,10 @@ type SourceSearchRequest struct {
 ``````
 // SourceSearchResponse answers a category search in the stream route's
 // shape. Return releases as lazy streams (Ether.Lazy with Ether.ID and
-// Ether.ReleaseName) that ReleaseFiles lists and OpenStream opens, or as
-// torrents (InfoHash) Ether opens through debrid.
+// Ether.ReleaseName) that ReleaseFiles lists and OpenStream opens, as a
+// file inside an owner-granted folder (Ether.File, needs folders: read)
+// that Ether lists and opens itself, or as torrents (InfoHash) Ether opens
+// through debrid.
 type SourceSearchResponse = StreamResponse
 ``````
 
@@ -71665,6 +72763,8 @@ type RawResponse struct {
 // RouteError represents a structured HTTP error returned by a plugin handler.
 // Ether recognizes auth, rate_limited, upstream_unavailable, not_found and
 // invalid_settings. Use an owner-facing, credential-free Message.
+// HTTP 429 and 503, rate_limited and upstream_unavailable apply backoff
+// without counting toward auto-disable. RetryAfterSeconds is optional.
 type RouteError struct {
 	Status            int    `json:"-"`
 	Code              string `json:"code"`
@@ -71985,6 +73085,8 @@ class PluginHttpError(Exception):
 
     Ether recognizes auth, rate_limited, upstream_unavailable, not_found and
     invalid_settings. Use a message that contains no credentials.
+    HTTP 429 and 503, rate_limited and upstream_unavailable apply backoff
+    without counting toward auto-disable. retry_after_seconds is optional.
     """
 
     def __init__(
@@ -75920,14 +77022,27 @@ def create_test_harness(
 MAX_KIND_LIBRARY_SHELVES = 40
 
 
+class KindDetailFactDecl(TypedDict):
+    field: str
+    label: str
+
+
+class KindLevelPresentation(TypedDict, total=False):
+    cardShape: Literal["poster", "landscape", "square"]
+    viewerActions: list[Literal["watched", "favorite", "watchlist", "rating", "resume", "playlist", "download"]]
+    detailFacts: list[KindDetailFactDecl]
+
+
 class KindLevel(TypedDict, total=False):
     """One hierarchy level of a contributed media kind."""
 
+    presentation: KindLevelPresentation
     key: str
     label: str
     parent: str
     media: Literal["video", "music", "audiobook", "book", "podcast", "photo"]
     role: str
+    launchable: bool
     playable: bool
     container: bool
     members: bool
@@ -76166,6 +77281,18 @@ class DebridServiceRef(TypedDict):
     name: str
 
 
+class PluginReleaseRef(TypedDict, total=False):
+    """A source plugin's release: the plugin and its lazy stream id.
+    For a file inside a folder the owner granted that plugin, ``id``
+    is instead an opaque Ether reference (``ether-file:...``) that
+    Ether maps back to the file server-side: hand it back unchanged,
+    never parse it. The path never leaves Ether, and the plugin's
+    grants are rechecked every time the file is listed or opened."""
+
+    plugin: str
+    id: str
+
+
 class SourceCandidate(TypedDict, total=False):
     """One Ether-found release candidate returned by sources.resolve.
 
@@ -76196,6 +77323,7 @@ class SourceCandidate(TypedDict, total=False):
     files: List[ReleaseFile]
     fileCount: int
     usenetCheck: UsenetCheckResult
+    pluginRelease: PluginReleaseRef
 
 
 class IndexerRef(TypedDict, total=False):
@@ -82594,7 +83722,7 @@ export interface ScheduleEntry {
 
 export interface ViewerPermissions {
   identity?: "none" | "granted_viewers" | "all";
-  watch_history?: "none" | "granted_viewers" | "all";
+  watch_history?: "none" | "own_items" | "granted_viewers" | "all";
   write_watch_state?: "none" | "granted_viewers";
 }
 
@@ -82824,6 +83952,19 @@ export interface CommandMeta {
 }
 
 export interface Contributes {
+  integrations?: {
+    key: string;
+    role: "catalog" | "enrichment";
+    label: string;
+    description: string;
+    logo?: string;
+    mediaKinds: string[];
+    requiredFields?: string[];
+    settings?: string[];
+    testRoute?: string;
+    defaultEnabled?: boolean;
+    local?: boolean;
+  }[];
   source?: SourceMeta;
   channels?: ChannelsMeta;
   subtitles?: SubtitlesMeta;
@@ -83156,7 +84297,15 @@ export interface Presentations {
   silo?: { type?: string; default?: boolean };
 }
 
+export interface KindLevelPresentation {
+  cardShape?: "poster" | "landscape" | "square";
+  /** Omit for client defaults, or supply an empty array to hide all viewer actions. */
+  viewerActions?: ("watched" | "favorite" | "watchlist" | "rating" | "resume" | "playlist" | "download")[];
+  detailFacts?: { field: string; label: string }[];
+}
+
 export interface KindLevel {
+  presentation?: KindLevelPresentation;
   key: string;
   label: string;
   /** Optional earlier level key; defaults to the previous level. */
@@ -83165,6 +84314,7 @@ export interface KindLevel {
   media?: MediaClass;
   /** Free-text semantic role (e.g. "artist", "album", "track", "concert"). */
   role?: MediaRole | (string & {});
+  launchable?: boolean;
   playable?: boolean;
   container?: boolean;
   /** A list level (a playlist): a root of its own whose items name other items as their ordered children. */
@@ -83174,6 +84324,7 @@ export interface KindLevel {
 export interface KindField {
   key: string;
   type: "string" | "int" | "float" | "bool" | "date" | "duration" | "enum" | "strings" | "people";
+  /** Owner-facing field and facet name. Supports literal text or a "$t:<key>" reference. */
   label: string;
   indexed?: boolean;
   enum?: string[];
@@ -83277,6 +84428,7 @@ export interface KindBrowseExpand {
 
 /** One declared content kind; each kind becomes its own library. */
 export interface MediaKindMeta {
+  searchCategories?: number[];
   key: string;
   label: string;
   media?: MediaClass;
@@ -83546,6 +84698,8 @@ export interface NZBIdentity {
 }
 
 export interface SourceQuery {
+  /** Caller-owned media kind whose search categories Ether should use. */
+  mediaKind?: string;
   kind:
     | "indexer_search"
     | "indexer_search_results"
@@ -83600,6 +84754,8 @@ export interface SourceQuery {
   fileCount?: number;
   /** release_files for a Usenet release: skip the PAR2/yEnc content probe when every file name is readable. A file whose size is already known keeps it; any other file gets a size estimated from the NZB and marked `sizeApproximate`; if any name is obfuscated the probe still runs. The result says which happened in `probeSkipped`. Hosts without this field ignore it and probe as usual. */
   skipProbe?: boolean;
+  /** release_files for cached debrid releases: inspect members of this exact outer file. */
+  archiveFile?: string;
 }
 
 export type IndexerSearchState = "answered" | "pending" | "timed_out" | "skipped" | "error";
@@ -83750,7 +84906,7 @@ export interface SourceCandidate {
   pluginRelease?: PluginReleaseRef;
 }
 
-/** A source plugin's release: the plugin id and the lazy stream id it answered the search with. */
+/** A source plugin's release: the plugin id and the lazy stream id it answered the search with. For a file inside a folder the owner granted that plugin, `id` is instead an opaque Ether reference (`ether-file:...`) that Ether maps back to the file server-side: hand it back unchanged, never parse it. The path never leaves Ether, and the plugin's grants are rechecked every time the file is listed or opened. */
 export interface PluginReleaseRef {
   plugin: string;
   id: string;
@@ -83973,6 +85129,7 @@ export interface EtherManifestBlock {
   health?: HealthDecl;
   permissions?: Permissions;
   settings?: SettingsSchema | Record<string, unknown>;
+  search?: { global: boolean; globalSetting?: never } | { globalSetting: string; global?: never };
   strings?: Record<string, string | Record<string, string>>;
   schedule?: ScheduleEntry[];
   contributes?: Contributes;
@@ -84111,7 +85268,7 @@ export interface SourceSearchRequest {
   purpose?: string;
 }
 
-/** Answers in the stream route's shape: lazy streams (`ether.lazy`, `ether.id`, `ether.releaseName`) or torrents (`infoHash`). */
+/** Answers in the stream route's shape: lazy streams (`ether.lazy`, `ether.id`, `ether.releaseName`), a file inside an owner-granted folder (`ether.file`, needs `folders: read`), or torrents (`infoHash`). */
 export type SourceSearchResponse = StreamResponse;
 
 /** GET /ether/files/{id} for a lazy release a search answered. */
@@ -84582,7 +85739,9 @@ export interface RawResponse {
 }
 
 /** Report auth, rate_limited, upstream_unavailable, not_found or invalid_settings
- * with an owner-facing message that contains no credentials. */
+ * with an owner-facing message that contains no credentials.
+ * HTTP 429 and 503, rate_limited and upstream_unavailable apply backoff
+ * without counting toward auto-disable. retryAfterSeconds is optional. */
 export class PluginHttpError extends Error {
   readonly status: number;
   readonly code: string;

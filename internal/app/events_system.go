@@ -76,8 +76,6 @@ type systemEventHooks struct {
 	lastLeaderEp     int64
 	clusterKick      atomic.Bool
 	clusterRunning   atomic.Bool
-	clusterStop      chan struct{}
-	clusterStopOnce  sync.Once
 
 	drainEmitted atomic.Bool
 }
@@ -98,15 +96,12 @@ func (a *App) ensureSystemEvents() *systemEventHooks {
 		diskLow:        make(map[string]bool),
 		diskFunc:       datafs.Usage,
 		clusterMembers: make(map[string]cluster.Node),
-		clusterStop:    make(chan struct{}),
 	}
 	h.batcher = newLibraryBatcher(defaultLibraryBatchWindow, func(p events.LibraryBatchAddedPayload) {
 		a.publishEvent(events.EventLibraryBatchAdded, p, events.WithSource("catalog"))
 	})
 	a.systemEvents = h
-	a.closers = append(a.closers, h.batcher.Close, func() {
-		h.clusterStopOnce.Do(func() { close(h.clusterStop) })
-	})
+	a.closers = append(a.closers, h.batcher.Close)
 	return h
 }
 
@@ -1058,25 +1053,11 @@ func (a *App) triggerClusterMembershipObserve() {
 	if h == nil {
 		return
 	}
-	select {
-	case <-h.clusterStop:
-		return
-	default:
-	}
 	h.clusterKick.Store(true)
 	if !h.clusterRunning.CompareAndSwap(false, true) {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithCancel(context.Background())
-		go func() {
-			select {
-			case <-h.clusterStop:
-				cancel()
-			case <-ctx.Done():
-			}
-		}()
-		defer cancel()
+	if !a.background.start(func(ctx context.Context) {
 		for {
 			h.clusterKick.Store(false)
 			if ctx.Err() == nil {
@@ -1087,7 +1068,9 @@ func (a *App) triggerClusterMembershipObserve() {
 				return
 			}
 		}
-	}()
+	}) {
+		h.clusterRunning.Store(false)
+	}
 }
 
 func (a *App) seedClusterMembership(ctx context.Context) {

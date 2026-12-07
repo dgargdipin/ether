@@ -79,6 +79,9 @@ func cacheOnlySearch(ctx context.Context, c *Client, req core.SearchRequest) boo
 }
 
 func (m *Manager) logSearchFailure(ctx context.Context, c *Client, req core.SearchRequest, err error) {
+	if errors.Is(err, ErrCategoryUnsupported) {
+		return
+	}
 	cacheOnly := cacheOnlySearch(ctx, c, req)
 	if cacheOnly && errors.Is(err, core.ErrForegroundOnly) {
 		// No request was admitted. The warm-up policy logs cache-only

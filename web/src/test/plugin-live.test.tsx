@@ -68,8 +68,10 @@ it("offers only visible facets for a plugin library", async () => {
       ...baseKind,
       fields: [
         { key: "internal", type: "string", label: "Internal ID", indexed: true, rules: false },
+        { key: "narratorName", type: "string", label: "$t:filters.narrator", indexed: true },
+        { key: "platform", type: "string", label: "Game platform", indexed: true },
       ],
-      browse: { ...baseKind.browse, facets: ["year", "internal"] },
+      browse: { ...baseKind.browse, facets: ["year", "internal", "narratorName", "platform"] },
     },
   };
   const items = vi.spyOn(librariesApi, "items").mockResolvedValue({ total: 0, items: [] });
@@ -80,6 +82,10 @@ it("offers only visible facets for a plugin library", async () => {
     </MemoryRouter>,
   );
 
+  fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  expect(screen.getByRole("button", { name: "Narrator Name" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Game platform" })).toBeInTheDocument();
+  expect(screen.queryByText(/\$t:filters\./)).not.toBeInTheDocument();
   expect(await screen.findByRole("button", { name: "Year" })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Internal ID" })).not.toBeInTheDocument();
   expect(facets).toHaveBeenCalledWith(library.id, "year", "", expect.any(AbortSignal));
@@ -133,7 +139,9 @@ describe("PluginBrowse dateDisplay and live tab", () => {
       </MemoryRouter>,
     );
 
-    expect(await screen.findByText("Finals Game 1")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: "Inspect Finals Game 1" }),
+    ).toBeInTheDocument();
     expect(screen.getByText(/2026-05-09/)).toBeInTheDocument();
 
     const tablist = screen.getByRole("tablist", { name: "Browse views" });

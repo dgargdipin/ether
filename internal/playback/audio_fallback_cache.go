@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,7 +11,45 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func init() {
+	store.RegisterAfter("playback_audio_fallback", "playback")
+	store.Register("playback_audio_fallback", 1, `
+CREATE TABLE IF NOT EXISTS playback_audio_fallback (
+	rating_key INTEGER NOT NULL,
+	profile TEXT NOT NULL,
+	release_id TEXT NOT NULL,
+	langs TEXT NOT NULL,
+	revision TEXT NOT NULL,
+	eligibility TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	PRIMARY KEY (rating_key, profile, release_id, langs, revision, eligibility)
+);
+CREATE INDEX IF NOT EXISTS playback_audio_fallback_exp ON playback_audio_fallback(expires_at);
+`)
+	// The first schema did not identify which node checked the releases.
+	// Rebuild the disposable cache so no node can inherit those verdicts.
+	// Register translates INTEGER to BIGINT in PostgreSQL (including the
+	// rating key and Unix expiry), and both engines use the same indexes.
+	store.Register("playback_audio_fallback", 2, `
+DROP TABLE playback_audio_fallback;
+CREATE TABLE playback_audio_fallback (
+	node_id TEXT NOT NULL,
+	rating_key INTEGER NOT NULL,
+	profile TEXT NOT NULL,
+	release_id TEXT NOT NULL,
+	langs TEXT NOT NULL,
+	revision TEXT NOT NULL,
+	eligibility TEXT NOT NULL,
+	expires_at INTEGER NOT NULL,
+	PRIMARY KEY (node_id, rating_key, profile, release_id, langs, revision, eligibility)
+);
+CREATE INDEX playback_audio_fallback_exp ON playback_audio_fallback(expires_at);
+`)
+	store.RegisterLocalTable("playback_audio_fallback")
+}
 
 const (
 	audioFallbackTTL    = 6 * time.Hour
@@ -106,39 +145,128 @@ func (m *Manager) rememberAudioFallback(key core.RatingKey, profile string, scop
 		return
 	}
 	now := m.now()
+	exp := now.Add(audioFallbackTTL)
+	k := audioFallbackKey{key: key, profile: profile, releaseID: releaseID, scope: scope}
+	m.cacheAudioFallback(k, now, exp)
+	if m.hasAudioFallbackDB() {
+		ctx, cancel := context.WithTimeout(context.Background(), audioFallbackDBTimeout)
+		defer cancel()
+		// The in-memory result is still usable when persistence fails.
+		_ = m.persistAudioFallback(ctx, k, now, exp)
+	}
+}
+
+const audioFallbackDBTimeout = 250 * time.Millisecond
+
+func (m *Manager) hasAudioFallbackDB() bool {
+	return m.resume != nil && m.resume.db != nil && (m.deps.Cluster == nil || m.deps.Cluster.NodeID() != "")
+}
+
+func (m *Manager) audioFallbackArgs(k audioFallbackKey) []any {
+	var node string
+	if m.deps.Cluster != nil {
+		node = m.deps.Cluster.NodeID()
+	}
+	// Candidate identity does not establish that two nodes saw the same
+	// source health or had access to the same provider and payload state.
+	return []any{node, int64(k.key), k.profile, k.releaseID, k.scope.langs, k.scope.revision, k.scope.eligibility}
+}
+
+func (m *Manager) persistAudioFallback(ctx context.Context, k audioFallbackKey, now, exp time.Time) error {
+	db := m.resume.db
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Serialize cache writes across nodes before pruning. SQLite serializes
+	// writers itself. The PostgreSQL lock still allows point reads.
+	if store.DialectOf(db) == store.Postgres {
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE playback_audio_fallback IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO playback_audio_fallback (node_id, rating_key, profile, release_id, langs, revision, eligibility, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (node_id, rating_key, profile, release_id, langs, revision, eligibility)
+		DO UPDATE SET expires_at = excluded.expires_at
+		WHERE playback_audio_fallback.expires_at < excluded.expires_at`, append(m.audioFallbackArgs(k), exp.Unix())...); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM playback_audio_fallback WHERE expires_at <= ?`, now.Unix()); err != nil {
+		return err
+	}
+	// The cap applies to the whole table, including rows from retired nodes.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM playback_audio_fallback
+		WHERE (node_id, rating_key, profile, release_id, langs, revision, eligibility) IN (
+			SELECT node_id, rating_key, profile, release_id, langs, revision, eligibility
+			FROM playback_audio_fallback
+			ORDER BY expires_at DESC, node_id, rating_key, profile, release_id, langs, revision, eligibility
+			LIMIT ? OFFSET ?
+		)`, int64(1<<63-1), audioFallbackMaxLen); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (m *Manager) cacheAudioFallback(k audioFallbackKey, now, exp time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.audioFallbacks == nil {
 		m.audioFallbacks = map[audioFallbackKey]time.Time{}
 	}
+	if old, ok := m.audioFallbacks[k]; ok {
+		if old.Before(exp) {
+			m.audioFallbacks[k] = exp
+		}
+		return
+	}
 	if len(m.audioFallbacks) >= audioFallbackMaxLen {
-		for k, exp := range m.audioFallbacks {
-			if !now.Before(exp) {
-				delete(m.audioFallbacks, k)
+		for existing, existingExp := range m.audioFallbacks {
+			if !now.Before(existingExp) {
+				delete(m.audioFallbacks, existing)
 			}
 		}
 		if len(m.audioFallbacks) >= audioFallbackMaxLen {
 			clear(m.audioFallbacks)
 		}
 	}
-	m.audioFallbacks[audioFallbackKey{key: key, profile: profile, releaseID: releaseID, scope: scope}] = now.Add(audioFallbackTTL)
+	m.audioFallbacks[k] = exp
 }
 
-func (m *Manager) audioFallbackCached(key core.RatingKey, profile string, scope audioFallbackScope, releaseID string) bool {
+func (m *Manager) audioFallbackCached(ctx context.Context, key core.RatingKey, profile string, scope audioFallbackScope, releaseID string) bool {
 	if key == 0 || scope.langs == "" || scope.revision == "" || scope.eligibility == "" || releaseID == "" {
 		return false
 	}
 	now := m.now()
 	k := audioFallbackKey{key: key, profile: profile, releaseID: releaseID, scope: scope}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	exp, ok := m.audioFallbacks[k]
-	if !ok {
-		return false
-	}
-	if !now.Before(exp) {
+	if ok && !now.Before(exp) {
 		delete(m.audioFallbacks, k)
+		ok = false
+	}
+	m.mu.Unlock()
+	if ok || !m.hasAudioFallbackDB() {
+		return ok
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, audioFallbackDBTimeout)
+	defer cancel()
+	var expUnix int64
+	err := m.resume.db.QueryRowContext(ctx, `
+		SELECT expires_at FROM playback_audio_fallback
+		WHERE node_id = ? AND rating_key = ? AND profile = ? AND release_id = ?
+		  AND langs = ? AND revision = ? AND eligibility = ? AND expires_at > ?`,
+		append(m.audioFallbackArgs(k), now.Unix())...,
+	).Scan(&expUnix)
+	exp = time.Unix(expUnix, 0)
+	now = m.now()
+	if err != nil || !now.Before(exp) {
 		return false
 	}
+	m.cacheAudioFallback(k, now, exp)
 	return true
 }

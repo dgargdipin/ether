@@ -136,13 +136,6 @@
   border: 0;
   outline: 0;
 }
-.plugin-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-  gap: 1rem;
-  list-style: none;
-  padding: 0;
-}
 .plugin-live-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
@@ -180,55 +173,42 @@
   overflow: hidden;
   background: var(--color-surface-hover);
 }
-.plugin-card {
-  display: flex;
-  flex-direction: column;
-  gap: 0.35rem;
-  text-align: left;
-  width: 100%;
-}
-.plugin-card img,
-.plugin-card-fallback {
-  aspect-ratio: 2 / 3;
-  width: 100%;
-  object-fit: cover;
-  border-radius: 0.5rem;
-  background: var(--color-surface-hover);
-}
-.plugin-card-fallback {
-  display: grid;
-  place-items: center;
-  font-size: 2rem;
-  font-weight: 600;
-}
-.plugin-card-title {
-  font-weight: 600;
-  font-size: 0.9rem;
-}
-.plugin-card-meta {
-  font-size: 0.8rem;
-  color: var(--color-fg-muted);
-}
 .plugin-item-head {
   display: flex;
+  align-items: flex-start;
   gap: 1rem;
+  min-width: 0;
+}
+.plugin-item-head > div {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .plugin-item-art {
-  width: 110px;
+  flex: 0 0 auto;
+  width: min(110px, 30%);
   aspect-ratio: 2 / 3;
   object-fit: cover;
   border-radius: 0.5rem;
 }
 .plugin-item-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 10rem), 1fr));
   gap: 0.6rem 1rem;
+}
+.plugin-item-fields > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .plugin-item-fields dt {
   font-size: 0.75rem;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--color-fg-muted);
+}
+.plugin-item-art--screenshot {
+  object-fit: contain;
+  background: var(--color-surface-hover);
 }
 .plugin-item-children {
   display: flex;
@@ -279,4 +259,21 @@
 }
 .setup-step small {
   color: var(--color-fg-muted);
+}
+
+/* A route change replaces the tab content immediately. Its indicator must
+ * land on the matching tab at the same time. */
+.library-section-tabs [role="tab"][aria-selected="true"]::after {
+  position: absolute;
+  right: 0.5rem;
+  bottom: 0;
+  left: 0.5rem;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--color-primary);
+  content: "";
+}
+
+.library-section-tabs [role="tab"] > [aria-hidden="true"] {
+  display: none;
 }

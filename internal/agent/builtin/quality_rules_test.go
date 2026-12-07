@@ -243,7 +243,7 @@ func (e *realQualityEnv) validateConfig(c config.Config) error {
 }
 
 func (e *realQualityEnv) ValidateQuality(ctx context.Context, mutate func(*config.Quality) error) (config.Quality, error) {
-	next := e.cfg.Get()
+	next := e.cfg.Clone()
 	if err := mutate(&next.Quality); err != nil {
 		return config.Quality{}, err
 	}

@@ -90,7 +90,7 @@ func (r *Runtime) preparedBytes(w http.ResponseWriter, q *http.Request) {
 	if q.Header.Get(preparedDownloadHeader) == "1" {
 		q = q.WithContext(core.WithDownloadRange(q.Context()))
 	}
-	r.o.Playback.ServeRange(w, q, result.PlayID)
+	r.o.Playback.ServeRelayedRange(w, q, result.PlayID)
 }
 func (p *RemotePlayback) serveRange(w http.ResponseWriter, q *http.Request, id string) {
 	p.mu.Lock()

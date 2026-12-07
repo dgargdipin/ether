@@ -141,6 +141,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx = r.Context()
 	s.playbackOwners.Bind(pr.User.ID, pr.ClientID, p.key, pr.SessionID, ps.ID, true, s.now())
 	preserveStartIdentity(entry, pr, priorEntry)
+	entry.localOnly = entry.localOnly || frontend.LocalPlayback(ctx)
 	s.transcodes.put(entry)
 
 	dec := frontend.HLSDecision(entry.decision, p.opts.DirectPlay, func() frontend.Decision {
@@ -198,6 +199,8 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 				s.notePlexEncoder(p.sessionID, frontend.StreamHTTP, dec, p.offset)
 				unlockEncoder()
 				unlockOwner()
+				w, finish := frontend.TrackEncodedResponse(w, r, s.playback(), ps.ID)
+				defer finish()
 				hs.ServeHTTP(w, r)
 				return
 			}
@@ -232,5 +235,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	s.notePlexEncoder(p.sessionID, frontend.StreamHTTP, dec, p.offset)
 	unlockEncoder()
 	unlockOwner()
+	w, finish := frontend.TrackEncodedResponse(w, r, s.playback(), ps.ID)
+	defer finish()
 	stream.ServeHTTP(w, r)
 }

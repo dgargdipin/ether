@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/yenc"
@@ -13,7 +15,7 @@ import (
 // response. It has not consumed its own article retry budget.
 var errPipelineUnanswered = errors.New("nntp: pipeline reply not reached")
 
-func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.DecodeOptions, started func(), deliver func(int, *yenc.Part, error)) {
+func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.DecodeOptions, progress func(yenc.Header, []byte), started func(), deliver func(int, *yenc.Part, error)) {
 	fail := func(from int, err error) {
 		for i := from; i < len(ids); i++ {
 			replyErr := err
@@ -73,6 +75,7 @@ func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.
 			return
 		}
 		c.bodyStarted = false
+		c.firstBody, c.firstBodyMeasured = 0, false
 		code, msg, err := c.readStatus()
 		c.lastRTT = time.Since(start)
 		if err != nil {
@@ -95,7 +98,27 @@ func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.
 		c.bodyStarted = true
 		c.inBody = true
 		br := &BodyReader{c: c, end: end}
-		part, derr := decodeBody(br, opt)
+		if len(ids) == 1 {
+			// Time to the first body byte, without consuming it; a stall
+			// later in the body belongs to the transfer. Peek takes bufio's
+			// read error, so it fails the body here as the decoder would.
+			if _, err := c.r.Peek(1); err != nil {
+				if err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+				br.finish(err)
+				fail(i, br.ioErr)
+				return
+			}
+			c.firstBody, c.firstBodyMeasured = time.Since(start), true
+		}
+		var part *yenc.Part
+		var derr error
+		if progress == nil {
+			part, derr = decodeBody(br, opt)
+		} else {
+			part, derr = decodeProgressiveBody(br, opt, msg, normalized[i], progress)
+		}
 		cerr := br.Close()
 		if br.ioErr != nil {
 			fail(i, br.ioErr)
@@ -111,4 +134,29 @@ func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.
 			deliver(i, part, nil)
 		}
 	}
+}
+
+// Only a matching BODY echo may publish a prefix. A provider that cannot
+// identify the reply still takes the ordinary checked decoder path.
+func decodeProgressiveBody(br *BodyReader, opt *yenc.DecodeOptions, msg, id string, progress func(yenc.Header, []byte)) (*yenc.Part, error) {
+	_, msgID, _ := strings.Cut(msg, "<")
+	echo, _, closed := strings.Cut(msgID, ">")
+	if opt == nil || !closed || echo != id[1:len(id)-1] {
+		return decodeBody(br, opt)
+	}
+	reported := false
+	part, err := yenc.DecodeLines(yenc.ProgressLines(br, opt.MaxSize, func(h yenc.Header, data []byte) {
+		reported = true
+		progress(h, data)
+	}), opt)
+	if !reported {
+		return part, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !checkedArticleCRC(part) {
+		return nil, errors.New("reported article prefix has no checked CRC")
+	}
+	return part, nil
 }

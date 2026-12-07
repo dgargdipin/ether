@@ -19,20 +19,31 @@ export interface UsenetProvider {
   minIdle?: number;
 }
 
+export interface ProwlarrImportProvenance {
+  connectionKey?: boolean;
+  dailyLimit?: number;
+  unlimitedDailyLimit?: boolean;
+  dailyGrabs?: number;
+  priority?: number;
+  enabled?: boolean;
+}
+
 export interface Indexer {
   id: string;
   name: string;
   url: string;
   apiKey: string;
   dailyLimit: number;
+  unlimitedDailyLimit?: boolean;
   dailyGrabs: number;
   /** Per-request HTTP timeout in seconds; 0 or omitted uses the automatic default (30s, or 60s for Prowlarr). */
   timeoutSeconds?: number;
-  prowlarrImport?: object;
+  prowlarrImport?: ProwlarrImportProvenance;
   priority: number;
   enabled: boolean;
   movieCategories: number[] | null;
   tvCategories: number[] | null;
+  kindCategories?: Record<string, number[]>;
   /** "usenet" (Newznab, the default when empty or absent) or "torrent" (Torznab). */
   protocol?: IndexerProtocol | "";
   /**
@@ -158,10 +169,16 @@ export interface IndexerPreviewRequest {
   indexer?: Indexer;
 }
 
-/** Result from POST /test/indexer-identity. */
-export interface IdentityTestResult extends TestResult {
+/** Result from POST /test/indexer. */
+export interface IndexerTestResult extends TestResult {
   profile?: string;
   ruleId?: string;
+  requestType?: string;
+  route?: string;
+}
+
+/** Result from POST /test/indexer-identity. */
+export interface IdentityTestResult extends IndexerTestResult {
   userAgent?: string;
 }
 
@@ -429,6 +446,11 @@ export interface ProxyRuleEdit {
   remove?: boolean;
 }
 
+export interface ConfigResponse {
+  config: EtherConfig;
+  streamLimit?: { effective: number; usenetConnections: number };
+}
+
 export interface EtherConfig {
   frontends?: Record<
     string,
@@ -500,6 +522,8 @@ export interface EtherConfig {
     prefetchParallel?: number;
     /** Percent of each provider's connections background downloads may hold (0 = 25, at most 90). */
     prefetchSharePercent?: number;
+    /** First read of a direct-play range may send an article's start before its CRC is checked (default off). */
+    serveArticlePrefix?: boolean;
     repair?: {
       enabled: boolean;
       wholeSlices?: boolean;
@@ -574,6 +598,7 @@ export interface EtherConfig {
     tmdbKey: string;
     tmdbDisabled?: boolean;
     tvdbKey: string;
+    tvdbDisabled?: boolean;
     language: string;
     region: string;
     minPopularity: number;
@@ -591,6 +616,7 @@ export interface EtherConfig {
     alternativesPerResolution?: boolean;
     alternativesPerSource?: boolean;
     offerHigherVersions?: boolean;
+    languageVersions?: boolean;
     preferDirectVersions?: "off" | "prefer" | "strong" | "only";
     blockedGroups: string[] | null;
     blockedTerms: string[] | null;
@@ -661,6 +687,10 @@ export interface EtherConfig {
   simkl?: { enabled: boolean; clientId: string; clientSecret: string };
   mdblist?: { enabled: boolean };
   plexServers?: { enabled: boolean };
+  remuxdb?: {
+    enabled: boolean;
+    baseUrl?: string;
+  };
   markers?: {
     theIntroDb: boolean;
     apiKey: string;
@@ -925,7 +955,13 @@ export interface Bootstrap {
   capabilities?: Record<string, boolean>;
   locked?: string[];
   environmentLocks?: Record<string, string>;
-  sourcesFile?: { usenet?: string[]; debrid?: string[]; indexers?: string[] };
+  sourcesFile?: {
+    usenet?: string[];
+    debrid?: string[];
+    indexers?: string[];
+    usenetEnvironment?: string[];
+    debridEnvironment?: string[];
+  };
   setupPresets?: string[] | null;
   debridKinds?: string[] | null;
   debridDefaultUrls?: Record<string, { url: string; locked?: boolean }> | null;

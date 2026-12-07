@@ -76,3 +76,15 @@ func (o VersionOffer) Unavailable() error {
 	}
 	return &PickedVersionError{Label: label}
 }
+
+// ExactVersionRelease returns the concrete release a non-Auto selection names.
+// A logical slot must have an offered release before it can be played exactly.
+func ExactVersionRelease(selector string, offered ReleaseVariant) string {
+	if IsExplicitVersionSlotSelector(selector) {
+		selector = offered.Release.ID
+	}
+	if IsAutoVersionSelector(selector) || IsExplicitVersionSlotSelector(selector) {
+		return ""
+	}
+	return selector
+}

@@ -77,7 +77,7 @@ func (b *addonBackend) categorySearch(ctx context.Context, mgr *plugins.Manager,
 		b.s.noteFailure(rec.ID)
 		return nil, errors.New("the source plugin answered its search with invalid JSON")
 	}
-	return b.convertCategory(rec, req, cats[0], answer.Streams), nil
+	return b.convertCategory(ctx, rec, req, cats[0], answer.Streams), nil
 }
 
 // sourceSearchQuery is the search route's query string: query, category
@@ -104,10 +104,10 @@ func sourceSearchQuery(ctx context.Context, req core.SearchRequest, cats []int, 
 }
 
 // convertCategory turns a search answer into releases in the plugin's
-// order: lazy entries become plugin releases, torrents and NZBs ordinary
-// ones. Plain HTTP links and owner-folder files have no release identity a
-// caller could hand back, so they are skipped.
-func (b *addonBackend) convertCategory(rec plugins.Record, req core.SearchRequest, cat int, streams []stremio.Stream) []core.Release {
+// order: lazy entries and owner-folder file entries become plugin
+// releases, torrents and NZBs ordinary ones. Plain HTTP links have no
+// release identity a caller could hand back, so they are skipped.
+func (b *addonBackend) convertCategory(ctx context.Context, rec plugins.Record, req core.SearchRequest, cat int, streams []stremio.Stream) []core.Release {
 	if len(streams) > maxAddonResults {
 		streams = streams[:maxAddonResults]
 	}
@@ -134,7 +134,11 @@ func (b *addonBackend) convertCategory(rec plugins.Record, req core.SearchReques
 			continue
 		}
 		if strings.TrimSpace(eb.File) != "" {
-			skipped++
+			if rel, ok := b.pluginCategoryFileRelease(ctx, rec, st, eb, cat); ok {
+				out[i] = rel
+			} else {
+				skipped++
+			}
 			continue
 		}
 		if eb.ReleaseName != "" {
@@ -198,6 +202,66 @@ func pluginCategoryRelease(pluginID string, st stremio.Stream, eb etherStream, c
 		Info:     releaseparse.Parse(name),
 		Protocol: "direct",
 		GUID:     fmt.Sprintf("plugin:%s:lazy:%s", pluginID, id),
+	}
+	if len(eb.Languages) > 0 {
+		rel.Info.Languages = mergeLanguages(rel.Info.Languages, eb.Languages)
+	}
+	return rel, true
+}
+
+// maxPluginReleaseFileBytes bounds an owner-folder file path a caller can
+// hand back, as a manually attached file source is bounded.
+const maxPluginReleaseFileBytes = 4096
+
+// pluginCategoryFileRelease is the release of one owner-folder file search
+// answer (#1131). The file must pass the same grant and containment checks
+// a title lookup's file stream passes, at search time and again when it is
+// opened (prepareLocalFile); an ungranted, missing or escaping file is
+// skipped, never an error, so ordinary sources stay as the fallback. Its
+// GUID matches a title file stream's, so film and episode playback opens
+// it through the local-file payload like a Radarr/Sonarr real file, and a
+// kind candidate handed back carries an opaque Ether reference to it
+// (core.PluginFileRefPrefix), never the path itself.
+func (b *addonBackend) pluginCategoryFileRelease(ctx context.Context, rec plugins.Record, st stremio.Stream, eb etherStream, cat int) (core.Release, bool) {
+	file := strings.TrimSpace(eb.File)
+	if file == "" || len(file) > maxPluginReleaseFileBytes {
+		return core.Release{}, false
+	}
+	var resolved string
+	size := max(eb.Size, 0)
+	if rec.Manifest.RuntimeKind() == "remote" {
+		f, err := b.s.validateRemoteFile(ctx, rec.ID, file)
+		if err != nil {
+			return core.Release{}, false
+		}
+		resolved = f.full
+	} else {
+		checked, info, err := b.s.validateLocalFile(ctx, rec.ID, file)
+		if err != nil {
+			return core.Release{}, false
+		}
+		resolved = checked
+		if size == 0 {
+			size = info.Size()
+		}
+	}
+	name := strings.TrimSpace(eb.ReleaseName)
+	if name == "" {
+		name = strings.TrimSpace(st.Title)
+	}
+	if name == "" {
+		name = resolved[strings.LastIndexAny(resolved, `/\`)+1:]
+	}
+	if name == "" {
+		return core.Release{}, false
+	}
+	rel := core.Release{
+		Name:     name,
+		Size:     size,
+		Category: cat,
+		Info:     releaseparse.Parse(name),
+		Protocol: "direct",
+		GUID:     fmt.Sprintf("plugin:%s:file:%s", rec.ID, resolved),
 	}
 	if len(eb.Languages) > 0 {
 		rel.Info.Languages = mergeLanguages(rel.Info.Languages, eb.Languages)

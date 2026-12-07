@@ -27,7 +27,7 @@ func TestCollectionBuildKeepsPriorHeaderSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sp := core.CollectionSpec{Name: "Live picks", MediaType: MediaMovie, Refresh: RefreshLive, Enabled: true,
+	sp := core.CollectionSpec{Name: "Live picks", MediaType: MediaMovie, Refresh: RefreshLive,
 		Sources: []core.CollectionSource{{Kind: "titles", Keys: []string{key.String()}}}}
 	row, err := s.insertRow(ctx, sp, 0)
 	if err != nil {
@@ -79,7 +79,7 @@ func TestLastChanceUsesPresentMembersWithinReleaseWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sp := core.CollectionSpec{Name: "Upcoming picks", MediaType: MediaMovie, Refresh: RefreshDaily, Enabled: true,
+	sp := core.CollectionSpec{Name: "Upcoming picks", MediaType: MediaMovie, Refresh: RefreshDaily,
 		ReleaseMode: "upcoming", LookaheadDays: 2, Rotate: &core.CollectionRotate{Size: 1, Every: "daily"},
 		Sources: []core.CollectionSource{{Kind: "titles", Keys: []string{present.String(), tooFar.String(), missing.String()}}}}
 	row, err := s.insertRow(ctx, sp, 0)

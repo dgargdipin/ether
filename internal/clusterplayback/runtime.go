@@ -200,6 +200,7 @@ func NewRuntime(o Options) (*Runtime, error) {
 	r.mux.HandleFunc(PlexDeliveryPath, r.adapterDeliveryHTTP)
 	return r, nil
 }
+
 func (r *Runtime) Handler() http.Handler { return r.mux }
 func (r *Runtime) Ready() bool {
 	r.mu.Lock()

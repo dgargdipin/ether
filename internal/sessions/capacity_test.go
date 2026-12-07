@@ -14,8 +14,9 @@ import (
 
 type capacityTranscoder struct {
 	fakeBrokerTranscoder
-	mu     sync.Mutex
-	active map[string]core.HLSSession
+	mu             sync.Mutex
+	active         map[string]core.HLSSession
+	waitForEncoder bool
 }
 
 func (*capacityTranscoder) Decide(core.MediaInfo, core.ClientCaps, core.DecideOptions) core.Decision {
@@ -24,6 +25,7 @@ func (*capacityTranscoder) Decide(core.MediaInfo, core.ClientCaps, core.DecideOp
 func (t *capacityTranscoder) StartHLS(_ context.Context, r core.HLSRequest) (core.HLSSession, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.waitForEncoder = r.WaitForEncoder
 	if len(t.active) > 0 {
 		return nil, &transcode.EncoderCapacityError{Running: len(t.active)}
 	}
@@ -82,6 +84,13 @@ func TestCrossProtocolTranscodeCapacity(t *testing.T) {
 	}
 	if playback.playID == "" || playback.reason != "the only video conversion slot is in use" {
 		t.Fatalf("admission refusal missing: play=%q reason=%q", playback.playID, playback.reason)
+	}
+	if !tc.waitForEncoder {
+		t.Fatal("ordinary streaming start should wait for encoder capacity")
+	}
+	_, err = b.StartStream(ctx, access, s.ID, frontend.StreamRequest{Format: frontend.StreamHLS, NoEncoderWait: true})
+	if tc.waitForEncoder || !errors.As(err, &capacity) || capacity.RetryAfter <= 0 {
+		t.Fatalf("nonqueuing start wait=%v, error=%v, want retryable capacity refusal", tc.waitForEncoder, err)
 	}
 	tc.Stop("plex")
 	if _, err = b.StartStream(ctx, access, s.ID, frontend.StreamRequest{Format: frontend.StreamHLS}); err != nil {

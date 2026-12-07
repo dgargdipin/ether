@@ -9,6 +9,7 @@ import { SaveBar, useDraft } from "../../components/SaveBar";
 import { LevelBadge } from "../../components/status";
 import { Workspace } from "../../components/workspace";
 import { t } from "../../i18n";
+import { useLocale } from "../../i18n/react";
 import { api, ApiError, errorMessage } from "../../lib/api";
 import { usePageTitle } from "../../lib/document-title";
 import { useAsync } from "../../lib/hooks";
@@ -146,22 +147,22 @@ export function LibraryPage() {
   const [savingAsLibrary, setSavingAsLibrary] = useState(false);
   const [syncBusy, setSyncBusy] = useState<"keep" | "force" | "sync" | "full" | null>(null);
   const id = Number(rawId);
-  const library = useAsync((signal) => librariesApi.get(id, signal), [id]);
-  const lib = library.data;
-  const activeLib = lib && lib.id === id ? lib : null;
+  const { locale } = useLocale();
+  const library = useAsync((signal) => librariesApi.get(id, signal, locale), [id, locale]);
+  const lib = library.data?.id === id ? library.data : null;
   const activeTabLabel =
     rawTab === "rules"
       ? t("Rules")
-      : rawTab === "tabs" && !activeLib?.presentations.adapterOnly
+      : rawTab === "tabs" && !lib?.presentations.adapterOnly
         ? t("Tabs")
         : rawTab === "settings"
           ? t("Settings")
           : null;
-  usePageTitle(activeLib ? [t("Libraries"), activeLib.name, activeTabLabel] : null);
+  usePageTitle(lib ? [t("Libraries"), lib.name, activeTabLabel] : null);
   const catalogHealth = health.find((h) => h.id === "catalog");
   const pluginRunning = Boolean(lib?.source === "plugin" && lib.sync?.running);
 
-  const visibilityPending = activeLib?.visibilityPending && rawTab === "rules";
+  const visibilityPending = lib?.visibilityPending && rawTab === "rules";
   useEffect(() => {
     if (!pluginRunning && !visibilityPending) return;
     const timer = window.setInterval(() => {
@@ -255,6 +256,7 @@ export function LibraryPage() {
         <div className={tab === "settings" || tab === "tabs" ? "[&>div]:!mb-0" : undefined}>
           <SubtabNav
             ariaLabel={t("Library sections")}
+            className="library-section-tabs"
             active={tab}
             onSelect={(key) =>
               navigate(key === "browse" ? `/libraries/${id}` : `/libraries/${id}/${key}`)
@@ -264,12 +266,14 @@ export function LibraryPage() {
         </div>
         {tab === "browse" ? (
           lib.source === "plugin" ? (
-            <div className="app-scroll min-h-0 flex-1 overflow-y-auto">
-              <div className="space-y-5 px-5 py-5 lg:px-7">
-                {lib.sync?.running ? (
+            <PluginBrowse
+              key={lib.id}
+              library={lib}
+              notice={
+                lib.sync?.running ? (
                   <div
                     role="status"
-                    className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface px-3.5 py-2.5 text-xs text-fg-muted"
+                    className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface px-3.5 py-2.5 text-xs text-fg-muted"
                   >
                     <RefreshCw size={13} className="animate-spin text-fg" aria-hidden />
                     <span>
@@ -277,21 +281,22 @@ export function LibraryPage() {
                     </span>
                   </div>
                 ) : syncGuard ? (
-                  <DeleteGuardChoice
-                    guard={syncGuard}
-                    busyAction={syncBusy}
-                    onKeep={() => void runPluginSync("keep", { keepExisting: true })}
-                    onRemoveMissing={() =>
-                      void runPluginSync("force", {
-                        force: true,
-                        fullWalk: syncGuard.source === "walk",
-                      })
-                    }
-                  />
-                ) : null}
-                <PluginBrowse library={lib} />
-              </div>
-            </div>
+                  <div className="mb-3">
+                    <DeleteGuardChoice
+                      guard={syncGuard}
+                      busyAction={syncBusy}
+                      onKeep={() => void runPluginSync("keep", { keepExisting: true })}
+                      onRemoveMissing={() =>
+                        void runPluginSync("force", {
+                          force: true,
+                          fullWalk: syncGuard.source === "walk",
+                        })
+                      }
+                    />
+                  </div>
+                ) : null
+              }
+            />
           ) : (
             <CatalogBrowser
               params={params}

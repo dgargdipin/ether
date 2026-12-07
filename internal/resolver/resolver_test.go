@@ -195,6 +195,55 @@ func TestResolveRankingPerClient(t *testing.T) {
 	}
 }
 
+func TestAliensAutoSourceFollowsQualityWithinMobileCeiling(t *testing.T) {
+	cfg := testCfg()
+	cfg.Quality.Default = "4K"
+	cfg.Resolver.OfferHigherVersions = true
+	idx := &fakeIndexer{releases: []core.Release{
+		rel("uhd", "Aliens.1986.2160p.UHD.BluRay.REMUX.HEVC-GRP", 46000),
+		rel("hd", "Aliens.1986.Theatrical.1080p.BluRay.x265-GRP", 12000),
+		rel("720", "Aliens (1986) Special Edition 4K REMASTERED 720p 10bit BluRay x265 HEVC", 3400),
+	}}
+	svc := New(idx, fakeHealth{}, nil, cfg, Options{})
+	t.Cleanup(func() { _ = svc.Close() })
+	title := matrixTitle()
+	title.Title, title.Year, title.Runtime = "Aliens", 1986, 137*time.Minute
+	phone := core.ClientCaps{Protocol: "plex", Product: "Plex for iOS", Platform: "iOS", Device: "iPhone",
+		MaxHeight: 720, DeviceMaxHeight: 1080, DeviceMaxHeightCaptured: true, VideoCodecs: []string{"h264", "hevc"}}
+	iphone := phone
+	iphone.DeviceMaxHeight = 2160
+	limitedIPhone := iphone
+	limitedIPhone.VideoLevels = map[string]int{"hevc": 120}
+	android := iphone
+	android.Product, android.Platform, android.Device = "Plex for Android (Mobile)", "Android", "Pixel"
+	jellyfin := android
+	jellyfin.Protocol, jellyfin.Product, jellyfin.MaxBitrateKbps = "jellyfin", "Jellyfin Android", 2000
+	for _, tc := range []struct {
+		caps core.ClientCaps
+		want string
+	}{
+		{phone, "hd"},
+		{iphone, "uhd"},
+		{limitedIPhone, "hd"},
+		{android, "uhd"},
+		{jellyfin, "uhd"},
+		{appleTVCaps(), "uhd"},
+	} {
+		got, err := svc.Resolve(context.Background(), core.ResolveRequest{Title: title, Client: tc.caps})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.caps.Product, err)
+		}
+		if got.Release.ID != tc.want {
+			t.Fatalf("%s selected %q, want %q", tc.caps.Product, got.Release.Name, tc.want)
+		}
+		for _, alt := range got.Alternates {
+			if tc.want == "hd" && alt.Info.Height > 1080 {
+				t.Fatalf("mobile alternate exceeds the ceiling: %q", alt.Name)
+			}
+		}
+	}
+}
+
 func TestResolveHealthFailoverAndTraces(t *testing.T) {
 	idx := &fakeIndexer{releases: movieReleases()}
 	svc := New(idx, fakeHealth{unhealthy: map[string]bool{"uhd": true}}, nil, testCfg(), Options{})
@@ -1003,21 +1052,21 @@ func TestConvertSurroundAudioDeviceRulePrefersSameTierAAC(t *testing.T) {
 	}
 }
 
-// The shipped defaults put no server cap on any client, at home or away:
-// both devices get the 4K source profile and keep their own delivery caps.
-func TestShippedQualityHasNoServerCap(t *testing.T) {
+// The shipped defaults select the 4K profile at home and away, with the
+// phone retaining its device source ceiling.
+func TestShippedQualityKeepsMobileCeiling(t *testing.T) {
 	q := config.DefaultQuality()
 	if len(q.Rules) != 0 || q.DefaultAway != "" {
 		t.Fatalf("shipped rules %v remote %q", q.Rules, q.DefaultAway)
 	}
 	tv := appleTVCaps()
 	phone := core.ClientCaps{Product: "Plex for Android (Mobile)", Platform: "Android", MaxHeight: 1080, VideoCodecs: []string{"h264", "hevc"}}
-	for name, caps := range map[string]core.ClientCaps{"tv": tv, "phone": phone} {
+	for _, caps := range []core.ClientCaps{tv, phone} {
 		for _, remote := range []bool{false, true} {
 			caps.Remote = remote
 			p := SelectProfile(q, caps, nil)
-			if p.Name != "4K" || p.MaxHeight != 2160 || p.MinHeight > 720 {
-				t.Errorf("%s remote=%v: profile %q max %d min %d, want 4K source profile", name, remote, p.Name, p.MaxHeight, p.MinHeight)
+			if p.Name != "4K" || p.ConfiguredMaxHeight != 2160 || p.MaxHeight != caps.MaxHeight || p.MinHeight > 720 {
+				t.Errorf("%s remote=%v: profile %q max %d min %d, want 4K source profile capped at %d", caps.Product, remote, p.Name, p.MaxHeight, p.MinHeight, caps.MaxHeight)
 			}
 		}
 	}

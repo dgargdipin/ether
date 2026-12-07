@@ -14,12 +14,14 @@ import { usableAddresses } from "../pages/apps/reachability";
 
 const apiFetch = vi.fn();
 const apiBlob = vi.fn();
+let environmentLocks: Record<string, string> | undefined;
 vi.mock("../lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/api")>();
   return {
     ...actual,
     apiFetch: (...args: unknown[]) => apiFetch(...args),
     apiBlob: (...args: unknown[]) => apiBlob(...args),
+    api: { ...actual.api, viewers: async () => (await apiFetch("/viewers")).viewers },
   };
 });
 vi.mock("../app-context", async (importOriginal) => ({
@@ -27,7 +29,7 @@ vi.mock("../app-context", async (importOriginal) => ({
   useApp: () => ({
     dashboard: { sections: { remote: {} } },
     reloadBoot: vi.fn(),
-    boot: { serverName: "Living Room Ether" },
+    boot: { serverName: "Living Room Ether", environmentLocks },
   }),
 }));
 
@@ -157,6 +159,7 @@ function renderApps(entry: string) {
 describe("Apps connection hub", () => {
   beforeEach(() => {
     setToken("");
+    environmentLocks = undefined;
     apiFetch.mockReset();
     apiBlob.mockReset();
     apiBlob.mockRejectedValue(new Error("QR unavailable"));
@@ -165,6 +168,46 @@ describe("Apps connection hub", () => {
   afterEach(() => {
     setToken("");
     vi.restoreAllMocks();
+  });
+
+  function mockPlexLANSettings(viewerId?: number) {
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === "/frontends") return [row("plex", "Plex", true)];
+      if (path === "/frontends/plex/settings") return { port: 32400, viewerId };
+      if (path === "/config") return defaultConfig();
+      if (path === "/viewers")
+        return {
+          viewers: [
+            { id: 1, title: "Owner account", isOwner: true },
+            { id: 2, title: "Living room viewer", accessStatus: "active" },
+            { id: 3, title: "Inactive viewer", accessStatus: "inactive" },
+          ],
+        };
+      throw new Error(`Unexpected request: ${path}`);
+    });
+  }
+
+  it("offers only active non-owner viewers for tokenless Plex sign-in", async () => {
+    mockPlexLANSettings();
+    renderApps("/apps/plex");
+    const picker = await screen.findByLabelText("Browse as");
+    expect(picker).toHaveTextContent("No viewer selected");
+    fireEvent.click(picker);
+    expect(await screen.findByRole("option", { name: "Living room viewer" })).toBeVisible();
+    expect(screen.queryByRole("option", { name: "Owner account" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Inactive viewer" })).not.toBeInTheDocument();
+  });
+
+  it("shows the effective Plex viewer and disables the picker under an environment lock", async () => {
+    environmentLocks = { "plex.lanViewerId": "ETHER_PLEX_LAN_VIEWER_ID" };
+    mockPlexLANSettings(2);
+    renderApps("/apps/plex");
+    const picker = await screen.findByLabelText("Browse as");
+    expect(picker).toBeDisabled();
+    expect(await screen.findByText("Living room viewer")).toBeVisible();
+    expect(
+      screen.getByText("Set by the ETHER_PLEX_LAN_VIEWER_ID environment variable."),
+    ).toBeVisible();
   });
 
   it("draws a plugin adapter's served icon like Silo and Vela, and the plug without one", () => {

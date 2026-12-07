@@ -24,7 +24,7 @@ var (
 	schemaErr  error
 )
 
-const schemaURI = "https://vela.app/schemas/plugin-screen.v1.json"
+const schemaURI = "https://vela.app/schemas/vela-document.v1.json"
 
 func screenSchema() (*jsonschema.Schema, error) {
 	schemaOnce.Do(func() {

@@ -14,7 +14,7 @@ import (
 // mutate again to settings another node changed meanwhile, so mutate must
 // only edit its argument.
 func (a *App) saveValidated(mutate func(*config.Config) error) error {
-	next := a.cfg.Get()
+	next := a.cfg.Clone()
 	if err := mutate(&next); err != nil {
 		return err
 	}

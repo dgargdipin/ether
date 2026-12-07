@@ -252,9 +252,7 @@ func TestPreferredOpenFailureSkipsPinMadeStrict(t *testing.T) {
 	}
 }
 
-// The resolution says when the resolve selected the owner's preference: also
-// behind a viewer's choice that failed (playback excludes it), never for a
-// ranked pick or a strict pin.
+// The resolution identifies a selected preferred pin for playback open-failure reporting.
 func TestResolveMarksSelectedPreference(t *testing.T) {
 	ctx := context.Background()
 	viewer := &core.User{ID: 7, Username: "carol"}
@@ -264,8 +262,8 @@ func TestResolveMarksSelectedPreference(t *testing.T) {
 		exclude               []string
 	}{
 		{name: "preference", pin: "sd720", want: "sd720", used: "sd720"},
-		{name: "behind a failed viewer choice", pin: "sd720", viewerHD: true, exclude: []string{"hd"}, want: "sd720", used: "sd720"},
-		{name: "viewer choice", pin: "sd720", viewerHD: true, want: "hd"},
+		{name: "with an excluded viewer choice", pin: "sd720", viewerHD: true, exclude: []string{"hd"}, want: "sd720", used: "sd720"},
+		{name: "ahead of saved viewer choice", pin: "sd720", viewerHD: true, want: "sd720", used: "sd720"},
 		{name: "ranked", want: "hd"},
 		{name: "strict pin", pin: "sd720", strict: true, want: "sd720"},
 	} {

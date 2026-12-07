@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -58,6 +59,18 @@ func TestContinuousStorePublishesThroughAStalledDisk(t *testing.T) {
 	close(stalled)
 	waitDisk(t, dir, index.ts(7), index.mp4(7))
 	store.close()
+}
+
+func TestContinuousSegmentWaitReportsEncoderFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	e := &continuousEncoder{continuousProcess: &continuousProcess{ctx: ctx, cancel: cancel}}
+	index := &continuousSegmentIndex{enc: e}
+	failure := errors.New("input option rejected")
+	e.fail(failure)
+	if _, err := index.Wait(t.Context(), -1); !errors.Is(err, failure) {
+		t.Fatalf("Wait error = %v, want %v", err, failure)
+	}
 }
 
 func TestContinuousSegmentIndexStartSeq(t *testing.T) {

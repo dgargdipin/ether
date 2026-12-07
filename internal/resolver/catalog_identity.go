@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // AnimeReleaseStyleIdentityReason is recorded when anime-specific release
@@ -169,6 +170,9 @@ func (f localIdentity) evidence(rel core.Release, t *core.Title, req core.Search
 	if req.Type != core.TypeEpisode {
 		return ""
 	}
+	if rel.OwnerMatch && vault.KeyOf(rel) != "" {
+		return "owner-matched vault release"
+	}
 	if f.reject(rel, t, req) != "" {
 		return ""
 	}
@@ -245,6 +249,9 @@ var genericSeasonName = regexp.MustCompile(`(?i)^(season|series|part|book|volume
 
 func (f localIdentity) reject(rel core.Release, t *core.Title, req core.SearchRequest) string {
 	if req.Type != core.TypeEpisode {
+		return ""
+	}
+	if rel.OwnerMatch && vault.KeyOf(rel) != "" {
 		return ""
 	}
 	if reason := f.otherSeason(rel, t, req); reason != "" {

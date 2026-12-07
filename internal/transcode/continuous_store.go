@@ -229,7 +229,8 @@ func (s *continuousStore) retained(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := s.files[name]
-	return f != nil && (f.data != nil || f.dvr.Ready())
+	return !s.closed && f != nil && (len(f.data) > 0 ||
+		(f.data == nil && (f.dvr.Ready() || !s.budgeted && f.onDisk)))
 }
 
 // open returns name's body from memory, or its DVR copy from disk.

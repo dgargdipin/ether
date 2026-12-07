@@ -3,6 +3,7 @@ package experience
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -75,6 +76,7 @@ func (s *Service) SearchPluginPeople(ctx context.Context, viewer *core.Viewer, q
 }
 
 func (s *Service) searchPluginPeopleForUser(ctx context.Context, v *core.User, query string, q frontend.ItemQuery, limit int) ([]frontend.PersonDetail, []core.Title, error) {
+	ctx = globalSearchMemo(ctx)
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, nil, nil
@@ -83,6 +85,7 @@ func (s *Service) searchPluginPeopleForUser(ctx context.Context, v *core.User, q
 	if err != nil || len(libs) == 0 || ppl == nil {
 		return nil, nil, err
 	}
+	libs = slices.DeleteFunc(libs, func(lib core.Library) bool { return !s.PluginInGlobalSearch(ctx, lib.PluginID) })
 	return s.searchPluginPeopleInLibraries(ctx, v, libs, ppl, query, q, limit)
 }
 
@@ -186,6 +189,7 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 }
 
 func (s *Service) pluginPeopleForScope(ctx context.Context, viewer *core.Viewer, q frontend.PeopleQuery) ([]frontend.PersonDetail, error) {
+	ctx = globalSearchMemo(ctx)
 	v, err := s.viewer(ctx, viewer)
 	if err != nil {
 		return nil, err
@@ -214,6 +218,12 @@ func (s *Service) pluginPeopleForScope(ctx context.Context, viewer *core.Viewer,
 
 	byID := make(map[int64]visiblePerson)
 	for _, lib := range libs {
+		if q.ViewID != "" && q.ViewID != strconv.FormatInt(int64(lib.ID), 10) {
+			continue
+		}
+		if q.ViewID == "" && q.Query != "" && !s.PluginInGlobalSearch(ctx, lib.PluginID) {
+			continue
+		}
 		matches, err := ppl.SearchPeople(ctx, lib, q.Query, itemQ, limit, personCreditLimit)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {

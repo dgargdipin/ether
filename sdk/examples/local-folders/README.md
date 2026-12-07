@@ -1,6 +1,6 @@
 # Local folders
 
-This hosted source scans the folders you grant to the plugin, matches movies and shows against Ether's catalogue, and returns local files as direct releases. Movie folders use `Title (Year)`; shows use `Show/Season 1/S01E02` filenames. Files remain in their original folders.
+This hosted source scans the folders you grant to the plugin, matches movies and shows against Ether's catalogue, and returns local files as direct releases. Movie folders use `Title (Year)`; shows use `Show/Season 1/S01E02` filenames. Files remain in their original folders. It also declares movie and TV category searches (`contributes.source.search`), so a kind plugin searching by text gets the same folder files as candidates (`ether.file` streams): Ether checks each file is inside a granted folder before it becomes a candidate and again when it is opened, and the caller's other sources take over whenever a folder is unavailable.
 
 ## Setup
 

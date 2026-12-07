@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -57,12 +58,99 @@ func (r *KindResolver) pluginReleaseSource(ctx context.Context, ref core.PluginR
 	return rec, nil
 }
 
+// pluginReleaseStatusError maps a non-2xx answer of a source plugin's open or
+// files route. 404 and 410 mean the plugin no longer has the release: the
+// error also matches kindstream.ErrPluginAnswer so the release is refused and
+// the kind plugin is asked for another. Every other status is transient.
+func pluginReleaseStatusError(route, plugin, id string, status int) error {
+	if status == http.StatusNotFound || status == http.StatusGone {
+		return fmt.Errorf("plugin %s %s %s status %d: %w: %w", plugin, route, id, status, core.ErrSourceUnavailable, kindstream.ErrPluginAnswer)
+	}
+	return fmt.Errorf("plugin %s %s %s status %d: %w", plugin, route, id, status, core.ErrSourceUnavailable)
+}
+
+// fileSources is the StreamSources that checks and opens owner-folder
+// files for this resolver: the bound one when there is one, so grabs and
+// failures are counted on the same usage as title playback.
+func (r *KindResolver) fileSources() *StreamSources {
+	if r.sources != nil {
+		return r.sources
+	}
+	if ss, _ := r.indexer.(*StreamSources); ss != nil {
+		return ss
+	}
+	ss := NewStreamSources(nil)
+	ss.Bind(r.mgr, nil)
+	return ss
+}
+
+// pluginFileReleaseMissing is a handed-back owner-folder file that no
+// longer passes its grant checks (revoked, unmounted, moved): unavailable
+// now, with nothing remembered against it, as a files route's 404 is. The
+// error names only the file's base name, never its path.
+func pluginFileReleaseMissing(plugin, file string, err error) error {
+	if file == "" {
+		return fmt.Errorf("plugin %s folder file unavailable: %v: %w: %w", plugin, err, core.ErrSourceUnavailable, kindstream.ErrPluginAnswer)
+	}
+	return fmt.Errorf("plugin %s file %s: %v: %w: %w", plugin, pluginFileBase(file), err, core.ErrSourceUnavailable, kindstream.ErrPluginAnswer)
+}
+
+// folderFilePath maps an opaque owner-folder reference back to its file,
+// server-side only. ok is false for an ordinary lazy reference.
+func pluginFileBase(file string) string {
+	return filepath.Base(strings.ReplaceAll(file, "\\", "/"))
+}
+
+func (r *KindResolver) folderFilePath(ctx context.Context, ref core.PluginReleaseRef) (file string, ok bool, err error) {
+	raw, isFolder := strings.CutPrefix(strings.TrimSpace(ref.ID), core.PluginFileRefPrefix)
+	if !isFolder {
+		return "", false, nil
+	}
+	if r.pluginNZBs == nil {
+		return "", true, pluginFileReleaseMissing(ref.Plugin, "", core.ErrSourceUnavailable)
+	}
+	file, err = r.pluginNZBs.ResolvePluginFolderFile(ctx, ref.Plugin, raw)
+	if err != nil {
+		return "", true, pluginFileReleaseMissing(ref.Plugin, "", err)
+	}
+	return file, true, nil
+}
+
 // pluginReleaseFiles answers release_files for a plugin candidate.
 func (r *KindResolver) pluginReleaseFiles(ctx context.Context, cand core.SourceCandidate) ([]core.SourceCandidate, error) {
 	ref := *cand.PluginRelease
 	rec, err := r.pluginReleaseSource(ctx, ref)
 	if err != nil {
 		return nil, err
+	}
+	if file, isFolder, ferr := r.folderFilePath(ctx, ref); isFolder {
+		if ferr != nil {
+			return nil, ferr
+		}
+		local := r.fileSources()
+		var resolved string
+		var size int64
+		if rec.Manifest.RuntimeKind() == "remote" {
+			f, verr := local.validateRemoteFile(ctx, rec.ID, file)
+			if verr != nil {
+				return nil, pluginFileReleaseMissing(rec.ID, file, verr)
+			}
+			resolved = f.full
+			size, verr = local.remoteFileSize(ctx, rec.ID, resolved)
+			if verr != nil {
+				return nil, pluginFileReleaseMissing(rec.ID, file, verr)
+			}
+		} else {
+			checked, info, verr := local.validateLocalFile(ctx, rec.ID, file)
+			if verr != nil {
+				return nil, pluginFileReleaseMissing(rec.ID, file, verr)
+			}
+			resolved, size = checked, info.Size()
+		}
+		out := cand
+		out.Files = []core.ReleaseFile{{Index: 0, Path: pluginFileBase(resolved), Size: size}}
+		out.FileCount = 1
+		return []core.SourceCandidate{out}, nil
 	}
 	workKey := "release_files:plugin:" + rec.ID + ":" + ref.ID
 	if handed, ok := r.takeSourceHandoff(workKey); ok {
@@ -77,7 +165,7 @@ func (r *KindResolver) pluginReleaseFiles(ctx context.Context, cand core.SourceC
 			return nil, fmt.Errorf("plugin %s files %s: %w", rec.ID, ref.ID, core.ErrSourceUnavailable)
 		}
 		if resp.Status < 200 || resp.Status > 299 {
-			return nil, fmt.Errorf("plugin %s files %s status %d: %w", rec.ID, ref.ID, resp.Status, core.ErrSourceUnavailable)
+			return nil, pluginReleaseStatusError("files", rec.ID, ref.ID, resp.Status)
 		}
 		var answer struct {
 			Files []struct {
@@ -130,6 +218,28 @@ func (r *KindResolver) openPluginRelease(ctx context.Context, ref core.PluginRel
 			return nil, err
 		}
 	}
+	if file, isFolder, ferr := r.folderFilePath(ctx, ref); isFolder {
+		if ferr != nil {
+			return nil, ferr
+		}
+		// An owner-folder file is opened directly, through the same
+		// grant-checked local-file payload a title file stream uses; the
+		// plugin is not asked again.
+		if t := rel.Target; t != nil {
+			if t.FileIndex != nil && *t.FileIndex != 0 {
+				return nil, fmt.Errorf("plugin %s file release has one file, index %d: %w: %w", rec.ID, *t.FileIndex, core.ErrReleaseRejected, kindstream.ErrPluginAnswer)
+			}
+			if exact := strings.TrimSpace(t.ExactFile); exact != "" && exact != file && exact != pluginFileBase(file) {
+				return nil, fmt.Errorf("plugin %s file release has no file %q: %w: %w", rec.ID, exact, core.ErrReleaseRejected, kindstream.ErrPluginAnswer)
+			}
+		}
+		local := r.fileSources()
+		payload, err := local.prepareLocalFile(ctx, rel, rec.ID, rec.Name, file)
+		if err != nil {
+			return nil, pluginFileReleaseMissing(rec.ID, file, err)
+		}
+		return local.WrapEngine(nil).Open(ctx, rel.ID, payload)
+	}
 	q := map[string]string{}
 	if t := rel.Target; t != nil {
 		if t.ExactFile != "" {
@@ -146,14 +256,14 @@ func (r *KindResolver) openPluginRelease(ctx context.Context, ref core.PluginRel
 		return nil, fmt.Errorf("plugin %s open %s: %w", rec.ID, ref.ID, core.ErrSourceUnavailable)
 	}
 	if resp.Status < 200 || resp.Status > 299 {
-		return nil, fmt.Errorf("plugin %s open %s status %d: %w", rec.ID, ref.ID, resp.Status, core.ErrSourceUnavailable)
+		return nil, pluginReleaseStatusError("open", rec.ID, ref.ID, resp.Status)
 	}
 	var opened openResponse
 	if err := json.Unmarshal(resp.Body, &opened); err != nil {
 		return nil, fmt.Errorf("plugin %s open %s invalid json: %w", rec.ID, ref.ID, core.ErrSourceUnavailable)
 	}
 	if f := strings.TrimSpace(opened.File); f != "" {
-		local := &StreamSources{mgr: r.mgr}
+		local := r.fileSources()
 		payload, err := local.prepareLocalFile(ctx, rel, rec.ID, rec.Name, f)
 		if err != nil {
 			return nil, err

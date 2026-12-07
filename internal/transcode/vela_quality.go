@@ -91,6 +91,13 @@ func qualityVariants(info core.MediaInfo, base core.Decision, caps core.ClientCa
 	type qualityStep struct{ height, video int }
 	sourceSize := false
 	steps := []qualityStep{{2160, 40000}, {1080, 20000}, {1080, 12000}, {1080, 8000}, {720, 6000}, {720, 4000}, {480, 1500}, {360, 800}}
+	if adaptive && codec == "hevc" && base.ToneMap {
+		for n := range steps {
+			if steps[n].height >= 720 {
+				steps[n].video = min(steps[n].video*6/10, bitrateCeiling(steps[n].height, codec))
+			}
+		}
+	}
 	var cappedVideo int
 	if adaptive && maxKbps > 0 {
 		average := min(maxKbps*10/12, maxKbps-100)
@@ -140,8 +147,16 @@ func qualityVariants(info core.MediaInfo, base core.Decision, caps core.ClientCa
 		}
 		for _, dr := range ranges {
 			stepCodec := codec
-			if !adaptive && dr == rangeSDR && caps.SupportsVideo("h264") {
-				stepCodec = "h264"
+			videoKbps := step.video
+			if !adaptive && dr == rangeSDR {
+				hevcToneMap := base.ToneMap && base.VideoCodec == "hevc" && support.HEVC &&
+					caps.SupportsVideo("hevc") && qualityHEVCProfileAllowed(caps.VideoProfiles["hevc"], dr) &&
+					caps.VideoLevels["hevc"] == 0 && (caps.VideoMaxHeights["hevc"] == 0 || h <= caps.VideoMaxHeights["hevc"])
+				if hevcToneMap {
+					stepCodec, videoKbps = "hevc", step.video*6/10
+				} else if caps.SupportsVideo("h264") {
+					stepCodec = "h264"
+				}
 			}
 			reason := ""
 			switch {
@@ -166,7 +181,7 @@ func qualityVariants(info core.MediaInfo, base core.Decision, caps core.ClientCa
 			d.ToneMap = sourceRange != rangeSDR && dr == rangeSDR
 			d.StripDolbyVision = v.DolbyVision
 			audio := decisionAudioKbps(info, d)
-			d.BitrateKbps = step.video + audio
+			d.BitrateKbps = videoKbps + audio
 			peak := peakKbps(d.BitrateKbps)
 			if limit := caps.VideoLevels[stepCodec]; reason == "" && stepCodec == "hevc" && limit > 0 {
 				// Only the adaptive encoder enforces an advertised HEVC level.
@@ -182,12 +197,13 @@ func qualityVariants(info core.MediaInfo, base core.Decision, caps core.ClientCa
 				limits = append(limits, core.QualityLimitation{Height: step.height, Reason: reason})
 				continue
 			}
-			id := fmt.Sprintf("%dp%dk-%s-%s", step.height, step.video, stepCodec, dr)
+			id := fmt.Sprintf("%dp%dk-%s-%s", step.height, videoKbps, stepCodec, dr)
 			if slices.ContainsFunc(out, func(q core.QualityVariant) bool { return q.Rung.ID == id }) {
 				continue
 			}
 			d.Reason = "explicit Vela quality " + id
-			out = append(out, core.QualityVariant{Decision: d, Rung: core.HLSRung{ID: id, Width: w, Height: h, VideoBitrate: step.video * 1000, PeakVideoBitrate: qualityPeakVideoKbps(peak, audio) * 1000, Codec: stepCodec, DynamicRange: dr, AverageBandwidth: d.BitrateKbps * 1000, Bandwidth: peak * 1000}})
+			d.ReasonCode = ""
+			out = append(out, core.QualityVariant{Decision: d, Rung: core.HLSRung{ID: id, Width: w, Height: h, VideoBitrate: videoKbps * 1000, PeakVideoBitrate: qualityPeakVideoKbps(peak, audio) * 1000, Codec: stepCodec, DynamicRange: dr, AverageBandwidth: d.BitrateKbps * 1000, Bandwidth: peak * 1000}})
 		}
 	}
 	if !adaptive && sourceRange != rangeSDR && !keepHDR {

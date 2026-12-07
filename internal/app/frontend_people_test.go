@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -19,6 +21,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontends/mediabrowser"
 	"github.com/braedonsaunders/ether/internal/frontends/silo"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/plextv"
@@ -639,5 +643,141 @@ func TestSiloPortraitRejectsStaleMovieThumbBeforeEpochCapture(t *testing.T) {
 	}
 	if err := reader.AuthorizePersonImage(ctx, viewer, device, key, current[0], nil); err != nil {
 		t.Fatalf("current exact portrait denied: %v", err)
+	}
+}
+
+type fixedPeopleShelf struct {
+	frontend.Experience
+	frontend.PeopleReader
+	frontend.TitleSetFilterReader
+	titles []frontend.Title
+}
+
+func (e fixedPeopleShelf) Rows(context.Context, frontend.RowRequest) ([]frontend.Row, error) {
+	return []frontend.Row{{ID: "fixed-order", Title: "Fixed Movie Order", Items: e.titles}}, nil
+}
+
+func TestJellyfinPeopleSearchInFixedOrderPersonalLibrary(t *testing.T) {
+	ctx := t.Context()
+	a := setupTestApp(t, true)
+	if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "owner-token"); err != nil {
+		t.Fatal(err)
+	}
+	viewer, err := a.users.Owner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vin := []core.Person{{TMDB: 12835, Name: "Vin Diesel"}}
+	movies := []frontend.Title{
+		{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Uncredited", Year: 2003, Released: time.Unix(1, 0), Genres: []string{"Comedy"}, Studios: []string{"Other Studio"}, ContentRating: "PG"},
+		{Key: core.MovieKey(9799), Type: core.TypeMovie, Title: "The Fast and the Furious", Year: 2001, Released: time.Unix(1, 0), Genres: []string{"Action"}, Studios: []string{"Universal"}, ContentRating: "PG-13", Cast: vin},
+		{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Outside the library", Year: 2010, Released: time.Unix(1, 0), Genres: []string{"Drama"}, Studios: []string{"Outside Studio"}, ContentRating: "R", Cast: append([]core.Person{{TMDB: 42, Name: "Vin Outside"}}, vin...)},
+	}
+	for _, movie := range movies {
+		if err := a.catalog.UpsertTitle(ctx, movie, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.catalog.SetTitleTags(ctx, movies[1].Key, []string{"street racing"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.catalog.SetTitleTags(ctx, movies[2].Key, []string{"outside"}); err != nil {
+		t.Fatal(err)
+	}
+	present := core.Presentations{MediaBrowser: &core.MediaBrowserPresentation{CollectionType: "movies"}}
+	rule, err := a.libraries.Create(ctx, "Action", core.TypeMovie, libraryRules(core.Filter{Type: core.TypeMovie, Genres: []string{"Action"}}), "hide", present)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const collectionID = 771
+	if _, err := a.db.ExecContext(ctx, `INSERT INTO collections_members(spec_id,pos,key,shared) VALUES (?,0,?,1),(?,1,?,1)`,
+		collectionID, movies[0].Key, collectionID, movies[1].Key); err != nil {
+		t.Fatal(err)
+	}
+	fixed, err := a.libraries.CreateCollection(ctx, "Fixed Catalogue Order", collectionID, core.TypeMovie, present)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp, err := a.newSurfaceExperience("jellyfin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := (mediabrowser.Jellyfin{MachineID: "test"}).Mount(ctx, frontend.Host{
+		Experience: fixedPeopleShelf{Experience: exp, PeopleReader: exp.(frontend.PeopleReader), TitleSetFilterReader: exp.(frontend.TitleSetFilterReader), titles: movies[:2]},
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+			return viewer, nil
+		}},
+		Sessions: frontendtest.Sessions{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inst.Close(context.Background()) })
+
+	// The wire ID is derived from the viewer and the fixed row's ID.
+	hash := sha256.Sum256([]byte(strconv.FormatInt(viewer.ID, 10) + "\nfixed-order"))
+	parent, err := ids.GUID(ids.View, int64(binary.BigEndian.Uint64(hash[:8])&(uint64(ids.PersonalViewBit)-1))|ids.PersonalViewBit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("X-Emby-Token", "grant")
+		r.Header.Set("X-Emby-Device-Id", "ipad")
+		inst.Handler().ServeHTTP(w, r)
+		return w
+	}
+	type item struct {
+		ID   string `json:"Id"`
+		Name string
+	}
+	readPage := func(path string) ([]item, int) {
+		t.Helper()
+		w := get(path)
+		var page struct {
+			Items            []item
+			TotalRecordCount int
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &page) != nil {
+			t.Fatalf("%s returned %d %s", path, w.Code, w.Body)
+		}
+		return page.Items, page.TotalRecordCount
+	}
+	assertMatch := func(parent, filter string) {
+		t.Helper()
+		path := "/Items?Recursive=true&IncludeItemTypes=Movie&Limit=1&ParentId=" + parent + "&" + filter
+		items, total := readPage(path)
+		if total != 1 || len(items) != 1 || items[0].ID != ids.RatingKeyGUID(movies[1].Key) {
+			t.Fatalf("%s: want only %s, got %d %+v", path, movies[1].Title, total, items)
+		}
+	}
+
+	ruleID, _ := ids.GUID(ids.View, int64(rule.ID))
+	fixedID, _ := ids.GUID(ids.View, int64(fixed.ID))
+	for _, id := range []string{parent, ruleID, fixedID} {
+		people, total := readPage("/Persons?ParentId=" + id + "&SearchTerm=Vin")
+		if total != 1 || len(people) != 1 || people[0].Name != "Vin Diesel" || people[0].ID != core.FacetID("person", "12835") {
+			t.Fatalf("want only Vin Diesel in %s, got %d %+v", id, total, people)
+		}
+		assertMatch(id, "PersonIds="+people[0].ID)
+	}
+	w := get("/Items/Filters2?ParentId=" + parent)
+	var filters struct {
+		Genres, Studios       []item
+		Tags, OfficialRatings []string
+		Years                 []int
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &filters) != nil ||
+		len(filters.Genres) != 2 || len(filters.Studios) != 2 || len(filters.OfficialRatings) != 2 ||
+		len(filters.Years) != 2 || len(filters.Tags) != 1 || filters.Tags[0] != "street racing" {
+		t.Fatalf("want only personal library facets, got %d %s", w.Code, w.Body)
+	}
+	for _, filter := range []string{
+		"Genres=Action", "GenreIds=" + core.FacetID("genre", "Action"),
+		"Studios=Universal", "StudioIds=" + core.FacetID("studio", "Universal"),
+		"Tags=street+racing", "Years=2001", "OfficialRatings=PG-13",
+	} {
+		assertMatch(parent, filter)
 	}
 }

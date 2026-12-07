@@ -335,9 +335,7 @@ func (s *Service) sessionSnapshotLockedWithUsage(ss *session, now time.Time, usa
 func (ss *session) close(s *Service)        { ss.closeWithReason(s, false) }
 func (ss *session) closeExpired(s *Service) { ss.closeWithReason(s, true) }
 
-func (ss *session) closeWithReason(s *Service, expired bool) {
-	defer s.onChannelSessionClosed(ss.info.Channel.ID)
-	defer s.endPersonal(ss.info.Channel, ss.info.UserID)
+func (ss *session) cancelWork() {
 	if ss.startupCancel != nil {
 		ss.startupCancel()
 	}
@@ -345,12 +343,23 @@ func (ss *session) closeWithReason(s *Service, expired bool) {
 		ss.cancel()
 		ss.cancelBound()
 	}
+}
+
+func (ss *session) closeWithReason(s *Service, expired bool) {
+	ss.cancelWork()
 	ss.mu.Lock()
 	if ss.closed {
 		ss.mu.Unlock()
 		return
 	}
 	ss.closed = true
+	ss.releaseClosedLocked(s, expired)
+}
+
+// releaseClosedLocked releases a claimed session and drops ss.mu before I/O.
+func (ss *session) releaseClosedLocked(s *Service, expired bool) {
+	defer s.onChannelSessionClosed(ss.info.Channel.ID)
+	defer s.endPersonal(ss.info.Channel, ss.info.UserID)
 	ss.generation++
 	broadcast := ss.broadcast
 	owned := ss.owned
@@ -568,7 +577,7 @@ func (s *Service) TuneWithSession(ctx context.Context, u *core.User, channelID s
 			ActivityID: liveSessionID(), ClientSessionID: clientSessionID,
 			UserID: u.ID, Channel: c, Programme: p, StartedAt: s.o.Now(),
 		},
-		streamGrant: randomID(), user: *u, caps: caps, last: s.o.Now(),
+		streamGrant: newMediaGrant(ctx), user: *u, caps: caps, last: s.o.Now(),
 	}
 	base := s.serviceContext()
 	if base == nil {
@@ -843,7 +852,7 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 			ActivityID: liveSessionID(), ClientSessionID: clientSessionID,
 			UserID: u.ID, Channel: c, StartedAt: s.o.Now(),
 		},
-		streamGrant: randomID(), user: *u, caps: caps, last: s.o.Now(),
+		streamGrant: newMediaGrant(ctx), user: *u, caps: caps, last: s.o.Now(),
 	}
 	ss.ctx, ss.cancel = context.WithCancel(base)
 	ss.direct = newDirectStreamState(ss.ctx, ds.URL, ds.Headers, ds.Resolve)
@@ -983,7 +992,7 @@ func (s *Service) getSession(ctx context.Context, id string, u *core.User) (*ses
 }
 
 // Media consumption renews the lease and records playback evidence. Playlist
-// polls do neither.
+// polls do neither: a repeatedly requested manifest must not hold a tune.
 func (s *Service) touchMedia(ss *session) {
 	ss.mu.Lock()
 	first := !ss.consumed

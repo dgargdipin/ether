@@ -111,6 +111,13 @@ func (b *Broker) StartAudioFallback(ctx context.Context, a frontend.SessionAcces
 // Retire the exact audio object before releasing a source pin or replacing it.
 // The shared encoder lifetime includes any outstanding input readers.
 func (b *Broker) retireAudio(ctx context.Context, s *brokerSession) error {
+	return b.retireAudioWith(ctx, s, func(_ context.Context, id string) error {
+		b.deps.Transcoder.Stop(id)
+		return nil
+	})
+}
+
+func (b *Broker) retireAudioWith(ctx context.Context, s *brokerSession, stop func(context.Context, string) error) error {
 	b.mu.Lock()
 	live := b.sessions[s.public.ID]
 	var audio *audioRendition
@@ -126,7 +133,9 @@ func (b *Broker) retireAudio(ctx context.Context, s *brokerSession) error {
 		outcome = owned.EncoderRetirement()
 		_ = owned.RetireEncoder()
 	}
-	b.deps.Transcoder.Stop(audio.id)
+	if err := stop(ctx, audio.id); err != nil {
+		return err
+	}
 	if outcome != nil {
 		select {
 		case <-outcome.EncoderDone():
@@ -163,7 +172,7 @@ func (b *Broker) StopAudioFallback(ctx context.Context, a frontend.SessionAccess
 	}
 	return b.retireAudio(ctx, s)
 }
-func serveAudioRendition(w http.ResponseWriter, r *http.Request, s *brokerSession, tail []string) bool {
+func (b *Broker) serveAudioRendition(w http.ResponseWriter, r *http.Request, s *brokerSession, tail []string) bool {
 	if len(tail) == 0 || tail[0] != "audio" {
 		return false
 	}
@@ -176,6 +185,8 @@ func serveAudioRendition(w http.ResponseWriter, r *http.Request, s *brokerSessio
 		return true
 	}
 	if n, ok := transcode.ParseSegmentName(tail[2]); ok && !strings.Contains(tail[2], "/") {
+		w, finish := frontend.TrackEncodedResponse(w, r, b.Playback(), s.playID)
+		defer finish()
 		s.audio.session.ServeSegment(w, r, n)
 		return true
 	}

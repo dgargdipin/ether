@@ -31,7 +31,7 @@ func TestSourceRoleConstructionBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sourceCfg := cfg.Get()
+	sourceCfg := cfg.Read()
 	sourceCfg.Transcode.FFprobePath = probePath
 	if err := a.buildSourceRole(ctx, sourceCfg); err != nil {
 		t.Fatal(err)

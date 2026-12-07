@@ -38,6 +38,9 @@ type DocRegistryOptions struct {
 	// OverlayOrder returns the owner's order of player overlays by wire id
 	// for one app; unlisted overlays follow in install order.
 	OverlayOrder func(ctx context.Context, frontendID string) []string
+	// NavigationLibrary returns the Vela ID of a plugin kind's library if
+	// it is published and visible to the viewer, or an empty string.
+	NavigationLibrary func(ctx context.Context, viewer *core.User, pluginID, kindKey string) string
 }
 
 type docPlugin struct {
@@ -172,6 +175,11 @@ func docFingerprint(e *docPlugin) string {
 		}
 	}
 	ids := make([]string, 0)
+	for _, screen := range e.contrib.Screens {
+		if screen.LibraryKind != "" {
+			ids = append(ids, "library:"+screen.ID+"/"+screen.LibraryKind)
+		}
+	}
 	for id, pages := range e.docs.Screens {
 		for page, vs := range pages {
 			for _, d := range vs {

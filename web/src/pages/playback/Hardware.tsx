@@ -1,6 +1,6 @@
-import { Badge } from "@braedonsaunders/appkit-ui";
+import { Badge, Button } from "@braedonsaunders/appkit-ui";
 import { Cpu } from "lucide-react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import apple from "../../assets/brands/apple.svg?no-inline";
 import amd from "../../assets/brands/amd.svg?no-inline";
 import intel from "../../assets/brands/intel.svg?no-inline";
@@ -26,6 +26,15 @@ export type Hardware = {
   filtersProbed?: boolean;
   videoEncoderLimit?: number;
   hardwareToneMap?: boolean;
+  hardwareVerdicts?: {
+    operation: string;
+    codec: string;
+    profile?: string;
+    pixelFormat?: string;
+    supported: boolean;
+    testing: boolean;
+    reason?: string;
+  }[];
   toneMapDecision?: {
     route: "cpu" | "gpu" | "unavailable";
     output: number;
@@ -200,6 +209,20 @@ export function HardwareStatus({ state }: { state?: AsyncState<Hardware | null> 
   const own = useHardwareStatus(!state);
   const hw = state ?? own;
   const data = hw.data;
+  const [retesting, setRetesting] = useState(false);
+  const [retestFailed, setRetestFailed] = useState(false);
+  const retest = async () => {
+    setRetesting(true);
+    setRetestFailed(false);
+    try {
+      await apiFetch("/status/hwaccel/retest", { method: "POST" });
+      await hw.reload();
+    } catch {
+      setRetestFailed(true);
+    } finally {
+      setRetesting(false);
+    }
+  };
   const accel = data?.hwaccel;
   const encoders = accel?.encoders ?? [];
   const none = !accel?.name || accel.name === "none";
@@ -331,6 +354,53 @@ export function HardwareStatus({ state }: { state?: AsyncState<Hardware | null> 
               ) : null}
             </div>
           </div>
+          {data.hardwareVerdicts?.length ? (
+            <div className="space-y-2 rounded-lg border border-border bg-bg-subtle p-3">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-sm font-medium">{t("Hardware capability tests")}</p>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={retesting || data.hardwareVerdicts.some((verdict) => verdict.testing)}
+                  onClick={() => void retest()}
+                >
+                  {t("Re-test")}
+                </Button>
+              </div>
+              {retestFailed ? (
+                <p role="alert" className="text-sm text-danger">
+                  {t("Hardware test could not start.")}
+                </p>
+              ) : null}
+              <ul className="space-y-2 text-xs">
+                {data.hardwareVerdicts.map((verdict, i) => (
+                  <li key={i}>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span>
+                        {verdict.operation === "decode"
+                          ? t("Hardware decoding")
+                          : t("Hardware tone mapping")}
+                        {" · "}
+                        {[verdict.codec, verdict.profile, verdict.pixelFormat]
+                          .filter(Boolean)
+                          .join(" ")}
+                      </span>
+                      <Badge variant="secondary">
+                        {verdict.testing
+                          ? t("Checking…")
+                          : verdict.supported
+                            ? t("Available")
+                            : t("Unavailable")}
+                      </Badge>
+                    </div>
+                    {verdict.reason ? (
+                      <p className="mt-1 break-words text-fg-muted">{verdict.reason}</p>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
           {data.filtersProbed === false && !data.notice && !data.playbackError ? (
             <p className="text-sm text-fg-muted">{t("Optional filters were not read.")}</p>
           ) : null}

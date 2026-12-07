@@ -2,6 +2,8 @@ package livetv
 
 import (
 	"context"
+	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -80,4 +82,57 @@ func TestForeignAndUncertifiedAdultLiveTVEnforcement(t *testing.T) {
 		t.Fatalf("softcoreItem = %+v", softcoreItem)
 	}
 	_ = owner
+}
+
+func TestOnNowRatingLimitFiltersCurrentAndNextAndShowsTrustedRating(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, time.December, 5, 20, 0, 0, 0, time.UTC)
+	s := testService(t, Options{Now: func() time.Time { return now }})
+	save := func(id, number, defaultRating, currentRating, nextRating string) {
+		t.Helper()
+		channel, err := s.SaveChannel(ctx, Channel{
+			ID: id, Name: id, Number: number, Kind: "iptv", Enabled: true, Rating: defaultRating,
+			SourceID: "fixture", GuideID: id, StreamURL: "https://example.invalid/channel",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n, rating := range []string{currentRating, nextRating} {
+			start := now.Add(time.Duration(n)*time.Hour - time.Minute)
+			programme := Programme{ID: id + start.Format("15:04"), ChannelID: id, Start: start,
+				End: start.Add(time.Hour), Item: Item{Title: id, Rating: rating}}
+			data, err := json.Marshal(programme)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.o.DB.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)`,
+				guideSource(channel), channel.GuideID, start.UnixMilli(), programme.End.UnixMilli(), data); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	save("no-rating", "1", "", "", "")
+	save("with-default", "2", "TV-PG", "", "TV-MA")
+	save("with-rating", "3", "", "PG", "")
+	kid := &core.User{ID: 7, MaxContentRating: "PG"}
+	channels, programmes, err := s.OnNow(ctx, kid, now, now.Add(2*time.Hour))
+	if err != nil || len(channels) != 2 || len(programmes) != 2 {
+		t.Fatalf("PG lineup: %d channels, %d programmes, %v", len(channels), len(programmes), err)
+	}
+	if slices.ContainsFunc(programmes, func(p Programme) bool {
+		return p.Start.After(now) || contentrating.EnforceExceeds(p.Item.Rating, kid.MaxContentRating)
+	}) {
+		t.Fatalf("unrated or blocked entry reached On Now: %+v", programmes)
+	}
+	hub, err := s.HomeHubAt(ctx, kid, now, 10)
+	if err != nil || len(hub.Items) != 2 ||
+		!slices.ContainsFunc(hub.Items, func(title core.Title) bool {
+			return title.Title == "with-default" && title.ContentRating == "TV-PG"
+		}) {
+		t.Fatalf("PG home preview lost the allowed channel default: %+v, %v", hub.Items, err)
+	}
+	_, all, err := s.OnNow(ctx, &core.User{ID: 1, IsOwner: true}, now, now.Add(2*time.Hour))
+	if err != nil || len(all) != 6 {
+		t.Fatalf("unrestricted viewer received %d of 6 programmes: %v", len(all), err)
+	}
 }

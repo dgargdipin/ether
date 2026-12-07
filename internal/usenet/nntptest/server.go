@@ -59,6 +59,10 @@ type Options struct {
 	// MaxConns for this long, like a server that has not finished tearing
 	// the old socket down when the client redials.
 	TeardownDelay time.Duration
+	// TeardownGate receives a release function for each closed connection.
+	// Calling it once releases the slot synchronously. Server shutdown also
+	// releases the slot. When set, this replaces TeardownDelay.
+	TeardownGate chan<- func()
 	// Latency delays every reply.
 	Latency time.Duration
 	// BytesPerSecond paces what one connection sends (0 = unlimited), like
@@ -88,6 +92,9 @@ type Fault struct {
 	// that stops sending without closing the connection, unlike Delay,
 	// which stalls before the status line.
 	BodyDelay time.Duration
+	// BodyCut, with BodyDelay, stalls after this many body bytes instead
+	// of after the first body line; negative stalls before the first.
+	BodyCut int
 }
 
 // FaultFunc decides a fault per command. cmd is the upper-case verb
@@ -491,25 +498,14 @@ func (s *Server) handle(c net.Conn) {
 		s.mu.Lock()
 		delete(s.conns, c)
 		teardown := s.opts.TeardownDelay
-		if teardown <= 0 || s.closed {
+		gate := s.opts.TeardownGate
+		if (teardown <= 0 && gate == nil) || s.closed {
 			s.stats.Active--
 			s.mu.Unlock()
 			return
 		}
-		s.wg.Add(1)
 		s.mu.Unlock()
-		go func() {
-			defer s.wg.Done()
-			t := time.NewTimer(teardown)
-			defer t.Stop()
-			select {
-			case <-t.C:
-			case <-s.stop:
-			}
-			s.mu.Lock()
-			s.stats.Active--
-			s.mu.Unlock()
-		}()
+		s.waitTeardown(teardown, gate)
 	}()
 	r := bufio.NewReader(c)
 	s.mu.Lock()
@@ -541,6 +537,38 @@ func (s *Server) handle(c net.Conn) {
 		if w.Flush() != nil {
 			return
 		}
+	}
+}
+
+func (s *Server) waitTeardown(delay time.Duration, gate chan<- func()) {
+	done := make(chan struct{})
+	defer close(done)
+	defer func() {
+		s.mu.Lock()
+		s.stats.Active--
+		s.mu.Unlock()
+	}()
+	if gate != nil {
+		released := make(chan struct{})
+		select {
+		case gate <- func() {
+			close(released)
+			<-done
+		}:
+		case <-s.stop:
+			return
+		}
+		select {
+		case <-released:
+		case <-s.stop:
+		}
+		return
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-s.stop:
 	}
 }
 
@@ -686,6 +714,9 @@ func (s *Server) command(w *bufio.Writer, r *bufio.Reader, c net.Conn, sess *ses
 					cut = 0
 				} else {
 					cut += 2
+				}
+				if f.BodyCut != 0 {
+					cut = max(0, min(f.BodyCut, len(body)))
 				}
 				w.Write(body[:cut])
 				if w.Flush() != nil || !waitBodyDelay(c, r, s.stop, f.BodyDelay) {

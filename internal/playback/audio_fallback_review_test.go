@@ -75,6 +75,13 @@ func testPreparedReplayRefreshesCandidatePool(t *testing.T, source string) {
 	if cachedFallbacks(h.m) != 1 {
 		t.Fatalf("expected real resolver to allow a verdict, got %d", cachedFallbacks(h.m))
 	}
+	var persisted int
+	if err := h.m.resume.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM playback_audio_fallback`).Scan(&persisted); err != nil || persisted != 1 {
+		t.Fatalf("persisted %d fallback verdicts, want 1 (%v)", persisted, err)
+	}
+	h.m.mu.Lock()
+	clear(h.m.audioFallbacks)
+	h.m.mu.Unlock()
 	name := "The.Signal.1999.FRENCH.1080p.BluRay.x264-FEED"
 	late := core.Release{ID: "late", Name: name, Size: 400 << 20, Info: releaseparse.Parse(name)}
 	switch source {

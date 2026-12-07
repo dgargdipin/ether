@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,6 +41,9 @@ func (m *Manager) Handler() http.Handler {
 	mux.HandleFunc("POST /{id}/directories/{key}", m.handleDirectory)
 	mux.HandleFunc("GET /{id}/settings", m.handleGetSettings)
 	mux.HandleFunc("PUT /{id}/settings", m.handlePutSettings)
+	mux.HandleFunc("PUT /{id}/content-integrations/{integration}", m.handleContentIntegration)
+	mux.HandleFunc("POST /{id}/content-integrations/{integration}/test", m.handleContentIntegration)
+	mux.HandleFunc("DELETE /{id}/content-integrations/{integration}", m.handleContentIntegration)
 	mux.HandleFunc("POST /{id}/options/{field}", m.handleOptions)
 	mux.HandleFunc("POST /{id}/test", m.handleTest)
 	mux.HandleFunc("POST /{id}/enable", m.handleEnable)
@@ -258,6 +262,20 @@ func (m *Manager) handleIcon(w http.ResponseWriter, r *http.Request) {
 	iconPath := strings.TrimSpace(rec.Manifest.Ether.Icon)
 	ref := "plugin-icon:" + rec.ID
 	query := r.URL.Query()
+	if key := query.Get("integration"); key != "" {
+		if query.Get("kind") != "" || query.Get("adapter") != "" {
+			http.NotFound(w, r)
+			return
+		}
+		l := contentIntegrations(rec.Manifest)
+		i := slices.IndexFunc(l, func(d ContentIntegration) bool { return d.Key == key && d.Logo != "" })
+		if i < 0 {
+			http.NotFound(w, r)
+			return
+		}
+		iconPath = l[i].Logo
+		ref += ":integration:" + key
+	}
 	if key := query.Get("kind"); key != "" {
 		if query.Get("adapter") != "" {
 			http.NotFound(w, r)
@@ -793,6 +811,9 @@ func (m *Manager) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		m.fail(w, err)
 		return
 	}
+	if rec, e := m.store.record(r.Context(), r.PathValue("id")); e == nil {
+		settings, schema = publicPluginSettings(rec.Manifest, settings, schema)
+	}
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
@@ -1087,10 +1108,12 @@ func (m *Manager) handleView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	route := ""
+	managementPage := false
 	if rec.Manifest.Ether != nil {
 		for _, p := range rec.Manifest.Ether.Contributes.Pages {
 			if p.Key == page {
 				route = p.Route
+				managementPage = true
 			}
 		}
 		if route == "" {
@@ -1126,6 +1149,9 @@ func (m *Manager) handleView(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if resp.Status >= 200 && resp.Status < 300 {
+		if managementPage {
+			m.QueueViewJob(id, resp.Body)
+		}
 		resp.Body = m.localizeView(r.Context(), id, query["locale"], resp.Body)
 	}
 	clean := m.store.redactKnown(r.Context(), id, string(resp.Body))
@@ -1306,7 +1332,7 @@ func (m *Manager) handleAction(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(resp.Body)
 		return
 	}
-	if err := m.startActionJob(id, resp.Body); err != nil {
+	if _, err := m.startJob(id, resp.Body, nil, "", true, false); err != nil {
 		m.fail(w, err)
 		return
 	}

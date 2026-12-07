@@ -11,13 +11,17 @@ import (
 
 type exactRestartPlayback struct {
 	*fakeVariantPlayback
-	exactCalls []string
+	exactCalls   []string
+	staleRelease bool
 }
 
 func (p *exactRestartPlayback) PrepareExactVariant(ctx context.Context, u *core.User, k core.RatingKey, caps core.ClientCaps, releaseID string) (*core.PlaySession, error) {
 	p.mu.Lock()
 	p.exactCalls = append(p.exactCalls, releaseID)
 	p.mu.Unlock()
+	if p.staleRelease {
+		return nil, core.ErrNotAvailable
+	}
 	return p.PrepareVariant(ctx, u, k, caps, releaseID)
 }
 
@@ -25,7 +29,23 @@ func (p *exactRestartPlayback) PrepareExactVariant(ctx context.Context, u *core.
 // restart is an Auto request whose fresh choice may be another release; it
 // must reopen exactly the release that was playing.
 func TestTrackChangeRestartKeepsWatchedRelease(t *testing.T) {
-	pb := &exactRestartPlayback{fakeVariantPlayback: &fakeVariantPlayback{fakePlayback: newFakePlayback(sampleInfo)}}
+	for _, tc := range []struct {
+		name  string
+		stale bool
+		want  string
+	}{
+		{name: "watched release available", want: "rel-watched"},
+		{name: "watched release unavailable", stale: true, want: "rel-other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testTrackChangeRestart(t, tc.stale, tc.want)
+		})
+	}
+}
+
+func testTrackChangeRestart(t *testing.T, stale bool, want string) {
+	t.Helper()
+	pb := &exactRestartPlayback{fakeVariantPlayback: &fakeVariantPlayback{fakePlayback: newFakePlayback(sampleInfo)}, staleRelease: stale}
 	pb.resolution = &core.Resolution{Title: fightClub.Key, Release: core.Release{ID: "rel-watched"}}
 	f := newVariantFixture(t, pb)
 	decision := "/video/:/transcode/universal/decision?path=/library/metadata/" + fightClub.Key.String() + "&session=s1"
@@ -51,7 +71,11 @@ func TestTrackChangeRestartKeepsWatchedRelease(t *testing.T) {
 	if rec := f.get(t, decision); rec.Code != http.StatusOK {
 		t.Fatalf("restart decision status %d: %s", rec.Code, rec.Body.String())
 	}
-	if len(pb.exactCalls) != 1 || pb.exactCalls[0] != "rel-watched" || pb.prepared != 1 {
-		t.Fatalf("restart exact=%v prepared=%d, want one exact open of rel-watched", pb.exactCalls, pb.prepared)
+	if len(pb.exactCalls) != 1 || pb.exactCalls[0] != "rel-watched" {
+		t.Fatalf("exact opens = %v, want one attempt at rel-watched", pb.exactCalls)
+	}
+	ps, ok := pb.SessionFor(ownerUser.ID, "client-1", fightClub.Key)
+	if !ok || !ps.Resolution.MatchesVersion(want) {
+		t.Fatalf("restart source = %+v, want %s", ps, want)
 	}
 }

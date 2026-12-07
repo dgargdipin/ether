@@ -1,15 +1,86 @@
 package extras
 
 import (
+	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
+
+func TestStableSampleCrop(t *testing.T) {
+	frame := func(top, bottom int) string {
+		return fmt.Sprintf("[Parsed_cropdetect_1 @ 0x123] x1:0 x2:1919 y1:%d y2:%d\n"+
+			"[Parsed_showinfo_2 @ 0x123] n: 0 s:1920x1080\n", top, bottom)
+	}
+	black := "[Parsed_blackframe_0 @ 0x123] frame:0 pblack:100\n" + frame(0, 1079)
+	for _, tt := range []struct {
+		name, log string
+		want      pixelCrop
+		stable    bool
+	}{
+		{"jitter and black", strings.Repeat(black, 4) + frame(136, 941) + frame(138, 944) + frame(140, 942),
+			pixelCrop{1920, 1080, 0, 136, 1920, 809}, true},
+		{"foreground outside majority", strings.Repeat(frame(138, 941), 3) + frame(0, 1079),
+			pixelCrop{1920, 1080, 0, 0, 1920, 1080}, true},
+		{"different aspect ratios", frame(138, 941) + frame(68, 1011) + frame(0, 1079),
+			pixelCrop{1920, 1080, 0, 0, 1920, 1080}, false},
+		{"all black", strings.Repeat(black, 5), pixelCrop{}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, stable, valid := stableSampleCrop([]byte(tt.log))
+			if !valid || stable != tt.stable || got != tt.want {
+				t.Fatalf("bounds = %+v, stable = %v, valid = %v; want %+v, stable = %v",
+					got, stable, valid, tt.want, tt.stable)
+			}
+		})
+	}
+}
+
+func TestTrailerCropConsensus(t *testing.T) {
+	votes := []pixelCrop{
+		{1920, 1080, 0, 136, 1920, 808},
+		{1920, 1080, 0, 138, 1920, 804},
+		{1920, 1080, 0, 140, 1920, 800},
+		{1920, 1080, 0, 0, 1920, 1080},
+	}
+	if !hasCropConsensus(votes, 3) || hasCropConsensus(votes[1:], 3) {
+		t.Fatal("expected three nearby samples to agree and a full frame to vote separately")
+	}
+}
+
+func TestTrailerPictureRetriesAfterFailure(t *testing.T) {
+	now := testNow
+	s := New(Options{Now: func() time.Time { return now }})
+	defer s.Close()
+	c := CachedTrailer{Path: filepath.Join(t.TempDir(), "trailer.mp4")}
+	if err := os.WriteFile(c.Path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	missingTool := filepath.Join(t.TempDir(), "missing")
+	s.TrailerActivePicture(c, missingTool, missingTool)
+	s.cacheFlightsWG.Wait()
+	if _, err := os.Stat(c.Path + trailerPictureSuffix); !os.IsNotExist(err) {
+		t.Fatalf("failed probe created a sidecar or could not be checked: %v", err)
+	}
+	if err := os.WriteFile(c.Path+trailerPictureSuffix, []byte(`{"x":0,"y":0.125,"width":1,"height":0.75}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(trailerPictureRetry)
+	s.TrailerActivePicture(c, "", "")
+	s.cacheFlightsWG.Wait()
+	want := &frontend.ActivePicture{Y: 0.125, Width: 1, Height: 0.75}
+	if got := s.TrailerActivePicture(c, "", ""); !reflect.DeepEqual(got, want) {
+		t.Fatalf("retry returned %+v, want %+v", got, want)
+	}
+}
 
 func TestTrailerActivePictureFixtures(t *testing.T) {
 	ffmpeg, err := exec.LookPath("ffmpeg")
@@ -57,6 +128,9 @@ func TestTrailerActivePictureFixtures(t *testing.T) {
 			}
 			cached, err := s.CacheTrailer(t.Context(), clip)
 			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path+".active-picture-v1.json", []byte("null\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
 			if got := s.TrailerActivePicture(cached, ffmpeg, ffprobe); got != nil {

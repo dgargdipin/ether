@@ -38,6 +38,8 @@ export function SourceEditor({
   unavailable,
   mediaType,
   label: customLabel,
+  pickedSort,
+  onUsePickedOrder,
 }: {
   source: Source;
   onChange: (s: Source) => void;
@@ -50,6 +52,8 @@ export function SourceEditor({
   unavailable?: string;
   mediaType?: "movie" | "show";
   label?: string;
+  pickedSort?: string;
+  onUsePickedOrder?: () => void;
   lookupPolicy?: { storedOnly: boolean; onChange: (storedOnly: boolean) => void };
 }) {
   const n = index + 1;
@@ -60,7 +64,11 @@ export function SourceEditor({
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium text-fg">
-            {descriptor ? textOf(descriptor.label) : source.kind}
+            {descriptor?.meta?.editor === "etherRow"
+              ? t("Ether row: {name}", { name: textOf(descriptor.label) })
+              : descriptor
+                ? textOf(descriptor.label)
+                : source.kind}
             {plugin ? (
               <Badge variant="secondary" title={descriptor?.owner}>
                 {t("From {owner}", { owner: descriptor?.group || descriptor?.owner || "" })}
@@ -113,6 +121,14 @@ export function SourceEditor({
           </MoreOptions>
         </div>
       ) : null}
+      {source.kind === "titles" && pickedSort && (
+        <p className="mt-2 text-xs text-fg-muted">
+          {t("Shown sorted by {sort}. Choose Your order to keep this order.", { sort: pickedSort })}{" "}
+          <button type="button" className="text-primary underline" onClick={onUsePickedOrder}>
+            {t("Your order")}
+          </button>
+        </p>
+      )}
       {unavailable ? (
         <p className="mt-2 text-sm text-fg-muted">{unavailable}</p>
       ) : (
@@ -288,6 +304,7 @@ function SourceBody({
           {...searchSelectLabels()}
         />
       );
+    case "etherRow":
     case "plugin": {
       const params = (source.params ?? {}) as Record<string, string>;
       return (
@@ -302,11 +319,13 @@ function SourceBody({
               set({ params: next });
             }}
           />
-          <MaxItems
-            value={typeof source.maxItems === "number" ? source.maxItems : undefined}
-            label={label}
-            onChange={(maxItems) => set({ maxItems })}
-          />
+          {descriptor.meta?.editor === "plugin" ? (
+            <MaxItems
+              value={typeof source.maxItems === "number" ? source.maxItems : undefined}
+              label={label}
+              onChange={(maxItems) => set({ maxItems })}
+            />
+          ) : null}
         </div>
       );
     }
@@ -320,7 +339,11 @@ function SourceBody({
       );
     case "titles":
       return (
-        <HandPicked keys={(source.keys ?? []) as string[]} onChange={(keys) => set({ keys })} />
+        <HandPicked
+          mediaType={fixedMediaType}
+          keys={(source.keys ?? []) as string[]}
+          onChange={(keys) => set({ keys })}
+        />
       );
     default:
       return <GenericParams descriptor={descriptor} source={source} set={set} label={label} />;
@@ -370,14 +393,15 @@ function ParamInput({
 }) {
   const value = source[field.name];
   if (field.kind === "select") {
+    const options = paramOptions(field);
     return (
       <Field label={textOf(field.label)}>
         <SearchSelect
-          value={String(value ?? "")}
+          value={String(value ?? field.placeholder ?? "")}
           onChange={(v) => v !== null && set({ [field.name]: v })}
-          options={paramOptions(field)}
+          options={options}
           ariaLabel={t("{label} {field}", { label, field: textOf(field.label) })}
-          searchable={false}
+          searchable={options.length > 8}
           {...searchSelectLabels()}
         />
       </Field>
@@ -405,7 +429,9 @@ function ParamInput({
         onChange={(e) =>
           set({
             [field.name]:
-              field.kind === "number" ? Number(e.currentTarget.value) : e.currentTarget.value,
+              field.kind === "number" && e.currentTarget.value.trim()
+                ? Number(e.currentTarget.value)
+                : e.currentTarget.value,
           })
         }
       />
@@ -518,7 +544,15 @@ function DiscoverParams({
 }
 
 /** Hand-picked titles: search to add, drag (or use the arrows) to set the order. */
-function HandPicked({ keys, onChange }: { keys: string[]; onChange: (k: string[]) => void }) {
+function HandPicked({
+  keys,
+  onChange,
+  mediaType,
+}: {
+  keys: string[];
+  onChange: (k: string[]) => void;
+  mediaType?: "movie" | "show";
+}) {
   const [known, setKnown] = useState<Record<string, TitleCard>>({});
   const move = (i: number, d: -1 | 1) => {
     const j = i + d;
@@ -528,6 +562,8 @@ function HandPicked({ keys, onChange }: { keys: string[]; onChange: (k: string[]
   return (
     <div className="space-y-3">
       <TitleSearch
+        type={mediaType}
+        showMediaType
         excludeKeys={new Set(keys)}
         onPick={(title) => {
           setKnown((k) => ({ ...k, [title.key]: title }));
@@ -559,9 +595,7 @@ function HandPicked({ keys, onChange }: { keys: string[]; onChange: (k: string[]
       )}
       {keys.length > 1 ? (
         <p className="text-[11px] text-fg-subtle">
-          {t(
-            "Drag the handle or use the arrows to reorder. Sort by “Source order” to keep this order.",
-          )}
+          {t("Drag the handle or use the arrows to reorder.")}
         </p>
       ) : null}
     </div>

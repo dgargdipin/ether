@@ -83,7 +83,7 @@ var adminDispatchHandlers = map[string]string{
 	"* /api/viewer-plex-defaults/{path...}":                  "auth.(*Service).PlexDefaultsHandler.func1",
 	"* /api/extend/registry/{path...}":                       "extend.Handler.func1",
 	"* /api/indexer-order/{path...}":                         "app.(*App).indexerOrderHandler.func1",
-	"* /api/indexer-usage/{path...}":                         "app.(*App).extensionHandlers.func5",
+	"* /api/indexer-usage/{path...}":                         "app.(*App).serveIndexerUsage",
 	"* /api/stream/{path...}":                                "admin.StreamHandler.func1",
 	"* /api/addon-relay/{path...}":                           "plugins.(*Manager).RelayHandler.func1",
 	"POST /api/plugins/{id}/pair":                            "remote.(*Pairing).serveIssue",

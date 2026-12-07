@@ -649,6 +649,7 @@ func (s *Server) handleCompanionClients(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Cache-Control", "no-store")
 	out := companionClientsContainer{}
 	if companionViewer(pr) {
+		port := s.cfg().Server.Port
 		c := s.companion
 		c.mu.Lock()
 		c.pruneLocked(c.now())
@@ -656,8 +657,10 @@ func (s *Server) handleCompanionClients(w http.ResponseWriter, r *http.Request) 
 			if key.userID != pr.User.ID {
 				continue
 			}
+			// Controllers such as Home Assistant use a loopback host to select
+			// server proxying for players that have no listener of their own.
 			out.Server = append(out.Server, companionClient{
-				Name: p.name, Host: p.address, Address: p.address, MachineIdentifier: key.clientID,
+				Name: p.name, Host: "127.0.0.1", Address: p.address, Port: port, MachineIdentifier: key.clientID,
 				Version: p.version, Protocol: "plex", Product: p.product, DeviceClass: p.deviceClass,
 				ProtocolVersion: p.protocolVersion, ProtocolCapabilities: p.capabilities,
 			})

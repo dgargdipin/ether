@@ -11,6 +11,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/trackprefs"
 )
 
 type subtitlePrefs struct {
@@ -25,6 +27,65 @@ func (s *subtitlePrefs) SetSubtitle(_ context.Context, _ *frontend.Viewer, langu
 	s.value.SubtitleLanguages = append([]string(nil), languages...)
 	s.value.SubtitleMode = mode
 	return nil
+}
+
+type realScopedPrefs struct {
+	frontendtest.TrackPreferences
+	svc *trackprefs.Service
+}
+
+func (p realScopedPrefs) Select(ctx context.Context, viewer int64, key frontend.RatingKey, media frontend.MediaInfo, original string) (frontend.PlaybackPreferenceSelection, error) {
+	sel, err := p.svc.Select(ctx, viewer, key, media, original)
+	return frontend.PlaybackPreferenceSelection(sel), err
+}
+
+func (p realScopedPrefs) SelectScoped(ctx context.Context, viewer int64, key frontend.RatingKey, media frontend.MediaInfo, original string, scope frontend.PlaybackPreferenceScope) (frontend.PlaybackPreferenceSelection, bool, error) {
+	sel, applied, err := p.svc.SelectScoped(ctx, viewer, key, media, original, trackprefs.Scope(scope))
+	return frontend.PlaybackPreferenceSelection(sel), applied, err
+}
+
+func TestJellyfinSmartModeSelectsForcedForUnderstoodAudioAndFullForForeign(t *testing.T) {
+	ctx := context.Background()
+	svc := trackprefs.New(store.OpenTest(t))
+	mode, ok := etherSubtitleMode("Smart")
+	if !ok || mode != "foreign-only" {
+		t.Fatalf("Smart mode mapping = (%q, %v)", mode, ok)
+	}
+	rules := trackprefs.Default()
+	rules.AudioLanguages = []string{"en"}
+	rules.SubtitleLanguages = []string{"en"}
+	rules.SubtitleMode = mode
+	if err := svc.PutRules(ctx, 7, rules); err != nil {
+		t.Fatal(err)
+	}
+	inst := &instance{protocol: "jellyfin", host: frontend.Host{TrackPreferences: realScopedPrefs{svc: svc}}}
+	req := httptest.NewRequest(http.MethodGet, "/Items/1", nil)
+	req.Header.Set("X-Emby-Device-Id", "tv-without-scoped-override")
+	viewer := &frontend.Viewer{ID: 7}
+
+	englishMedia := frontend.MediaInfo{Streams: []frontend.StreamInfo{
+		{Index: 0, Type: "video"},
+		{Index: 1, Type: "audio", Language: "en"},
+		{Index: 2, Type: "subtitle", Language: "en", Codec: "subrip"},
+		{Index: 3, Type: "subtitle", Language: "en", Codec: "hdmv_pgs_subtitle", Forced: true},
+	}}
+	source := map[string]any{}
+	inst.jellyfinViewerStreamDefaults(req, viewer, frontend.MovieKey(10), "en", source, englishMedia)
+	if source["DefaultAudioStreamIndex"] != 1 || source["DefaultSubtitleStreamIndex"] != 3 {
+		t.Fatalf("understood audio Smart defaults = %#v, want audio=1 forced subtitle=3", source)
+	}
+
+	norwegianMedia := frontend.MediaInfo{Streams: []frontend.StreamInfo{
+		{Index: 0, Type: "video"},
+		{Index: 1, Type: "audio", Language: "no"},
+		{Index: 2, Type: "subtitle", Language: "en", Codec: "subrip"},
+		{Index: 3, Type: "subtitle", Language: "en", Codec: "subrip", Forced: true},
+	}}
+	source = map[string]any{}
+	inst.jellyfinViewerStreamDefaults(req, viewer, frontend.MovieKey(11), "no", source, norwegianMedia)
+	if source["DefaultAudioStreamIndex"] != 1 || source["DefaultSubtitleStreamIndex"] != 2 {
+		t.Fatalf("foreign audio Smart defaults = %#v, want audio=1 full subtitle=2", source)
+	}
 }
 
 func TestJellyfinAndEmbyShareSubtitlePreferences(t *testing.T) {

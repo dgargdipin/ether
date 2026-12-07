@@ -94,7 +94,7 @@ func TestXtreamMountedOfflineOriginalFile(t *testing.T) {
 	if err = a.frontends.control.Toggle(ctx, "xtream", true); err != nil {
 		t.Fatal(err)
 	}
-	a.frontends.control.Reconcile(ctx, a.cfg.Get())
+	a.frontends.control.Reconcile(ctx, a.cfg.Read())
 	viewer, _ := a.users.ActiveUser(ctx, id)
 	exp, _ := a.newSurfaceExperience("xtream")
 	detail, e := exp.Item(ctx, frontend.ItemRequest{Viewer: viewer, Key: title.Key})

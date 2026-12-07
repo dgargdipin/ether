@@ -201,6 +201,20 @@ func (p *RemotePlayback) Session(id string) (*core.PlaySession, bool) {
 	}
 	return copyPlaySession(e.snapshot), true
 }
+
+// WebDAVFileMetadata reads the source owner's pinned preparation metadata
+// without an RPC or a new preparation.
+func (p *RemotePlayback) WebDAVFileMetadata(id string) (int64, string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.entries[id]
+	if e == nil || e.retired || e.retiring || e.snapshot == nil ||
+		e.request.Caps.Protocol != "webdav" || e.prepared.WebDAVSize <= 0 {
+		return 0, "", false
+	}
+	return e.prepared.WebDAVSize, e.prepared.WebDAVETag, true
+}
+
 func (p *RemotePlayback) SessionFor(viewer int64, client string, k core.RatingKey) (*core.PlaySession, bool) {
 	return p.SessionForSurface("", viewer, client, k, "", false)
 }

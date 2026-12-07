@@ -262,7 +262,7 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 		s.log.Info("resolver: playing unverified release after health checks timed out", "title", key, "release_ref", logredact.Fingerprint(c.rel.ID))
 		// Inconclusive candidates stay usable alternates; confirmed
 		// failures and fetches that produced no NZB do not.
-		res := s.resolutionSkipping(key, keep, winner, nzb, func(o candidate) bool {
+		res := s.resolutionSkipping(key, keep, winner, nzb, tr.preferredRelease == c.rel.ID, func(o candidate) bool {
 			return tr.Candidates[o.trace].Rejected && len(nzbFor(o)) == 0
 		})
 		res.ValidationFallback = p.final

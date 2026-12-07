@@ -25,7 +25,10 @@ func TestSectionHubsScopedToLibrary(t *testing.T) {
 		}
 		return out, 1, true, nil
 	}
-	h := newHarness(t, func(o *Options) { o.LibraryMembers = members })
+	h := newHarness(t, func(o *Options) {
+		o.LibraryMembers = members
+		o.Sections = map[int]core.MediaType{2: core.TypeShow, 10: core.TypeShow, 11: core.TypeShow}
+	})
 	ctx := context.Background()
 	sciFiFan(h, 1)
 	u := core.User{ID: 1}

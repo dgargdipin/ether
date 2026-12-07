@@ -70,7 +70,7 @@ func (s *Service) LayoutRow(ctx context.Context, user *core.User, hc core.HubCon
 	if err != nil {
 		return nil, err
 	}
-	if !row.enabled || row.owner != 0 && (user == nil || row.owner != user.ID) {
+	if !visible(row, user) {
 		return nil, core.ErrNotFound
 	}
 	rctx, rcancel := context.WithTimeout(ctx, homeRowWait)

@@ -372,9 +372,14 @@ func (c *Cache) Namespace(libraryKey string, quota Quota) *Namespace {
 
 // SweepAll sweeps every namespace and enforces the shared cap and disk floor.
 func (c *Cache) SweepAll() {
-	unlock, err := c.guard(context.Background())
+	_ = c.SweepAllContext(context.Background())
+}
+
+// SweepAllContext checks cancellation between namespaces.
+func (c *Cache) SweepAllContext(ctx context.Context) error {
+	unlock, err := c.guard(ctx)
 	if err != nil {
-		return
+		return err
 	}
 	defer unlock()
 	c.mu.Lock()
@@ -384,11 +389,18 @@ func (c *Cache) SweepAll() {
 	}
 	c.mu.Unlock()
 	for _, ns := range nss {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		ns.sweep(0, "")
 	}
 	c.evictMu.Lock()
 	defer c.evictMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.enforceGlobalLimitLocked(0, nil, "")
+	return ctx.Err()
 }
 
 // TotalStats returns aggregate bytes and blob count across all namespaces.
@@ -514,7 +526,7 @@ func (c *Cache) enforceGlobalLimitLocked(need int64, protectNS *Namespace, prote
 	for _, ns := range nss {
 		ns.mu.Lock()
 		for h, e := range ns.blobs {
-			if ns.isOpenLocked(h) || (ns == protectNS && h == protectHash) {
+			if e.Retained || ns.isOpenLocked(h) || (ns == protectNS && h == protectHash) {
 				continue
 			}
 			cands = append(cands, globalCandidate{
@@ -705,6 +717,7 @@ type blobEntry struct {
 	CreatedAt int64    `json:"createdAt"` // UnixNano
 	LastOpen  int64    `json:"lastOpen"`  // UnixNano
 	Keys      []string `json:"keys,omitempty"`
+	Retained  bool     `json:"retained,omitempty"`
 }
 
 type indexDoc struct {
@@ -1044,7 +1057,7 @@ func (n *Namespace) Put(ctx context.Context, key string, r io.Reader, size int64
 // digest, the temp file is discarded and an error is returned.
 func (n *Namespace) PutWithExpectedSHA256(ctx context.Context, key string, r io.Reader, size int64, expectedSHA256, mimeType string) (Ref, error) {
 	if n.cache.options.Unified {
-		return n.putUnified(ctx, key, r, size, expectedSHA256, mimeType)
+		return n.putUnified(ctx, key, r, size, expectedSHA256, mimeType, false)
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -1395,7 +1408,7 @@ func (n *Namespace) releaseOpen(hash string) {
 }
 
 func (n *Namespace) isExpiredLocked(e *blobEntry, now time.Time) bool {
-	if n.quota.TTL <= 0 || e.CreatedAt <= 0 {
+	if e.Retained || n.quota.TTL <= 0 || e.CreatedAt <= 0 {
 		return false
 	}
 	created := time.Unix(0, e.CreatedAt)
@@ -1433,10 +1446,15 @@ func (n *Namespace) evictHash(hash string) int64 {
 // removeFileLocked unlinks before releasing capacity. The volume lock keeps
 // peer opens out until both the file and its index entry have been removed.
 func (n *Namespace) removeFileLocked(hash string) (int64, error) {
-	if n.blobs[hash] == nil {
+	return n.removeFile(hash, false)
+}
+
+func (n *Namespace) removeFile(hash string, retained bool) (int64, error) {
+	entry := n.blobs[hash]
+	if entry == nil {
 		return 0, ErrNotFound
 	}
-	if n.isOpenLocked(hash) {
+	if entry.Retained != retained || n.isOpenLocked(hash) {
 		return 0, ErrFileInUse
 	}
 	if err := os.Remove(n.blobPath(hash)); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -1503,7 +1521,7 @@ func (n *Namespace) sweep(need int64, protectHash string) {
 	var expired []string
 	var active []*blobEntry
 	for h, e := range n.blobs {
-		if n.isOpenLocked(h) || h == protectHash {
+		if e.Retained || n.isOpenLocked(h) || h == protectHash {
 			continue
 		}
 		if n.isExpiredLocked(e, now) {

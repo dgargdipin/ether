@@ -42,6 +42,12 @@ func (p *shieldMetadataPlayback) Prepare(ctx context.Context, u *core.User, k co
 	}
 	return ps, err
 }
+func (p *shieldMetadataPlayback) PrepareExactVariant(ctx context.Context, u *core.User, k core.RatingKey, caps core.ClientCaps, release string) (*core.PlaySession, error) {
+	if release != "rel-auto" {
+		return nil, core.ErrVersionUnavailable
+	}
+	return p.Prepare(ctx, u, k, caps)
+}
 func (p *shieldMetadataPlayback) WarmProbeInfo(*core.User, core.ClientCaps, core.RatingKey) (core.MediaInfo, bool) {
 	return p.facts, p.ready
 }

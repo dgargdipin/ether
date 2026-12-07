@@ -58,6 +58,19 @@ type encoderWork struct {
 	after func()
 }
 
+// reservePlaybackEncoder retries the lifetime limit after retiring an idle
+// playback encoder. The shared video slot check still runs at admission.
+func (m *Manager) reservePlaybackEncoder(ctx context.Context) (*encoderLifetime, error) {
+	life, err := m.reserveEncoder()
+	if !errors.Is(err, ErrEncoderCapacity) || ctx.Err() != nil {
+		return life, err
+	}
+	m.mu.Lock()
+	m.reclaimAbandonedLocked(ctx, "", "", false)
+	m.mu.Unlock()
+	return m.reserveEncoder()
+}
+
 func (m *Manager) reserveEncoder() (*encoderLifetime, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -151,9 +164,10 @@ func (l *encoderLifetime) queueLocked() {
 		encoderCleanup.jobs <- l // one queued job per admitted lifetime
 	}
 }
-func (l *encoderLifetime) seal() {
+func (l *encoderLifetime) seal() bool {
 	l.mu.Lock()
-	if !l.sealed {
+	newlySealed := !l.sealed
+	if newlySealed {
 		l.sealed = true
 		if l.inputClaimed && !l.inputDrained && l.everEncoded {
 			l.encoding.Store(true)
@@ -162,6 +176,7 @@ func (l *encoderLifetime) seal() {
 	}
 	l.queueLocked()
 	l.mu.Unlock()
+	return newlySealed
 }
 func (l *encoderLifetime) advance() {
 	l.mu.Lock()
@@ -257,6 +272,26 @@ func (m *Manager) encoderWait() time.Duration {
 	}
 	return 10 * time.Second
 }
+
+// RetireForVersionSwitch seals the exact outgoing lifetime, including an
+// unpublished start. The caller supplies a short wait budget. The lifetime
+// stays charged and keeps its ID until cleanup proves the output is retired.
+func (m *Manager) RetireForVersionSwitch(ctx context.Context, id string) error {
+	m.mu.Lock()
+	life := m.encoderIDs[id]
+	m.mu.Unlock()
+	if life == nil {
+		return ctx.Err()
+	}
+	life.seal()
+	select {
+	case <-life.done:
+		return life.legacyResult()
+	case <-ctx.Done():
+		return core.ErrEncoderPending
+	}
+}
+
 func (s *Session) EncoderRetirement() core.EncoderRetirement { return s.encoder }
 func (s *Session) RetireEncoder() error {
 	if s.encoder == nil {
@@ -271,7 +306,7 @@ func (m *Manager) StartHLSOwned(ctx context.Context, req core.HLSRequest) (core.
 		req.Resume = &resume
 	}
 	req.RecoveryStart = core.CloneRecoveryStart(req.RecoveryStart)
-	l, err := m.reserveEncoder()
+	l, err := m.reservePlaybackEncoder(ctx)
 	if err != nil {
 		return nil, nil, err
 	}

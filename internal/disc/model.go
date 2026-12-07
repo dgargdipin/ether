@@ -44,6 +44,7 @@ type DiscSessionRequest struct {
 	// revision. It is not accepted from the wire and the prepared binding
 	// replaces it with the detected engine format.
 	FormatHint DiscFormat `json:"-"`
+	ClientID   string     `json:"-"`
 	// StartTitle is set only when an HDMV session transfers control to a
 	// numbered BD-J title. It is never accepted from the wire.
 	StartTitle *uint16 `json:"-"`
@@ -100,6 +101,9 @@ type DiscState struct {
 	Progress     *float64       `json:"progress,omitempty"`
 	Error        map[string]any `json:"error,omitempty"`
 	Title        *DiscTitle     `json:"-"`
+
+	NavigationReady bool `json:"navigationReady"`
+
 	// PreparationError is projected into Error by the protocol frontend. It is
 	// deliberately not placed on the wire so each frontend can preserve its
 	// established error codes, messages and retry policy.
@@ -189,16 +193,42 @@ type DiscStream struct {
 	Width   int          `json:"width"`
 	Height  int          `json:"height"`
 	Pointer bool         `json:"pointer"`
+	// Touch is present when the negotiated BD-J runtime reports touch outcomes.
+	Touch *DiscTouchState `json:"touch,omitempty"`
 }
+
+// DiscTouchState describes the latest authored targets and completed tap.
+type DiscTouchState struct {
+	PlaneWidth         int      `json:"planeWidth"`
+	PlaneHeight        int      `json:"planeHeight"`
+	Targets            []Rect   `json:"targets,omitempty"`
+	PointerUnsupported bool     `json:"pointerUnsupported"`
+	LastTap            *DiscTap `json:"lastTap,omitempty"`
+}
+
+type DiscTap struct {
+	Number   uint64          `json:"number"`
+	Strategy DiscTapStrategy `json:"strategy"`
+}
+
+type DiscTapStrategy string
+
+const (
+	TapPointer        DiscTapStrategy = "pointer"
+	TapFocusComponent DiscTapStrategy = "focus-component"
+	TapFocusWalk      DiscTapStrategy = "focus-walk"
+	TapUnsupported    DiscTapStrategy = "unsupported"
+)
 
 type DiscKey string
 
 type DiscInput struct {
-	IdempotencyKey  string   `json:"idempotencyKey"`
-	Revision        uint64   `json:"revision"`
-	Action          string   `json:"action"`
-	Button          string   `json:"button,omitempty"`
-	Key             DiscKey  `json:"key,omitempty"`
+	IdempotencyKey string  `json:"idempotencyKey"`
+	Revision       uint64  `json:"revision"`
+	Action         string  `json:"action"`
+	Button         string  `json:"button,omitempty"`
+	Key            DiscKey `json:"key,omitempty"`
+	// Pointer coordinates are normalized to the displayed picture after fitting it in the view.
 	X               *float64 `json:"x,omitempty"`
 	Y               *float64 `json:"y,omitempty"`
 	Kind            string   `json:"kind,omitempty"`

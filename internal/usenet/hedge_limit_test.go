@@ -179,7 +179,7 @@ func TestEstablishedDialsRaisePrematureUnknownCap(t *testing.T) {
 	p.live = 5
 	p.limit.dialing = 3
 	p.mu.Unlock()
-	if !p.refused(refusal("too many connections"), 2) {
+	if !refuseAt(p, refusal("too many connections"), 2) {
 		t.Fatal("refusal not handled")
 	}
 	if got := statsFor(f, "p").MaxConnections; got != 2 {
@@ -188,7 +188,7 @@ func TestEstablishedDialsRaisePrematureUnknownCap(t *testing.T) {
 	// The 3 in-flight handshakes finish successfully: 5 connections are now
 	// established simultaneously on the server.
 	p.mu.Lock()
-	p.limit.dialing = 0
+	p.limit.dialing = 1
 	p.mu.Unlock()
 	p.dialSucceeded()
 	if got := statsFor(f, "p").MaxConnections; got != 5 {

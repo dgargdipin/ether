@@ -35,6 +35,8 @@ import { Workspace } from "../../components/workspace";
 import { api, errorMessage } from "../../lib/api";
 import { t, tn } from "../../i18n";
 import { useDebouncedValue, useInterval, useMediaQuery } from "../../lib/hooks";
+import { useStreamEvent } from "../../lib/stream";
+import { formatNumber } from "../../lib/format";
 import type { EtherUser } from "../../lib/types";
 import {
   ChannelStudio,
@@ -62,6 +64,9 @@ import {
   compileOwnerGroupRegExp,
   emptyChannel,
   plexLineupName,
+  normGroup,
+  type GuideTabSelection,
+  type OwnerGroupBatch,
   tv,
   type Channel,
   type ChannelAppChange,
@@ -721,6 +726,71 @@ export default function LiveTV() {
     }
   });
 
+  const handleAddGuideTabs = useCurrentCallback(async (selection: GuideTabSelection) => {
+    try {
+      const { groups, added, skipped, autoAdd } = await tv.addGuideTabs(selection);
+      setOwnerGroups(groups);
+      const chosen = new Set(selection.names.map(normGroup));
+      setSources((previous) =>
+        previous.map((source) =>
+          source.id === selection.sourceId
+            ? {
+                ...source,
+                autoAddGuideTabs: autoAdd,
+                groups: source.groups?.map((group) =>
+                  chosen.has(normGroup(group.name))
+                    ? {
+                        ...group,
+                        newGuideTab: false,
+                      }
+                    : group,
+                ),
+              }
+            : source,
+        ),
+      );
+      if (selection.names.length) {
+        toast.success(
+          t("{added} added · {skipped} skipped", {
+            added: formatNumber(added),
+            skipped: formatNumber(skipped),
+          }),
+        );
+      } else {
+        toast.success(t("Saved"));
+      }
+      return true;
+    } catch (e) {
+      toast.error(t("Couldn't save your groups"), { description: errorMessage(e) });
+      return false;
+    }
+  });
+
+  const handleUpdateOwnerGroups = useCurrentCallback(async (batch: OwnerGroupBatch) => {
+    try {
+      const { groups } = await tv.updateGroups(batch);
+      setOwnerGroups(groups);
+      toast.success(t("Saved"));
+      return true;
+    } catch (e) {
+      toast.error(t("Couldn't save your groups"), { description: errorMessage(e) });
+      return false;
+    }
+  });
+
+  const sourceChangeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (sourceChangeTimer.current) clearTimeout(sourceChangeTimer.current);
+    },
+    [activeTab, sourceId, addingSource],
+  );
+  useStreamEvent("livetv.changed", () => {
+    if (activeTab !== "channels" || sourceId || addingSource) return;
+    if (sourceChangeTimer.current) clearTimeout(sourceChangeTimer.current);
+    sourceChangeTimer.current = setTimeout(() => void reloadAll(), 150);
+  });
+
   // ---- header actions ---------------------------------------------------------------
 
   const editing = (selection.kind === "channel" || selection.kind === "new") && !!draft;
@@ -1015,6 +1085,8 @@ export default function LiveTV() {
                 busy={bulkBusy}
                 onOpenChannel={selectChannel}
                 onSaveOwnerGroups={handleSaveOwnerGroups}
+                onAddGuideTabs={handleAddGuideTabs}
+                onUpdateOwnerGroups={handleUpdateOwnerGroups}
                 onSetChannelsApp={handleSetChannelsApp}
                 onUpdateChannels={handleUpdateChannels}
                 onRenumberChannels={handleRenumberChannels}

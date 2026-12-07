@@ -317,7 +317,8 @@ type Source struct {
 	Account *ProviderAccount `json:"account,omitempty"`
 	// Groups are the provider's channel groups from the last refresh, in
 	// provider order, including the ones the owner excludes. Read-only.
-	Groups []SourceGroup `json:"groups,omitempty"`
+	Groups           []SourceGroup `json:"groups,omitempty"`
+	AutoAddGuideTabs bool          `json:"autoAddGuideTabs,omitempty"`
 	// ExcludeGroups are group names the owner leaves out; their channels
 	// are not imported at all. NewGroups "exclude" adds each group that
 	// first appears on a refresh to ExcludeGroups; "" includes it.
@@ -365,6 +366,10 @@ type SourceGroup struct {
 	Adult    bool   `json:"adult,omitempty"`
 	// Excluded reports whether the owner's rules leave this group out.
 	Excluded bool `json:"excluded,omitempty"`
+	// NewGuideTab marks a group discovered after the initial lineup and awaiting review.
+	NewGuideTab bool `json:"newGuideTab,omitempty"`
+	// ProviderNames records raw labels that differ from the displayed name.
+	ProviderNames []string `json:"providerNames,omitempty"`
 }
 
 // EventStreamRef identifies a Stremio stream lookup target for an event-based

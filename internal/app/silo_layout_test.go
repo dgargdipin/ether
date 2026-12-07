@@ -162,7 +162,17 @@ func TestSiloRowVisibilityRoundTrip(t *testing.T) {
 	request("DELETE", profile, "", 204)
 	assertSilo(home, true)
 	assertSilo(movies, false)
-	request("PUT", profile+"?scope=library&library_id=1", `{"overrides":[{"section_id":"library.recent.1","hidden":false}]}`, 204)
+	librarySettings := request("GET", profile+"/settings?scope=library&library_id=1", "", 200)
+	var hidden struct {
+		Items []struct {
+			ID     string
+			Hidden bool
+		}
+	}
+	if err := json.Unmarshal(librarySettings, &hidden); err != nil || len(hidden.Items) != 1 || !hidden.Items[0].Hidden {
+		t.Fatalf("hidden library row missing from settings: %s (%v)", librarySettings, err)
+	}
+	request("PUT", profile+"?scope=library&library_id=1", `{"overrides":[{"section_id":"`+hidden.Items[0].ID+`","hidden":false}]}`, 204)
 	assertSilo(movies, true)
 	assertFrontend(velaApp, "/vela/v0/rows?placement=library&libraryId=1", true)
 	assertFrontend(jellyfin, "/UserViews", true)
@@ -172,8 +182,8 @@ func TestSiloRowVisibilityRoundTrip(t *testing.T) {
 	// the same page. A previously cached Silo section read must update.
 	request("GET", "/api/v2/home/sections", "", 200)
 	page, _ := a.personalize.Page(ctx, core.PageHome)
-	page.Rows = append(page.Rows, core.Row{ID: "rrecent01", Name: "New in {library}", Source: core.RowSource{Kind: "recently-added"},
-		Placement: core.RowPlacement{Mode: core.PlacementShow, Audience: core.Audience{Mode: core.AudienceEveryone}}})
+	page.Rows = []core.Row{{ID: "rrecent01", Name: "New in {library}", Source: core.RowSource{Kind: "recently-added"},
+		Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: core.Audience{Mode: core.AudienceEveryone}}}}
 	page.Variants = []core.PageVariant{{Viewer: viewer.ID, Rows: []core.RowOverride{{Row: "rrecent01",
 		Placement: &core.RowPlacement{Mode: core.PlacementHide, Audience: core.Audience{Mode: core.AudienceEveryone}}}}}}
 	if _, err := a.personalize.SavePage(ctx, page); err != nil {

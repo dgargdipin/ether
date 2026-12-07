@@ -56,6 +56,19 @@ func PublishDescribeProgress(ctx context.Context, spec *CollectionSpec, items []
 	}
 }
 
+type describeStageKey struct{}
+
+// WithDescribeStage reports live collection evaluation stages to the console.
+func WithDescribeStage(ctx context.Context, report func(string)) context.Context {
+	return context.WithValue(ctx, describeStageKey{}, report)
+}
+
+func ReportDescribeStage(ctx context.Context, stage string) {
+	if report, ok := ctx.Value(describeStageKey{}).(func(string)); ok {
+		report(stage)
+	}
+}
+
 type searchClientKey struct{}
 
 // WithSearchClient attaches the client/device identifier for per-client

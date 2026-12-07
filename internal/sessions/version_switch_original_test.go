@@ -140,7 +140,7 @@ func newSwitchOriginalFixture(t *testing.T, deps func(*BrokerDeps), streams map[
 	}
 	bus := NewEventBus(nil, active)
 	t.Cleanup(bus.Close)
-	slots := []string{"slot:a", "slot:b", "slot:c", "slot:dts"}
+	slots := []string{"slot:a", "slot:b", "slot:c", "slot:dts", core.KindAutoVersionID}
 	d := BrokerDeps{DB: db, SurfacePolicy: testSessionPolicy, Playback: src, Transcoder: tx, Events: bus, Progress: &fakeProgress{}, Lookup: lookup, MediaLookup: lookup, ActiveViewer: active,
 		CanPlay:      func(*core.Viewer, bool, time.Time) bool { return true },
 		BitrateLimit: func(*core.Viewer) int { return 0 },
@@ -148,6 +148,10 @@ func newSwitchOriginalFixture(t *testing.T, deps func(*BrokerDeps), streams map[
 		Variants: func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error) {
 			out := make([]core.ReleaseVariant, 0, len(slots))
 			for _, slot := range slots {
+				if slot == core.KindAutoVersionID {
+					out = append(out, core.ReleaseVariant{ID: slot, Auto: true, Release: core.Release{ID: "edition-a"}, Availability: core.VersionInstant})
+					continue
+				}
 				out = append(out, core.ReleaseVariant{ID: slot, Release: core.Release{ID: switchOriginalRelease(slot)}, Availability: core.VersionCached})
 			}
 			return out, nil
@@ -384,6 +388,39 @@ func TestSwitchVersionKeepsClientLimits(t *testing.T) {
 	}
 }
 
+func TestSwitchVersionSameSourceKeepsHLS(t *testing.T) {
+	ctx := context.Background()
+	f := newSwitchOriginalFixture(t, nil, nil)
+	r := f.req
+	r.Intent.OriginalPlayback = nil
+	r.Version, r.Intent.ExactVersion = f.handles["slot:a"], true
+	_, s := f.open(t, r)
+	if _, err := f.b.StartStream(ctx, f.access, s.ID, frontend.StreamRequest{
+		Format: frontend.StreamHLS, Position: time.Minute,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	auto := f.handles[core.KindAutoVersionID]
+	before, _, err := f.b.access(ctx, f.access, s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoder, _ := f.b.transcodeSession(s.ID)
+	for _, handle := range []string{auto, r.Version} {
+		plan, err := f.b.SwitchVersion(ctx, f.access, s.ID, handle, 2*time.Minute)
+		if err != nil || !plan.DeliveryUnchanged || plan.ReleaseID != "edition-a" || plan.VersionHandle != handle {
+			t.Fatalf("same release switch: unchanged=%v release=%q handle=%q err=%v", plan.DeliveryUnchanged, plan.ReleaseID, plan.VersionHandle, err)
+		}
+		after, _, err := f.b.access(ctx, f.access, s.ID)
+		current, _ := f.b.transcodeSession(s.ID)
+		if err != nil || after.playID != before.playID || after.grant != before.grant ||
+			after.public.MediaPath != before.public.MediaPath || after.streamPosition != time.Minute || current != encoder ||
+			after.autoRelease != (handle == auto) {
+			t.Fatalf("switch changed active delivery: before=%+v after=%+v err=%v", before, after, err)
+		}
+	}
+}
+
 func TestSwitchVersionSameSourcePinsOriginal(t *testing.T) {
 	streams := []core.StreamInfo{{Type: "video", Index: 0, Codec: "h264", Width: 1920, Height: 1080}, {Type: "audio", Index: 1, Codec: "truehd", Channels: 6}, {Type: "audio", Index: 2, Codec: "dts", Channels: 6}}
 	f := newSwitchOriginalFixture(t, nil, map[string][]core.StreamInfo{"edition-a": streams})
@@ -475,5 +512,52 @@ func TestSwitchVersionRevisionChangedAfterPinRollsBack(t *testing.T) {
 	f.b.mu.Unlock()
 	if playID != "edition-a" || f.src.pinCount("edition-a") != 1 || f.src.pinCount("edition-b") != 0 {
 		t.Fatalf("failed switch left playID=%s pins=%v", playID, f.src.pins)
+	}
+}
+
+func TestVersionDeliveryRejectsCachedIneligiblePinAndSwitch(t *testing.T) {
+	ctx := t.Context()
+	offer := core.ReleaseVariant{
+		ID: "slot:b", Release: core.Release{ID: "edition-b"}, Availability: core.VersionCached,
+		Info: core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{
+			{Type: "video", Codec: "hevc", Width: 3840, Height: 2160, DolbyVision: true, DolbyVisionProfile: 5},
+			{Type: "audio", Index: 1, Codec: "truehd", Channels: 8},
+		}},
+	}
+	f := newSwitchOriginalFixture(t, func(d *BrokerDeps) {
+		variants := d.Variants
+		d.Variants = func(ctx context.Context, viewer *core.Viewer, title *core.Title, caps core.ClientCaps) ([]core.ReleaseVariant, error) {
+			rows, err := variants(ctx, viewer, title, caps)
+			for i := range rows {
+				if rows[i].ID == offer.ID {
+					rows[i] = offer
+				}
+			}
+			return rows, err
+		}
+	}, nil)
+	f.req.Caps.NoVideoTranscode = true
+	assertRefused := func(operation string, err error) {
+		t.Helper()
+		var refusal *core.VersionIneligibleError
+		if !errors.As(err, &refusal) || refusal.Code != core.VersionVideoTranscodingDisabled {
+			t.Fatalf("%s: got %v, want video_transcoding_disabled", operation, err)
+		}
+	}
+	ready, refusal := f.b.CheckVersionDelivery(f.req, offer)
+	if ready || refusal == nil {
+		t.Fatalf("cached version delivery = %v, %v", ready, refusal)
+	}
+	assertRefused("list", refusal)
+	_, current := f.open(t, f.req)
+	pin := f.req
+	pin.Version = f.handles[offer.ID]
+	pin.Intent.ExactVersion = true
+	_, err := f.b.Plan(ctx, pin)
+	assertRefused("pin", err)
+	_, err = f.b.SwitchVersion(ctx, f.access, current.ID, pin.Version, 0)
+	assertRefused("switch", err)
+	if _, opened := f.src.Session(offer.Release.ID); opened {
+		t.Fatal("an ineligible cached version was opened")
 	}
 }

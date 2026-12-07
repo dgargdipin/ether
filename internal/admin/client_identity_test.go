@@ -36,6 +36,15 @@ func TestClientIdentitySection(t *testing.T) {
 		TestIndexerIdentity: func(_ context.Context, ix config.Indexer, policy config.ClientIdentity) (config.Identity, error) {
 			return policy.ResolveIndexer(ix, config.RequestSearch, ix.URL), nil
 		},
+		TestIndexerDetailed: func(_ context.Context, ix config.Indexer) (admin.IndexerTestReport, error) {
+			id := store.Get().ClientIdentity.ResolveIndexer(ix, config.RequestSearch, ix.URL)
+			return admin.IndexerTestReport{
+				Profile:     id.Profile,
+				RuleID:      id.RuleID,
+				RequestType: "test",
+				Route:       "prowlarr",
+			}, nil
+		},
 	})
 	put := func(body string) *httptest.ResponseRecorder {
 		r := req(http.MethodPut, "/ether/api/config/clientIdentity", body)
@@ -89,20 +98,46 @@ func TestClientIdentitySection(t *testing.T) {
 		t.Fatalf("removing apikey should fail: %d %s", rec.Code, rec.Body)
 	}
 
-	// Identity caps test resolves draft rules for the chosen indexer.
+	// Identity caps test resolves draft rules for the chosen indexer and reports requestType/route.
 	testReq := req(http.MethodPost, "/ether/api/test/indexer-identity", `{"indexerId":"ix1","rules":[{"id":"r-sonarr","target":"indexer","indexerId":"ix1","profile":"sonarr"}]}`)
 	testReq.Header.Set("X-Plex-Token", ownerToken)
 	rec = serve(h, testReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST test/indexer-identity: %d %s", rec.Code, rec.Body)
 	}
+	if strings.Contains(rec.Body.String(), "ix-secret") {
+		t.Fatalf("identity test leaked API key: %s", rec.Body)
+	}
 	var testRes struct {
-		OK      bool   `json:"ok"`
-		Profile string `json:"profile"`
-		RuleID  string `json:"ruleId"`
+		OK          bool   `json:"ok"`
+		Profile     string `json:"profile"`
+		RuleID      string `json:"ruleId"`
+		RequestType string `json:"requestType"`
+		Route       string `json:"route"`
 	}
 	decode(t, rec, &testRes)
-	if !testRes.OK || testRes.Profile != "sonarr" || testRes.RuleID != "r-sonarr" {
+	if !testRes.OK || testRes.Profile != "sonarr" || testRes.RuleID != "r-sonarr" || testRes.RequestType != "caps" || testRes.Route != "direct" {
 		t.Fatalf("unexpected identity test result: %+v", testRes)
+	}
+
+	// Standard indexer test returns credential-free profile, requestType, and route diagnostics.
+	ixTestReq := req(http.MethodPost, "/ether/api/test/indexer", `{"id":"ix1","name":"Geek","url":"https://api.nzbgeek.info","apiKey":"••••"}`)
+	ixTestReq.Header.Set("X-Plex-Token", ownerToken)
+	rec = serve(h, ixTestReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST test/indexer: %d %s", rec.Code, rec.Body)
+	}
+	if strings.Contains(rec.Body.String(), "ix-secret") || strings.Contains(rec.Body.String(), "nzbgeek.info") {
+		t.Fatalf("indexer test leaked credentials or URL: %s", rec.Body)
+	}
+	var ixRes struct {
+		OK          bool   `json:"ok"`
+		Profile     string `json:"profile"`
+		RequestType string `json:"requestType"`
+		Route       string `json:"route"`
+	}
+	decode(t, rec, &ixRes)
+	if !ixRes.OK || ixRes.Profile != "ether" || ixRes.RequestType != "test" || ixRes.Route != "prowlarr" {
+		t.Fatalf("unexpected indexer test result: %+v", ixRes)
 	}
 }

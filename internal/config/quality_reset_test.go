@@ -23,7 +23,7 @@ func TestPreStandardProfilesResetToDefaults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return st.Get()
+		return st.Read()
 	}
 	old := open(`{"resolver":{"customFormatScores":{"x":5}},"quality":{"default":"Mine","rules":[{"product":"Apple TV","profile":"4K"},{"product":"Roku","profile":"Mine","maxHeight":1080,"convertSurroundAudio":true},{"platform":"iOS","mediaType":"movie","profile":"TRaSH UHD"},{"userId":9,"mediaType":"tv","profile":"TRaSH HD"}],"profiles":[{"name":"Mine","mediaType":"movie","maxHeight":1080,"minHeight":480,"preferredSources":["webdl"],"preferredCodecs":["h264"],"preferredAudio":["aac"],"ranking":["resolution"]}]}}`)
 	if want := DefaultQuality().Profiles; !reflect.DeepEqual(old.Quality.Profiles, want) {

@@ -143,6 +143,7 @@ func (s *Server) sectionHubs(w http.ResponseWriter, r *http.Request, promotedOnl
 		s.write(w, r, s.catchUpSectionHubs(r, sec, promotedOnly))
 		return
 	}
+	r = r.WithContext(s.exp().NoProviderWait(r.Context()))
 	route := "hubs/sections/" + strconv.Itoa(sec.ID)
 	if promotedOnly {
 		route += "/promoted"
@@ -619,8 +620,8 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		return b
 	}
 
-	layout, hasLayout := s.recommender().(frontend.SavedHomePageReporter)
-	composed := hasLayout && layout.HasSavedHomePage() && selected == nil
+	layout, hasLayout := s.recommender().(frontend.HomeLayoutStampSource)
+	composed := hasLayout && layout.ViewerHomeLayoutStamp() != "" && selected == nil
 	var onlySection int
 	if composed && perDirectory && len(allowedSecs) == 1 && !wantPlaylists {
 		onlySection = allowedSecs[0].ID
@@ -737,7 +738,9 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		secProv := false
 		var specs []hubSpec
 
-		if !isKindSection(sec) {
+		// Designer Home uses shared recommendation candidates. The library's
+		// native Recently Added shelf belongs to its Recommended tab.
+		if !composed && !isKindSection(sec) {
 			if ra, err := s.recentlyAddedHub(ctx, pr, sec, count); err == nil {
 				specs = append(specs, ra)
 			}
@@ -786,6 +789,15 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			}
 		}
 		pageStart := len(pages)
+		if loader, ok := s.catalog().(frontend.RowFactsLoader); ok {
+			var candidates []frontend.Title
+			for _, spec := range specs {
+				candidates = append(candidates, spec.Items...)
+			}
+			// Subsequent shelf selection reuses these facts through the
+			// request memo while retaining its own membership and ranking.
+			loader.LoadRowFacts(ctx, candidates)
+		}
 		for _, spec := range progress {
 			pages = append(pages, s.prepareHub(ctx, pr, spec, hubCtx{}, s.visibility()))
 		}

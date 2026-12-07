@@ -16,7 +16,8 @@ func (s *Server) scheduledEpisodes(ctx context.Context, pr *Request, season fron
 	if !ok {
 		return nil
 	}
-	parent, err := s.catalog().Get(ctx, season)
+	ctx = withStoredPolicy(ctx)
+	parent, err := s.artworkTitle(ctx, season)
 	if err != nil || parent == nil || parent.Season <= 0 || !s.visibleTitle(ctx, pr.User, parent) || s.viewerGroupHidesSchedule(ctx, pr, parent) {
 		return nil
 	}
@@ -50,6 +51,7 @@ func (s *Server) scheduledEpisode(ctx context.Context, pr *Request, key frontend
 	if !ok {
 		return nil, frontend.ErrNotFound
 	}
+	ctx = withStoredPolicy(ctx)
 	episodes, err := schedule.ScheduledEpisodes(ctx, key)
 	if err != nil {
 		return nil, err
@@ -59,7 +61,7 @@ func (s *Server) scheduledEpisode(ctx context.Context, pr *Request, key frontend
 			s.viewerGroupHidesSchedule(ctx, pr, &ep) || !s.playableTitle(ctx, pr.User, &ep) {
 			continue
 		}
-		parent, err := s.catalog().Get(ctx, titleParent(&ep))
+		parent, err := s.artworkTitle(ctx, titleParent(&ep))
 		if err == nil && parent != nil && parent.Type == frontend.TypeSeason && parent.Season == ep.Season &&
 			titleShow(parent) == titleShow(&ep) && s.visibleTitle(ctx, pr.User, parent) {
 			return &ep, nil

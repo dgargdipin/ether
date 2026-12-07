@@ -395,21 +395,20 @@ func (c *Client) settleBreaker(ctx context.Context, br *breaker, tk breakerTicke
 	}
 }
 
-// recordSearchTimeout feeds a search-ceiling timeout that happened before
-// guardSearch (for example during a cold t=caps request against a hung server)
-// into the circuit breaker so repeated hangs still open backoff.
-func (c *Client) recordSearchTimeout(ctx context.Context, br *breaker, err error, elapsed time.Duration) {
-	if errors.Is(err, core.ErrBudgetExhausted) {
-		return
+// noteCapsTimeout settles a search deadline that expired during caps, before
+// guardSearch. The context cause identifies the timeout even when the
+// transport reports cancellation, and caller deadlines stay neutral.
+func (c *Client) noteCapsTimeout(ctx context.Context, br *breaker, err error, started time.Time) error {
+	cause := context.Cause(ctx)
+	if !errors.Is(cause, errSearchCeiling) || errors.Is(err, core.ErrBudgetExhausted) {
+		return err
 	}
-	if !chargeBudgetExpiry(ctx) {
-		return
+	if chargeBudgetExpiry(ctx) {
+		if tk, admitErr := br.admit(c.now()); admitErr == nil {
+			c.settleBreaker(ctx, br, tk, cause, time.Since(started), false)
+		}
 	}
-	tk, admitErr := br.admit(c.now())
-	if admitErr != nil {
-		return
-	}
-	c.settleBreaker(ctx, br, tk, err, elapsed, false)
+	return cause
 }
 
 // searchPaused reports whether the indexer is paused by the breaker, so a

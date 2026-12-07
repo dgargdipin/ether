@@ -43,6 +43,8 @@ func PlaybackPending(err error, languages ...string) (code, message string, seco
 		code, seconds = "preparing", core.PreparingRetrySeconds(err, 5)
 	case errors.Is(err, core.ErrPrepareSlow):
 		code, seconds = "preparation_pending", 2
+	case errors.Is(err, core.ErrEncoderPending):
+		return "encoder_pending", "Waiting for the previous stream to stop…", 1
 	default:
 		return "", "", 0
 	}

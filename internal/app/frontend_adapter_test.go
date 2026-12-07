@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -299,6 +300,63 @@ func TestAdapterHostedBlobAuthorization(t *testing.T) {
 	if w.Code != 206 || w.Body.String() != "2345" {
 		t.Fatalf("hosted archive response: %d %q", w.Code, w.Body.String())
 	}
+	adapterID := string(f.ID())
+	console := (&librariesConsole{app: a}).handler()
+	libraryURL := fmt.Sprintf("/%d", lib.ID)
+	checkApps := func(want []libraryAdapterApp) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		console.ServeHTTP(w, httptest.NewRequest(http.MethodPost, libraryURL, nil))
+		var dto libraryDTO
+		if w.Code != http.StatusOK {
+			t.Fatalf("library response: %d %s", w.Code, w.Body)
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(dto.AdapterApps, want) {
+			t.Fatalf("adapter apps = %+v, want %+v", dto.AdapterApps, want)
+		}
+	}
+	checkApps(nil)
+	if err := a.cfg.Update(func(c *config.Config) error {
+		if c.Frontends == nil {
+			c.Frontends = make(map[string]config.Frontend)
+		}
+		c.Frontends[adapterID] = config.Frontend{Enabled: true}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkApps([]libraryAdapterApp{{ID: adapterID, Label: "Files", Visible: true}})
+
+	adapterCtx := plugins.WithCallContext(ctx, "/ether/v1/frontend/files/firmware", "")
+	for _, visible := range []bool{false, true} {
+		body := fmt.Sprintf(`{"presentApps":{"adapters":{%q:%t}}}`, adapterID, visible)
+		w := httptest.NewRecorder()
+		console.ServeHTTP(w, httptest.NewRequest(http.MethodPatch, libraryURL, strings.NewReader(body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("patch adapter visibility: %d %s", w.Code, w.Body)
+		}
+		checkApps([]libraryAdapterApp{{ID: adapterID, Label: "Files", Visible: visible}})
+
+		w = httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/files/firmware", nil))
+		wantStatus := http.StatusNotFound
+		if visible {
+			wantStatus = http.StatusOK
+		}
+		if w.Code != wantStatus {
+			t.Fatalf("mounted adapter with visible=%t: got %d, want %d", visible, w.Code, wantStatus)
+		}
+		if _, _, ok, err := a.adapterKindLibrary(adapterCtx, pluginID, viewerID, "file"); err != nil || ok != visible {
+			t.Fatalf("host catalogue with visible=%t: got %t, %v", visible, ok, err)
+		}
+		if _, _, ok, err := a.adapterKindLibrary(ctx, pluginID, viewerID, "file"); err != nil || !ok {
+			t.Fatalf("library access outside the adapter: got %t, %v", ok, err)
+		}
+	}
+
 	assertDenied := func(viewer int64, allowed []core.LibraryID, body plugins.FrontendBlob) {
 		t.Helper()
 		r, _, err := mgr.OpenFrontendBlob(ctx, pluginID, viewer, allowed, body)
@@ -334,6 +392,10 @@ func TestAdapterHostedBlobAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDenied(viewerID, []core.LibraryID{lib.ID}, spec)
+	if err := a.pluginsRT.mgr.SetEnabled(ctx, pluginID, false); err != nil {
+		t.Fatal(err)
+	}
+	checkApps(nil)
 }
 
 // TestAdapterKindVisibleAndBrowseRules verifies end-to-end (#615) that a

@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -10,6 +11,8 @@ import (
 )
 
 const playableReserve = 90 * time.Second
+
+var errStandbyNeedsEncoding = errors.New("standby candidate needs video encoding")
 
 // swapLatencyWindow keeps only a bounded recent history. The target is a
 // source-cache hint, never a statement about decoded or delivered media.
@@ -251,10 +254,12 @@ func (m *Manager) prepareSpeedAlternate(g *generation) {
 			return r.Size > 0 && g.infoSnapshot().Duration > 0 && float64(r.Size)/g.infoSnapshot().Duration.Seconds() >= currentBps
 		})
 
-		accept := func(next *generation) error {
+		var requiresEncode sync.Map
+		accept := func(ctx context.Context, next *generation) error {
 			if hls, ok := m.deps.HLSLookup(s.id); ok {
 				if p, ok := hls.(interface{ SwapWouldCopyVideo(core.MediaInfo) bool }); ok && !p.SwapWouldCopyVideo(next.infoSnapshot()) {
-					return core.ErrNotAvailable
+					requiresEncode.Store(next.releaseID(), true)
+					return errStandbyNeedsEncoding
 				}
 			}
 			bps := replacementBps(next, g.infoSnapshot().Duration)
@@ -288,7 +293,7 @@ func (m *Manager) prepareSpeedAlternate(g *generation) {
 					failed = append(failed, res.Release.ID)
 					continue
 				}
-				if m.preflightSwap(ctx, s, next) != nil || accept(next) != nil {
+				if m.preflightSwap(ctx, s, next) != nil || accept(ctx, next) != nil {
 					m.dropGeneration(next)
 					failed = append(failed, res.Release.ID)
 					continue
@@ -297,9 +302,13 @@ func (m *Manager) prepareSpeedAlternate(g *generation) {
 				break
 			}
 		}
-		s.mu.Lock()
-		s.tried = append(s.tried, failed...)
-		s.mu.Unlock()
+		// A speculative copy preference cannot exclude a candidate from
+		// later recovery, where its input can be trialed and re-encoded.
+		failed = slices.DeleteFunc(failed, func(id string) bool {
+			_, convertible := requiresEncode.Load(id)
+			return convertible
+		})
+		m.noteTriedReleases(s, failed)
 		if prepared == nil {
 			return
 		}

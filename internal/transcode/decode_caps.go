@@ -25,6 +25,7 @@ type decodeCapabilities interface {
 type decodeKey struct {
 	accel, device, codec, profile, pixel string
 	depth                                int
+	operation, variant                   string
 }
 
 func sourceDecodeKey(hw core.HWAccel, v *core.StreamInfo) decodeKey {
@@ -32,7 +33,7 @@ func sourceDecodeKey(hw core.HWAccel, v *core.StreamInfo) decodeKey {
 	if hw.Name == AccelVAAPI && device == "" {
 		device = DefaultVAAPIDevice
 	}
-	return decodeKey{hw.Name, device, strings.ToLower(v.Codec), strings.ToLower(v.Profile), strings.ToLower(v.PixelFormat), v.BitDepth}
+	return decodeKey{accel: hw.Name, device: device, codec: strings.ToLower(v.Codec), profile: strings.ToLower(v.Profile), pixel: strings.ToLower(v.PixelFormat), depth: v.BitDepth}
 }
 
 func (s runSpec) canGPUDecode() bool {
@@ -81,6 +82,16 @@ type decodeProbeCache struct {
 	log                  *slog.Logger
 	build                string
 	buildOnce            sync.Once
+	node, etherVersion   string
+	goos                 string
+	identity             func(context.Context) string
+	deviceIdentity       string
+	now                  func() time.Time
+	probes               map[decodeKey]func() (bool, string)
+	retries              map[decodeKey]capabilityRetry
+	lastConfirmation     map[decodeKey]time.Time
+	toneRevision         uint64
+	force                map[decodeKey]bool
 	queue                []decodeKey
 	running              bool
 	ctx                  context.Context
@@ -96,20 +107,60 @@ func newDecodeProbeCache(r Runner, ffmpeg, ffprobe, dir string, encoders map[str
 	return &decodeProbeCache{
 		results: make(map[decodeKey]bool), pending: make(map[decodeKey]chan struct{}),
 		reasons: make(map[decodeKey]string), logged: make(map[decodeKey]bool), pendingLogged: make(map[decodeKey]bool),
+		now: time.Now, probes: make(map[decodeKey]func() (bool, string)), retries: make(map[decodeKey]capabilityRetry),
+		lastConfirmation: make(map[decodeKey]time.Time), force: make(map[decodeKey]bool),
 		ctx: ctx, cancel: cancel, runner: r, ffmpeg: ffmpeg, ffprobe: ffprobe, dir: dir, encoders: encoders,
 	}
 }
 
 func (c *decodeProbeCache) supports(hw core.HWAccel, v *core.StreamInfo) bool {
-	k := sourceDecodeKey(hw, v)
+	ok, _ := c.request(sourceDecodeKey(hw, v), nil, 0)
+	return ok
+}
+
+// A validated verdict remains available while a controlled confirmation runs.
+func (c *decodeProbeCache) request(k decodeKey, probe func() (bool, string), budget time.Duration) (bool, string) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if ok, known := c.results[k]; known {
-		return ok
+	ok, known := c.results[k]
+	reason := c.reasons[k]
+	if !known || (!ok && !c.now().Before(c.retries[k].at)) {
+		if c.enqueueLocked(k, false) && probe != nil {
+			c.probes[k] = probe
+		}
 	}
-	if c.ctx.Err() != nil || c.pending[k] != nil || len(c.results)+len(c.pending) >= 128 || len(c.queue) >= 16 {
+	done := c.pending[k]
+	c.mu.Unlock()
+	if ok || budget <= 0 || done == nil {
+		return ok, reason
+	}
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case <-done:
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.results[k], c.reasons[k]
+	case <-timer.C:
+		c.mu.Lock()
+		if !c.pendingLogged[k] && c.log != nil {
+			c.pendingLogged[k] = true
+			c.log.Info("hardware capability probe pending", "operation", k.operation, "accel", k.accel, "codec", k.codec)
+		}
+		c.mu.Unlock()
+	case <-c.ctx.Done():
+	}
+	return false, reason
+}
+
+// enqueueLocked starts at most one worker and deduplicates requests per key.
+func (c *decodeProbeCache) enqueueLocked(k decodeKey, force bool) bool {
+	if c.ctx.Err() != nil || c.pending[k] != nil {
 		return false
 	}
+	if _, known := c.results[k]; !known && (len(c.results)+len(c.pending) >= 128 || len(c.queue) >= 16) {
+		return false
+	}
+	c.force[k] = force
 	c.pending[k] = make(chan struct{})
 	c.queue = append(c.queue, k)
 	if !c.running {
@@ -117,68 +168,43 @@ func (c *decodeProbeCache) supports(hw core.HWAccel, v *core.StreamInfo) bool {
 		c.wg.Add(1)
 		go c.work()
 	}
-	return false
+	return true
 }
 
-// supportsWithin waits only at CPU tone-map admission. The result is frozen in
-// this run's argv; a late probe only benefits the next run.
 func (c *decodeProbeCache) supportsWithin(hw core.HWAccel, v *core.StreamInfo, budget time.Duration) bool {
-	if c.supports(hw, v) {
-		return true
-	}
-	k := sourceDecodeKey(hw, v)
-	c.mu.Lock()
-	done := c.pending[k]
-	c.mu.Unlock()
-	if done == nil {
-		return false
-	}
-	timer := time.NewTimer(budget)
-	defer timer.Stop()
-	select {
-	case <-done:
-	case <-timer.C:
-		c.mu.Lock()
-		if !c.pendingLogged[k] && c.log != nil {
-			c.pendingLogged[k] = true
-			c.log.Info("hardware decode probe pending", "accel", k.accel, "codec", k.codec, "profile", k.profile, "pixelFormat", k.pixel, "bitDepth", k.depth, "reason", "admission deadline exceeded; software decode for this run")
-		}
-		c.mu.Unlock()
-		return false
-	case <-c.ctx.Done():
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.results[k]
+	ok, _ := c.request(sourceDecodeKey(hw, v), nil, budget)
+	return ok
 }
 
 func (c *decodeProbeCache) reject(hw core.HWAccel, v *core.StreamInfo) {
 	if v == nil {
 		return
 	}
+	k := sourceDecodeKey(hw, v)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	k := sourceDecodeKey(hw, v)
-	if c.ctx.Err() != nil {
-		return
+	// The failing playback retries locally. Only a controlled probe can
+	// change the verdict shared by other sessions.
+	if c.results[k] && !c.now().Before(c.lastConfirmation[k]) && c.enqueueLocked(k, true) {
+		c.lastConfirmation[k] = c.now().Add(time.Minute)
 	}
-	if _, exists := c.results[k]; !exists && len(c.results)+len(c.pending) >= 128 && c.pending[k] == nil {
-		return
-	}
-	c.results[k] = false
-	c.reasons[k] = "runtime decoder rejection"
-	c.logResult(k, false, c.reasons[k])
-	// The same worker serializes persistence with any in-flight probe, so a
-	// runtime rejection always wins both in memory and across restarts.
-	if c.pending[k] == nil {
-		c.pending[k] = make(chan struct{})
-		c.queue = append(c.queue, k)
-		if !c.running {
-			c.running = true
-			c.wg.Add(1)
-			go c.work()
+}
+
+func (c *decodeProbeCache) retryExpired() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, retry := range c.retries {
+		if !c.now().Before(retry.at) {
+			c.enqueueLocked(k, true)
 		}
+	}
+}
+
+func (c *decodeProbeCache) retest() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.results {
+		c.enqueueLocked(k, true)
 	}
 }
 
@@ -209,7 +235,6 @@ func (c *decodeProbeCache) close() {
 	c.cancel()
 	c.mu.Unlock()
 	c.wg.Wait()
-	c.flushRejections()
 }
 
 func (c *decodeProbeCache) work() {
@@ -223,38 +248,56 @@ func (c *decodeProbeCache) work() {
 		}
 		k := c.queue[0]
 		c.queue = c.queue[1:]
+		force, probe := c.force[k], c.probes[k]
 		c.mu.Unlock()
 		c.buildOnce.Do(c.identifyBuild)
-		c.mu.Lock()
-		ok, known := c.results[k]
-		reason := c.reasons[k]
-		c.mu.Unlock()
+		var ok, known bool
+		var reason string
+		var retry capabilityRetry
+		if !force {
+			ok, reason, retry, known = c.loadResult(k)
+		}
 		if !known {
-			ok, reason, known = c.loadResult(k)
-			if !known {
+			if probe == nil {
 				ok, reason = c.probe(k)
+			} else {
+				ok, reason = probe()
+			}
+			if c.ctx.Err() == nil {
+				c.mu.Lock()
+				if previous := c.retries[k]; previous.attempts > retry.attempts {
+					retry = previous
+				}
+				c.mu.Unlock()
+				if ok {
+					retry = capabilityRetry{}
+				} else {
+					retry.attempts = min(retry.attempts+1, 8)
+					retry.at = c.now().Add(time.Minute << (retry.attempts - 1))
+				}
+				// A sample that could not be constructed or verified does not
+				// establish hardware failure. Retry it in memory.
+				if k.operation != "" || ok || strings.HasPrefix(reason, decodeFailurePrefix) {
+					c.saveResult(k, ok, reason, retry)
+				}
 			}
 		}
 		c.mu.Lock()
-		// A runtime rejection wins over a stored result or in-flight probe.
-		if rejected, exists := c.results[k]; exists {
-			ok, reason = rejected, c.reasons[k]
-		}
-		c.results[k], c.reasons[k] = ok, reason
-		c.logResult(k, ok, reason)
-		c.mu.Unlock()
-		c.saveResult(k, ok, reason)
-		c.mu.Lock()
-		// reject can race a store write. Flush its overriding result before
-		// completing this key so it cannot be resurrected by the next manager.
-		if c.results[k] != ok || c.reasons[k] != reason {
-			ok, reason = c.results[k], c.reasons[k]
-			c.mu.Unlock()
-			c.saveResult(k, ok, reason)
-			c.mu.Lock()
+		if c.ctx.Err() == nil {
+			if k.operation != "" && (c.results[k] != ok || (ok && capabilityMethod(c.reasons[k]) != capabilityMethod(reason))) {
+				c.toneRevision++
+			}
+			c.results[k], c.reasons[k] = ok, reason
+			if ok {
+				delete(c.retries, k)
+			} else {
+				c.retries[k] = retry
+			}
+			c.logResult(k, ok, reason)
 		}
 		close(c.pending[k])
 		delete(c.pending, k)
+		delete(c.force, k)
 		c.mu.Unlock()
 	}
 }
@@ -357,6 +400,8 @@ func decodeSample(k decodeKey) (encoder, pixel, profile string) {
 	return
 }
 
+const decodeFailurePrefix = "hardware decode/download probe failed: "
+
 func (c *decodeProbeCache) probe(k decodeKey) (bool, string) {
 	enc, pixel, profile := decodeSample(k)
 	if k.accel == AccelVAAPI && enc == "libaom-av1" && !c.encoders[enc] {
@@ -376,7 +421,7 @@ func (c *decodeProbeCache) probe(k decodeKey) (bool, string) {
 	detail := ""
 	run := func(args []string) bool {
 		var stderr bytes.Buffer
-		err := c.runner.Run(ctx, Command{Path: c.ffmpeg, Args: append([]string{"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-threads", "1", "-filter_threads", "1"}, args...), Stderr: &stderr, Background: true})
+		err := c.runner.Run(ctx, Command{Path: c.ffmpeg, Args: append([]string{"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-abort_on", "empty_output", "-threads", "1", "-filter_threads", "1"}, args...), Stderr: &stderr, Background: true})
 		detail = strings.TrimSpace(stderr.String())
 		if len(detail) > 500 {
 			detail = detail[:500]
@@ -458,13 +503,17 @@ func (c *decodeProbeCache) probe(k decodeKey) (bool, string) {
 				return true, "hardware decode/download probe passed: " + route.accel
 			}
 		}
-		return false, "hardware decode/download probe failed: " + detail
+		return false, decodeFailurePrefix + detail
 	default:
 		return false, "sample encode or profile verification failed"
 	}
 	args = []string{"-hwaccel", accel, "-hwaccel_output_format", frame}
 	if k.device != "" {
-		args = append(args, "-hwaccel_device", k.device)
+		if k.accel == AccelQSV {
+			args = append([]string{"-qsv_device", k.device}, args...)
+		} else {
+			args = append(args, "-hwaccel_device", k.device)
+		}
 	}
 	download := "nv12"
 	if pixel == "yuv420p10le" {
@@ -473,10 +522,20 @@ func (c *decodeProbeCache) probe(k decodeKey) (bool, string) {
 	// hwdownload requires actual hardware frames: a successful software fallback
 	// into the null muxer alone would otherwise falsely report support.
 	args = append(args, "-i", sample, "-frames:v", "2", "-an", "-vf", "hwdownload,format="+download, "-f", "null", "-")
-	if !run(args) {
-		return false, "hardware decode/download probe failed: " + detail
+	if run(args) {
+		return true, "hardware decode/download probe passed"
 	}
-	return true, "hardware decode/download probe passed"
+	if k.accel == AccelQSV && c.goos == "windows" && k.device == "" {
+		// Some Windows Intel drivers decode into QSV surfaces but cannot
+		// download them. Try the same adapter's D3D11 decoder and download
+		// before declining hardware decode for software-filter graphs.
+		args = []string{"-init_hw_device", intelD3D11Device, "-hwaccel", "d3d11va", "-hwaccel_device", "dx",
+			"-hwaccel_output_format", "d3d11", "-i", sample, "-frames:v", "2", "-an", "-vf", "hwdownload,format=" + download, "-f", "null", "-"}
+		if run(args) {
+			return true, "hardware decode/download probe passed: d3d11va"
+		}
+	}
+	return false, decodeFailurePrefix + detail
 }
 
 func decodeInitFailure(stderr string, spec runSpec) bool {

@@ -83,7 +83,7 @@ func migrateAvailabilityRows(ctx context.Context, tx *sql.Tx) error {
 			return fmt.Errorf("personalize: page %s: %w", key, err)
 		}
 		if p, changed := splitAvailabilityRows(p); changed {
-			b, err := json.Marshal(p)
+			b, err := encodeAvailabilityUpgrade(doc, p)
 			if err != nil {
 				return err
 			}
@@ -102,4 +102,35 @@ func migrateAvailabilityRows(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+func encodeAvailabilityUpgrade(original string, page core.RowPage) ([]byte, error) {
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(original), &document); err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(page.Rows)
+	if err != nil {
+		return nil, err
+	}
+	document["rows"] = encoded
+	var variants []map[string]json.RawMessage
+	if raw := document["variants"]; raw != nil {
+		if err := json.Unmarshal(raw, &variants); err != nil {
+			return nil, err
+		}
+		for i, variant := range page.Variants {
+			encoded, err := json.Marshal(variant.Rows)
+			if err != nil {
+				return nil, err
+			}
+			variants[i]["rows"] = encoded
+		}
+		encoded, err := json.Marshal(variants)
+		if err != nil {
+			return nil, err
+		}
+		document["variants"] = encoded
+	}
+	return json.Marshal(document)
 }

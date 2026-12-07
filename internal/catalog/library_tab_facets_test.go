@@ -75,6 +75,13 @@ func TestLibraryFacetCollectionsPeopleAndTabBrowse(t *testing.T) {
 		t.Fatalf("expected Dune as NewestItem for Science Fiction, got %+v", genres.Items[0].NewestItem)
 	}
 
+	names, err := c.LibraryFacetCollections(ctx, core.CatalogFacetCollectionsQuery{
+		Filter: movieFilter, Facet: "studio", Query: "legendary", Limit: 10, NamesOnly: true,
+	})
+	if err != nil || len(names.Items) != 1 || names.Items[0].Name != "Legendary Pictures" || names.Items[0].NewestItem != nil {
+		t.Fatalf("names-only studio page = %+v, %v", names, err)
+	}
+
 	// 2. Studio, decade, year, country, and franchise facets.
 	for _, tc := range []struct {
 		facet    string

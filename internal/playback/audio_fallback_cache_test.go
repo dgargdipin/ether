@@ -11,9 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestAudioFallbackCache(t *testing.T) {
@@ -29,23 +31,23 @@ func TestAudioFallbackCache(t *testing.T) {
 	)
 	scope := audioFallbackScope{langs: "fr,de", revision: "rev-1", eligibility: "caps-1"}
 
-	if m.audioFallbackCached(key, profile, scope, releaseID) {
+	if m.audioFallbackCached(t.Context(), key, profile, scope, releaseID) {
 		t.Fatal("expected cache miss before rememberAudioFallback")
 	}
 
 	m.rememberAudioFallback(key, profile, scope, releaseID)
 
-	if !m.audioFallbackCached(key, profile, scope, releaseID) {
+	if !m.audioFallbackCached(t.Context(), key, profile, scope, releaseID) {
 		t.Fatal("expected cache hit for matching key")
 	}
 	with := func(f func(*audioFallbackScope)) audioFallbackScope { sc := scope; f(&sc); return sc }
 	for name, hit := range map[string]bool{
-		"release":     m.audioFallbackCached(key, profile, scope, "other-release"),
-		"profile":     m.audioFallbackCached(key, "1080p|def", scope, releaseID),
-		"language":    m.audioFallbackCached(key, profile, with(func(s *audioFallbackScope) { s.langs = "fr" }), releaseID),
-		"revision":    m.audioFallbackCached(key, profile, with(func(s *audioFallbackScope) { s.revision = "rev-2" }), releaseID),
-		"eligibility": m.audioFallbackCached(key, profile, with(func(s *audioFallbackScope) { s.eligibility = "caps-2" }), releaseID),
-		"title":       m.audioFallbackCached(key+1, profile, scope, releaseID),
+		"release":     m.audioFallbackCached(t.Context(), key, profile, scope, "other-release"),
+		"profile":     m.audioFallbackCached(t.Context(), key, "1080p|def", scope, releaseID),
+		"language":    m.audioFallbackCached(t.Context(), key, profile, with(func(s *audioFallbackScope) { s.langs = "fr" }), releaseID),
+		"revision":    m.audioFallbackCached(t.Context(), key, profile, with(func(s *audioFallbackScope) { s.revision = "rev-2" }), releaseID),
+		"eligibility": m.audioFallbackCached(t.Context(), key, profile, with(func(s *audioFallbackScope) { s.eligibility = "caps-2" }), releaseID),
+		"title":       m.audioFallbackCached(t.Context(), key+1, profile, scope, releaseID),
 	} {
 		if hit {
 			t.Fatalf("expected cache miss for different %s", name)
@@ -56,14 +58,14 @@ func TestAudioFallbackCache(t *testing.T) {
 		"eligibility": with(func(s *audioFallbackScope) { s.eligibility = "" }),
 	} {
 		m.rememberAudioFallback(key, profile, sc, releaseID)
-		if m.audioFallbackCached(key, profile, sc, releaseID) {
+		if m.audioFallbackCached(t.Context(), key, profile, sc, releaseID) {
 			t.Fatalf("a verdict without a %s must not be cached", name)
 		}
 	}
 
 	// Expire after audioFallbackTTL.
 	now = now.Add(audioFallbackTTL + time.Second)
-	if m.audioFallbackCached(key, profile, scope, releaseID) {
+	if m.audioFallbackCached(t.Context(), key, profile, scope, releaseID) {
 		t.Fatal("expected cache miss after TTL expiry")
 	}
 }
@@ -240,6 +242,18 @@ func TestAudioFallbackRepeatedPlayHitsCache(t *testing.T) {
 	if n := cachedFallbacks(h.m); n != 1 {
 		t.Fatalf("replay left %d verdicts, want the same 1", n)
 	}
+	// Simulate a cold verdict cache while keeping the prepared release and
+	// durable verdict. Playback must still rank before it can use the row.
+	h.m.mu.Lock()
+	clear(h.m.audioFallbacks)
+	h.m.mu.Unlock()
+	if got := playFallback(t, h, "fr"); got != "a" {
+		t.Fatalf("cold replay selected %s, want a", got)
+	}
+	if again := searches.Load() - first; again != 0 {
+		t.Fatalf("cold replay searched %d releases, want 0 (persisted cache hit)", again)
+	}
+
 }
 
 func TestAudioFallbackInvalidatedByNewMatchingRelease(t *testing.T) {
@@ -447,5 +461,80 @@ func TestAudioFallbackKeyedOnBroadcastExclusionIDs(t *testing.T) {
 	}
 	if n := cachedFallbacks(h.m); n != 2 {
 		t.Fatalf("cached %d verdicts, want one per exclusion list", n)
+	}
+}
+
+func TestAudioFallbackCachePersistsAcrossRestart(t *testing.T) {
+	db := store.OpenTest(t)
+	rs := &resumeStore{db: db}
+	hub := clusterbus.NewHub()
+	node := hub.Node("node-a")
+
+	now := time.Unix(1_700_000_000, 0)
+	scope := audioFallbackScope{langs: "en", revision: "rev-1", eligibility: "elig-1"}
+	const (
+		key       = core.RatingKey(1000000001595223)
+		profile   = "4K|abc"
+		releaseID = "3bf71c733706ef88413a18bcd9e33b2bdbcd3598"
+	)
+
+	m1 := &Manager{deps: Deps{Cluster: node}, resume: rs, now: func() time.Time { return now }}
+	m1.rememberAudioFallback(key, profile, scope, releaseID)
+
+	// Fresh Manager backed by the same DB simulates a pod restart.
+	m2 := &Manager{deps: Deps{Cluster: node}, resume: rs, now: func() time.Time { return now.Add(time.Hour) }}
+	if !m2.audioFallbackCached(t.Context(), key, profile, scope, releaseID) {
+		t.Fatal("expected cache hit from storage after restart")
+	}
+	other := &Manager{deps: Deps{Cluster: hub.Node("node-b")}, resume: rs, now: m2.now}
+	if other.audioFallbackCached(t.Context(), key, profile, scope, releaseID) {
+		t.Fatal("a peer reused another node's verdict")
+	}
+	// A different candidate revision must miss after restart.
+	if m2.audioFallbackCached(t.Context(), key, profile, audioFallbackScope{langs: "en", revision: "rev-2", eligibility: "elig-1"}, releaseID) {
+		t.Fatal("expected cache miss on changed candidate revision")
+	}
+	// Expired entries on disk must not hit.
+	m3 := &Manager{deps: Deps{Cluster: node}, resume: rs, now: func() time.Time { return now.Add(audioFallbackTTL + time.Second) }}
+	if m3.audioFallbackCached(t.Context(), key, profile, scope, releaseID) {
+		t.Fatal("expected cache miss after TTL expiry")
+	}
+}
+
+func TestAudioFallbackCachePersistentBound(t *testing.T) {
+	db := store.OpenTest(t)
+	now := time.Unix(1_700_000_000, 0)
+	// Fill the table with live verdicts from a retired node, plus one expired
+	// verdict. Run two cache writes against the same database.
+	_, err := db.ExecContext(t.Context(), `
+		WITH RECURSIVE keys(k) AS (
+			SELECT 1 UNION ALL SELECT k + 1 FROM keys WHERE k < ?
+		)
+		INSERT INTO playback_audio_fallback (node_id, rating_key, profile, release_id, langs, revision, eligibility, expires_at)
+		SELECT 'retired', k, 'p', 'rel', 'fr', 'rev', 'caps', CASE WHEN k = 1 THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END FROM keys
+	`, audioFallbackMaxLen, now.Unix(), now.Add(time.Hour).Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := &Manager{resume: &resumeStore{db: db}}
+	var wg sync.WaitGroup
+	for _, key := range []core.RatingKey{1, 2} {
+		wg.Go(func() {
+			k := audioFallbackKey{key: key, releaseID: "r", scope: audioFallbackScope{langs: "fr", revision: "rev", eligibility: "caps"}}
+			if err := m.persistAudioFallback(t.Context(), k, now, now.Add(audioFallbackTTL)); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	var total, live, newRows int
+	if err := db.QueryRowContext(t.Context(), `
+		SELECT COUNT(*), COUNT(CASE WHEN expires_at > ? THEN 1 END), COUNT(CASE WHEN node_id = '' THEN 1 END)
+		FROM playback_audio_fallback`, now.Unix()).Scan(&total, &live, &newRows); err != nil {
+		t.Fatal(err)
+	}
+	if total != audioFallbackMaxLen || live != total || newRows != 2 {
+		t.Fatalf("rows: total=%d, live=%d, new=%d; want %d, %d, 2", total, live, newRows, audioFallbackMaxLen, audioFallbackMaxLen)
 	}
 }

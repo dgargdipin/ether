@@ -128,7 +128,7 @@ func TestRedactionRoundTrip(t *testing.T) {
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("PUT config: %d %s", rec2.Code, rec2.Body)
 	}
-	got := store.Get()
+	got := store.Clone()
 	if got.Server.FriendlyName != "Living Room" {
 		t.Fatalf("friendlyName not saved: %q", got.Server.FriendlyName)
 	}

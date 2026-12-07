@@ -18,12 +18,13 @@ import (
 )
 
 type broadcastFakeEncoder struct {
-	mu     sync.Mutex
-	frames []transcode.RawFrame
-	closed bool
-	index  transcode.SegmentIndex
-	pause  time.Duration
-	once   sync.Once
+	mu      sync.Mutex
+	frames  []transcode.RawFrame
+	closed  bool
+	index   transcode.SegmentIndex
+	updated chan struct{}
+	pause   time.Duration
+	once    sync.Once
 }
 
 func (e *broadcastFakeEncoder) Write(ctx context.Context, f transcode.RawFrame) error {
@@ -47,7 +48,30 @@ func (e *broadcastFakeEncoder) Write(ctx context.Context, f transcode.RawFrame) 
 	e.mu.Lock()
 	e.frames = append(e.frames, copyFrame)
 	e.mu.Unlock()
+	select {
+	case e.updated <- struct{}{}:
+	default:
+	}
 	return nil
+}
+
+// waitForFrames presents only new frames to match, waking on encoder writes.
+func (e *broadcastFakeEncoder) waitForFrames(ctx context.Context, offset int, match func(transcode.RawFrame) bool) error {
+	for {
+		e.mu.Lock()
+		for ; offset < len(e.frames); offset++ {
+			if match(e.frames[offset]) {
+				e.mu.Unlock()
+				return nil
+			}
+		}
+		e.mu.Unlock()
+		select {
+		case <-e.updated:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 func (e *broadcastFakeEncoder) Segments() transcode.SegmentIndex {
 	e.mu.Lock()
@@ -138,6 +162,35 @@ func (d *broadcastFakeDecoder) Next(ctx context.Context) (transcode.RawFrame, er
 	return frame, nil
 }
 func (d *broadcastFakeDecoder) Close() error { d.once.Do(func() { close(d.closed) }); return nil }
+
+// frameGateDecoder emits the first block of media, then waits for a test
+// signal or input retirement. A zero limit gates the first frame.
+type frameGateDecoder struct {
+	*broadcastFakeDecoder
+	limit int64
+	hold  <-chan struct{}
+	ready <-chan struct{}
+}
+
+func (d *frameGateDecoder) Next(ctx context.Context) (transcode.RawFrame, error) {
+	held := d.hold == nil
+	select {
+	case <-d.hold:
+		held = true
+	default:
+	}
+	if held && d.tick >= d.limit {
+		select {
+		case <-d.ready:
+		case <-ctx.Done():
+			return transcode.RawFrame{}, ctx.Err()
+		case <-d.closed:
+			return transcode.RawFrame{}, io.EOF
+		}
+	}
+	return d.broadcastFakeDecoder.Next(ctx)
+}
+
 func smallBroadcastFormat() transcode.RawFormat {
 	return transcode.RawFormat{Width: 2, Height: 2, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
 }
@@ -441,7 +494,7 @@ func (fakeBroadcastIndex) Latest() (transcode.Segment, bool) {
 func (fakeBroadcastIndex) Window(from, until time.Time) []transcode.Segment {
 	var out []transcode.Segment
 	for n := int64(0); n < 6; n++ {
-		seg := transcode.Segment{Seq: n, Start: time.Unix(n*4, 0), Duration: 4 * time.Second}
+		seg := transcode.Segment{Seq: n, Start: time.Unix(n*4, 0), Duration: 4 * time.Second, PolicyTags: []any{(*broadcastPolicyTag)(nil)}}
 		if seg.Start.Before(until) && seg.Start.Add(seg.Duration).After(from) {
 			out = append(out, seg)
 		}

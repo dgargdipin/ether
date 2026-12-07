@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type livePageFake struct {
@@ -35,6 +38,110 @@ func (f *livePageFake) GuidePage(_ context.Context, _ *frontend.Viewer, q fronte
 	end := start + min(q.Limit, len(f.programmes)-start)
 	return frontend.LiveGuidePage{Items: f.programmes[start:end], Snapshot: f.snapshot, More: end < len(f.programmes)}, nil
 }
+
+func TestCompactLiveLineup(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	const visibleCount = 1075
+	for n := range visibleCount + 1 {
+		number := fmt.Sprint(n + 1)
+		channel := livetv.Channel{
+			ID: "channel-" + number, Number: number, Name: "Channel " + number, Group: "News",
+			Enabled: true, Kind: "iptv", StreamURL: "http://example.com/stream/" + number,
+		}
+		data, err := json.Marshal(channel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO livetv_channels(id,data) VALUES(?,?)", channel.ID, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	service, err := livetv.New(livetv.Options{DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = service.Close() })
+	const hidden = "channel-2"
+	if err := service.SetChannelViewers(ctx, hidden, livetv.ChannelViewers{Deny: []int64{1}}); err != nil {
+		t.Fatal(err)
+	}
+	seal, err := encryption(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := &instance{seal: seal, host: frontend.Host{Identity: identityFake{}, Experience: frontendtest.Experience{}, LiveTV: service.Frontend()}}
+	capability := i.capabilitiesForLive(true)["features"].(object)["liveLineupBatch"].(object)
+	if capability["available"] != true || capability["maxLimit"] != 2048 {
+		t.Fatalf("unexpected lineup capability: %v", capability)
+	}
+	type page struct {
+		Items                    []map[string]any
+		Continuation, NextCursor string
+	}
+	get := func(query string, status int) page {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "/vela/v0/live/channels"+query, nil)
+		r.Header.Set("Authorization", "Bearer token")
+		r.Header.Set("X-Vela-Device-Id", "device")
+		w := httptest.NewRecorder()
+		i.channels(w, r)
+		if w.Code != status {
+			t.Fatalf("status for %s = %d, want %d: %s", query, w.Code, status, w.Body.String())
+		}
+		var got page
+		if status == http.StatusOK {
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return got
+	}
+	all := get("?compact=1&limit=2048", http.StatusOK)
+	if len(all.Items) != visibleCount || all.Continuation != "exhausted" || all.NextCursor != "" {
+		t.Fatalf("compact page returned %d items and continuation %q", len(all.Items), all.Continuation)
+	}
+	for _, item := range all.Items {
+		if item["id"] == hidden || item["kind"] != "iptv" || item["group"] != "News" {
+			t.Fatalf("unexpected compact channel: %v", item)
+		}
+	}
+	legacy := get("", http.StatusOK)
+	if len(legacy.Items) != 50 || legacy.Continuation != "more" || legacy.NextCursor == "" || legacy.Items[0]["kind"] != "iptv" {
+		t.Fatalf("unexpected default page: %d items, %q continuation", len(legacy.Items), legacy.Continuation)
+	}
+	if !reflect.DeepEqual(all.Items[:50], legacy.Items) {
+		t.Fatal("batch and legacy channel fields differ")
+	}
+	capped := get("?limit=2048", http.StatusOK)
+	if len(capped.Items) != 100 || capped.Continuation != "more" {
+		t.Fatalf("legacy limit returned %d items and continuation %q", len(capped.Items), capped.Continuation)
+	}
+	compact := get("?compact=1", http.StatusOK)
+	if len(compact.Items) != 50 || compact.Continuation != "more" || compact.NextCursor == "" {
+		t.Fatalf("unexpected compact default: %d items, %q continuation", len(compact.Items), compact.Continuation)
+	}
+	get("?compact=1&cursor="+url.QueryEscape(compact.NextCursor), http.StatusOK)
+	get("?compact=1&cursor="+url.QueryEscape(legacy.NextCursor), http.StatusConflict)
+	get("?compact=1&limit=100&cursor="+url.QueryEscape(compact.NextCursor), http.StatusConflict)
+	if err := service.SetChannelViewers(ctx, "channel-3", livetv.ChannelViewers{Deny: []int64{1}}); err != nil {
+		t.Fatal(err)
+	}
+	get("?compact=1&cursor="+url.QueryEscape(compact.NextCursor), http.StatusConflict)
+}
+
 func checkLivePages(t *testing.T) {
 	source := &livePageFake{snapshot: "one"}
 	now := time.Date(2026, 11, 14, 4, 0, 0, 0, time.UTC)

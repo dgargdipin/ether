@@ -25,6 +25,7 @@ const (
 	ActionJobConcurrency   = 2
 	ResolverJobConcurrency = 4
 	actionJobMinDelay      = 100 * time.Millisecond
+	viewJobStepLimit       = time.Minute
 	jobErrorBodyLimit      = 300
 	jobHistoryLimit        = 16
 	jobLabelLimit          = 1024
@@ -50,10 +51,12 @@ type ActionJobStatus struct {
 }
 
 type actionJob struct {
-	mu     sync.Mutex
-	status ActionJobStatus
-	cancel context.CancelFunc
-	done   chan struct{}
+	mu          sync.Mutex
+	status      ActionJobStatus
+	cancel      context.CancelFunc
+	done        chan struct{}
+	interactive atomic.Bool
+	viewDemand  atomic.Bool
 }
 
 func (j *actionJob) snapshot() ActionJobStatus { j.mu.Lock(); defer j.mu.Unlock(); return j.status }
@@ -441,15 +444,58 @@ func (m *Manager) StartExpandJobPriority(pluginID, routePath, dedupKey string, i
 	return true, nil
 }
 
-// startActionJob runs owner-started work. At most ActionJobConcurrency owner or
-// scheduled jobs and ResolverJobConcurrency resolver jobs run concurrently per
-// plugin; at most sixteen route snapshots are retained per plugin.
+// QueueViewJob admits a job requested by a successful view of this plugin.
+// It shares the action runner's same-plugin deduplication and resource limits.
+func (m *Manager) QueueViewJob(pluginID string, body json.RawMessage) {
+	if len(body) > 1<<20 {
+		return
+	}
+	var answer struct {
+		Job string `json:"job"`
+	}
+	if json.Unmarshal(body, &answer) != nil {
+		return
+	}
+	name, ok := strings.CutPrefix(answer.Job, "/ether/job/")
+	if !ok || !validViewJobName(name) {
+		return
+	}
+	if _, err := m.startPluginJob(pluginID, body, nil, "", true); err != nil {
+		m.log.Debug("plugins: view job deferred", "plugin", pluginID, "err", err)
+	}
+}
+
+func validViewJobName(name string) bool {
+	if len(name) == 0 || len(name) > 64 {
+		return false
+	}
+	for i, ch := range name {
+		if ch >= 'a' && ch <= 'z' || i > 0 && (ch >= '0' && ch <= '9' || ch == '-') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// startActionJob runs background work requested by a plugin view.
 func (m *Manager) startActionJob(pluginID string, body json.RawMessage) error {
 	_, err := m.startResolverJob(pluginID, body, nil, "")
 	return err
 }
 
 func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessage, suffix string) (*actionJob, error) {
+	return m.startJob(pluginID, body, initial, suffix, false, false)
+}
+
+func (m *Manager) startPluginJob(pluginID string, body, initial json.RawMessage, suffix string, viewDemand bool) (*actionJob, error) {
+	return m.startJob(pluginID, body, initial, suffix, false, viewDemand)
+}
+
+// startJob shares route deduplication and the action job cap between scheduled
+// and manual work. Only the owner action handler can promote a background job;
+// a viewer opening a view may promote its bounded preparation job.
+func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffix string, interactive, viewDemand bool) (*actionJob, error) {
 	var out struct {
 		Job   string          `json:"job"`
 		Label json.RawMessage `json:"label"`
@@ -477,7 +523,14 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 	m.jobsMu.Lock()
 	defer m.jobsMu.Unlock()
 	if old, ok := m.jobs.Load(key); ok && old.(*actionJob).snapshot().State == "running" {
-		return old.(*actionJob), nil
+		job := old.(*actionJob)
+		if interactive {
+			job.interactive.Store(true)
+		}
+		if viewDemand {
+			job.viewDemand.Store(true)
+		}
+		return job, nil
 	}
 	isResolver := suffix != ""
 	resolverPrefix := pluginID + "|resolver|"
@@ -533,6 +586,8 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 	m.pruneJobHistory(pluginID, key, path)
 	ctx, cancel := context.WithTimeout(context.Background(), m.runtimeCeilings(pluginID).deadline)
 	j := &actionJob{cancel: cancel, done: make(chan struct{}), status: ActionJobStatus{Path: path, Label: label, State: "running", Started: time.Now().UTC(), TotalLimitMS: m.runtimeCeilings(pluginID).deadline.Milliseconds(), AttemptLimit: ActionJobAttempts}}
+	j.interactive.Store(interactive || isResolver)
+	j.viewDemand.Store(viewDemand)
 	m.jobs.Store(key, j)
 	go func() {
 		runtime.LockOSThread() // Do not unlock: this lowered-priority thread is discarded on return.
@@ -550,11 +605,14 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 			}
 			return m.store.redactKnown(context.Background(), pluginID, s)
 		}
+		// A manual action may promote an already queued run of the same route.
+		// Check its priority again while waiting and before dispatching each step.
+		busy := func() bool {
+			return !j.interactive.Load() && !j.viewDemand.Load() && m.deps.Busy != nil && m.deps.Busy()
+		}
 		err := runActionJobWithHook(ctx, j, ActionJobAttempts, func(ctx context.Context, token json.RawMessage) (Response, error) {
-			if !isResolver {
-				if err := wasm.WaitBackground(ctx, m.deps.Busy); err != nil {
-					return Response{}, err
-				}
+			if err := wasm.WaitBackground(ctx, busy); err != nil {
+				return Response{}, err
 			}
 			payload := map[string]json.RawMessage{}
 			_ = json.Unmarshal(initial, &payload)
@@ -566,10 +624,16 @@ func (m *Manager) startResolverJob(pluginID string, body, initial json.RawMessag
 			}
 			encoded, _ := json.Marshal(payload)
 			callCtx := ctx
-			if !isResolver {
-				callCtx = WithBackgroundCall(ctx)
+			viewing := j.viewDemand.Load()
+			foreground := j.interactive.Load() || viewing
+			if viewing {
+				var cancelStep context.CancelFunc
+				callCtx, cancelStep = context.WithTimeout(callCtx, viewJobStepLimit)
+				defer cancelStep()
+			} else if !foreground {
+				callCtx = WithBackgroundCall(callCtx)
 			}
-			return m.Call(callCtx, pluginID, Request{Method: "POST", Path: path, Body: encoded, Foreground: isResolver})
+			return m.Call(callCtx, pluginID, Request{Method: "POST", Path: path, Body: encoded, Foreground: foreground})
 		}, nil, redact)
 		if err != nil {
 			state := "error"

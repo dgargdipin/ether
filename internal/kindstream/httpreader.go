@@ -445,22 +445,22 @@ func (r *HTTPReaderAt) doRangeRequest(ctx context.Context, start, end int64) (*h
 
 // ReadAt reads len(p) bytes starting at byte offset off.
 func (r *HTTPReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	return r.readAtCtx(context.Background(), p, off)
+	return r.readAtCtx(context.Background(), p, off, true)
 }
 
 // ReadAtContext reads len(p) bytes starting at byte offset off using ctx.
 func (r *HTTPReaderAt) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
-	return r.readAtCtx(ctx, p, off)
+	return r.readAtCtx(ctx, p, off, true)
 }
 
 // ReadAtConcurrentContext implements core.ConcurrentRangeReaderAt. HTTPReaderAt
 // issues independent ranged GET requests with no shared seek epoch, so parallel
 // direct-play range requests never cancel one another.
 func (r *HTTPReaderAt) ReadAtConcurrentContext(ctx context.Context, p []byte, off int64) (int, error) {
-	return r.readAtCtx(ctx, p, off)
+	return r.readAtCtx(ctx, p, off, true)
 }
 
-func (r *HTTPReaderAt) readAtCtx(ctx context.Context, p []byte, off int64) (int, error) {
+func (r *HTTPReaderAt) readAtCtx(ctx context.Context, p []byte, off int64, parallel bool) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -493,7 +493,7 @@ func (r *HTTPReaderAt) readAtCtx(ctx context.Context, p []byte, off int64) (int,
 		return n, nil
 	}
 
-	if r.validator != "" && want >= 256<<10 {
+	if parallel && r.validator != "" && want >= 256<<10 {
 		// Split the adaptive read-ahead window. Workers fill disjoint slices, and
 		// finish before returning, so a seek leaves no speculative fetches behind.
 		g, groupCtx := errgroup.WithContext(ctx)
@@ -609,6 +609,8 @@ type seqBufferedReaderAt struct {
 	buf      []byte
 	bufOff   int64
 	window   int
+	minWin   int // first and post-seek window; seqBufMinWindow unless raised
+	maxWin   int // window growth cap; seqBufMaxWindow unless lowered
 	prefetch *seqReadAhead
 }
 
@@ -628,7 +630,9 @@ type seqReadAheadResult struct {
 // ReadAhead wraps r for one sequential consumer (one HTTP response): small
 // sequential reads such as http.ServeContent's 32 KiB copies are coalesced
 // into ranged reads that grow to 4 MiB, while a seek drops back to a small
-// window. Create one per request; it is not meant to be shared.
+// window. Create one per request; it is safe for concurrent calls (a mutex
+// serializes them) but a shared reader has one buffer, so concurrent consumers
+// at different offsets would thrash it.
 func ReadAhead(ctx context.Context, r io.ReaderAt, size int64) io.ReaderAt {
 	if _, ok := r.(*seqBufferedReaderAt); ok || size <= 0 {
 		return r
@@ -637,6 +641,15 @@ func ReadAhead(ctx context.Context, r io.ReaderAt, size int64) io.ReaderAt {
 }
 
 func newSeqBufferedReaderAt(ctx context.Context, r io.ReaderAt, size int64) io.ReaderAt {
+	return newSeqBufferedReaderAtWindows(ctx, r, size, seqBufMinWindow, seqBufMaxWindow)
+}
+
+// newSeqBufferedReaderAtWindows is newSeqBufferedReaderAt with a larger first
+// window and a lower growth cap, for consumers that pay a full round trip per
+// request but must not over-fetch (metered sources).
+func newSeqBufferedReaderAtWindows(ctx context.Context, r io.ReaderAt, size int64, minWin, maxWin int) io.ReaderAt {
+	maxWin = min(max(maxWin, seqBufMinWindow), seqBufMaxWindow)
+	minWin = min(max(minWin, seqBufMinWindow), maxWin)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -647,7 +660,9 @@ func newSeqBufferedReaderAt(ctx context.Context, r io.ReaderAt, size int64) io.R
 		hr:     hr,
 		size:   size,
 		bufOff: -1,
-		window: seqBufMinWindow,
+		window: minWin,
+		minWin: minWin,
+		maxWin: maxWin,
 	}
 }
 
@@ -667,7 +682,7 @@ func (b *seqBufferedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if len(p) >= seqBufMaxWindow {
+	if b.maxWin == seqBufMaxWindow && len(p) >= b.maxWin {
 		b.mu.Lock()
 		b.stopPrefetch()
 		b.mu.Unlock()
@@ -718,13 +733,13 @@ func (b *seqBufferedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 
 		sequential := b.bufOff >= 0 && off == b.bufOff+int64(len(b.buf))
 		if sequential {
-			b.window = min(b.window*4, seqBufMaxWindow)
+			b.window = min(b.window*4, b.maxWin)
 		} else {
-			b.window = seqBufMinWindow
+			b.window = b.minWin
 		}
 
 		fetchLen := max(b.window, len(p)-total)
-		fetchLen = min(fetchLen, seqBufMaxWindow)
+		fetchLen = min(fetchLen, b.maxWin)
 		if rem := b.size - off; int64(fetchLen) > rem {
 			fetchLen = int(rem)
 		}
@@ -771,7 +786,7 @@ func (b *seqBufferedReaderAt) startPrefetch() {
 	if off >= b.size {
 		return
 	}
-	window := min(b.window*4, seqBufMaxWindow)
+	window := min(b.window*4, b.maxWin)
 	fetchLen := window
 	if remaining := b.size - off; int64(fetchLen) > remaining {
 		fetchLen = int(remaining)
@@ -804,7 +819,7 @@ func (b *seqBufferedReaderAt) rawReadAt(p []byte, off int64) (int, error) {
 
 func (b *seqBufferedReaderAt) rawReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
 	if b.hr != nil {
-		return b.hr.readAtCtx(ctx, p, off)
+		return b.hr.readAtCtx(ctx, p, off, true)
 	}
 	if cr, ok := b.r.(core.ConcurrentRangeReaderAt); ok {
 		return cr.ReadAtConcurrentContext(ctx, p, off)

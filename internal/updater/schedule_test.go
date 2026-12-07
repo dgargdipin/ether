@@ -88,31 +88,19 @@ func TestCriticalInstallsAtNextQuietMoment(t *testing.T) {
 	}
 }
 
-// A server busy through MissedWindows maintenance windows installs at the
-// next long quiet moment outside the window, never while anyone watches.
-func TestMissedWindowsFallBackToLongQuietMoment(t *testing.T) {
+func TestRoutineUpdateKeepsWaitingAfterMissedWindows(t *testing.T) {
 	h := newHarness(t, nil)
 	h.run(DefaultFirstCheckDelay)
-	// A quiet afternoon before any window was missed: keeps waiting.
-	h.run(time.Hour)
-	if len(h.applied) != 0 || h.state() != StateWaitingWindow {
-		t.Fatalf("installed outside the window too soon: state=%s", h.state())
-	}
-	// Busy through three nights (Jan 11, 12 and 13).
 	h.active = 1
 	h.run(time.Date(2026, 1, 13, 12, 0, 0, 0, time.UTC).Sub(h.clock.Now()))
-	st := h.m.Status()
-	if len(h.applied) != 0 || st.State != StateWaitingIdle || st.Available == nil || !st.Available.CatchUp {
-		t.Fatalf("after three busy windows: state=%s available=%+v", st.State, st.Available)
-	}
 	h.active = 0
-	h.run(DefaultCatchUpQuiet - time.Minute)
-	if len(h.applied) != 0 {
-		t.Fatal("installed before the long quiet moment")
+	h.run(time.Hour)
+	if len(h.applied) != 0 || h.state() != StateWaitingWindow {
+		t.Fatalf("routine update attempted outside maintenance: state=%s", h.state())
 	}
-	h.run(2 * time.Minute)
+	h.run(time.Date(2026, 1, 14, 4, 0, 0, 0, time.UTC).Sub(h.clock.Now()))
 	if len(h.applied) != 1 {
-		t.Fatalf("catch-up install did not happen: state=%s", h.state())
+		t.Fatalf("routine update did not install in the next window: state=%s", h.state())
 	}
 }
 

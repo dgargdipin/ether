@@ -1,9 +1,10 @@
 # Recommendation row parity
 
 Ether has one saved row page for Home and one for each library Recommended
-tab. `personalize.PreviewPage` is the reference: for the same viewer, device
-class, and time, a frontend must keep the visible row identities and their
-order. A protocol projection may omit only the capabilities listed below.
+tab. An unsaved page starts with explicit starter rows and Ether’s picks off.
+`personalize.PreviewPage` is the reference. For the same viewer, device class,
+and time, a frontend must keep the visible row identities and their order. A
+protocol projection may omit only the capabilities listed below.
 
 `TestRecommendationRowParityAcrossFrontends` saves a non-default Home page
 (removed automatic rows, pins outside producer order, and a two-row limit), a
@@ -38,8 +39,11 @@ title and ordered contents. The test is unit-level and performs no network I/O.
   Watching, Next Up, Latest, and Live TV using their native endpoints and local
   Home-section preferences. Ether controls their viewer-specific contents and
   publishes every compatible custom row in preview order, but cannot interleave
-  an arbitrary custom row between native client sections. Plugin-document rows
-  likewise have no Jellyfin/Emby wire shape.
+  an arbitrary custom row between native client sections. Ether’s configured
+  Home publishes only the Designer shelves in Emby HomeSections and excludes
+  native library Latest shelves in Jellyfin’s viewer configuration. Direct
+  library activity requests still supply data for library browsing.
+  Plugin-document rows have no Jellyfin/Emby wire shape.
 - **Collection-shelf-only clients.** Infuse Direct Mode cannot draw every Plex
   hub kind. Ether converts compatible title/collection rows to stable promoted
   collection shelves; Live TV guide rows and plugin-document surfaces are not
@@ -50,8 +54,8 @@ title and ordered contents. The test is unit-level and performs no network I/O.
   a per-library Recommended tab cannot be expressed.
 - **User-side layout overrides in clients.** Jellyfin/Emby `OrderedViews`, Home
   section settings, and similar local client controls can hide or reorder what
-  the client draws after Ether responds. Ether seeds parity-preserving defaults
-  and then respects the user's explicit client preference.
+  the client draws after Ether responds. Ether sends the Designer’s Home
+  arrangement to clients that read the server’s Home settings.
 
 The corresponding evidence is executable in
 `internal/app/recommendation_row_parity_test.go`,

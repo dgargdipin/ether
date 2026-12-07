@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 // maxTorrentBytes bounds a downloaded .torrent document.
@@ -617,14 +618,20 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 		return r, false, redactURLError(err)
 	}
 	c.applyIdentity(req, id)
-	origin := c.identityOrigin(req.URL.String(), id)
+	initialURL := req.URL.String()
+	origin := c.identityOrigin(initialURL, id)
+	redirected := false
 	// Torznab download links commonly redirect to a magnet URI, which
 	// net/http cannot follow: stop there and read the Location header.
 	hc := *c.guarded
 	inner := hc.CheckRedirect
 	hc.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		if next.URL.Scheme == "magnet" {
+			redirected = true
 			return http.ErrUseLastResponse
+		}
+		if !safefetch.SameOrigin(initialURL, next.URL.String()) {
+			redirected = true
 		}
 		c.dropForeignIdentityHeaders(next, origin, id)
 		if inner != nil {
@@ -642,6 +649,10 @@ func (c *Client) resolveTorrent(ctx context.Context, r core.Release) (core.Relea
 		return r, false, err
 	}
 	resp, err := hc.Do(req)
+	if resp != nil && resp.StatusCode/100 == 3 && strings.HasPrefix(strings.ToLower(resp.Header.Get("Location")), "magnet:") {
+		redirected = true
+	}
+	defer c.recordIdentityRequest(hctx, id, RequestTypeTorrentGrab, c.classifyRoute(initialURL, redirected))
 	if err != nil {
 		// url.Error embeds the URL, which can carry the indexer API key.
 		var ue *url.Error

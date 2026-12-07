@@ -63,22 +63,10 @@ func (s *Service) applyBulkAction(ctx context.Context, row *specRow, action stri
 			return false, nil
 		}
 		return err == nil, err
-	case "publish", "unpublish":
-		enabled := action == "publish"
-		if row.enabled == enabled {
+	case "rebuild":
+		if _, dynamic := etherSource(row.spec); dynamic {
 			return false, nil
 		}
-		sp := row.view()
-		sp.Enabled = enabled
-		if err := s.prepareUpdate(row, &sp); err != nil {
-			return false, err
-		}
-		// Visibility changes preserve membership. The scheduler will pick up
-		// newly published specs that still need their first build.
-		keepBuild := membershipSpecEqual(row.spec, sp)
-		err := s.writeSpecUpdate(ctx, row.id, sp, keepBuild, nil, false, row)
-		return err == nil, err
-	case "rebuild":
 		res, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=1 WHERE id=?`, row.id)
 		if err == nil {
 			if n, _ := res.RowsAffected(); n == 0 {

@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -112,12 +113,43 @@ func (b *Broker) qualityBitrateCap(ctx context.Context, s *brokerSession, viewer
 	return kbps
 }
 
+func (b *Broker) addVelaQualityRungs(ctx context.Context, request *core.HLSRequest, s *brokerSession, viewer *core.Viewer) error {
+	variants, _, err := b.qualityPlan(ctx, s, viewer)
+	if err != nil {
+		return err
+	}
+	request.QualityRungs = true
+	for _, variant := range variants {
+		request.QualityVariants = append(request.QualityVariants, variant)
+		request.QualityRungIDs = append(request.QualityRungIDs, variant.Rung.ID)
+	}
+	return nil
+}
+
+// Media3's cold bandwidth estimate can select an SD encode even when the
+// copy leads the master. Keep the source video for uncapped local Android
+// TV playback (Android, Google and Fire TV all use Media3), with separate
+// fixed paths for step-down and manual quality.
+func prefersVelaLocalCopy(s *brokerSession, d core.Decision, maxKbps int) bool {
+	if s.public.Protocol != "vela" || s.live || s.caps.Remote || maxKbps > 0 || !d.VideoCopy {
+		return false
+	}
+	for _, platform := range []string{s.caps.Platform, s.public.Device.Platform} {
+		switch strings.ToLower(strings.TrimSpace(platform)) {
+		case "androidtv", "android-tv", "android tv", "googletv", "google-tv", "google tv", "firetv", "fire-tv", "fire tv":
+			return true
+		}
+	}
+	return false
+}
+
 // Use a single H.264 decoder across an SDR adaptive presentation when the
-// client accepts it. HEVC stays available for native playback and supported HDR.
+// client accepts it. Preserve the negotiated codec for HDR sources, including
+// those already planned as a tone-mapped encode.
 func (b *Broker) adaptiveVideoDecision(ps *core.PlaySession, s *brokerSession, d core.Decision) core.Decision {
 	v := ps.Info.Video()
 	if s.public.Protocol != "vela" || v == nil || d.VideoCodec != "hevc" || !s.caps.SupportsVideo("h264") ||
-		(v.DolbyVision || v.ColorTransfer == "smpte2084" || v.ColorTransfer == "arib-std-b67") && !d.ToneMap {
+		v.DolbyVision || v.ColorTransfer == "smpte2084" || v.ColorTransfer == "arib-std-b67" {
 		return d
 	}
 	caps := s.caps
@@ -181,6 +213,10 @@ func (b *Broker) qualityVariants(info core.MediaInfo, dec core.Decision, s *brok
 				reason := "encoder_unavailable"
 				if d.ToneMap {
 					reason = "encoder_tonemap_unavailable"
+				}
+				var graph *transcode.GraphError
+				if errors.As(err, &graph) && graph.Code != "" {
+					reason = graph.Code
 				}
 				limits = append(limits, core.QualityLimitation{Height: variant.Rung.Height, Reason: reason})
 				continue

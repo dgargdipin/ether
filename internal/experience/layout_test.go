@@ -65,3 +65,23 @@ func TestArrangeLayoutPropagatesFailure(t *testing.T) {
 		t.Fatalf("indices %v, error %v", got, err)
 	}
 }
+
+type tabLayoutTestSource struct {
+	section string
+}
+
+func (s *tabLayoutTestSource) FinalizeNeutralHome(_ context.Context, _ *core.User, _ core.HomeSituation, section string, rows []core.NeutralHomeRow) ([]core.NeutralHomeRow, error) {
+	s.section = section
+	return rows, nil
+}
+
+func TestLayoutRowsUsesExplicitLibraryTab(t *testing.T) {
+	layout := &tabLayoutTestSource{}
+	req := frontend.RowRequest{Placement: frontend.PlacementLibrary, ViewID: "7", Tab: "discover"}
+	if _, err := LayoutRows(t.Context(), layout, nil, req, core.HomeSituation{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := string(core.LibraryPage(7, "discover")); layout.section != want {
+		t.Fatalf("section = %q, want %q", layout.section, want)
+	}
+}

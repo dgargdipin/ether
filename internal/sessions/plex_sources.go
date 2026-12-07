@@ -42,7 +42,7 @@ func (s PartSources) AwaitKindSource(ctx context.Context, viewer *core.Viewer, k
 // prepareKind opens a plugin kind key through the shared KindPlayback pipeline.
 // A non-empty release names a specific /resolve source (a Play Version pick);
 // empty or the Auto slot opens the default winner.
-func (s PartSources) prepareKind(ctx context.Context, viewer *core.User, key core.RatingKey, caps core.ClientCaps, release string) (*core.PlaySession, error) {
+func (s PartSources) prepareKind(ctx context.Context, viewer *core.User, key core.RatingKey, caps core.ClientCaps, release string, exact bool) (*core.PlaySession, error) {
 	kp, ok := s.Playback.(core.KindPlayback)
 	if !ok || s.KindSource == nil {
 		return nil, core.ErrNotAvailable
@@ -57,7 +57,15 @@ func (s PartSources) prepareKind(ctx context.Context, viewer *core.User, key cor
 	if release != "" && release != core.KindAutoVersionID {
 		in.PreferSourceID = release
 	}
-	return kp.PrepareKind(ctx, viewer, *in, caps)
+	in.Exact = exact
+	ps, err := kp.PrepareKind(ctx, viewer, *in, caps)
+	if !exact {
+		return ps, err
+	}
+	if err != nil {
+		return nil, exactVersionOpenError(err)
+	}
+	return s.bindExactSource(ctx, ps, release)
 }
 
 // Prepare bounds acquisition while leaving shared source flights and normal
@@ -75,26 +83,29 @@ func (s PartSources) Prepare(ctx context.Context, viewer *core.User, key core.Ra
 	// the catalogue Prepare path (spec §15.1). A release names one /resolve
 	// source; empty (or the Auto slot) opens the default winner.
 	if key.IsPluginKey() && s.KindSource != nil {
-		return s.prepareKind(ctx, viewer, key, caps, release)
+		return s.prepareKind(ctx, viewer, key, caps, release, exact)
 	}
 	if exact && release == "" {
 		return nil, core.ErrNotAvailable
 	}
 	exactPlayback, canExact := s.Playback.(core.ExactVariantPlayback)
-	exact = exact && canExact
+	if exact && !canExact {
+		return nil, core.ErrVersionUnavailable
+	}
 	if p, ok := s.Playback.(core.PlaybackPrepareWithin); ok {
 		if _, err := p.PrepareWithin(ctx, wait, viewer, key, caps, release, exact); err != nil {
+			if exact {
+				err = exactVersionOpenError(err)
+			}
 			return nil, err
 		}
 	}
 	if exact {
 		ps, err := exactPlayback.PrepareExactVariant(ctx, viewer, key, caps, release)
-		// A restart keeps the release being watched, not a new pick: it
-		// still moves off that release once it is proven unreadable.
-		if binder, ok := s.Playback.(core.SourceBinder); ok && err == nil && ps != nil {
-			binder.BindSource(ps.ID, core.SourceBindingRemembered)
+		if err != nil {
+			return nil, exactVersionOpenError(err)
 		}
-		return ps, err
+		return s.bindExactSource(ctx, ps, release)
 	}
 	if release != "" {
 		if p, ok := s.Playback.(core.VariantPlayback); ok {
@@ -105,6 +116,20 @@ func (s PartSources) Prepare(ctx context.Context, viewer *core.User, key core.Ra
 		}
 	}
 	return s.Playback.Prepare(ctx, viewer, key, caps)
+}
+
+func (s PartSources) bindExactSource(ctx context.Context, ps *core.PlaySession, release string) (*core.PlaySession, error) {
+	if ps == nil || !ps.Resolution.MatchesVersion(release) {
+		return nil, core.ErrVersionUnavailable
+	}
+	if binder, ok := s.Playback.(core.SourceBinder); ok {
+		binding := core.SourceBindingRemembered
+		if core.ExplicitPlay(ctx) {
+			binding = core.SourceBindingExplicit
+		}
+		binder.BindSource(ps.ID, binding)
+	}
+	return ps, nil
 }
 
 // Part retains an existing source where possible, including the unique

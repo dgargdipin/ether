@@ -138,6 +138,19 @@ func (s *Session) watch(r *run) {
 	done := r.proc.Done()
 	s.mu.Unlock()
 	var watchdog runWatchdog
+	var decodeReady <-chan struct{}
+	if r.decodeCorruption != nil {
+		decodeReady = r.decodeCorruption.ready
+	}
+	containDecode := func() {
+		s.mu.Lock()
+		kill := s.fallbackDecodeLocked(r, corruptDecodeFallback, r.decodeCorruption.line)
+		proc := r.proc
+		s.mu.Unlock()
+		if kill {
+			proc.Stop()
+		}
+	}
 	collect := func(exited bool) {
 		if r.previewTap != nil && r.previewTap.collect(exited) {
 			r.previewTap = nil
@@ -154,11 +167,22 @@ func (s *Session) watch(r *run) {
 	}
 	for {
 		select {
+		case <-decodeReady:
+			decodeReady = nil
+			containDecode()
 		case <-done:
+			if decodeReady != nil && r.decodeCorruption.trigger() != "" {
+				containDecode()
+			}
 			if r.releaseArchiveInput != nil {
 				r.releaseArchiveInput()
 			}
-			collect(true)
+			if r.decodeFallback == "" {
+				collect(true)
+			} else if r.previewTap != nil {
+				r.previewTap.finish(nil)
+				s.removals.remove(r.previewTap.path)
+			}
 			s.finish(r)
 			s.mu.Lock()
 			obsolete := s.cur != r
@@ -171,14 +195,16 @@ func (s *Session) watch(r *run) {
 			if obsolete && r.spec.SoftSubtitlePath != "" {
 				s.removals.remove(r.spec.SoftSubtitlePath)
 			}
-			if r.dash != nil {
-				_ = os.RemoveAll(r.dash.dir)
-			}
-			if r.chunks != nil {
-				_ = os.RemoveAll(r.chunks.dir)
-			}
+			r.removeMuxOutput()
 			return
 		case <-t.C:
+			if decodeReady != nil && r.decodeCorruption.trigger() != "" {
+				decodeReady = nil
+				containDecode()
+			}
+			if r.decodeFallback != "" {
+				continue
+			}
 			collect(false)
 			s.mu.Lock()
 			s.advanceHandoffLocked(r)
@@ -194,6 +220,15 @@ func (s *Session) watch(r *run) {
 			}
 			s.removals.retry()
 		}
+	}
+}
+
+func (r *run) removeMuxOutput() {
+	if r.dash != nil {
+		_ = os.RemoveAll(r.dash.dir)
+	}
+	if r.chunks != nil {
+		_ = os.RemoveAll(r.chunks.dir)
 	}
 }
 
@@ -584,6 +619,12 @@ func (s *Session) finish(r *run) {
 	if s.closed || r.stopped || s.cur != r {
 		return
 	}
+	if r.decodeFallback != "" {
+		if retryErr := s.startRunForLocked(r.next(), r.spec.BigProbe, r.decodeFallback); retryErr != nil {
+			s.failErr = retryErr
+		}
+		return
+	}
 	if s.measuredArchive {
 		switch {
 		case err == nil && r.produced > 0:
@@ -599,6 +640,9 @@ func (s *Session) finish(r *run) {
 			s.notifyInputFailureLocked(r)
 			return
 		}
+	}
+	if s.measuredMKV && err == nil && r.produced == 0 {
+		err = errors.New("transcode: Matroska copy ended without any video segments")
 	}
 	var targetErr *liveTargetError
 	if errors.As(err, &targetErr) {
@@ -660,6 +704,9 @@ func (s *Session) finish(r *run) {
 	}
 	log := s.log.With("run", r.seq)
 	if s.liveInput && s.cur == r {
+		if s.retryNegativeFMP4DecodeTimeLocked(r, err) {
+			return
+		}
 		if err != nil && s.retryMissingLiveAudioLocked(r) {
 			return
 		}
@@ -724,7 +771,12 @@ func (s *Session) finish(r *run) {
 				log.Info("transcode run ended before the title", "lastSegment", r.maxDone, "resumeAt", next, "playhead", s.lastReq, "total", s.total)
 				return
 			}
-			s.endSeg = r.maxDone
+			if s.measuredMKV {
+				s.measuredMKVEOF = true
+				s.endSeg = len(s.measuredMKVCuts) - 1
+			} else {
+				s.endSeg = r.maxDone
+			}
 		} else if s.total > 0 && r.startSeg > 0 && r.startSeg < s.total {
 			s.handleEmptyRestartLocked(r)
 			return
@@ -773,17 +825,8 @@ func (s *Session) finish(r *run) {
 		s.notifyInputFailureLocked(r)
 		return
 	}
-	// Normalization changes the output clock. Retry only before an init has
-	// been published in this scope; an established player clock must not move.
-	if errors.Is(err, errNegativeFMP4DecodeTime) && r.produced == 0 && !r.spec.NormalizeNegativeDTS {
-		_, retained := s.clockLocked(r, runTrack(s, r))
-		if retained == nil {
-			s.normalizeNegativeDTS = true
-			if retryErr := s.startRunForLocked(r.startSeg, r.spec.BigProbe, "negative fMP4 decode time"); retryErr != nil {
-				s.failErr = retryErr
-			}
-			return
-		}
+	if s.retryNegativeFMP4DecodeTimeLocked(r, err) {
+		return
 	}
 	if r.stalled && !s.inputFailed && s.takeStallRetry(time.Now()) {
 		if startErr := s.startRunForLocked(r.next(), false, "stalled encoder recovery"); startErr == nil {
@@ -1027,6 +1070,22 @@ func (b *restartBudget) take(now time.Time, limit int, window time.Duration) boo
 // required before invoking this shared encoder transition.
 func (s *Session) continueAfterExitLocked(r *run, reason string) error {
 	return s.startRunForLocked(r.next(), false, reason)
+}
+
+// Normalization changes the output clock. Retry once before publishing the
+// init for this scope so an established player clock stays fixed.
+func (s *Session) retryNegativeFMP4DecodeTimeLocked(r *run, err error) bool {
+	if !errors.Is(err, errNegativeFMP4DecodeTime) || r.produced != 0 || r.spec.NormalizeNegativeDTS {
+		return false
+	}
+	if _, retained := s.clockLocked(r, runTrack(s, r)); retained != nil {
+		return false
+	}
+	s.normalizeNegativeDTS = true
+	if retryErr := s.startRunForLocked(r.startSeg, r.spec.BigProbe, "negative fMP4 decode time"); retryErr != nil {
+		s.failErr = fmt.Errorf("retry after %w: %w", err, retryErr)
+	}
+	return true
 }
 
 // recoverLiveLocked reconnects an active live HLS session at the next

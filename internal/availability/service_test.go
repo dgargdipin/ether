@@ -140,7 +140,7 @@ func TestFeedLifecycleAndNoEvidenceGate(t *testing.T) {
 	if st.Counts["verified"] != 1 || st.Usage["feedRequests"] != 1 {
 		t.Fatalf("%+v", st)
 	}
-	if len(x.s.Hubs(ctx, 40)) != 1 {
+	if len(x.s.Hubs(ctx, 40, []HomeWindow{{Media: core.TypeMovie}})) != 1 {
 		t.Fatal("missing checked shelf")
 	}
 	items := []core.Title{{Key: core.MovieKey(99)}, x.cat.titles[core.MovieKey(1)]}
@@ -155,8 +155,8 @@ func TestFeedLifecycleAndNoEvidenceGate(t *testing.T) {
 		t.Fatal("duplicate work before deadline")
 	}
 	x.now = x.now.Add(7 * time.Hour)
-	if len(x.s.Hubs(ctx, 40)) != 0 {
-		t.Fatal("stale evidence advertised")
+	if len(x.s.Hubs(ctx, 40, []HomeWindow{{Media: core.TypeMovie}})) != 1 {
+		t.Fatal("newly available shelf dropped a release awaiting recheck")
 	}
 	got = x.s.Prioritize(ctx, items)
 	if got[0].Key != items[0].Key {
@@ -299,7 +299,7 @@ func TestPolicyAndSourceChangesInvalidateEvidence(t *testing.T) {
 	}
 	x.v.reject = true
 	x.c.Quality.Default = "changed"
-	if len(x.s.Hubs(ctx, 40)) != 0 {
+	if len(x.s.Hubs(ctx, 40, []HomeWindow{{Media: core.TypeMovie}})) != 0 {
 		t.Fatal("old policy still promoted")
 	}
 	if e := x.s.Cycle(ctx); e != nil {
@@ -473,5 +473,32 @@ func TestPruneSkipsWritesWhenIdle(t *testing.T) {
 	}
 	if qs.LockWait() > 0 || qs.Writes() > 0 {
 		t.Fatalf("idle prune acquired write lock or wrote: lockWait=%s writes=%d", qs.LockWait(), qs.Writes())
+	}
+}
+
+func TestCycleSeedsDiscoveryOnlyAfterUse(t *testing.T) {
+	x := setup(t)
+	defer x.s.Close()
+	x.s.d.Search = func(context.Context, core.SearchRequest) ([]core.Release, error) {
+		return nil, nil
+	}
+	ctx := t.Context()
+	if err := x.s.cycle(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if x.s.cacheSeeded || x.s.checksSeeded {
+		t.Fatal("idle cycle seeded discovery")
+	}
+	if x.f.calls != 1 {
+		t.Fatalf("scheduled feed polls = %d, want 1", x.f.calls)
+	}
+	if _, err := x.s.PagingFilter(WithDiscoveryMemo(ctx), core.Filter{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.s.cycle(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if !x.s.cacheSeeded || !x.s.checksSeeded || x.s.discoveryDemand.Load() {
+		t.Fatal("viewer demand was not serviced and consumed")
 	}
 }

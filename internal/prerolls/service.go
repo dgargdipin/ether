@@ -74,14 +74,13 @@ type Service struct {
 
 	jobs chan job
 
-	mu        sync.Mutex
-	cache     []Preroll
-	cacheSel  string
-	cacheAt   time.Time
-	cacheGen  uint64
-	started   map[string]time.Time
-	pending   map[string]pendingPlay
-	lastPrune time.Time
+	mu       sync.Mutex
+	cache    []Preroll
+	cacheSel string
+	cacheAt  time.Time
+	cacheGen uint64
+	started  map[string]time.Time
+	pending  map[string]pendingPlay
 }
 
 type pendingPlay struct {
@@ -356,24 +355,15 @@ func (s *Service) Prune(ctx context.Context) error {
 	return err
 }
 
-// Run converts queued clips and prunes the play log until ctx ends.
+// Run converts queued clips until ctx ends.
 func (s *Service) Run(ctx context.Context) {
 	s.resume(ctx)
-	tick := time.NewTicker(time.Hour)
-	defer tick.Stop()
-	if err := s.Prune(ctx); err != nil && ctx.Err() == nil {
-		s.log.Warn("prune pre-roll plays", "err", err)
-	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case j := <-s.jobs:
 			s.process(ctx, j)
-		case <-tick.C:
-			if err := s.Prune(ctx); err != nil && ctx.Err() == nil {
-				s.log.Warn("prune pre-roll plays", "err", err)
-			}
 		}
 	}
 }

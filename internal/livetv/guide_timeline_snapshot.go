@@ -5,7 +5,11 @@ import (
 	"time"
 )
 
-func (s *Service) refreshTimelineGuide(ctx context.Context) error {
+func (s *Service) refreshDemandedTimelineGuide(ctx context.Context) error {
+	return s.buildTimelineGuide(ctx, true)
+}
+
+func (s *Service) buildTimelineGuide(ctx context.Context, demandedOnly bool) error {
 	if err := s.virtualGuide.build.acquire(ctx); err != nil {
 		return err
 	}
@@ -24,10 +28,14 @@ func (s *Service) refreshTimelineGuide(ctx context.Context) error {
 	}
 	revision := s.virtualGuide.revision
 	s.virtualGuide.mu.Unlock()
-	return s.refreshTimelineSnapshots(ctx, channels, s.o.Now(), epoch, revision)
+	now := s.o.Now()
+	if demandedOnly {
+		channels = s.demandedVirtualChannels(channels, now, true)
+	}
+	return s.refreshTimelineSnapshots(ctx, channels, now, epoch, revision)
 }
 
-// Timeline warming runs after every channel's eight-day guide is published.
+// Timeline warming follows the regular guide refresh.
 // One worker and the existing compact compile cache bound transient expansion;
 // timeline reads only slice these tables and never expand a schedule.
 func (s *Service) refreshTimelineSnapshots(ctx context.Context, channels []Channel, now time.Time, epoch int64, revision uint64) error {

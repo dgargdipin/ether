@@ -46,7 +46,7 @@ func WithCollectionCardFilter(filter func(context.Context, *core.User, core.Medi
 	return func(s *Service) { s.cardFilter = filter }
 }
 
-// CollectionCardHeaders reads enabled shared collection metadata and proves it
+// CollectionCardHeaders reads shared collection metadata and proves it
 // has visible content without building or materializing its members.
 func (s *Service) CollectionCardHeaders(ctx context.Context, user *core.User, keys []core.RatingKey) (map[core.RatingKey]*core.Collection, error) {
 	return s.collectionCardHeaders(ctx, user, keys, false, false)
@@ -82,7 +82,19 @@ func (s *Service) collectionCardHeaders(ctx context.Context, user *core.User, ke
 	}
 	filters := make(map[core.MediaType]policy, 2)
 	for _, row := range rows {
-		if !visible(row, user) || (!extended && row.owner != 0) || (extended && row.owner != 0 && !row.spec.BrowseInApps) {
+		if !visible(row, user) || (!extended && (row.owner != 0 || !row.spec.BrowseInApps)) {
+			continue
+		}
+		if _, dynamic := etherSource(row.spec); dynamic {
+			for _, key := range byBase[row.key()] {
+				card, _, err := s.etherRowCard(ctx, row, user, key)
+				if err != nil {
+					return nil, err
+				}
+				if card.ChildCount > 0 {
+					out[key] = &card
+				}
+			}
 			continue
 		}
 		facet, value, local := cardFacet(row.spec)
@@ -186,8 +198,29 @@ func (s *Service) collectionCardPage(ctx context.Context, user *core.User, key c
 	if err != nil {
 		return nil, "", err
 	}
-	if !visible(row, user) || (!extended && row.owner != 0) || (extended && row.owner != 0 && !row.spec.BrowseInApps) || (section != "" && row.spec.MediaType != MediaMixed) {
+	if !visible(row, user) || (!extended && (row.owner != 0 || !row.spec.BrowseInApps)) || (section != "" && row.spec.MediaType != MediaMixed) {
 		return nil, "", core.ErrNotFound
+	}
+	if _, dynamic := etherSource(row.spec); dynamic {
+		card, keys, err := s.etherRowCard(ctx, row, user, key)
+		if err != nil {
+			return nil, "", err
+		}
+		if layout != nil {
+			*layout = card
+			limit = maxMembers
+		}
+		members := make([]core.CollectionCardMember, 0, min(len(keys), max(0, limit)))
+		for i, key := range keys {
+			if int64(i) <= after || i < offset {
+				continue
+			}
+			if len(members) >= limit {
+				break
+			}
+			members = append(members, core.CollectionCardMember{Position: int64(i), Key: key})
+		}
+		return members, card.MembershipRevision, nil
 	}
 	facet, value, local := cardFacet(row.spec)
 	if !local && (row.itemCount == 0 || row.buildHash == "") {
@@ -247,6 +280,36 @@ func (s *Service) collectionCardPage(ctx context.Context, user *core.User, key c
 	}
 	slices.SortFunc(members, func(a, b core.CollectionCardMember) int { return cmp.Compare(a.Position, b.Position) })
 	return members[:min(len(members), limit)], revision, nil
+}
+
+// etherRowCard uses the viewer's generated row members. These built-ins
+// have no materialized membership for the indexed card queries to read.
+func (s *Service) etherRowCard(ctx context.Context, row *specRow, user *core.User, key core.RatingKey) (core.Collection, []core.RatingKey, error) {
+	titles, err := s.etherRowTitles(ctx, row.view(), user)
+	if err != nil {
+		return core.Collection{}, nil, err
+	}
+	_, section := key.CollectionSection()
+	limit := collectionReadLimit(row.spec)
+	var keys []core.RatingKey
+	art := make(map[core.RatingKey]core.Title)
+	for _, title := range titles {
+		if section != "" && title.Type != section && !(section == core.TypeShow && (title.Type == core.TypeEpisode || title.Type == core.TypeSeason)) {
+			continue
+		}
+		if len(keys) >= limit {
+			break
+		}
+		keys = append(keys, title.Key)
+		art[title.Key] = title
+	}
+	card := s.collectionWithArt(ctx, row, "", keys, art)
+	card.Key = key
+	if section != "" {
+		card.Type = section
+	}
+	card.MembershipRevision = buildHash(row.spec, keys, nil)
+	return card, keys, nil
 }
 
 type collectionLayoutMemberSource interface {
@@ -325,7 +388,7 @@ func (s *Service) CustomCardArtwork(ctx context.Context, id string, width int) (
 	if err != nil {
 		return nil, "", time.Time{}, err
 	}
-	if row.owner != 0 || !row.enabled || row.spec.Artwork.Mode != "custom" || row.spec.Artwork.URL == "" {
+	if row.owner != 0 || row.spec.Artwork.Mode != "custom" || row.spec.Artwork.URL == "" {
 		return nil, "", time.Time{}, core.ErrNotFound
 	}
 	return s.artworkFor(ctx, row, nil, width)
@@ -335,7 +398,7 @@ func (s *Service) CustomCardArtwork(ctx context.Context, id string, width int) (
 // stable order. CollectionReadHeaders resolves their current visibility.
 func (s *Service) PersonalCollectionKeysAfter(ctx context.Context, viewer *core.User, after int64, limit int) ([]core.RatingKey, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM collections_specs
-		WHERE owner_user_id=? AND enabled=1 AND browse_mode<>0 AND id>? ORDER BY id LIMIT ?`, viewer.ID, after, limit)
+		WHERE owner_user_id=? AND browse_mode<>0 AND id>? ORDER BY id LIMIT ?`, viewer.ID, after, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -352,6 +415,5 @@ func (s *Service) PersonalCollectionKeysAfter(ctx context.Context, viewer *core.
 }
 
 func init() {
-	store.Register("collections_personal_reads", 1, `CREATE INDEX collections_specs_personal_reads
-		ON collections_specs(owner_user_id,id) WHERE enabled=1 AND browse_mode<>0`)
+	store.Register("collections_personal_reads", 1, `SELECT 1;`)
 }

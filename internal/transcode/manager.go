@@ -44,14 +44,15 @@ var ErrImageSubtitle = errors.New("transcode: bitmap subtitles cannot be convert
 type Option func(*options)
 
 type options struct {
-	cpuLoad        func() float64
-	decodeDB       *sql.DB
-	runtimeDir     string
-	runner         Runner
-	finder         *finder
-	detectHW       bool
-	idleTimeout    time.Duration
-	segmentTimeout time.Duration
+	cpuLoad                           func() float64
+	decodeDB                          *sql.DB
+	capabilityNode, capabilityVersion string
+	runtimeDir                        string
+	runner                            Runner
+	finder                            *finder
+	detectHW                          bool
+	idleTimeout                       time.Duration
+	segmentTimeout                    time.Duration
 	// segmentPadLimit bounds padding a slow segment (segment_padding.go).
 	segmentPadLimit time.Duration
 	stallTimeout    time.Duration
@@ -147,6 +148,11 @@ func WithRuntimeDir(dir string) Option { return func(o *options) { o.runtimeDir 
 
 // WithDecodeStore persists device decode capability results across restarts.
 func WithDecodeStore(db *sql.DB) Option { return func(o *options) { o.decodeDB = db } }
+
+// WithCapabilityIdentity scopes persistent probes to this Ether node and release.
+func WithCapabilityIdentity(node, version string) Option {
+	return func(o *options) { o.capabilityNode, o.capabilityVersion = node, version }
+}
 
 // WithCPULoad supplies the latest host CPU percentage without triggering sampling.
 func WithCPULoad(f func() float64) Option { return func(o *options) { o.cpuLoad = f } }
@@ -284,11 +290,13 @@ type Manager struct {
 	audioMatchBusy    atomic.Bool
 	rtx               rtxBackendState
 	encoders          map[*encoderLifetime]struct{}
+	reclaimLive       func(context.Context, string)
 	encoderIDs        map[string]*encoderLifetime
 	encoderLimit      int
 	encoderTimeout    time.Duration
 	encoderRemove     func(string) error
 	reaperDone        chan struct{}
+	shutdownWorkers   chan struct{}
 
 	log     *slog.Logger
 	opts    options
@@ -300,11 +308,13 @@ type Manager struct {
 	// Avoid immediately reusing a failed progressive hardware encoder on a
 	// client retry, including a retry that creates a new session.
 	httpHWFailedUntil atomic.Int64
-	activeTranscodes  atomic.Int32
-	seekPreviews      atomic.Pointer[Thumbnails]
-	remoteDelivery    atomic.Pointer[func(RemoteDeliveryEvent)]
-	feat              features
-	tempDir           string
+	// Sticky for the lifetime of this manager, keyed by release ID.
+	softwareDecodeReleases sync.Map
+	activeTranscodes       atomic.Int32
+	seekPreviews           atomic.Pointer[Thumbnails]
+	remoteDelivery         atomic.Pointer[func(RemoteDeliveryEvent)]
+	feat                   features
+	tempDir                string
 	// graphErr is the latest owner-visible reason a graph could not be built.
 	graphErr string
 
@@ -373,6 +383,7 @@ func New(cfg config.Transcode, logger *slog.Logger, opts ...Option) (*Manager, e
 	if m.feat, err = probeFeatures(ctx, m.runner, m.ffmpeg, !cfg.VideoEncodeBlocked()); err != nil {
 		return nil, err
 	}
+	m.feat.goos = f.goos
 	// FFmpeg build identity: detects the patched segment-clock encoder, independent of client frontend.
 	m.feat.jellyfinSegmentClock = strings.Contains(strings.ToLower(m.version), "jellyfin")
 	if !m.feat.hasEncoder("libx264") {
@@ -419,17 +430,22 @@ func New(cfg config.Transcode, logger *slog.Logger, opts ...Option) (*Manager, e
 	}
 	decode := newDecodeProbeCache(m.runner, m.ffmpeg, m.ffprobe, m.tempDir, m.feat.encoders)
 	decode.db, decode.log = o.decodeDB, m.log
+	decode.now, decode.goos = o.now, f.goos
+	decode.node, decode.etherVersion = o.capabilityNode, o.capabilityVersion
+	if o.capabilityVersion != "" {
+		decode.identity = func(ctx context.Context) string { return capabilityDeviceIdentity(ctx, m.runner, m.ffmpeg, m.hw) }
+	}
 	m.feat.decode = decode
-	qsvTM := newQSVToneMapCache(m.runner, m.ffmpeg, m.ffprobe, m.tempDir, m.feat.encoders)
-	qsvTM.db, qsvTM.log, qsvTM.onChange = o.decodeDB, m.log, o.onChange
-	m.feat.qsvToneMap = qsvTM
+	m.feat.qsvToneMap = &qsvToneMapCache{decode}
 	if m.hw.Name == AccelVAAPI && !m.hw.NoGPUTonemap && m.feat.hwaccels["vulkan"] && m.feat.hasFilter("libplacebo") {
 		m.feat.vaapiVulkan = vaapiVulkanStateFor(m.hw, m.log)
 		detector.vaapiVulkan = m.feat.vaapiVulkan
 	}
-	m.feat.vaapiToneMap = newVAAPIToneMapper(detector, m.feat, m.hw, m.ffprobe, m.tempDir)
-	if m.feat.vaapiToneMap != nil {
-		m.feat.vaapiMeasured = true
+	probeDetector := detector
+	probeDetector.background = true
+	m.feat.vaapiToneMap = newVAAPIToneMapper(decode, probeDetector, m.feat, m.hw, m.ffprobe, m.tempDir)
+	if (m.hw.Name == AccelQSV && m.feat.hasEncoder("libx265")) || m.feat.vaapiToneMap != nil {
+		m.feat.vaapiMeasured = m.hw.Name == AccelVAAPI
 		m.vaapiSpeed = newVAAPISpeedCache(m)
 	}
 	m.cleanStale()
@@ -442,6 +458,9 @@ func New(cfg config.Transcode, logger *slog.Logger, opts ...Option) (*Manager, e
 	m.log.Info("transcoder ready", "ffmpeg", m.ffmpeg, "ffprobe", m.ffprobe, "version", m.version,
 		"hwaccel", m.hw.Name, "encoders", m.hw.Encoders, "tempDir", m.tempDir)
 
+	if o.capabilityVersion != "" && (m.hw.Name == AccelQSV || m.hw.Name == AccelVAAPI) {
+		decode.supports(m.hw, &main10DecodeSample)
+	}
 	m.wg.Add(1)
 	go m.reaper()
 	if !cfg.VideoEncodeBlocked() {
@@ -821,6 +840,7 @@ func (m *Manager) Decide(info core.MediaInfo, caps core.ClientCaps, opts core.De
 	}
 	pol := m.Policy()
 	d := Decide(info, caps, opts, pol)
+	capacityLimited := false
 	for range 3 {
 		capH := m.vaapiToneMapCap(info, d)
 		if capH <= 0 || (opts.ToneMapMaxHeight > 0 && opts.ToneMapMaxHeight <= capH) {
@@ -828,6 +848,11 @@ func (m *Manager) Decide(info core.MediaInfo, caps core.ClientCaps, opts core.De
 		}
 		opts.ToneMapMaxHeight = capH
 		d = Decide(info, caps, opts, pol)
+		capacityLimited = true
+	}
+	if capacityLimited && d.ToneMap {
+		d.ReasonCode = ReasonEncoderToneMapCapacity
+		d.Reason = strings.Replace(d.Reason, clientToneMapLimitReason, "tone-map output limited by server encoder capacity", 1)
 	}
 	return m.enhanceDecision(info, caps, opts, d)
 }
@@ -931,7 +956,7 @@ func (m *Manager) StartHLS(ctx context.Context, req core.HLSRequest) (core.HLSSe
 		resume := *req.Resume
 		req.Resume = &resume
 	}
-	life, err := m.reserveEncoder()
+	life, err := m.reservePlaybackEncoder(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1103,6 +1128,18 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if err := m.claimEncoderID(ctx, id, life); err != nil {
 		return nil, err
 	}
+	// Playback already reads SeekHead/Cues through its metadata range reader.
+	// Join that exact input's bounded index task before committing an MKV
+	// copy timeline, even when the admission snapshot preceded its result.
+	if input, ok := req.InputLease.(core.IndexedEncoderInput); ok && d.Container == ContainerMatroska &&
+		d.VideoCopy && !req.LiveInput && !req.ArchiveInput && req.Resume == nil && len(req.Info.Keyframes) == 0 {
+		indexCtx, cancel := context.WithTimeout(ctx, time.Second)
+		req.Info.Keyframes = input.AwaitInputKeyframes(indexCtx, req.InputURL)
+		cancel()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	var replayProbe replayOpeningProbe
 	var completedReplay bool
 	if req.ReplaySource != "" && v != nil && d.VideoCopy && proto == core.ProtocolHLS &&
@@ -1159,6 +1196,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			basePeak = req.AdaptiveMaxKbps
 		}
 	}
+	adapt.LadderSDRHEVC = m.useSDRHEVCLadder(req, proto, d)
 	rungs := buildRungs(req.Info, d, adapt)
 	if basePeak > 0 {
 		rungs[0].peakKbps = min(rungs[0].peakKbps, basePeak)
@@ -1506,7 +1544,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			// imposing its incomplete index on the remaining timeline.
 			plan = buildTimeline(plan.span, segDur, timelineOptions{steadyMode: ModeCopy, opening: opening,
 				fastStart: indexed && rampBoundary, rampSegs: adapt.RampSegs, rampDur: adapt.RampDur,
-				keyframes: points, base: base, snap: indexed, strictKeyframes: adaptiveCopyAligned || (sample.complete && d.AndroidMatroskaHLS && d.Container == ContainerMatroska)})
+				keyframes: points, base: base, snap: indexed, strictKeyframes: adaptiveCopyAligned || (sample.complete && d.Container == ContainerMatroska)})
 			total = plan.Total()
 		}
 		if len(rungs) > 0 {
@@ -1530,6 +1568,19 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if shortenOpening && len(opening) < req.StartupSegments {
 		m.log.Warn("keeping normal HLS cuts because the opening GOPs cannot be shortened", "session", req.SessionID, "required", req.StartupSegments)
 	}
+	// A copy muxer can only cut at video keyframes. Without a proven
+	// timeline, publish completed Matroska cuts instead of guessing the
+	// remaining GOP cadence from a bounded opening sample.
+	measuredMKV := proto == core.ProtocolHLS && d.Container == ContainerMatroska && d.VideoCopy &&
+		v != nil && !req.LiveInput && len(req.Info.Keyframes) == 0
+	var measuredMKVOpening time.Duration
+	if measuredMKV {
+		plan, total, startSeg = nil, 0, 0
+		if len(opening) > 0 {
+			measuredMKVOpening = opening[0]
+		}
+	}
+
 	// A full-timeline playlist starts at zero while its client seeks straight
 	// to the resume point: encode from that segment first, not from zero.
 	if req.FirstSegmentAt > 0 && req.Resume == nil && proto == core.ProtocolHLS && plan != nil && base == 0 {
@@ -1575,6 +1626,9 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		archiveTrim:             req.ArchiveTrim,
 		openArchiveRange:        req.OpenArchiveRange,
 		measuredArchive:         measuredArchive,
+		measuredMKV:             measuredMKV,
+		measuredMKVStartAt:      req.FirstSegmentAt,
+		measuredMKVOpening:      measuredMKVOpening,
 		serialRungs:             req.QualityRungs || req.AdaptiveHLS,
 		adaptiveHLS:             req.AdaptiveHLS,
 		adaptiveUnavailable:     req.AdaptiveUnavailable,
@@ -1604,6 +1658,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		log:                     m.log.With("session", id, "initialRelease", req.ReleaseID),
 		created:                 time.Now(),
 		sessionInput: sessionInput{
+			releaseID:           req.ReleaseID,
 			softSubtitleStream:  softSubtitleStream,
 			rtxTimeline:         enhancementSelected(d),
 			rtxConfig:           rtxConfig,
@@ -1808,6 +1863,9 @@ func (m *Manager) reaper() {
 			return
 		case <-t.C:
 			m.reapIdle(m.now())
+			if cache, ok := m.feat.decode.(*decodeProbeCache); ok {
+				cache.retryExpired()
+			}
 		}
 	}
 }
@@ -1833,7 +1891,7 @@ func (m *Manager) reapIdle(now time.Time) {
 			_ = s.Close()
 			continue
 		}
-		if idle := now.Sub(s.LastAccess()); idle > m.opts.idleTimeout && now.UnixNano() >= s.pauseDeadline() {
+		if idle, pauseExpired := s.idleFor(now); idle > m.opts.idleTimeout && pauseExpired {
 			s.log.Info("closing idle session", "idle", idle.Round(time.Second))
 			_ = s.Close()
 			continue
@@ -1857,8 +1915,18 @@ func (m *Manager) reapIdle(now time.Time) {
 	}
 }
 
-// Close stops every session and the reaper.
+const managerShutdownBudget = time.Minute
+
+// Close stops every session and the reaper. A pending result leaves the
+// retirement workers responsible for any processes and output still draining.
 func (m *Manager) Close() error {
+	budget := managerShutdownBudget
+	if m.encoderTimeout > 0 {
+		budget = m.encoderTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+
 	m.mu.Lock()
 	if !m.closed {
 		m.closed = true
@@ -1872,10 +1940,17 @@ func (m *Manager) Close() error {
 			}
 		}
 	}
-	https := make([]*httpSession, 0, len(m.httpSessions))
-	for _, h := range m.httpSessions {
-		https = append(https, h)
+	if m.shutdownWorkers == nil {
+		m.shutdownWorkers = make(chan struct{})
+		var legacyHTTP []*httpSession
+		for _, h := range m.httpSessions {
+			if h.life == nil {
+				legacyHTTP = append(legacyHTTP, h)
+			}
+		}
+		go m.drainShutdownWorkers(m.shutdownWorkers, legacyHTTP)
 	}
+	workersDone := m.shutdownWorkers
 	lives := make([]*encoderLifetime, 0, len(m.encoders))
 	for life := range m.encoders {
 		lives = append(lives, life)
@@ -1886,24 +1961,10 @@ func (m *Manager) Close() error {
 		setupDone = m.rtxSetup.done
 	}
 	m.mu.Unlock()
-	if m.vaapiSpeed != nil {
-		m.vaapiSpeed.close()
-	}
-	if cache, ok := m.feat.decode.(*decodeProbeCache); ok {
-		cache.close()
-	}
-	if cache, ok := m.feat.qsvToneMap.(*qsvToneMapCache); ok {
-		cache.close()
-	}
-	textCueDone := m.textCues.close()
-	for _, h := range https {
-		_ = h.Close()
-	}
 	for _, life := range lives {
 		life.seal()
 	}
-	timer := time.NewTimer(m.encoderWait())
-	defer timer.Stop()
+	textCueDone := m.textCues.close()
 	var err error
 	wait := func(done <-chan struct{}) bool {
 		if done == nil {
@@ -1912,22 +1973,56 @@ func (m *Manager) Close() error {
 		select {
 		case <-done:
 			return true
-		case <-timer.C:
-			return false
+		case <-ctx.Done():
+			select {
+			case <-done:
+				return true
+			default:
+				return false
+			}
 		}
 	}
+	pending := 0
 	for _, life := range lives {
 		if !wait(life.done) {
-			return errors.Join(err, core.ErrEncoderPending)
+			pending++
+			continue
 		}
 		err = errors.Join(err, life.legacyResult())
 	}
-	continuousDone := make(chan struct{})
-	go func() { m.continuousWG.Wait(); close(continuousDone) }()
-	if !wait(continuousDone) || !wait(reaperDone) || !wait(setupDone) || !wait(textCueDone) {
-		return errors.Join(err, core.ErrEncoderPending)
+	if pending != 0 {
+		err = errors.Join(err, fmt.Errorf("%d encoder lifetimes: %w", pending, core.ErrEncoderPending))
+	}
+	for _, task := range []struct {
+		name string
+		done <-chan struct{}
+	}{
+		{"process and probe workers", workersDone},
+		{"session reaper", reaperDone},
+		{"RTX setup", setupDone},
+		{"subtitle cue worker", textCueDone},
+	} {
+		if !wait(task.done) {
+			err = errors.Join(err, fmt.Errorf("%s: %w", task.name, core.ErrEncoderPending))
+		}
 	}
 	return err
+}
+
+func (m *Manager) drainShutdownWorkers(done chan struct{}, legacyHTTP []*httpSession) {
+	defer close(done)
+	var workers sync.WaitGroup
+	if m.vaapiSpeed != nil {
+		workers.Go(m.vaapiSpeed.close)
+	}
+	if cache, ok := m.feat.decode.(*decodeProbeCache); ok {
+		workers.Go(cache.close)
+	}
+	for _, h := range legacyHTTP {
+		workers.Go(func() { _ = h.Close() })
+	}
+	m.continuousWG.Wait()
+	workers.Wait()
 }
 
 // ExtractSubtitle writes an embedded text subtitle stream as WebVTT. It

@@ -38,10 +38,11 @@ type Message struct {
 
 // Client talks to the owner's chosen provider (config.LLMProviders).
 type Client struct {
-	cfg  config.LLM
-	http *http.Client
-	log  *slog.Logger
-	mu   sync.RWMutex
+	cfg        config.LLM
+	http       *http.Client
+	retryDelay func(int) time.Duration
+	log        *slog.Logger
+	mu         sync.RWMutex
 }
 
 // ClientOptions build a Client from a config snapshot.
@@ -63,7 +64,7 @@ func NewClient(opts ClientOptions) *Client {
 	if !cfg.BuiltIn {
 		cfg = cfg.Effective()
 	}
-	return &Client{cfg: cfg, http: opts.HTTPClient, log: opts.Logger}
+	return &Client{cfg: cfg, http: opts.HTTPClient, log: opts.Logger, retryDelay: completionRetryDelay}
 }
 
 // UpdateConfig swaps the LLM settings.
@@ -101,6 +102,7 @@ type chatResponse struct {
 		Message struct {
 			Content string `json:"content"`
 		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
@@ -110,6 +112,8 @@ type chatResponse struct {
 // ErrNotConfigured is returned when the owner has not enabled and configured
 // a language model under Settings -> Integrations.
 var ErrNotConfigured = errors.New("llm not configured")
+
+var errTruncated = errors.New("model reply reached the token limit")
 
 // CompleteOptions configures one direct completion against the owner's
 // configured model. Zero/nil optional fields use safe defaults.
@@ -127,6 +131,16 @@ const temperature = 0.4
 // spoken natively; Gemini and every other provider through the OpenAI
 // chat-completions shape.
 func (c *Client) Chat(ctx context.Context, msgs []Message, jsonMode bool) (string, error) {
+	content, err := c.chat(ctx, msgs, jsonMode)
+	if errors.Is(err, errTruncated) {
+		err = nil
+	}
+	return content, err
+}
+
+func (c *Client) chat(ctx context.Context, msgs []Message, jsonMode bool) (string, error) {
+	ctx, cancel := c.completionContext(ctx)
+	defer cancel()
 	cfg := c.config()
 	if cfg.BuiltIn {
 		ctx = egress.WithOperatorCredential(ctx)
@@ -148,16 +162,15 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, jsonMode bool) (strin
 	default:
 		content, err = c.openAIChat(ctx, base, cfg, msgs, jsonMode)
 	}
-	if err != nil {
-		return "", err
-	}
-	return StripReasoning(content), nil
+	return StripReasoning(content), err
 }
 
 // Complete sends a bounded completion request to the owner's configured
 // language model, reusing the same provider implementations as Chat while
 // honoring caller-specified MaxTokens and optional Temperature.
 func (c *Client) Complete(ctx context.Context, opts CompleteOptions) (string, error) {
+	ctx, cancel := c.completionContext(ctx)
+	defer cancel()
 	cfg := c.config()
 	if cfg.BuiltIn {
 		ctx = egress.WithOperatorCredential(ctx)
@@ -180,17 +193,24 @@ func (c *Client) Complete(ctx context.Context, opts CompleteOptions) (string, er
 	default:
 		content, err = c.openAIComplete(ctx, base, cfg, opts.Messages, opts.JSONMode, budget, opts.Temperature)
 	}
-	if err != nil {
-		return "", err
+	if errors.Is(err, errTruncated) {
+		err = nil
 	}
-	return StripReasoning(content), nil
+	return StripReasoning(content), err
 }
 
 func (c *Client) openAIComplete(ctx context.Context, base string, cfg config.LLM, msgs []Message, jsonMode bool, budget int, temp *float64) (string, error) {
+	// Guide batches have an explicit cost ceiling of one HTTP request.
+	if _, bounded := ctx.Value(chatBudgetKey{}).(int); bounded {
+		p, _ := cfg.Endpoint()
+		content, _, err := c.chatOnceBudget(ctx, base, cfg, msgs, jsonMode && p.ID == "openai", budget, nil, nil)
+		return content, err
+	}
+	retries := 0
 	useTemp := temp
 	for {
-		content, status, err := c.chatOnceBudget(ctx, base, cfg, msgs, jsonMode, budget, useTemp)
-		if err == nil || (status != http.StatusBadRequest && status != http.StatusUnprocessableEntity) {
+		content, status, err := c.chatOnceBudget(ctx, base, cfg, msgs, jsonMode, budget, useTemp, &retries)
+		if err == nil || ctx.Err() != nil || (status != http.StatusBadRequest && status != http.StatusUnprocessableEntity) {
 			return content, err
 		}
 		switch {
@@ -203,7 +223,7 @@ func (c *Client) openAIComplete(ctx context.Context, base string, cfg config.LLM
 		default:
 			return "", err
 		}
-		c.log.Debug("llm rejected a request option, retrying without it", "err", err)
+		c.log.Debug("llm rejected a request option, retrying without it", "status", status)
 	}
 }
 
@@ -213,31 +233,12 @@ func (c *Client) openAIComplete(ctx context.Context, base string, cfg config.LLM
 // reject any temperature but the default. The prompt still asks for JSON
 // and the parsers below are tolerant.
 func (c *Client) openAIChat(ctx context.Context, base string, cfg config.LLM, msgs []Message, jsonMode bool) (string, error) {
-	// Guide calls have an explicit cost ceiling: one HTTP request per batch,
-	// no temperature negotiation or hidden retries.
-	if _, bounded := ctx.Value(chatBudgetKey{}).(int); bounded {
-		p, _ := cfg.Endpoint()
-		content, _, err := c.chatOnce(ctx, base, cfg, msgs, jsonMode && p.ID == "openai", false)
-		return content, err
+	budget := defaultChatMaxTokens
+	if b, ok := ctx.Value(chatBudgetKey{}).(int); ok {
+		budget = b
 	}
-	temp := true
-	for {
-		content, status, err := c.chatOnce(ctx, base, cfg, msgs, jsonMode, temp)
-		if err == nil || (status != http.StatusBadRequest && status != http.StatusUnprocessableEntity) {
-			return content, err
-		}
-		switch {
-		case temp && strings.Contains(strings.ToLower(err.Error()), "temperature"):
-			temp = false
-		case jsonMode:
-			jsonMode = false
-		case temp:
-			temp = false
-		default:
-			return "", err
-		}
-		c.log.Debug("llm rejected a request option, retrying without it", "err", err)
-	}
+	temp := temperature
+	return c.openAIComplete(ctx, base, cfg, msgs, jsonMode, budget, &temp)
 }
 
 var thinkRe = regexp.MustCompile(`(?is)<(think|thinking|reasoning)>.*?</(think|thinking|reasoning)>`)
@@ -272,20 +273,7 @@ func useMaxCompletionTokens(cfg config.LLM) bool {
 	return p.ID == "openai" || strings.HasPrefix(cfg.Model, "gpt-5") || strings.HasPrefix(cfg.Model, "o1") || strings.HasPrefix(cfg.Model, "o3") || strings.HasPrefix(cfg.Model, "o4")
 }
 
-func (c *Client) chatOnce(ctx context.Context, base string, cfg config.LLM, msgs []Message, jsonMode, temp bool) (string, int, error) {
-	budget := defaultChatMaxTokens
-	if b, ok := ctx.Value(chatBudgetKey{}).(int); ok {
-		budget = b
-	}
-	var tempPtr *float64
-	if temp {
-		t := temperature
-		tempPtr = &t
-	}
-	return c.chatOnceBudget(ctx, base, cfg, msgs, jsonMode, budget, tempPtr)
-}
-
-func (c *Client) chatOnceBudget(ctx context.Context, base string, cfg config.LLM, msgs []Message, jsonMode bool, budget int, temp *float64) (string, int, error) {
+func (c *Client) chatOnceBudget(ctx context.Context, base string, cfg config.LLM, msgs []Message, jsonMode bool, budget int, temp *float64, retries *int) (string, int, error) {
 	cr := chatRequest{Model: cfg.Model, Messages: msgs}
 	if budget <= 0 {
 		budget = defaultChatMaxTokens
@@ -303,17 +291,21 @@ func (c *Client) chatOnceBudget(ctx context.Context, base string, cfg config.LLM
 		cr.ResponseFormat = map[string]any{"type": "json_object"}
 	}
 	var out chatResponse
-	status, err := c.postJSON(ctx, base+"/chat/completions", openAIHeaders(cfg.APIKey), cr, &out)
+	status, err := c.postJSON(ctx, base+"/chat/completions", openAIHeaders(cfg.APIKey), cr, &out, retries)
 	if err != nil {
 		return "", status, fmt.Errorf("llm chat: %w", err)
 	}
 	if out.Error != nil {
-		return "", status, fmt.Errorf("llm chat: %s", out.Error.Message)
+		return "", status, fmt.Errorf("llm chat: %s", truncate(out.Error.Message, 300))
 	}
 	if len(out.Choices) == 0 {
 		return "", status, fmt.Errorf("llm chat: no choices")
 	}
-	return out.Choices[0].Message.Content, status, nil
+	choice := out.Choices[0]
+	if choice.FinishReason == "length" {
+		return choice.Message.Content, status, errTruncated
+	}
+	return choice.Message.Content, status, nil
 }
 
 func openAIHeaders(key string) http.Header {
@@ -326,38 +318,78 @@ func openAIHeaders(key string) http.Header {
 
 // postJSON POSTs body and decodes a 200 response into out. Non-200
 // responses become errors carrying the provider's message.
-func (c *Client) postJSON(ctx context.Context, url string, h http.Header, body, out any) (int, error) {
+func (c *Client) postJSON(ctx context.Context, url string, h http.Header, body, out any, retries *int) (int, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
-	if err != nil {
-		return 0, err
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
+		if err != nil {
+			return 0, err
+		}
+		req.Header = h.Clone()
+		req.Header.Set("Content-Type", "application/json")
+		status, header, err := c.do(req, out)
+		if ctx.Err() != nil {
+			return status, ctx.Err()
+		}
+		if err == nil || retries == nil || *retries >= 3 || !transientCompletionStatus(status) {
+			return status, err
+		}
+		delay := c.retryDelay(*retries)
+		deadline, hasDeadline := ctx.Deadline()
+		if after, ok := retryAfter(header.Get("Retry-After"), time.Now()); ok && (!hasDeadline || after < time.Until(deadline)) {
+			delay = after
+		}
+		if hasDeadline && delay >= time.Until(deadline) {
+			return status, err
+		}
+		(*retries)++
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return status, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	req.Header = h.Clone()
-	req.Header.Set("Content-Type", "application/json")
-	return c.do(req, out)
 }
 
-func (c *Client) do(req *http.Request, out any) (int, error) {
+func (c *Client) do(req *http.Request, out any) (int, http.Header, error) {
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, err
+		if resp != nil {
+			return resp.StatusCode, resp.Header, err
+		}
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return resp.StatusCode, err
+		return resp.StatusCode, resp.Header, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return resp.StatusCode, fmt.Errorf("%s: %s", resp.Status, providerMessage(b))
+		return resp.StatusCode, resp.Header, &providerHTTPError{code: resp.StatusCode, status: resp.Status, message: providerMessage(b)}
 	}
 	if err := json.Unmarshal(b, out); err != nil {
-		return resp.StatusCode, fmt.Errorf("decode: %w", err)
+		return resp.StatusCode, resp.Header, fmt.Errorf("decode: %w", err)
 	}
-	return resp.StatusCode, nil
+	return resp.StatusCode, resp.Header, nil
 }
+
+// providerHTTPError lets diagnostics report the status without the provider
+// message, which may include part of the request.
+type providerHTTPError struct {
+	code    int
+	status  string
+	message string
+}
+
+func (e *providerHTTPError) Error() string { return e.status + ": " + e.message }
 
 // providerMessage pulls error.message out of an error body (OpenAI and
 // Anthropic both use that shape; Gemini wraps it in a one-element array),

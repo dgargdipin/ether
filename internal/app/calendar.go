@@ -30,8 +30,8 @@ func (a *App) buildCalendar() {
 		},
 		Watched:     a.state.GetMany,
 		Watchlisted: a.watchlist.Watchlisted,
-		LookAheads: func(ctx context.Context) ([]calendar.LookAhead, error) {
-			las, err := a.collections.LookAheads(ctx)
+		LookAheads: func(ctx context.Context, from, until time.Time, tasteLimit int) ([]calendar.LookAhead, error) {
+			las, err := a.collections.LookAheads(ctx, from, until, tasteLimit)
 			if err != nil {
 				return nil, err
 			}
@@ -74,6 +74,17 @@ func (a *App) viewerReleaseCalendar(exp frontend.Experience) frontend.ReleaseCal
 		return a.calendar.ViewerWindow(ctx, q, picks, func(titles []core.Title) (map[core.RatingKey]bool, error) {
 			return visibility.ScheduledVisibility(ctx, viewer, q.LibraryID, titles)
 		}, func(keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+			if q.Personal {
+				// Movie interests come from favorites, watchlist and picks.
+				// Play activity only determines whether a series is followed.
+				shows := make([]core.RatingKey, 0, len(keys))
+				for _, key := range keys {
+					if key.Kind() == core.KindShow {
+						shows = append(shows, key)
+					}
+				}
+				keys = shows
+			}
 			return a.state.CalendarFollowed(ctx, viewer.ID, keys)
 		}, func(keys []core.RatingKey) (map[core.RatingKey]core.WatchStatus, error) {
 			return a.state.PageUserData(ctx, viewer.ID, keys)

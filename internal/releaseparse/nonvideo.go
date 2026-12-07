@@ -79,10 +79,10 @@ func IsNonVideoRelease(name, fileName string, expectedTitles ...string) bool {
 	if IsBaitFile(name) || IsBaitFile(fileName) {
 		return true
 	}
-	if fileName != "" && !hasVideoEvidence(fileName) && nonVideoFileExts[trailingExt(cleanReleaseExtTarget(fileName))] {
+	if fileName != "" && nonVideoFileExts[trailingExt(cleanReleaseExtTarget(fileName))] && !hasVideoEvidence(fileName) {
 		return true
 	}
-	if name != "" && !hasVideoEvidence(name) && nonVideoFileExts[trailingExt(cleanReleaseExtTarget(name))] {
+	if name != "" && nonVideoFileExts[trailingExt(cleanReleaseExtTarget(name))] && !hasVideoEvidence(name) {
 		return true
 	}
 	if hasVideoEvidence(name) || (fileName != "" && hasVideoEvidence(fileName)) {

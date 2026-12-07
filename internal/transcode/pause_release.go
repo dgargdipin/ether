@@ -75,18 +75,12 @@ func (s *Session) pausedInputDrainedLocked() bool {
 // reservePausedRunLocked keeps the negotiated representation on its original
 // clock. The requested media sequence already accounts for the frontend's
 // offset, resume coordinates and any segments still buffered by the player.
-func (s *Session) reservePausedRunLocked(encoding bool) error {
+func (s *Session) reservePausedRunLocked(ctx context.Context, sequence, segment int, encoding bool) error {
 	if !s.pausedInputDrainedLocked() {
 		return errPauseDraining
 	}
 	if encoding {
-		s.m.mu.Lock()
-		err := s.m.waitViewerSlotLocked(context.Background(), s.encoder.cancel, s.encoder.multiviewGroup, false)
-		if err == nil {
-			s.encoder.encoding.Store(true)
-		}
-		s.m.mu.Unlock()
-		if err != nil {
+		if err := s.reserveMediaRunLocked(ctx, sequence, segment, false); err != nil {
 			return err
 		}
 	}

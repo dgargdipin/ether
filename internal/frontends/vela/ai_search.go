@@ -277,6 +277,7 @@ func (i *instance) readAISearch(w http.ResponseWriter, r *http.Request, cancel b
 			fail(w, e, r)
 			return
 		}
+		visible = i.globalSearchTitles(r.Context(), visible)
 		allowed := make(map[frontend.RatingKey]bool, len(visible))
 		for _, title := range visible {
 			allowed[title.Key] = true

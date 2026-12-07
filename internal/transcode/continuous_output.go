@@ -339,6 +339,12 @@ func (s *continuousSegmentIndex) Wait(ctx context.Context, after int64) (Segment
 		case <-ctx.Done():
 			return Segment{}, ctx.Err()
 		case <-s.enc.ctx.Done():
+			s.enc.mu.Lock()
+			err := s.enc.fatalErr
+			s.enc.mu.Unlock()
+			if err != nil {
+				return Segment{}, err
+			}
 			return Segment{}, io.EOF
 		case <-changed:
 		}
@@ -373,6 +379,37 @@ func (s *continuousSegmentIndex) serveFile(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Content-Type", ctype)
 	http.ServeContent(w, r, name, at, body)
 }
+
+// Playable checks that the opening playlist still has backing media. The
+// index may outlive the encoder's store during teardown or recovery.
+func (s *continuousSegmentIndex) Playable(segments []Segment, fmp4, warm bool) bool {
+	if s.enc.ctx.Err() != nil || len(segments) == 0 {
+		return false
+	}
+	if warm {
+		s.mu.Lock()
+		lastPublished := s.lastReceived
+		s.mu.Unlock()
+		if time.Since(lastPublished) > 3*s.enc.req.SegmentDuration {
+			return false
+		}
+	}
+	store := s.enc.store
+	if fmp4 && !store.retained("init.mp4") {
+		return false
+	}
+	for _, segment := range segments {
+		name := s.ts(segment.Seq)
+		if fmp4 {
+			name = s.mp4(segment.Seq)
+		}
+		if segment.Duration <= 0 || !store.retained(name) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *continuousSegmentIndex) ServeTS(w http.ResponseWriter, r *http.Request, seq int64) {
 	s.serve(w, r, seq, false)
 }

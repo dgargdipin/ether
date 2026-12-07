@@ -30,6 +30,10 @@
           "type": "string",
           "description": "Comma-separated Newznab category IDs (1000–8999) or standard family names. Applied to generic indexer_search; when query is empty, requests recent releases. Stremio add-ons and source plugins are asked only when the plugin declared one of the categories in ether.contributes.source.search."
         },
+        "mediaKind": {
+          "type": "string",
+          "description": "The calling plugin's media kind for indexer_search, used instead of category. Ether applies the kind's declared defaults and per-indexer owner overrides."
+        },
         "lookup": {
           "type": "object",
           "required": [
@@ -143,6 +147,11 @@
         "skipProbe": {
           "type": "boolean",
           "description": "release_files, Usenet releases only. Skip the PAR2/yEnc content probe when every non-PAR2 file name in the NZB is readable. A file whose size is already known keeps that exact size; every other file gets a size estimated from the NZB segment totals and marked sizeApproximate (check the flag per file, never treat an approximate size as exact). If any non-PAR2 name is obfuscated the probe still runs. The answer's probeSkipped says which happened; hosts without this field ignore it and probe as usual."
+        },
+        "archiveFile": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "release_files for cached debrid releases: list members of this exact outer archive path."
         },
         "nzbRef": {
           "type": "string",
@@ -527,10 +536,11 @@
             },
             "id": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "The lazy stream id the plugin answered with, or an opaque ether-file: reference Ether minted for a file in a folder the owner granted that plugin. Hand it back unchanged; the file's path never appears here."
             }
           },
-          "description": "A release a stream_source plugin answered for a category it declared (ether.contributes.source.search): the plugin id and its lazy stream id. It has no infoHash, magnet or nzbUrl; release_files asks the plugin for the files and a release source opens it through the plugin's open route with the chosen file."
+          "description": "A release a stream_source plugin answered for a category it declared (ether.contributes.source.search): the plugin id and either its lazy stream id or an opaque ether-file: reference to an owner-folder file. It has no infoHash, magnet or nzbUrl; release_files lists its files (asking the plugin for a lazy release, or the one file itself) and a release source opens it, a lazy release through the plugin's open route and a folder file directly under the owner's folder grants, which Ether rechecks on list and open."
         },
         "nzbRef": {
           "type": "string",

@@ -108,6 +108,12 @@ func TestJellyfinWebServesInstalledClient(t *testing.T) {
 		t.Fatalf("index content-type %q", ct)
 	}
 
+	index := httptest.NewRecorder()
+	h.ServeHTTP(index, httptest.NewRequest(http.MethodGet, "/jellyfin/web/index.html", nil))
+	if index.Code != http.StatusOK || index.Body.String() != w.Body.String() {
+		t.Fatalf("index.html: %d %q", index.Code, index.Body.String())
+	}
+
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/jellyfin/web/main.abc123.js", nil))
 	if w.Code != http.StatusOK {

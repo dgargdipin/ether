@@ -90,6 +90,20 @@ func TestBrokerAdaptiveHLSMaster(t *testing.T) {
 			t.Fatalf("%s master: %d %s", surface, w.Code, body)
 		}
 	}
+	legacy := &playlistURLLadder{rungs: []core.HLSRung{
+		{ID: "base", Bandwidth: 6000000, Codec: "hevc", DynamicRange: "sdr"},
+		{ID: "720p", Bandwidth: 4000000, Codec: "h264", DynamicRange: "sdr"},
+	}}
+	for _, surface := range []frontend.Protocol{"jellyfin", "emby", "silo"} {
+		s := &brokerSession{public: frontend.Session{ID: "s", Protocol: surface}, playID: "p"}
+		w := httptest.NewRecorder()
+		broker.serveMaster(w, httptest.NewRequest(http.MethodGet, "/", nil), s, legacy)
+		body := w.Body.String()
+		if w.Code != http.StatusOK || strings.Count(body, "#EXT-X-STREAM-INF:") != 1 ||
+			!strings.Contains(body, "base/index.m3u8") || strings.Contains(body, "720p/index.m3u8") {
+			t.Fatalf("%s legacy master: %d %s", surface, w.Code, body)
+		}
+	}
 	capped := &brokerSession{public: frontend.Session{ID: "s", Protocol: "vela"}, playID: "p", adaptiveHLS: true}
 	w := httptest.NewRecorder()
 	broker.serveMaster(w, httptest.NewRequest(http.MethodGet, "/?maxBitrate=5000000", nil), capped, &adaptiveTestLadder{})

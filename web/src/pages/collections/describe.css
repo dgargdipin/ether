@@ -44,3 +44,20 @@
     animation: none;
   }
 }
+
+/* Keep the ideas beside the input even in a short drawer. */
+.describe-collection-chat .app-scroll > div > .pt-10 {
+  padding-top: 0;
+}
+.describe-collection-chat .app-scroll .reveal {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  align-items: flex-start;
+}
+.describe-collection-chat .app-scroll .reveal > div:first-child {
+  display: none;
+}
+.describe-collection-chat .app-scroll .reveal + div {
+  margin-top: 0.5rem;
+}

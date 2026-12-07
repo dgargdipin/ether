@@ -35,8 +35,8 @@ func (g *Grants) enqueueTouch(key grantTouchKey, touch grantTouch) {
 	g.touchPending[key] = touch
 	g.touchGen++
 	g.touchMu.Unlock()
-	if g.touchRunning.CompareAndSwap(false, true) {
-		go g.drainTouches()
+	if g.touchRunning.CompareAndSwap(false, true) && !g.background.start(g.drainTouches) {
+		g.touchRunning.Store(false)
 	}
 }
 

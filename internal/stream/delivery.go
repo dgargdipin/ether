@@ -161,6 +161,68 @@ func (s *source) raBudget() (limit int, share int) {
 	return min(max(1, max(base, want)), share), share
 }
 
+// raQueueLimit is how many near read-ahead fetches this source may have out:
+// raLimit, or more when pipelining pays (see raQueued).
+func (s *source) raQueueLimit() int {
+	return s.raQueued(s.raBudget())
+}
+
+// raQueued lets an established sequential reader, alone on the engine, that
+// already fills its connection share queue up to the providers' pipeline slots
+// (Fetcher.ReadAheadSlots: a second BODY per connection only where the round
+// trip is a large share of an article fetch). A new cursor, such as one a seek
+// just made, keeps one article per connection so its next article never waits
+// behind another transfer on a socket.
+func (s *source) raQueued(limit, share int) int {
+	if share <= 0 || limit < share {
+		return limit
+	}
+	c, ok := s.e.fetcher.(interface{ ReadAheadSlots() int })
+	if !ok || !s.establishedReader() {
+		return limit
+	}
+	// Workers may carry queued fetches onto free sockets before batching
+	// them, so extra depth beside another active stream could take sockets
+	// from its share.
+	if len(s.e.peerWantedParallel(s)) > 0 {
+		return limit
+	}
+	allowance, _ := s.e.readAheadAllowance()
+	slots := c.ReadAheadSlots()
+	if allowance <= 0 || slots <= allowance {
+		return limit
+	}
+	want := max(s.e.readAheadParallel(), s.wantedParallel())
+	return max(limit, min(want, share*slots/allowance, maxAdaptiveParallel))
+}
+
+// cursorActiveWindow: a cursor read from this recently is another reader.
+const cursorActiveWindow = 2 * time.Second
+
+// establishedReader reports whether the most recently used cursor has had at
+// least playMinConsumed of sequential reads delivered (not just requested: a
+// large first read at a seek does not count until it completes), and no other
+// cursor of this source was read within cursorActiveWindow: a single reader.
+func (s *source) establishedReader() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var newest *cursor
+	for _, c := range s.cursors {
+		if newest == nil || c.used.After(newest.used) {
+			newest = c
+		}
+	}
+	if newest == nil || newest.delivered < max(playMinConsumed, newest.raisedAfter) {
+		return false
+	}
+	for _, c := range s.cursors {
+		if c != newest && newest.used.Sub(c.used) < cursorActiveWindow {
+			return false
+		}
+	}
+	return true
+}
+
 // waterFillCeiling computes this stream's fair connection ceiling out of
 // allowance given the wanted concurrencies of other active streams. Peers that
 // need fewer connections than an equal split take only what they want, leaving
@@ -249,8 +311,16 @@ func (e *Engine) peerWantedParallel(self *source) []int {
 // when available so near read-ahead keeps its full bitrate target.
 // Shrinks drain naturally; already transmitted work is not preempted.
 func (m *deliveryMeter) acquire(ctx context.Context, prio core.Priority) (func(), error) {
+	release, _, err := m.acquireRaised(ctx, prio)
+	return release, err
+}
+
+// acquireRaised is acquire, also reporting whether the slot is near
+// read-ahead taken while the source queues past its connection share (the
+// raised queue, see raQueued): then every such fetch is raised.
+func (m *deliveryMeter) acquireRaised(ctx context.Context, prio core.Priority) (_ func(), raised bool, _ error) {
 	if m == nil || m.owner == nil || prio == core.PriorityLive {
-		return func() {}, nil
+		return func() {}, false, nil
 	}
 	waitedReadahead := false
 	defer func() {
@@ -262,7 +332,7 @@ func (m *deliveryMeter) acquire(ctx context.Context, prio core.Priority) (func()
 	}()
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		limit, share := m.owner.raBudget()
 		prefetchCap := max(1, min(m.owner.e.prefetchParallel(), limit/2))
@@ -270,6 +340,10 @@ func (m *deliveryMeter) acquire(ctx context.Context, prio core.Priority) (func()
 		if share > limit {
 			totalCap = min(share, limit+prefetchCap)
 		}
+		// Queued near read-ahead above the connection share adds to the
+		// total without giving disk play-ahead more room.
+		near := m.owner.raQueued(limit, share)
+		totalCap += near - limit
 		m.budgetMu.Lock()
 		if m.changed == nil {
 			m.changed = make(chan struct{})
@@ -279,7 +353,8 @@ func (m *deliveryMeter) acquire(ctx context.Context, prio core.Priority) (func()
 			canTake = m.readaheadWait == 0 && m.prefetch < prefetchCap && m.speculative < totalCap
 		} else {
 			nearInFlight := m.speculative - m.prefetch
-			canTake = nearInFlight < limit && m.speculative < totalCap
+			canTake = nearInFlight < near && m.speculative < totalCap
+			raised = near > limit
 		}
 		if canTake {
 			m.speculative++
@@ -300,7 +375,7 @@ func (m *deliveryMeter) acquire(ctx context.Context, prio core.Priority) (func()
 				close(m.changed)
 				m.changed = make(chan struct{})
 				m.budgetMu.Unlock()
-			}, nil
+			}, raised, nil
 		}
 		if prio != core.PriorityPrefetch && !waitedReadahead {
 			m.readaheadWait++
@@ -312,7 +387,7 @@ func (m *deliveryMeter) acquire(ctx context.Context, prio core.Priority) (func()
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		case <-changed:
 			timer.Stop()
 		case <-timer.C:

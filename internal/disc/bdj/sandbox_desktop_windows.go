@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -24,6 +25,8 @@ var (
 	setProcessWindowStation  = user32.NewProc("SetProcessWindowStation")
 	createDesktop            = user32.NewProc("CreateDesktopW")
 	closeDesktop             = user32.NewProc("CloseDesktop")
+	getThreadDesktop         = user32.NewProc("GetThreadDesktop")
+	setThreadDesktop         = user32.NewProc("SetThreadDesktop")
 	getProcessWindowStation  = user32.NewProc("GetProcessWindowStation")
 	getUserObjectInformation = user32.NewProc("GetUserObjectInformationW")
 
@@ -40,7 +43,7 @@ type sandboxDesktop struct {
 }
 
 func newSandboxDesktop(profile *appContainer) (*sandboxDesktop, error) {
-	for _, proc := range []*windows.LazyProc{createWindowStation, closeWindowStation, setProcessWindowStation, createDesktop, closeDesktop, getProcessWindowStation, getUserObjectInformation} {
+	for _, proc := range []*windows.LazyProc{createWindowStation, closeWindowStation, setProcessWindowStation, createDesktop, closeDesktop, getThreadDesktop, setThreadDesktop, getProcessWindowStation, getUserObjectInformation} {
 		if err := proc.Find(); err != nil {
 			return nil, fmt.Errorf("BD-J desktop API: %w", err)
 		}
@@ -60,39 +63,17 @@ func newSandboxDesktop(profile *appContainer) (*sandboxDesktop, error) {
 	// are unique to the single-process job: neither is WinSta0 nor the
 	// service's station, and they expose no filesystem or network capability.
 	if err := profile.grantWindowObject("window station "+stationName, result.station, windows.GENERIC_ALL); err != nil {
-		result.close()
-		return nil, err
+		return result, err
 	}
 
-	desktopName := "Default"
+	const desktopName = "Default"
 	desktopName16, err := windows.UTF16PtrFromString(desktopName)
 	if err != nil {
 		return result, err
 	}
-	desktopMu.Lock()
-	previous, _, callErr := getProcessWindowStation.Call()
-	if previous == 0 {
-		desktopMu.Unlock()
-		return result, fmt.Errorf("get BD-J window station: %w", callErr)
+	if err := result.create(desktopName16); err != nil {
+		return result, err
 	}
-	changed, _, callErr := setProcessWindowStation.Call(station)
-	if changed == 0 {
-		desktopMu.Unlock()
-		return result, fmt.Errorf("select BD-J window station: %w", callErr)
-	}
-	desktop, _, createErr := createDesktop.Call(uintptr(unsafe.Pointer(desktopName16)), 0, 0, 0, desktopAllAccess, 0)
-	restored, _, restoreErr := setProcessWindowStation.Call(previous)
-	desktopMu.Unlock()
-	if restored == 0 {
-		if desktop != 0 {
-			closeDesktop.Call(desktop)
-		}
-		return result, fmt.Errorf("restore BD-J window station: %w", restoreErr)
-	}
-	if desktop == 0 {
-		return result, fmt.Errorf("create BD-J desktop: %w", createErr)
-	}
-	result.desktop = windows.Handle(desktop)
 	fullName, err := windows.UTF16PtrFromString(stationName + `\` + desktopName)
 	if err != nil {
 		return result, err
@@ -102,6 +83,40 @@ func newSandboxDesktop(profile *appContainer) (*sandboxDesktop, error) {
 		return result, err
 	}
 	return result, nil
+}
+
+// CreateDesktop also assigns the desktop to its calling thread. Save and
+// restore both USER32 assignments before the goroutine can move or reuse the
+// thread. CloseDesktop can fail while any parent thread uses its handle.
+func (d *sandboxDesktop) create(name *uint16) (result error) {
+	desktopMu.Lock()
+	defer desktopMu.Unlock()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	station, _, err := getProcessWindowStation.Call()
+	if station == 0 {
+		return fmt.Errorf("get BD-J window station: %w", err)
+	}
+	previous, _, err := getThreadDesktop.Call(uintptr(windows.GetCurrentThreadId()))
+	if previous == 0 {
+		return fmt.Errorf("get BD-J thread desktop: %w", err)
+	}
+	if changed, _, err := setProcessWindowStation.Call(uintptr(d.station)); changed == 0 {
+		return fmt.Errorf("select BD-J window station: %w", err)
+	}
+	desktop, _, createErr := createDesktop.Call(uintptr(unsafe.Pointer(name)), 0, 0, 0, desktopAllAccess, 0)
+	d.desktop = windows.Handle(desktop)
+	if restored, _, err := setProcessWindowStation.Call(station); restored == 0 {
+		result = fmt.Errorf("restore BD-J window station: %w", err)
+	}
+	if desktop == 0 {
+		return errors.Join(result, fmt.Errorf("create BD-J desktop: %w", createErr))
+	}
+	if restored, _, err := setThreadDesktop.Call(previous); restored == 0 {
+		return errors.Join(result, fmt.Errorf("restore BD-J thread desktop: %w", err))
+	}
+	return result
 }
 
 func userObjectName(handle windows.Handle) (string, error) {

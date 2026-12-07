@@ -60,6 +60,11 @@ func schemaType(typ reflect.Type) map[string]any {
 		switch typ {
 		case reflect.TypeFor[plugins.MediaKindMeta]():
 			props["media"] = map[string]any{"enum": []string{"video", "music", "audiobook", "book", "podcast", "photo"}}
+			props["searchCategories"] = map[string]any{
+				"type":     "array",
+				"maxItems": 16,
+				"items":    map[string]any{"type": "integer", "minimum": 1000, "maximum": 8999},
+			}
 		case reflect.TypeFor[plugins.KindLevel]():
 			props["media"] = map[string]any{"enum": []string{"video", "music", "audiobook", "book", "podcast", "photo"}}
 		case reflect.TypeFor[plugins.KindField]():

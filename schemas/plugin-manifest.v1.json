@@ -622,9 +622,35 @@
               ],
               "type": "object"
             },
+            "integrations": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "object",
+                "required": ["key", "role", "label", "description", "mediaKinds"],
+                "properties": {
+                  "key": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+                  "role": {"enum": ["catalog", "enrichment"]},
+                  "label": {"type": "string", "maxLength": 40},
+                  "description": {"type": "string", "maxLength": 160},
+                  "logo": {"type": "string"},
+                  "mediaKinds": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                  "requiredFields": {"type": "array", "maxItems": 24, "items": {"type": "string"}},
+                  "settings": {"type": "array", "maxItems": 24, "items": {"type": "string"}},
+                  "testRoute": {"type": "string"},
+                  "defaultEnabled": {"type": "boolean"},
+                  "local": {"type": "boolean"}
+                }
+              }
+            },
             "mediaKinds": {
               "items": {
                 "properties": {
+                  "searchCategories": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {"type": "integer", "minimum": 1000, "maximum": 8999}
+                  },
                   "art": {
                     "items": {
                       "properties": {
@@ -795,6 +821,12 @@
                         "label": {
                           "type": "string"
                         },
+                        "labelPlural": {
+                          "type": "string"
+                        },
+                        "launchable": {
+                          "type": "boolean"
+                        },
                         "media": {
                           "enum": [
                             "video",
@@ -814,6 +846,34 @@
                         "playable": {
                           "type": "boolean"
                         },
+                        "presentation": {
+                          "properties": {
+                            "cardShape": {
+                              "type": "string"
+                            },
+                            "detailFacts": {
+                              "items": {
+                                "properties": {
+                                  "field": {
+                                    "type": "string"
+                                  },
+                                  "label": {
+                                    "type": "string"
+                                  }
+                                },
+                                "type": "object"
+                              },
+                              "type": "array"
+                            },
+                            "viewerActions": {
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            }
+                          },
+                          "type": "object"
+                        },
                         "role": {
                           "type": "string"
                         }
@@ -830,6 +890,9 @@
                           "landscape",
                           "square"
                         ]
+                      },
+                      "catalogueField": {
+                        "type": "string"
                       },
                       "dateDisplay": {
                         "enum": [
@@ -1864,6 +1927,9 @@
                   "id": {
                     "type": "string"
                   },
+                  "libraryKind": {
+                    "type": "string"
+                  },
                   "pages": {
                     "additionalProperties": {
                       "items": {
@@ -1967,8 +2033,8 @@
                   ]
                 },
                 "fileCoverage": {
-                  "type": "boolean",
-                  "description": "Opt a hosted stream_source with folders read permission in to POST /ether/source/file-coverage. Ether sends {root, paths} with up to 32 slash-relative paths, including directories. Return {covered} with the exact requested paths already matched by the plugin. Ether keeps entries visible if the callback fails."
+                  "description": "Opt a hosted stream_source with folders read permission in to POST /ether/source/file-coverage. Ether sends {root, paths} with up to 32 slash-relative paths, including directories. Return {covered} with the exact requested paths already matched by the plugin. Ether keeps entries visible if the callback fails.",
+                  "type": "boolean"
                 },
                 "limits": true,
                 "search": {
@@ -2003,8 +2069,8 @@
                   "type": "object"
                 },
                 "season": {
-                  "type": "boolean",
-                  "description": "Set when the plugin can answer a whole season in one lookup: asked for the stream route of a season's first episode with the season hint and no episode hint, it returns every release of that season, single episodes and packs. The console's Pin a release for every episode then asks it once per season and fills every episode row from that answer instead of asking per episode. Play still asks per episode. Leave it unset when a season lookup returns only packs."
+                  "description": "Set when the plugin can answer a whole season in one lookup: asked for the stream route of a season's first episode with the season hint and no episode hint, it returns every release of that season, single episodes and packs. The console's Pin a release for every episode then asks it once per season and fills every episode row from that answer instead of asking per episode. Play still asks per episode. Leave it unset when a season lookup returns only packs.",
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -2166,6 +2232,7 @@
                 "watch_history": {
                   "enum": [
                     "none",
+                    "own_items",
                     "granted_viewers",
                     "all"
                   ]
@@ -2291,6 +2358,19 @@
               },
               "type": "array"
             }
+          ]
+        },
+        "search": {
+          "description": "Global search participation. The default is enabled.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "global": {"type": "boolean", "description": "Include the plugin catalogue in global search."},
+            "globalSetting": {"type": "string", "minLength": 1, "description": "Key of a plugin boolean setting that controls global search participation."}
+          },
+          "oneOf": [
+            {"required": ["global"]},
+            {"required": ["globalSetting"]}
           ]
         },
         "settings": {

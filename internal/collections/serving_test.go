@@ -126,7 +126,7 @@ func TestPublishingToPlexRespectsTargetsAndRatings(t *testing.T) {
 		t.Fatalf("items not hydrated: %+v", p1.Items[0])
 	}
 	// Disabled collections disappear from Plex.
-	created.Enabled = false
+	created.BrowseInApps = false
 	if _, err := e.svc.UpdateSpec(e.ctx, created.ID, *created); err != nil {
 		t.Fatal(err)
 	}
@@ -361,12 +361,12 @@ func TestLayoutRowAddsUnpromotedCollectionAndPreservesRestrictions(t *testing.T)
 	}
 
 	disabled := *saved
-	disabled.Enabled = false
+	disabled.BrowseInApps = false
 	if _, err := e.svc.UpdateSpec(e.ctx, saved.ID, disabled); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.LayoutRow(e.ctx, guest, hc, saved.ID); !errors.Is(err, core.ErrNotFound) {
-		t.Fatalf("disabled collection selection = %v", err)
+	if _, err := e.svc.LayoutRow(e.ctx, guest, hc, saved.ID); err != nil {
+		t.Fatalf("row for a collection hidden from browse = %v", err)
 	}
 }
 

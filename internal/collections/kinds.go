@@ -323,7 +323,7 @@ var defaultKinds = NewKindRegistry()
 // SourceKinds returns the built-in kinds (used by tests and NewKindRegistry).
 func builtinSourceKinds() []SourceKind {
 	return []SourceKind{
-		catalogKind{kindDef: def("catalog", 10, extend.T("Whole catalogue"), extend.T("Everything browsable in Ether"), "library", "none", nil, `{}`)},
+		catalogKind{kindDef: def("catalog", 10, extend.T("Everything in your catalogue"), extend.T("Everything browsable in Ether"), "library", "none", nil, `{}`)},
 		tmdbListKind{},
 		tmdbUserListKind{},
 		titlesKind{},
@@ -346,7 +346,7 @@ func builtinSourceKinds() []SourceKind {
 				return s.fetchLetterboxd(ctx, src.URL)
 			}},
 		externalKind{id: "mdblist", order: 130, label: extend.T("MDBList"), hint: extend.T("A public MDBList URL"), icon: "list-video", placeholder: "https://mdblist.com/lists/…",
-			validateURL: func(u string) error { _, err := parseMDBListURL(u); return err },
+			validateURL: func(u string) error { _, _, err := parseMDBListURL(u); return err },
 			fetch: func(s *Service, ctx context.Context, src core.CollectionSource) ([]extRef, error) {
 				return s.fetchMDBList(ctx, src.URL)
 			}},
@@ -391,7 +391,7 @@ func validateLookup(ve *ValidationError, path string, src core.CollectionSource)
 type catalogKind struct{ kindDef }
 
 func (catalogKind) Describe() KindDescribe {
-	return KindDescribe{Label: extend.T("Whole catalogue"), Hint: extend.T("Everything browsable in Ether"),
+	return KindDescribe{Label: extend.T("Everything in your catalogue"), Hint: extend.T("Everything browsable in Ether"),
 		Icon: "library", Order: 10, Editor: "none", Defaults: `{}`}
 }
 func (catalogKind) Validate(*ValidationError, string, core.CollectionSource) {}
@@ -720,6 +720,10 @@ func (k externalKind) Validate(ve *ValidationError, path string, src core.Collec
 }
 func (k externalKind) Gather(g *Gather) {
 	refs, err := k.fetch(g.Svc, g.Ctx, g.Src)
+	if err != nil && k.id == "mdblist" && freshLists(g.Ctx) {
+		g.Fail(err)
+		return
+	}
 	var partial *partialListError
 	if !g.Strict && errors.As(err, &partial) && len(refs) > 0 {
 		g.Warn("%v", err)

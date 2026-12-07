@@ -233,7 +233,7 @@ func TestPlaceholderBoundToFlareSolverr(t *testing.T) {
 }
 
 func TestUnredactIndexerUnboundIsEmpty(t *testing.T) {
-	prev := placeholderStore(t).Get()
+	prev := placeholderStore(t).Read()
 	got := admin.UnredactIndexer(config.Indexer{ID: "site", URL: "https://evil.example.com", Kind: config.IndexerKindCardigann, Definition: "site-def",
 		SecretSettings: map[string]string{"password": ph}}, prev)
 	if got.SecretSettings["password"] != "" {

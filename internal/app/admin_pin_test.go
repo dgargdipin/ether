@@ -86,7 +86,7 @@ func TestWizardPINCannotReplaceExistingOwner(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			beforeConfig := a.cfg.Get()
+			beforeConfig := a.cfg.Read()
 			before := beforeConfig.Plex
 			p := &plexAuth{app: a, pins: map[string]*plextv.PIN{"1": {ID: 1, Code: "fixture", ExpiresAt: time.Now().Add(time.Minute)}}}
 			ok, err := p.PollPIN(context.Background(), "1")
@@ -111,7 +111,7 @@ func TestWizardPINCannotReplaceExistingOwner(t *testing.T) {
 			}
 			// Reauthorizing rotates only account credentials, not the server
 			// identity, setup state, source settings, or listening port.
-			after := a.cfg.Get()
+			after := a.cfg.Read()
 			after.Plex = beforeConfig.Plex
 			if !reflect.DeepEqual(after, beforeConfig) {
 				t.Fatal("PIN reauthorization changed non-Plex settings")

@@ -82,7 +82,11 @@ func (p *control) Open(ctx context.Context) (string, []byte, error) {
 	if source.TranscodingUrl == "" || source.TranscodingSubProtocol != "hls" {
 		return "", nil, fmt.Errorf("PlaybackInfo did not author HLS")
 	}
-	authored, e := resolve(p.c.BaseURL, source.TranscodingUrl)
+	stream := source.TranscodingUrl
+	if strings.HasPrefix(stream, "/") && !strings.HasPrefix(stream, "//") && !strings.HasPrefix(stream, prefix+"/") {
+		stream = prefix + stream
+	}
+	authored, e := hlsplay.Resolve(p.c.BaseURL, stream)
 	if e != nil {
 		return "", nil, e
 	}
@@ -116,4 +120,3 @@ func (p *control) Headers(req *http.Request) {
 	req.Header.Set("X-Emby-Device-Id", p.c.DeviceID)
 	req.Header.Set("Authorization", p.scheme+` Client="`+p.product+`", Device="Ether lab", DeviceId="`+p.c.DeviceID+`", Version="10.10.0"`)
 }
-func resolve(base, raw string) (string, error) { return hlsplay.Resolve(base, raw) }

@@ -1032,6 +1032,18 @@ func chooseNonVideoFile(files []File, target *core.ReleaseTarget) (File, error) 
 // target.AllowNonVideo is set) or picks the main playable video: the target
 // episode or largest video.
 func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
+	if target != nil && target.FileSelector != nil {
+		paths := make([]string, len(files))
+		for i, file := range files {
+			if file.Size > 0 {
+				paths[i] = file.Path
+			}
+		}
+		if index := target.FileSelector.Best(paths, true); index >= 0 {
+			return files[index], nil
+		}
+		return File{}, fmt.Errorf("debrid: %w: %w", core.ErrNoMatchingReleaseFile, core.ErrWrongContent)
+	}
 	exactMatch := func(f File) bool {
 		return target.MatchesExactFile(f.Path)
 	}
@@ -1135,7 +1147,7 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 		copy.Episode = target.AddonSpecialEpisode
 		target = &copy
 	}
-	if f, ok := sourceNamedFile(files, target); ok {
+	if f, ok := sourceNamedFile(files, target); ok && !releaseparse.IsStereo(releaseparse.StereoName(f.Path)) {
 		return f, nil
 	}
 	var videos []File
@@ -1157,7 +1169,16 @@ func ChooseFile(files []File, target *core.ReleaseTarget) (File, error) {
 		}
 		return File{}, fmt.Errorf("%w (%s)", errNoVideo, torrentFileSummary(files))
 	}
-	sort.SliceStable(videos, func(i, j int) bool { return videos[i].Size > videos[j].Size })
+	stereo := make(map[string]bool, len(videos))
+	for _, f := range videos {
+		stereo[f.Path] = releaseparse.IsStereo(releaseparse.StereoName(f.Path))
+	}
+	sort.SliceStable(videos, func(i, j int) bool {
+		if stereo[videos[i].Path] != stereo[videos[j].Path] {
+			return !stereo[videos[i].Path]
+		}
+		return videos[i].Size > videos[j].Size
+	})
 	if target == nil || target.Episode <= 0 {
 		if target != nil && len(videos) > 1 && len(target.WantedLanguages) > 0 {
 			mc := make([]releaseparse.MovieCandidate, len(videos))

@@ -1,11 +1,14 @@
 package vela
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
+
+const screenLibrarySlotRenderer = 27
 
 func (i *instance) screensGeneration() uint64 {
 	if gen, ok := i.host.Screens.(frontend.ScreensGeneration); ok {
@@ -16,25 +19,23 @@ func (i *instance) screensGeneration() uint64 {
 
 // screenNavigation lists plugin screens for bootstrap navigation. Only
 // clients that draw documents (X-Vela-Screen-Renderer) get any.
-func (i *instance) screenNavigation(r *http.Request, v *frontend.Viewer) ([]any, error) {
-	out := []any{}
+func (i *instance) screenNavigation(ctx context.Context, v *frontend.Viewer, c frontend.ScreenClient) ([]object, error) {
+	entries := []object{}
 	ps, ok := i.pluginScreens()
-	c := screenClient(r)
 	if !ok || v == nil || c.Renderer == 0 {
-		return out, nil
+		return entries, nil
 	}
-	raw, err := ps.ScreenNavigation(r.Context(), v, c)
+	raw, err := ps.ScreenNavigation(ctx, v, c)
 	if err != nil {
 		return nil, err
 	}
-	var entries []map[string]any
 	if err := json.Unmarshal(raw, &entries); err != nil {
 		return nil, err
 	}
-	for _, e := range entries {
-		out = append(out, e)
+	if entries == nil {
+		entries = []object{}
 	}
-	return out, nil
+	return entries, nil
 }
 
 // screenSurfaces lists the surfaces for bootstrap.

@@ -45,9 +45,12 @@ type rule struct {
 	rules              []condition
 }
 type Filter struct {
-	rules         []rule
-	movieFallback string // show or hide
-	showFallback  string // show or hide
+	pluginCatalogueSQL     string
+	pluginCatalogueArgs    []any
+	pluginCataloguePreview bool
+	rules                  []rule
+	movieFallback          string // show or hide
+	showFallback           string // show or hide
 }
 
 // CompilePolicy compiles ordered rules. fallback is "show" or "hide" for
@@ -524,9 +527,12 @@ func (f *Filter) ForSearch() *Filter {
 		return nil
 	}
 	out := &Filter{
-		movieFallback: f.movieFallback,
-		showFallback:  f.showFallback,
-		rules:         make([]rule, 0, len(f.rules)),
+		movieFallback:          f.movieFallback,
+		showFallback:           f.showFallback,
+		rules:                  make([]rule, 0, len(f.rules)),
+		pluginCatalogueSQL:     f.pluginCatalogueSQL,
+		pluginCatalogueArgs:    f.pluginCatalogueArgs,
+		pluginCataloguePreview: f.pluginCataloguePreview,
 	}
 	for _, g := range f.rules {
 		if !g.discovery {
@@ -570,7 +576,7 @@ func (f *Filter) Facts() core.TitleFacts {
 
 // Passive reports that the filter hides nothing.
 func (f *Filter) Passive() bool {
-	return f == nil || (len(f.rules) == 0 && f.movieFallback != "hide" && f.showFallback != "hide")
+	return f == nil || (f.pluginCatalogueSQL == "" && len(f.rules) == 0 && f.movieFallback != "hide" && f.showFallback != "hide")
 }
 
 // FallbackForType returns "show" or "hide" for the given media type.

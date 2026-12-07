@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -64,7 +65,21 @@ func TestWindowsSandbox(t *testing.T) {
 	run.args = []string{"-test.run=^TestWindowsSandboxChild$", "--", bundle, disc, temp, root, listener.Addr().String()}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	in, out, wait, err := run.start(ctx, &diagnostics)
+	in, out, wait, err := func() (*os.File, *os.File, func() error, error) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		station, _, _ := getProcessWindowStation.Call()
+		thread := uintptr(windows.GetCurrentThreadId())
+		desktop, _, _ := getThreadDesktop.Call(thread)
+		in, out, wait, err := run.start(ctx, &diagnostics)
+		if current, _, _ := getProcessWindowStation.Call(); current != station {
+			t.Error("sandbox launch changed the parent process window station")
+		}
+		if current, _, _ := getThreadDesktop.Call(thread); current != desktop {
+			t.Error("sandbox launch changed the parent thread desktop")
+		}
+		return in, out, wait, err
+	}()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +91,8 @@ func TestWindowsSandbox(t *testing.T) {
 	}
 	in.Close()
 	output, readErr := io.ReadAll(out)
+	// wait reports failure to close either parent USER handle. Windows
+	// controls when the exited child's USER objects disappear by name.
 	if err := errors.Join(readErr, wait()); err != nil {
 		t.Fatalf("sandbox child: %v\nstdout: %s\nstderr: %s", err, output, &diagnostics)
 	}
@@ -103,15 +120,7 @@ func TestWindowsSandbox(t *testing.T) {
 			t.Errorf("session SID remained on %s", path)
 		}
 	}
-	name, err := windows.UTF16PtrFromString(stationName)
-	if err != nil {
-		t.Fatal(err)
-	}
-	openWindowStation := user32.NewProc("OpenWindowStationW")
-	if station, _, _ := openWindowStation.Call(uintptr(unsafe.Pointer(name)), 0, winStaAllAccess); station != 0 {
-		closeWindowStation.Call(station)
-		t.Errorf("private window station %s remained after child exit", stationName)
-	}
+
 }
 
 func TestWindowsSandboxChild(t *testing.T) {
@@ -139,7 +148,6 @@ func TestWindowsSandboxChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	getThreadDesktop := user32.NewProc("GetThreadDesktop")
 	desktop, _, callErr := getThreadDesktop.Call(uintptr(windows.GetCurrentThreadId()))
 	if desktop == 0 {
 		t.Fatalf("open thread desktop: %v", callErr)

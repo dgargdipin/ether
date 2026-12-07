@@ -211,7 +211,7 @@ func (r *broadcastRegistry) running(key broadcastKey) *broadcast {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed {
+	if b.closed || (b.ctx != nil && b.ctx.Err() != nil) {
 		return nil
 	}
 	return b

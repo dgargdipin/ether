@@ -130,6 +130,11 @@ func (f *Frontend) Mount(ctx context.Context, host frontend.Host) (frontend.Inst
 	if err != nil {
 		return nil, err
 	}
+	if visibility, ok := f.mgr.(interface {
+		AdapterLibraryVisible(context.Context, frontend.Protocol, core.LibraryID) bool
+	}); ok {
+		auth.libraryVisible = visibility.AdapterLibraryVisible
+	}
 	inst := &instance{
 		frontend: f,
 		host:     host,

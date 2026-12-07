@@ -1,3 +1,4 @@
+import { humanizeKey } from "../../../lib/format";
 import { t } from "../../../i18n";
 import type { Rule, RuleField } from "../../../lib/contract";
 import type { KindField, MediaKind } from "../api";
@@ -448,13 +449,19 @@ export function buildNumericCondition(
   }
 }
 
+export function pluginKindLabel(key: string, declared?: string): string {
+  const label = declared?.trim();
+  return label && !label.startsWith("$t:") ? label : humanizeKey(key);
+}
+
 export function pluginFieldLabel(fieldKey: string, kind?: MediaKind): string {
-  const declared = kind?.fields?.find((f) => f.key === fieldKey)?.label;
-  if (declared) return declared;
-  if (fieldKey === "year") return t("Year");
-  if (fieldKey === "rating") return t("Rating");
-  if (fieldKey === "released") return t("Released");
-  return fieldKey;
+  const declared = pluginKindField(fieldKey, kind)?.label;
+  if (!declared?.trim() || declared.trim().startsWith("$t:")) {
+    if (fieldKey === "year") return t("Year");
+    if (fieldKey === "rating") return t("Rating");
+    if (fieldKey === "released") return t("Released");
+  }
+  return pluginKindLabel(fieldKey, declared);
 }
 
 /**

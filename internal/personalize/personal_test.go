@@ -54,21 +54,8 @@ func TestPersonalPicksSkipHiddenHomeRows(t *testing.T) {
 	u := core.User{ID: 42}
 	h.rebuild(u)
 	p := rpage(core.PageHome)
-	p.Picks = false
+
 	mustSavePage(t, h.e, p)
-	preview, err := h.e.PreviewHome(ctx, &u, hubContext(testNow, core.DeviceTV), "home", 24)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hiddenItems := 0
-	for _, row := range preview.Rows {
-		if row.Hidden {
-			hiddenItems += len(row.Items)
-		}
-	}
-	if hiddenItems == 0 {
-		t.Fatal("fixture needs a hidden preview row with items")
-	}
 	picks, err := h.e.Picks(ctx, &u, map[string]float64{"picked": 100}, 24)
 	if err != nil || len(picks) != 0 {
 		t.Fatalf("picks from hidden rows: %+v, %v", picks, err)

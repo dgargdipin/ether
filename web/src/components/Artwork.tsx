@@ -11,7 +11,8 @@ import { initials } from "../lib/format";
  * Everything else (TMDB CDN, plex.tv avatars) is a plain lazy <img>.
  */
 export function Artwork({
-  src,
+  src: preferredSrc,
+  fallbackSrc,
   alt,
   title,
   className,
@@ -21,6 +22,7 @@ export function Artwork({
   onImageResponse,
 }: {
   src?: string | null;
+  fallbackSrc?: string | null;
   alt: string;
   /** Text for the placeholder when there's no image (falls back to alt). */
   title?: string;
@@ -35,6 +37,9 @@ export function Artwork({
    */
   onImageResponse?: (response: Response) => void;
 }) {
+  const [failedPreferred, setFailedPreferred] = useState<string | null>(null);
+  const src =
+    !preferredSrc || (failedPreferred === preferredSrc && fallbackSrc) ? fallbackSrc : preferredSrc;
   const needsFetch =
     imageNeedsFetch(src) || Boolean(src?.startsWith("/ether/api/") && onImageResponse);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
@@ -44,6 +49,10 @@ export function Artwork({
   const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const holder = useRef<HTMLDivElement>(null);
+  const fail = useCallback(() => {
+    if (src && src === preferredSrc && fallbackSrc && fallbackSrc !== src) setFailedPreferred(src);
+    else setFailedSrc(src ?? null);
+  }, [src, preferredSrc, fallbackSrc]);
 
   useEffect(() => {
     if (!needsFetch || !src) return;
@@ -57,7 +66,7 @@ export function Artwork({
           setBlobUrl(url);
         })
         .catch(() => {
-          if (!ctl.signal.aborted) setFailedSrc(src);
+          if (!ctl.signal.aborted) fail();
         });
     };
     const el = holder.current;
@@ -81,7 +90,7 @@ export function Artwork({
       if (url) URL.revokeObjectURL(url);
       setBlobUrl(null);
     };
-  }, [needsFetch, src, eager, onImageResponse]);
+  }, [needsFetch, src, eager, onImageResponse, fail]);
 
   const shown = needsFetch ? blobUrl : (src ?? null);
   const failed = Boolean(src) && failedSrc === src;
@@ -106,7 +115,7 @@ export function Artwork({
           draggable={false}
           data-loaded={loadedSrc === shown ? "true" : "false"}
           onLoad={() => setLoadedSrc(shown)}
-          onError={() => setFailedSrc(src ?? null)}
+          onError={fail}
           className={cn("img-fade size-full object-cover", imgClassName)}
         />
       ) : null}

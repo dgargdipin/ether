@@ -253,7 +253,20 @@ func TestVelaIdleBootstrap(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := &idleBootstrapExperience{RowViewService: views, db: db, staleBackfill: true}
-	mounted, err := (Frontend{DB: db, ReplayKey: make([]byte, 32)}).Mount(context.Background(), frontend.Host{Identity: identityFake{}, Experience: source, Sessions: frontendtest.Sessions{}, ImageGrants: idleBootstrapImages{}})
+	var freshness frontend.PageFreshness
+	churnLayout := false
+	var publishedViews []frontend.View
+	source.ViewsFunc = func(context.Context, *frontend.Viewer) ([]frontend.View, error) { return publishedViews, nil }
+	mounted, err := (Frontend{DB: db, ReplayKey: make([]byte, 32)}).Mount(context.Background(), frontend.Host{
+		Identity: identityFake{}, Experience: source, Sessions: frontendtest.Sessions{}, ImageGrants: idleBootstrapImages{},
+		PageFreshness: func() frontend.PageFreshness {
+			freshness.KindSync++
+			if churnLayout {
+				freshness.Layout++
+			}
+			return freshness
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,6 +318,24 @@ func TestVelaIdleBootstrap(t *testing.T) {
 	if builds != 2 {
 		t.Fatalf("manifest builds=%d want seed and policy-invalidated replacements", builds)
 	}
+	// Layout churn exhausts assembly retries. The previous visit is still
+	// authorized and its rows remain valid.
+	beforeLayout, _ := get()
+	churnLayout = true
+	fallback, _ := get()
+	if !bytes.Equal(beforeLayout, fallback) {
+		t.Fatal("layout churn did not return the previous complete visit")
+	}
+	churnLayout = false
+
+	// A newly published library is structural, even during ongoing item sync.
+	publishedViews = []frontend.View{{ID: "38", LibraryID: 38, Name: "Games", PluginID: "game-plugin", KindKey: "games"}}
+	freshness.Libraries++
+	withLibrary, _ := get()
+	if !bytes.Contains(withLibrary, []byte(`"id":"game-plugin/games"`)) {
+		t.Fatal("bootstrap omitted the new library")
+	}
+
 	// A durable policy change must invalidate even an otherwise live wire body.
 	valid = false
 	if _, err = db.Exec(`UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`); err != nil {
@@ -472,7 +503,10 @@ func (bootstrapCardHeaders) CollectionCardPage(_ context.Context, _ *core.User, 
 }
 
 func (bootstrapCardHeaders) CollectionLayoutMembers(_ context.Context, _ *core.User, key core.RatingKey) (core.Collection, []core.CollectionCardMember, error) {
-	members := []core.CollectionCardMember{{Key: core.MovieKey(1), CatalogAddedAt: time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)}, {Key: core.ShowKey(1), CatalogAddedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}}
+	// The served page windows "days" against the real clock, so the added
+	// dates follow today: the movie is outside a four-day window, the show inside.
+	today := time.Now().UTC()
+	members := []core.CollectionCardMember{{Key: core.MovieKey(1), CatalogAddedAt: today.AddDate(0, 0, -14)}, {Key: core.ShowKey(1), CatalogAddedAt: today.AddDate(0, 0, -1)}}
 	if key == core.SmartKey(1) {
 		members = members[:1]
 	}
@@ -535,7 +569,9 @@ func (c bootstrapCardCatalog) CachedGetMany(context.Context, []core.RatingKey) (
 
 func TestBootstrapCollectionCardsThroughArtworkPolicy(t *testing.T) {
 	db := store.OpenTest(t)
-	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	// The served collection page windows "days" against the real clock, so the
+	// fixture dates follow today rather than a fixed day.
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(12 * time.Hour)
 	cat, err := catalog.New(db, nil, config.Catalog{}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -554,7 +590,7 @@ func TestBootstrapCollectionCardsThroughArtworkPolicy(t *testing.T) {
 		{Name: "Added to Ether", Source: core.RowSource{Kind: "collection-recent", Params: map[string]string{"date": "added", "days": "4"}}},
 	}}
 	row := core.Row{ID: "rsvclogos", Source: core.RowSource{Kind: personalize.SourceCollectionCards, Params: map[string]string{"match": "Services"}},
-		Placement: core.RowPlacement{Mode: core.PlacementShow}, CollectionPage: layout}
+		Placement: core.RowPlacement{Mode: core.PlacementAuto}, CollectionPage: layout}
 	grid, other := row, row
 	grid.ID, grid.CollectionPage = "rgridpage", nil
 	other.ID, other.CollectionPage = "rotherrow", &core.CollectionPageLayout{Rows: []core.CollectionPageRow{layout.Rows[2]}}

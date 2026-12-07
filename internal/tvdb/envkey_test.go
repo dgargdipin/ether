@@ -24,3 +24,23 @@ func TestEnvironmentKeyPrecedence(t *testing.T) {
 		t.Fatalf("blank env var overrode the saved key: %q", got)
 	}
 }
+
+func TestSwitchableSourceKeepsCredentialWhilePaused(t *testing.T) {
+	t.Setenv(APIKeyEnv, "")
+	active := false
+	source := NewSwitchableSource(t.TempDir(), func() (string, string, bool) {
+		return "saved-owner-key", "en", active
+	})
+	if source.Configured() {
+		t.Fatal("paused source reported as configured")
+	}
+	active = true
+	if key, operator := source.credential(); key != "saved-owner-key" || operator {
+		t.Fatal("resumed source did not restore the owner credential")
+	}
+	active = false
+	t.Setenv(APIKeyEnv, "env-key")
+	if key, operator := source.credential(); key != "env-key" || !operator {
+		t.Fatal("environment credential did not override the pause")
+	}
+}

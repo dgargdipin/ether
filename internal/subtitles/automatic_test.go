@@ -44,7 +44,16 @@ func TestAutomaticEligibility(t *testing.T) {
 		{"unknown mode", func(p *AutomaticPlayback) { p.Preferences.Mode = "" }, "", "unsupported_subtitle_mode"},
 		{"forced style", func(p *AutomaticPlayback) { p.Preferences.Style = "forced" }, "", "forced_subtitle_style"},
 		{"foreign", func(p *AutomaticPlayback) { p.Preferences.Mode = "foreign-only" }, "de", ""},
+		{"foreign with embedded forced track still fetches full subtitles", func(p *AutomaticPlayback) {
+			p.Preferences.Mode = "foreign-only"
+			p.Streams = []core.StreamInfo{{Type: "subtitle", Codec: "srt", Language: "de", Forced: true}}
+		}, "de", ""},
 		{"understood", func(p *AutomaticPlayback) { p.Preferences.Mode = "foreign-only"; p.SelectedAudio = "de" }, "", "selected_audio_language_understood"},
+		{"understood without embedded forced track does not fetch", func(p *AutomaticPlayback) {
+			p.Preferences.Mode = "foreign-only"
+			p.SelectedAudio = "de"
+			p.Streams = nil
+		}, "", "selected_audio_language_understood"},
 		{"unknown audio", func(p *AutomaticPlayback) { p.Preferences.Mode = "foreign-only"; p.SelectedAudio = "" }, "", "unknown_selected_audio_language"},
 		{"no understood languages", func(p *AutomaticPlayback) { p.Preferences.Mode = "foreign-only"; p.UnderstoodAudio = nil }, "", "no_understood_audio_languages"},
 		{"no preferences", func(p *AutomaticPlayback) { p.Languages = nil }, "", "no_preferred_languages"},

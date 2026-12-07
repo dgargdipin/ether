@@ -43,11 +43,7 @@ func (i *instance) resolveSource(r *http.Request, scope frontend.VersionScope, h
 	return 0, "", "", frontend.ErrNotFound
 }
 
-// resolveStaleSource reports whether handle was previously issued on this
-// surface for an item this viewer can still access, even though its release or
-// detail revision is no longer current. Foreign, forged, and raw release IDs
-// fail closed.
-func (i *instance) resolveStaleSource(r *http.Request, scope frontend.VersionScope, handle string) (frontend.RatingKey, bool) {
+func (i *instance) resolveStaleSource(r *http.Request, scope frontend.VersionScope, handle string) (item frontend.RatingKey, version bool) {
 	if sr, ok := i.host.VersionHandles.(frontend.StaleVersionResolver); ok {
 		if item, err := sr.ResolveStaleParent(i.identityContext(r), scope, handle); err == nil && item != 0 {
 			return item, true
@@ -55,7 +51,7 @@ func (i *instance) resolveStaleSource(r *http.Request, scope frontend.VersionSco
 	}
 	if dr, ok := i.host.Sessions.(frontend.StaleDetailResolver); ok {
 		if item, err := dr.ResolveStaleDetailParent(i.identityContext(r), scope, handle); err == nil && item != 0 {
-			return item, true
+			return item, false
 		}
 	}
 	return 0, false

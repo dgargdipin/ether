@@ -246,6 +246,39 @@ func (g *Guard) validatePublicDestination(ctx context.Context, u *url.URL) error
 	return err
 }
 
+type mediaURLPolicyKey struct{}
+
+// WithMediaURLPolicy allows LAN media hosts while excluding local machine,
+// link-local and cloud service addresses at every DNS lookup and redirect.
+func WithMediaURLPolicy(ctx context.Context) context.Context {
+	return context.WithValue(ctx, mediaURLPolicyKey{}, true)
+}
+
+func hasMediaURLPolicy(ctx context.Context) bool {
+	enabled, _ := ctx.Value(mediaURLPolicyKey{}).(bool)
+	return enabled
+}
+
+var mediaCloudServiceAddresses = []netip.Prefix{
+	netip.MustParsePrefix("fd00:ec2::/64"),
+	netip.MustParsePrefix("fd20:ce::254/128"),
+	netip.MustParsePrefix("100.100.100.200/32"),
+	netip.MustParsePrefix("168.63.129.16/32"),
+}
+
+func allowedMediaURLIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !IsPublicIP(ip) && !IsPrivateLANIP(ip) {
+		return false
+	}
+	for _, reserved := range mediaCloudServiceAddresses {
+		if reserved.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
 func allowedTrustedIP(ip netip.Addr, host string, allowLoopback bool) bool {
 	if !ip.IsValid() {
 		return false
@@ -276,6 +309,9 @@ func (g *Guard) resolveValidatedIPs(ctx context.Context, host string, trusted, a
 		return nil, err
 	}
 	for _, ip := range ips {
+		if hasMediaURLPolicy(ctx) && !allowedMediaURLIP(ip) {
+			return nil, &BlockedAddressError{Host: host, Addr: ip}
+		}
 		if !trusted {
 			if !IsPublicIP(ip) {
 				return nil, &BlockedAddressError{Host: host, Addr: ip}
@@ -624,6 +660,9 @@ func WithTrustedOriginFor(ctx context.Context, trusted, rawURL string) context.C
 
 func trustedRequestPolicy(req *http.Request) (trusted, allowLoopback bool) {
 	ctx := req.Context()
+	if hasMediaURLPolicy(ctx) {
+		return true, false
+	}
 	if to := trustedOrigin(ctx); to != "" && to == originKey(req.URL) {
 		return true, true
 	}
@@ -686,6 +725,10 @@ func (g *Guard) dialChecked(ctx context.Context, network, addr string, trustedPo
 	var lastErr error
 	blocked := false
 	for _, ip := range ips {
+		if hasMediaURLPolicy(ctx) && !allowedMediaURLIP(ip) {
+			blocked = true
+			continue
+		}
 		if network == "tcp4" && ip.Is6() || network == "tcp6" && ip.Is4() {
 			continue
 		}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -63,6 +64,8 @@ func TestCompileRefusesWhatADocumentMayNotSay(t *testing.T) {
 		"bad context":   `{"schema":1,"kind":"screen","renderer":19,"sources":{"a":{"from":"liveEvent","feed":"sports","id":"{context.event}"}},"tree":{"type":"box"}}`,
 		"unknown field": `{"schema":1,"kind":"screen","renderer":19,"script":"alert(1)","tree":{"type":"box"}}`,
 		"unknown type":  `{"schema":1,"kind":"screen","renderer":19,"sources":{"a":{"from":"sql","q":"select"}},"tree":{"type":"box"}}`,
+		"feed paging":   `{"schema":1,"kind":"screen","renderer":28,"sources":{"a":{"from":"liveEvents","feed":"sports","paging":{"cursorParam":"after","itemsKey":"items","nextKey":"next"}}},"tree":{"type":"box"}}`,
+		"loose cursor":  `{"schema":1,"kind":"screen","renderer":28,"params":{"after":{"type":"string"}},"sources":{"a":{"from":"plugin","route":"games","paging":{"cursorParam":"after","itemsKey":"items","nextKey":"next"}}},"tree":{"type":"box"}}`,
 	}
 	for name, raw := range cases {
 		_, err := Compile("doc.json", []byte(raw), sportsOptions(""))
@@ -79,5 +82,18 @@ func TestCompileRefusesWhatADocumentMayNotSay(t *testing.T) {
 	}
 	if got := doc.Sources["game"].Deps; len(got) != 1 || got[0] != "context.event" {
 		t.Fatalf("overlay deps = %v", got)
+	}
+}
+
+func TestCompileServesPluginSourcePaging(t *testing.T) {
+	raw := `{"schema":1,"kind":"screen","renderer":28,"params":{"after":{"type":"string"}},"sources":{"list":{"from":"plugin","route":"games","args":{"after":"{param.after}"},"paging":{"cursorParam":"after","itemsKey":"items","nextKey":"next"}}},"tree":{"type":"box"}}`
+	c, err := Compile("doc.json", []byte(raw), sportsOptions(""))
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	got := sourcesWire(c)["list"].(map[string]any)["paging"]
+	want := map[string]any{"cursorParam": "after", "itemsKey": "items", "nextKey": "next"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("paging = %#v, want %#v", got, want)
 	}
 }

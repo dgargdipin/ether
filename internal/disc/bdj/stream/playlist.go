@@ -110,16 +110,9 @@ func openClip(ctx context.Context, src disc.Source, clipName string) (disc.File,
 // HTTP server so FFmpeg can read remote/ISO-backed Blu-ray clips on every OS
 // (macOS, Linux, Windows) without touching the local filesystem.
 type playlistFeeder struct {
-	src  disc.Source
-	info *PlaylistInfo
-	loop bool
-	// hasAudio is true when the first clip's PMT declares an audio stream,
-	// so FFmpeg's 0:a:0 exists and the encoder maps it instead of silence.
-	hasAudio bool
-
+	video  videoSpec
 	ln     net.Listener
 	server *http.Server
-	url    string
 
 	closeOnce sync.Once
 }
@@ -139,25 +132,59 @@ func startPlaylistFeeder(ctx context.Context, src disc.Source, info *PlaylistInf
 	hasAudio, _ := clipHasAudio(first, clipProbeLimit)
 	_ = first.Close()
 
+	return listenVideoFeeder(
+		fmt.Sprintf("/playlist-%05d.m2ts", info.Number),
+		videoSpec{Loop: loop, Audio: hasAudio},
+		servePlaylist(src, info.ClipNames, loop),
+	)
+}
+
+// startPopupFeeder exposes just the play item's clip as a seekable input.
+// Opening the clip and seeking happen on FFmpeg's HTTP requests.
+func startPopupFeeder(src disc.Source, info *PlaylistInfo, position float64) (*playlistFeeder, error) {
+	position = max(0, position)
+	for i, item := range info.PlayItems {
+		if item.Clip == "" || item.OutTime <= item.InTime {
+			continue
+		}
+		duration := float64(item.OutTime-item.InTime) / mplsClockHz
+		if position >= duration && i < len(info.PlayItems)-1 {
+			position -= duration
+			continue
+		}
+		// Keep an end-of-title cursor inside the clip.
+		pts := float64(item.InTime)/mplsClockHz + min(position, max(0, duration-0.25))
+		return listenVideoFeeder("/"+item.Clip+".m2ts", videoSpec{
+			Still: true, StillPTS: pts,
+		}, func(w http.ResponseWriter, r *http.Request) {
+			f, err := openClip(r.Context(), src, item.Clip)
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			defer f.Close()
+			w.Header().Set("Content-Type", "video/mp2t")
+			w.Header().Set("Cache-Control", "no-store")
+			http.ServeContent(w, r, item.Clip+".m2ts", time.Time{}, f)
+		})
+	}
+	return nil, errors.New("bdj/stream: popup playlist has no playable items")
+}
+
+func listenVideoFeeder(path string, video videoSpec, serve http.HandlerFunc) (*playlistFeeder, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("bdj/stream: listen loopback feeder: %w", err)
 	}
 
+	video.URL = "http://" + ln.Addr().String() + path
 	pf := &playlistFeeder{
-		src:      src,
-		info:     info,
-		loop:     loop,
-		hasAudio: hasAudio,
-		ln:       ln,
-		url:      fmt.Sprintf("http://%s/playlist-%05d.m2ts", ln.Addr().String(), info.Number),
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", pf.serveM2TS)
-	pf.server = &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
+		video: video,
+		ln:    ln,
+		server: &http.Server{
+			Handler:           serve,
+			ReadHeaderTimeout: 5 * time.Second,
+		},
 	}
 
 	go func() {
@@ -169,7 +196,7 @@ func startPlaylistFeeder(ctx context.Context, src disc.Source, info *PlaylistInf
 
 // Video returns the encoder source for this feeder.
 func (pf *playlistFeeder) Video() videoSpec {
-	return videoSpec{URL: pf.url, Loop: pf.loop, Audio: pf.hasAudio}
+	return pf.video
 }
 
 func (pf *playlistFeeder) Close() error {
@@ -184,32 +211,34 @@ func (pf *playlistFeeder) Close() error {
 	return err
 }
 
-func (pf *playlistFeeder) serveM2TS(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	w.Header().Set("Content-Type", "video/mp2t")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
+func servePlaylist(src disc.Source, clips []string, loop bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		w.Header().Set("Content-Type", "video/mp2t")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
 
-	flusher, _ := w.(http.Flusher)
-	buf := make([]byte, playlistBufLen)
+		flusher, _ := w.(http.Flusher)
+		buf := make([]byte, playlistBufLen)
 
-	for {
-		for _, clip := range pf.info.ClipNames {
-			if ctx.Err() != nil {
+		for {
+			for _, clip := range clips {
+				if ctx.Err() != nil {
+					return
+				}
+				f, err := openClip(ctx, src, clip)
+				if err != nil {
+					return
+				}
+				err = copyContext(ctx, w, f, buf, flusher)
+				_ = f.Close()
+				if err != nil {
+					return
+				}
+			}
+			if !loop {
 				return
 			}
-			f, err := openClip(ctx, pf.src, clip)
-			if err != nil {
-				return
-			}
-			err = copyContext(ctx, w, f, buf, flusher)
-			_ = f.Close()
-			if err != nil {
-				return
-			}
-		}
-		if !pf.loop {
-			return
 		}
 	}
 }

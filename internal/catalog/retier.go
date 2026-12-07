@@ -122,11 +122,12 @@ func (c *Catalog) ResumeRetier(lifetime context.Context) {
 
 func (c *Catalog) startRetierLocked(ctx context.Context) {
 	c.retier.wakes++
-	if c.retier.running {
+	if c.retier.running || ctx.Err() != nil || !c.beginBackground() {
 		return
 	}
 	c.retier.running = true
 	go func(wake uint64) {
+		defer c.background.Done()
 		for {
 			if err := c.runRetier(ctx); err != nil && ctx.Err() == nil {
 				c.log.Warn("catalog: apply browse limits", "err", err)

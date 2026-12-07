@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -66,6 +67,9 @@ func titleWireForRegions(t frontend.Title, regions []string) object {
 			kind = "episode"
 		}
 	}
+	if t.KindLaunchable {
+		kind = "movie"
+	}
 	genres := t.Genres
 	if genres == nil {
 		genres = []string{}
@@ -104,6 +108,18 @@ func titleWireForRegions(t frontend.Title, regions []string) object {
 			out["showName"] = name
 		}
 	}
+	if t.KindLaunchable {
+		out["clientLaunch"] = object{"version": 1}
+	}
+	if t.KindLevel != "" {
+		out["level"] = t.KindLevel
+		if t.LibraryID > 0 {
+			out["libraryId"] = strconv.FormatInt(int64(t.LibraryID), 10)
+		}
+	}
+	if t.KindPresentation != nil {
+		out["presentation"] = t.KindPresentation
+	}
 	if media := titleMediaWire(t); media != nil {
 		out["media"] = media
 	}
@@ -117,6 +133,9 @@ func watchWire(s frontend.WatchStatus) object {
 		"watchlisted":     s.InWatchlist,
 		"notInterested":   s.IsNotInterested,
 		"thumbsUp":        thumbsUp(s),
+	}
+	if s.Duration > 0 {
+		out["durationSeconds"] = s.Duration.Seconds()
 	}
 	if !s.LastViewedAt.IsZero() {
 		out["lastViewedAt"] = s.LastViewedAt.UTC().Format(time.RFC3339)
@@ -307,6 +326,7 @@ func (i *instance) titlesWithUserData(r *http.Request, v *frontend.Viewer, token
 			}
 		}
 		item := titleWireForRegions(t, regions)
+		i.projectClientResume(r, v, token, t.Key, item)
 		i.projectDisc(item, v.ID, t.Key)
 		if l, ok := loud[t.Key]; ok {
 			if media, ok := item["media"].(object); ok {
@@ -341,7 +361,7 @@ func (i *instance) titlesWithUserData(r *http.Request, v *frontend.Viewer, token
 // videoShowKey resolves the parent show key for a video season or episode.
 // Non-video media classes never emit showId/showName/seasonNumber/episodeNumber.
 func videoShowKey(t frontend.Title) frontend.RatingKey {
-	if nonVideoMedia(t) {
+	if nonVideoMedia(t) || t.KindLaunchable {
 		return 0
 	}
 	if t.ShowKey != 0 {
@@ -358,7 +378,7 @@ func videoShowKey(t frontend.Title) frontend.RatingKey {
 }
 
 func videoShowName(t frontend.Title) string {
-	if nonVideoMedia(t) {
+	if nonVideoMedia(t) || t.KindLaunchable {
 		return ""
 	}
 	if name := strings.TrimSpace(t.ShowTitle); name != "" {
@@ -571,6 +591,13 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 		}
 	}
 	rows := []frontend.Row{}
+	if placement == frontend.PlacementHome && r.PathValue("id") == clientResumeRow {
+		if row, ok := i.resumeRow(r, v); ok {
+			out, err := i.rowsToWire(r, v, token, []frontend.Row{row}, nil, nil, false, rowItemLimit(r))
+			return out, false, err
+		}
+		return nil, false, frontend.ErrNotFound
+	}
 	type rowLease struct {
 		id      string
 		expires time.Time
@@ -581,7 +608,7 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 	settings, _ := i.velaSettings()
 	showFavorites, showPlaylists := offersFavorites(settings), offersPlaylists(settings)
 	hideRow := func(kind string, purpose frontend.RowPurpose) bool {
-		return (!showFavorites && kind == "favorites") || (!showPlaylists && purpose == "playlist")
+		return !RowOffered(settings, kind, purpose)
 	}
 	views, hasViews := i.host.Experience.(frontend.RowViews)
 	useRowViews := hasViews && !(placement == frontend.PlacementDetail && item.IsPluginKey())
@@ -709,6 +736,19 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 			return hideRow(row.Kind, row.Purpose)
 		})
 	}
+	designerHome := i.host.ProfileRowPages != nil && i.host.ProfileRowPages.ViewerHomeLayoutStamp() != ""
+	if placement == frontend.PlacementHome && r.PathValue("id") == "" && !designerHome {
+		if row, ok := i.resumeRow(r, v); ok {
+			insert := 0
+			for index := range rows {
+				if rows[index].Purpose == frontend.RowContinue {
+					insert = index + 1
+					break
+				}
+			}
+			rows = slices.Insert(rows, insert, row)
+		}
+	}
 	if r.PathValue("id") == "" && len(rows) > limit(r) {
 		outerMore = true
 		rows = rows[:limit(r)]
@@ -823,6 +863,13 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 			logDroppedHomeRow(r, cmp.Or(row.Key, row.ID), "render", e)
 			continue
 		}
+		if row.Collection != 0 && (row.Collection.Kind() == frontend.KindSmart || row.Collection.Kind() == frontend.KindCollection) {
+			id := ids.RatingKeyGUID(row.Collection)
+			wire["collectionId"] = id
+			if view != nil && view.PluginID == "" && view.KindKey == "" {
+				wire["seeAll"] = object{"href": "/vela/v0/libraries/" + url.PathEscape(view.ID) + "/items?collectionId=" + url.QueryEscape(id)}
+			}
+		}
 		libraryDefaults(wire, view)
 		out = append(out, wire)
 	}
@@ -931,7 +978,27 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 			c := e.LiveChannel
 			base["id"] = c.ID
 			base["kind"] = "channel"
-			base["channel"] = object{"id": c.ID, "number": c.Number, "name": c.Name, "kind": "", "favorite": false, "artwork": []object{}}
+			channel := object{"id": c.ID, "number": c.Number, "name": c.Name, "kind": "", "favorite": false, "artwork": []object{}}
+			var art []object
+			if c.Current != nil {
+				for _, img := range c.Current.Images {
+					if granted, err := i.liveArtworkCached(r, token, 0, c.ID, []frontend.Image{img}, nil); err == nil {
+						art = append(art, granted...)
+					}
+				}
+			}
+			if len(art) == 0 {
+				art, _ = i.liveArtworkCached(r, token, 0, c.ID, c.Images, nil)
+				for _, image := range art {
+					// Guide logos are channel artwork. Here the same
+					// signed resource fills the shelf's landscape tile.
+					image["kind"] = "backdrop"
+				}
+			}
+			if len(art) > 0 {
+				channel["artwork"] = art
+			}
+			base["channel"] = channel
 		default:
 			continue
 		}
@@ -999,14 +1066,28 @@ func (i *instance) buildBootstrap(r *http.Request, v *frontend.Viewer, t string,
 	if e != nil {
 		return nil, e
 	}
-	heroes := heroesFromRows(rows, sources)
-	if len(heroes) < 6 {
+	var heroes []object
+	bannerTitle, bannerEnabled, firstRow := "", true, false
+	var bannerFilter func([]frontend.RatingKey) []frontend.RatingKey
+	if page, ok := i.host.ProfileRowPages.(interface {
+		FeaturedBanner(context.Context, *frontend.Viewer, frontend.Device) (string, func([]frontend.RatingKey) []frontend.RatingKey, bool, bool)
+	}); ok {
+		bannerTitle, bannerFilter, bannerEnabled, firstRow = page.FeaturedBanner(r.Context(), v, requestDevice(r))
+	}
+	if bannerEnabled {
+		candidates := rows
+		if firstRow {
+			candidates = rows[:min(1, len(rows))]
+		}
+		heroes = heroesFromRows(filterHeroRows(candidates, bannerFilter), sources)
+	}
+	if bannerEnabled && !firstRow && len(heroes) < 6 {
 		fill, err := i.heroFallback(r, v, t, heroes, sources)
 		if err != nil {
 			return nil, err
 		}
 		if len(fill) > 0 {
-			heroes = heroesFromRows(append(rows, fill...), sources)
+			heroes = heroesFromRows(filterHeroRows(append(rows, fill...), bannerFilter), sources)
 		}
 	}
 	viewer, err := i.viewerPolicyWire(r, v, requestDevice(r), avatar)
@@ -1015,7 +1096,7 @@ func (i *instance) buildBootstrap(r *http.Request, v *frontend.Viewer, t string,
 	}
 	viewer["spoilerFree"] = spoilerFree
 	appDoc := i.appearanceDocument()
-	navigation, err := i.screenNavigation(r, v)
+	navigation, err := i.screenNavigation(r.Context(), v, screenClient(r))
 	if err != nil {
 		return nil, err
 	}
@@ -1037,6 +1118,9 @@ func (i *instance) buildBootstrap(r *http.Request, v *frontend.Viewer, t string,
 		"rows":          rows,
 	}
 	if len(heroes) > 0 {
+		if bannerTitle != "" {
+			out["featuredBannerTitle"] = bannerTitle
+		}
 		out["heroes"] = heroes
 	}
 	return out, nil
@@ -1431,6 +1515,11 @@ func (i *instance) search(w http.ResponseWriter, r *http.Request) {
 			problem(w, http.StatusServiceUnavailable, "policy", "feature_unavailable")
 			return
 		}
+		if targetView != nil {
+			iq.SearchView = targetView.ID
+		} else if kindLibrary != 0 {
+			iq.SearchView = i.viewForLibrary(r, v, kindLibrary)
+		}
 		p, e = source.DescriptiveSearch(r.Context(), v, requestDevice(r), b.Query, iq)
 	case "fast":
 		if !scoped {
@@ -1737,4 +1826,9 @@ func (i *instance) viewForLibrary(r *http.Request, v *frontend.Viewer, lib front
 		}
 	}
 	return ""
+}
+
+// RowOffered determines which assembled rows Vela exposes under its settings.
+func RowOffered(settings map[string]any, kind string, purpose frontend.RowPurpose) bool {
+	return (offersFavorites(settings) || kind != "favorites") && (offersPlaylists(settings) || purpose != "playlist")
 }

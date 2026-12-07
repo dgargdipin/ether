@@ -24,10 +24,10 @@ type resolveIndexerLookup struct {
 
 func indexerLookupKey(q core.SourceQuery) string {
 	raw, _ := json.Marshal(struct {
-		Query, Category, Profile string
-		Lookup                   *core.SourceLookup
-		Skip, Only               []string
-	}{strings.TrimSpace(q.Query), strings.TrimSpace(q.Category), q.Profile, q.Lookup, q.SkipIndexers, q.OnlyIndexers})
+		Query, Category, Profile, CategoryKey string
+		Lookup                                *core.SourceLookup
+		Skip, Only                            []string
+	}{strings.TrimSpace(q.Query), strings.TrimSpace(q.Category), q.Profile, q.CategoryKey, q.Lookup, q.SkipIndexers, q.OnlyIndexers})
 	return "query:" + string(raw)
 }
 

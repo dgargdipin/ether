@@ -585,6 +585,12 @@ func TestRokuPlayContract(t *testing.T) {
 					}
 					return "/sessions/media/roku/master.m3u8?x=1", nil
 				},
+				SubtitleURLFunc: func(_ context.Context, _ frontend.SessionAccess, _ string, _ int, format string) (string, error) {
+					if format == "vtt" {
+						return "/sessions/media/roku/subtitles/2.vtt", nil
+					}
+					return "", nil
+				},
 			}
 			inst, err := (Jellyfin{MachineID: "roku"}).Mount(context.Background(), frontend.Host{Experience: lib, Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}, Sessions: sessions, Capabilities: frontendtest.Capabilities{}})
 			if err != nil {
@@ -617,8 +623,9 @@ func TestRokuPlayContract(t *testing.T) {
 						}
 					}
 				}
-				req := httptest.NewRequest("POST", "/Items/"+id+"/PlaybackInfo?IsPlayback=true&MediaSourceId="+id+"&AudioStreamIndex=1", strings.NewReader(`{"DeviceProfile":{"DirectPlayProfiles":[{"Type":"Video","Container":"mp4","VideoCodec":"h264","AudioCodec":"aac"}],"TranscodingProfiles":[{"Type":"Video","Container":"ts","Protocol":"hls","VideoCodec":"h264","AudioCodec":"aac"}]}}`))
+				req := httptest.NewRequest("POST", "/jellyfin/Items/"+id+"/PlaybackInfo?IsPlayback=true&MediaSourceId="+id+"&AudioStreamIndex=1", strings.NewReader(`{"DeviceProfile":{"DirectPlayProfiles":[{"Type":"Video","Container":"mp4","VideoCodec":"h264","AudioCodec":"aac"}],"TranscodingProfiles":[{"Type":"Video","Container":"ts","Protocol":"hls","VideoCodec":"h264","AudioCodec":"aac"}]}}`))
 				req.Header.Set("X-Emby-Token", "grant")
+				req.Header.Set("X-Emby-Client", "Jellyfin Roku")
 				w := httptest.NewRecorder()
 				inst.Handler().ServeHTTP(w, req)
 				if w.Code != 200 {
@@ -649,6 +656,9 @@ func TestRokuPlayContract(t *testing.T) {
 				}
 				for _, entry := range streams {
 					stream := entry.(map[string]any)
+					if stream["Type"] == "Subtitle" && stream["DeliveryUrl"] != "/sessions/media/roku/subtitles/2.vtt" {
+						t.Fatal("Roku rebases the subtitle URL onto /jellyfin", stream)
+					}
 					for _, field := range []string{"Type", "Codec", "Language"} {
 						if _, ok := stream[field].(string); !ok {
 							t.Fatal(stream)
@@ -664,7 +674,7 @@ func TestRokuPlayContract(t *testing.T) {
 					t.Fatal(info)
 				}
 				if mode != "directplay" {
-					if source["SupportsDirectPlay"] != false || source["TranscodingSubProtocol"] != "hls" || source["TranscodingUrl"] == nil {
+					if source["SupportsDirectPlay"] != false || source["TranscodingSubProtocol"] != "hls" || source["TranscodingUrl"] != "/sessions/media/roku/master.m3u8?x=1" {
 						t.Fatal(source)
 					}
 				} else if source["SupportsDirectPlay"] != true || source["Protocol"] != "File" {

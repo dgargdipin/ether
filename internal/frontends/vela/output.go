@@ -11,6 +11,35 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
+func setPlaybackDecisionReason(path object, decision frontend.Decision) {
+	reason, code := decision.Reason, decision.ReasonCode
+	if code == "" {
+		switch decision.Kind {
+		case frontend.DecisionDirectPlay:
+			code = "compatible_source"
+			if reason == "" {
+				reason = "The original source is compatible with this device."
+			}
+		case frontend.DecisionRemux:
+			code = "compatible_remux"
+			if reason == "" {
+				reason = "The server repackages the source for this playback path."
+			}
+		case frontend.DecisionTranscode:
+			code = "transcode_required"
+			if reason == "" {
+				reason = "The server converts the source for this playback path."
+			}
+		}
+	}
+	path["decisionReason"] = reason
+	if code != "" {
+		path["decisionReasonCode"] = code
+	} else {
+		delete(path, "decisionReasonCode")
+	}
+}
+
 // refreshOutput reads only existing sessions. Codec claims come from real init
 // bytes; planned and unused rungs never start work. The session must be
 // unpublished or a private snapshot; never hold the live UI lock here.
@@ -64,6 +93,11 @@ func (i *instance) refreshOutput(ctx context.Context, id string, s *playSession)
 		}
 		if !ok || hs == nil || path["transport"] != "hls" || url == "" {
 			continue
+		}
+		if master && path["id"] == s.plan["selectedPathId"] {
+			if d, ok := hs.(interface{ Decision() frontend.Decision }); ok {
+				setPlaybackDecisionReason(path, d.Decision())
+			}
 		}
 		if clock, ok := hs.(interface{ TimelineOrigin() time.Duration }); ok {
 			path["timelineOriginSeconds"] = clock.TimelineOrigin().Seconds()

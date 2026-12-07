@@ -838,7 +838,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		detailOnly := false
 		// Warm an eligible preference before reusing a different resume release.
 		if res != nil && m.rememberedReleaseMatchesTitle(ctx, res.Release, title) && payloadMatchesTitle(res.NZB, title) &&
-			m.preferenceAllows(session, res.Release.ID, nil) {
+			m.ownerPinAllows(session, res.Release.ID) && m.preferenceAllows(session, res.Release.ID, nil) {
 			fromResume = true
 			if reason == core.PrewarmDetail && !cachedMetadata {
 				// Reusing the remembered source skips Resolve/search. Recover only
@@ -1017,6 +1017,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				res = nil
 				continue
 			}
+			res = generation.res
 			m.RecordReleaseProbe(ctx, res.Release, res.NZB, generation.infoSnapshot())
 			burned := !cachedMetadata && !detailOnly && m.knownHardSubbed(ctx, generation)
 			if burned && m.hardSubtitleBlocked(ctx, res.Release) {

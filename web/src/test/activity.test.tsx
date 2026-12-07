@@ -210,6 +210,15 @@ function backend(
                   { purpose: "feed", hits: 4, grabs: 0 },
                   { purpose: "playback", hits: 3, grabs: 1 },
                 ],
+                requests: [
+                  { requestType: "feed", profile: "sonarr", route: "prowlarr", count: 4 },
+                  {
+                    requestType: "nzb_grab",
+                    profile: "sabnzbd",
+                    route: "prowlarr_redirect",
+                    count: 1,
+                  },
+                ],
               },
               week: { hits: 30, grabs: 2, purposes: [{ purpose: "feed", hits: 30, grabs: 2 }] },
               month: {
@@ -684,6 +693,11 @@ describe("Source statistics", () => {
     const byPurpose = screen.getByRole("list", { name: "API hits by purpose" });
     expect(byPurpose).toHaveTextContent("Release-feed polls");
     expect(byPurpose).toHaveTextContent("Playback searches");
+    const byIdentity = screen.getByRole("list", { name: "Requests by identity and route" });
+    expect(byIdentity).toHaveTextContent("Compatible with Sonarr · Release feed · Via Prowlarr");
+    expect(byIdentity).toHaveTextContent(
+      "Compatible with SABnzbd · NZB download · Via Prowlarr (redirected)",
+    );
     fireEvent.click(screen.getByRole("radio", { name: "This month" }));
     expect(screen.getByRole("list", { name: "API hits by purpose" })).toHaveTextContent(
       "Before this breakdown",

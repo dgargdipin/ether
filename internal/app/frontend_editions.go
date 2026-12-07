@@ -152,6 +152,10 @@ func (s surfaceEditions) Available(ctx context.Context, key core.RatingKey) (boo
 	return s.app.resolver.Available(ctx, key)
 }
 
+func (s surfaceEditions) VersionSourceUnavailable(item core.RatingKey, release core.Release) bool {
+	return s.app != nil && s.app.resolver != nil && s.app.resolver.VersionSourceUnavailable(item, release)
+}
+
 func (s surfaceEditions) VersionSlots(ctx context.Context, req core.ResolveRequest, max int, labels bool) ([]core.ReleaseVariant, error) {
 	if s.app == nil {
 		return nil, nil

@@ -39,9 +39,9 @@ it.each([false, true])("shows setup and attention status (problem=%s)", async (p
   });
   const card = await screen.findByRole("article", { name: "Plex Media Server Sync" });
   await waitFor(() => expect(within(card).getByRole("switch")).toBeEnabled());
-  expect(within(card).getByText(problem ? "Needs attention" : "Not set up")).toBeInTheDocument();
+  expect(within(card).getByText(problem ? "Needs attention" : "Off")).toBeInTheDocument();
   expect(
-    within(card).getByRole("link", {
+    within(card).getByRole(problem ? "link" : "button", {
       name: problem ? "Manage Plex Media Server Sync" : "Set up Plex Media Server Sync",
     }),
   ).toBeInTheDocument();
@@ -76,53 +76,47 @@ it("holds sibling switches during a Plex save and restores state after failure",
   expect(fake.state.config.plexServers?.enabled).toBe(true);
 });
 
-it("opens one management drawer from the summary without a second Plex tab and links mapped viewers", async () => {
+it("opens the Plex management tab and edits servers inline", async () => {
   renderApp("/services/overview");
   fireEvent.click(await screen.findByRole("link", { name: "Manage Plex Media Server Sync" }));
-  const manager = await screen.findByRole("dialog", {
-    name: "Sync watch state with your Plex servers",
-  });
-  expect(screen.queryByRole("tab", { name: "Plex Media Server Sync" })).toBeNull();
-  expect(within(manager).queryByRole("switch", { name: /enabled/ })).toBeNull();
-  const add = await within(manager).findByRole("button", { name: "Add server" });
-  expect(screen.getAllByRole("button", { name: "Add server" })).toHaveLength(1);
-  expect(
-    within(manager).getByText(/other Plex Media Servers you run alongside Ether/),
-  ).toBeInTheDocument();
-  expect(await within(manager).findByRole("link", { name: "Alex Rivera" })).toHaveAttribute(
+  expect(await screen.findByRole("tab", { name: "Plex Media Server Sync" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(await screen.findByRole("link", { name: "Alex Rivera" })).toHaveAttribute(
     "href",
     "/viewers/1/sign-in?signin=sync",
   );
-  fireEvent.click(add);
-  const editor = await screen.findByRole("dialog", { name: "Add server" });
-  expect(within(editor).getByLabelText("Address")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Add server" }));
+  expect(await screen.findByRole("region", { name: "Add server" })).toBeVisible();
+  expect(screen.getByLabelText("Address")).toBeInTheDocument();
+  expect(screen.queryByRole("dialog")).toBeNull();
 });
 
-it("keeps the legacy management URL on the same drawer while sync is off", async () => {
-  renderApp("/services/plexservers", {}, (f) => {
+it("starts Plex setup when both the integration and its server list are empty", async () => {
+  renderApp("/services/overview", {}, (f) => {
     f.state.config.plexServers = { enabled: false };
+    (f.state as unknown as { plexServers: unknown[] }).plexServers = [];
   });
-  const manager = await screen.findByRole("dialog", {
-    name: "Sync watch state with your Plex servers",
-  });
-  expect(await within(manager).findByRole("button", { name: "Add server" })).toBeEnabled();
-  expect(within(manager).getByRole("button", { name: "Sync now" })).toBeDisabled();
+  expect(screen.queryByRole("tab", { name: "Plex Media Server Sync" })).toBeNull();
+  const button = await screen.findByRole("button", { name: "Set up Plex Media Server Sync" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  const setup = await screen.findByRole("dialog", { name: "Set up Plex Media Server Sync" });
+  expect(within(setup).getByLabelText("Address")).toBeVisible();
 });
 
-it("refreshes the summary after removing a server in the one management drawer", async () => {
+it("refreshes Plex management after removing a server", async () => {
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
   renderApp("/services/overview");
   fireEvent.click(await screen.findByRole("link", { name: "Manage Plex Media Server Sync" }));
-  const manager = await screen.findByRole("dialog", {
-    name: "Sync watch state with your Plex servers",
-  });
-  fireEvent.click(await within(manager).findByRole("button", { name: "Edit" }));
-  const editor = await screen.findByRole("dialog", { name: "Edit Plex Media Server" });
+  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  const editor = await screen.findByRole("region", { name: "Edit Plex Media Server" });
   fireEvent.click(within(editor).getByRole("button", { name: "Remove server" }));
-  await within(manager).findByText("No Plex Media Servers yet.");
-  fireEvent.click(within(manager).getByRole("button", { name: "Close" }));
-  expect(
-    await screen.findByRole("link", { name: "Set up Plex Media Server Sync" }),
-  ).toBeInTheDocument();
+  await waitFor(() =>
+    expect(screen.queryByRole("tab", { name: "Plex Media Server Sync" })).toBeNull(),
+  );
+  const card = await screen.findByRole("article", { name: "Plex Media Server Sync" });
+  expect(within(card).getByText("Off")).toBeVisible();
   confirm.mockRestore();
 });

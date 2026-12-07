@@ -1277,6 +1277,9 @@ func payloadKey(rel core.Release) string {
 		if rel.Target.ExactFile != "" {
 			k += fmt.Sprintf("|exactFile:%q", rel.Target.ExactFile)
 		}
+		if rel.Target.FileSelector != nil {
+			k = rel.ScopedContentID(k)
+		}
 		if rel.Target.AllowNonVideo {
 			k += "|allowNonVideo"
 		}
@@ -1315,13 +1318,14 @@ func (s *Service) storedPayload(ctx context.Context, key string) (Payload, bool)
 
 func (s *Service) savePayload(ctx context.Context, p Payload) {
 	s.rememberCDNEdge(ctx, p)
-	s.rememberPayloadMeta(p)
+	now := s.now()
+	s.rememberPayloadMeta(p, now)
 	if s.db == nil || p.Key == "" {
 		return
 	}
 	_, err := s.db.ExecContext(context.WithoutCancel(ctx), `INSERT INTO debrid_payloads (release_key, payload, updated_at) VALUES (?, ?, ?)
 ON CONFLICT (release_key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`,
-		p.Key, string(p.Encode()), s.now().Unix())
+		p.Key, string(p.Encode()), now.Unix())
 	if err != nil {
 		s.log.Debug("debrid: save payload", "err", err)
 	}
@@ -1361,7 +1365,7 @@ func (s *Service) Acquire(ctx context.Context, rel core.Release) ([]byte, error)
 	base := Payload{Key: key, ReleaseID: rel.ID, InfoHash: hash, Magnet: magnet, Private: rel.Private, Target: rel.Target, Release: rel.Name}
 	choose := func(files []File) (File, error) {
 		s.recordTorrentFiles(ctx, rel, files)
-		return ChooseFile(files, rel.Target)
+		return chooseReleaseFile(files, rel)
 	}
 	if b, err, ok := s.followQueued(ctx, rel, entries, base, choose); ok {
 		return b, err
@@ -1735,6 +1739,8 @@ const queuedTTL = 6 * time.Hour
 // maxQueued bounds the queued-download memory (one entry per title).
 const maxQueued = 10_000
 
+const scopedQueuePrefix = "client-launch|"
+
 type queuedDownload struct {
 	hash, provider  string
 	providerName    string // display name, for messages
@@ -1749,6 +1755,9 @@ type queuedDownload struct {
 // queueKey identifies what a release is for (a movie, or one episode), so
 // one download is queued per title rather than one per candidate release.
 func queueKey(rel core.Release) string {
+	if rel.ScopedQueueKey != "" {
+		return scopedQueuePrefix + rel.ScopedQueueKey
+	}
 	ids := rel.TitleIDs
 	se := ""
 	if t := rel.Target; t != nil {
@@ -2012,6 +2021,12 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 	if len(entries) == 0 {
 		return nil, ErrNoProvider
 	}
+	if rel.ScopedQueueKey != "" {
+		if rel.Size <= 0 || rel.Size > rel.ScopedQueueLimit || rel.FileCount > 8 || len(rel.TorrentFiles) > 8 {
+			return nil, core.ErrReleaseRejected
+		}
+		s.refreshScopedQueue(ctx, rel, entries)
+	}
 	key := queueKey(rel)
 	now := s.now()
 	s.queuedMu.Lock()
@@ -2028,6 +2043,16 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 			return s.Acquire(ctx, rel) // follow the already-queued hash
 		}
 	}
+	if rel.ScopedQueueKey != "" {
+		// The scoped launch budget is shared across providers and viewers.
+		// Check under the same lock that claims the acquisition.
+		for key, q := range s.queued {
+			if strings.HasPrefix(key, scopedQueuePrefix) && now.Sub(q.at) < queuedTTL {
+				s.queuedMu.Unlock()
+				return nil, core.ErrScopedQueueBusy
+			}
+		}
+	}
 	// Claimed before the provider call, so concurrent plays of the title
 	// do not add it twice.
 	s.setQueuedLocked(key, queuedDownload{hash: hash, release: rel.Name, at: now})
@@ -2040,7 +2065,7 @@ func (s *Service) QueueDownload(ctx context.Context, rel core.Release) ([]byte, 
 	base := Payload{Key: payloadKey(rel), ReleaseID: rel.ID, InfoHash: hash, Magnet: magnet, Target: rel.Target, Release: rel.Name}
 	choose := func(files []File) (File, error) {
 		s.recordTorrentFiles(ctx, rel, files)
-		return ChooseFile(files, rel.Target)
+		return chooseReleaseFile(files, rel)
 	}
 	var errs []error
 	addDeferred := false

@@ -3,10 +3,11 @@ package trackprefs
 import (
 	"context"
 	"encoding/json"
+	"slices"
+	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
-	"testing"
 )
 
 func TestPolicyAndShowMemory(t *testing.T) {
@@ -107,8 +108,8 @@ func TestSubtitleModeSelectsATrackAndDoesNotFetch(t *testing.T) {
 	}
 	put("foreign-only", []string{"en"}, []string{"en"})
 	sel, err = s.Select(ctx, 4, key, info, "ja")
-	if err != nil || sel.Audio != 1 || sel.Subtitle != -1 {
-		t.Fatalf("matching audio %+v %v", sel, err)
+	if err != nil || sel.Audio != 1 || sel.Subtitle != 2 {
+		t.Fatalf("matching audio selects forced track %+v %v", sel, err)
 	}
 	put("foreign-only", []string{"ja"}, []string{"en"})
 	sel, err = s.Select(ctx, 4, key, info, "ja")
@@ -132,6 +133,155 @@ func TestSubtitleModeSelectsATrackAndDoesNotFetch(t *testing.T) {
 	sel, err = s.Select(ctx, 4, key, info, "ja")
 	if err != nil || sel.Subtitle != 3 {
 		t.Fatalf("explicit movie choice lost to off mode: %+v %v", sel, err)
+	}
+}
+
+func TestSubtitleModeMatrixAcrossAudioAndForcedTracks(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := New(db, Options{ServerLanguage: func() string { return "en-US" }})
+	key := core.EpisodeKey(4200, 1, 1)
+
+	buildStreams := func(audioLang, forcedCodec string) core.MediaInfo {
+		streams := []core.StreamInfo{
+			{Type: "audio", Language: audioLang, Codec: "eac3"},
+			{Type: "subtitle", Language: "en", Codec: "subrip"},
+		}
+		if forcedCodec != "" {
+			streams = append(streams, core.StreamInfo{Type: "subtitle", Language: "en", Codec: forcedCodec, Forced: true})
+		}
+		return core.MediaInfo{Streams: streams}
+	}
+
+	const (
+		noneSub   = -1
+		fullSub   = 1
+		forcedSub = 2
+	)
+	for _, tc := range []struct {
+		mode        string
+		audioLang   string
+		forcedCodec string
+		wantSub     int
+	}{
+		// off: understood audio stays off; foreign audio picks forced only.
+		{"off", "en", "", noneSub},
+		{"off", "en", "subrip", noneSub},
+		{"off", "en", "hdmv_pgs_subtitle", noneSub},
+		{"off", "no", "", noneSub},
+		{"off", "no", "subrip", forcedSub},
+		{"off", "no", "hdmv_pgs_subtitle", forcedSub},
+
+		// forced-only: picks forced track for both understood and foreign audio.
+		{"forced-only", "en", "", noneSub},
+		{"forced-only", "en", "subrip", forcedSub},
+		{"forced-only", "en", "hdmv_pgs_subtitle", forcedSub},
+		{"forced-only", "no", "", noneSub},
+		{"forced-only", "no", "subrip", forcedSub},
+		{"forced-only", "no", "hdmv_pgs_subtitle", forcedSub},
+
+		// foreign-only (#1156): understood audio picks forced track (text or image) and nothing else; foreign audio picks full subtitles.
+		{"foreign-only", "en", "", noneSub},
+		{"foreign-only", "en", "subrip", forcedSub},
+		{"foreign-only", "en", "hdmv_pgs_subtitle", forcedSub},
+		{"foreign-only", "no", "", fullSub},
+		{"foreign-only", "no", "subrip", fullSub},
+		{"foreign-only", "no", "hdmv_pgs_subtitle", fullSub},
+
+		// always: picks full subtitles for both understood and foreign audio.
+		{"always", "en", "", fullSub},
+		{"always", "en", "subrip", fullSub},
+		{"always", "en", "hdmv_pgs_subtitle", fullSub},
+		{"always", "no", "", fullSub},
+		{"always", "no", "subrip", fullSub},
+		{"always", "no", "hdmv_pgs_subtitle", fullSub},
+	} {
+		label := tc.mode + "/audio=" + tc.audioLang + "/forced=" + tc.forcedCodec
+		t.Run(label, func(t *testing.T) {
+			r := Default()
+			r.AudioLanguages = []string{"en"}
+			r.SubtitleLanguages = []string{"en"}
+			r.SubtitleMode = tc.mode
+			if err := s.PutRules(ctx, 9, r); err != nil {
+				t.Fatal(err)
+			}
+			info := buildStreams(tc.audioLang, tc.forcedCodec)
+			sel, err := s.Select(ctx, 9, key, info, tc.audioLang)
+			if err != nil || sel.Audio != 0 || sel.Subtitle != tc.wantSub {
+				t.Fatalf("Select() = (%+v, %v), want Audio=0 Subtitle=%d", sel, err, tc.wantSub)
+			}
+		})
+	}
+
+	// Language order and remembered show choices in foreign-only mode with understood audio.
+	r := Default()
+	r.AudioLanguages = []string{"en"}
+	r.SubtitleLanguages = []string{"fr", "en"}
+	r.SubtitleMode = "foreign-only"
+	if err := s.PutRules(ctx, 9, r); err != nil {
+		t.Fatal(err)
+	}
+	ordered := core.MediaInfo{Streams: []core.StreamInfo{
+		{Type: "audio", Language: "en"},
+		{Type: "subtitle", Language: "de", Codec: "subrip", Forced: true, Default: true},
+		{Type: "subtitle", Language: "en", Codec: "subrip", Forced: true},
+		{Type: "subtitle", Language: "fr", Codec: "hdmv_pgs_subtitle", Forced: true},
+		{Type: "subtitle", Language: "fr", Codec: "subrip"},
+	}}
+	if sel, err := s.Select(ctx, 9, key, ordered, "en"); err != nil || sel.Subtitle != 3 {
+		t.Fatalf("forced language order: got %+v (%v), want stream 3 (fr forced)", sel, err)
+	}
+	// Remembered Off wins over the forced track on later episodes of the show.
+	if err := s.Remember(ctx, 9, key, "subtitle", nil); err != nil {
+		t.Fatal(err)
+	}
+	if sel, err := s.Select(ctx, 9, core.EpisodeKey(4200, 1, 2), ordered, "en"); err != nil || sel.Subtitle != -1 {
+		t.Fatalf("remembered Off lost: got %+v (%v), want -1", sel, err)
+	}
+	// Remembered show choice wins over forced-only fallback.
+	if err := s.Remember(ctx, 9, key, "subtitle", &ordered.Streams[4]); err != nil {
+		t.Fatal(err)
+	}
+	if sel, err := s.Select(ctx, 9, core.EpisodeKey(4200, 1, 2), ordered, "en"); err != nil || sel.Subtitle != 4 {
+		t.Fatalf("remembered full track lost: got %+v (%v), want 4", sel, err)
+	}
+}
+
+func TestAutomaticSubtitleRulesMatchesForeignOnlyUnderstoodLanguages(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := New(db, Options{
+		ServerLanguage:   func() string { return "de" },
+		ProfileLanguages: func(context.Context, int64, core.RatingKey) []string { return []string{"es"} },
+	})
+	r := Default()
+	r.AudioLanguages = []string{"ja"}
+	r.SubtitleLanguages = []string{"en"}
+	r.SubtitleMode = "foreign-only"
+	if err := s.PutRules(ctx, 5, r); err != nil {
+		t.Fatal(err)
+	}
+	_, understood, _, err := s.AutomaticSubtitleRules(ctx, 5, core.MovieKey(10), "ja", Scope{})
+	if err != nil || !slices.Equal(understood, []string{"en"}) {
+		t.Fatalf("understood = %v (%v), want [en]", understood, err)
+	}
+	// With empty viewer audio & subtitle lists, ProfileLanguages fills understood audio just as selectRules does.
+	r = Default()
+	r.SubtitleMode = "foreign-only"
+	if err := s.PutRules(ctx, 6, r); err != nil {
+		t.Fatal(err)
+	}
+	_, understood, _, err = s.AutomaticSubtitleRules(ctx, 6, core.MovieKey(10), "ja", Scope{})
+	if err != nil || !slices.Equal(understood, []string{"es"}) {
+		t.Fatalf("profile understood = %v (%v), want [es]", understood, err)
 	}
 }
 

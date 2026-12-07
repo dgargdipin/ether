@@ -209,6 +209,9 @@ func (s *Service) PagingFilter(ctx context.Context, f core.Filter) (core.Filter,
 		return f, nil
 	}
 	input := s.snapshotFor(ctx)
+	if _, viewerRequest := discoveryMemoFrom(ctx); viewerRequest {
+		s.noteDiscoveryDemand()
+	}
 	movieMode := input.availability.ModeFor(hiddenMovies)
 	showMode := input.availability.ModeFor(hiddenShows)
 	f.DigitalDiscovery = movieMode == config.ModeDigital

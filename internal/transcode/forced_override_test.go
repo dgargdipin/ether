@@ -14,9 +14,6 @@ func TestForcedOverridePrecedence(t *testing.T) {
 	c := core.ClientCaps{Product: "Plex for Android (TV)", Platform: "Android", Device: "Xiaomi TV Box", VideoCodecs: []string{"hevc"}, AudioCodecs: []string{"truehd"}, MaxHeight: 1080, DVProfiles: []int{5, 8}}
 	o := core.ClientCapabilityOverride{Platform: "Android", Device: "Xiaomi TV Box", DolbyVision: &on, DolbyVisionProfiles: []int{5, 7, 8}}
 	normal := ApplyForcedOverrides(c, "", []core.ClientCapabilityOverride{o})
-	if !reflect.DeepEqual(normal, c) {
-		t.Fatalf("non-forced edit changed declarations: %+v", normal)
-	}
 	o.Force = true
 	got := ApplyForcedOverrides(c, "", []core.ClientCapabilityOverride{o})
 	want := c
@@ -24,6 +21,10 @@ func TestForcedOverridePrecedence(t *testing.T) {
 	want.DVProfiles = []int{5, 7, 8}
 	want.DVProfilesForced = true
 	want.ForcedOverrideApplied = true
+	want.OwnerPlayback = core.OwnerPlaybackCaps{DV: true, DVProfiles: true}
+	if !reflect.DeepEqual(normal, want) {
+		t.Fatalf("device edit without force: got %+v, want %+v", normal, want)
+	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("sparse force: got %+v, want %+v", got, want)
 	}

@@ -861,7 +861,10 @@ export function SourceEditor({
       ) : null}
 
       {onTab === "groups" && groups ? (
-        <section className="rounded-2xl border border-border bg-surface p-5">
+        <section className="space-y-3 rounded-2xl border border-border bg-surface p-5">
+          {source?.autoAddGuideTabs ? (
+            <p className="text-sm text-fg-muted">{t("Automatically adds new guide tabs")}</p>
+          ) : null}
           <ChannelGroups groups={groups} rules={draft} onChange={setRules} />
         </section>
       ) : null}

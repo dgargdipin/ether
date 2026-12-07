@@ -64,7 +64,7 @@ describe("Sources › Indexers identity rules", () => {
     await screen.findByRole("heading", { name: "How Ether identifies itself" }, WAIT);
     expect(screen.getByText("2 rules")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit Indexer One" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit Indexer One" })[0]!);
     const drawer = await screen.findByRole("dialog", { name: "Indexer One" }, WAIT);
     expect(
       within(drawer).getByText("Identifies as: Compatible with Sonarr (from rule: Indexer One)"),
@@ -92,7 +92,28 @@ describe("Sources › Indexers identity rules", () => {
     await waitFor(
       () =>
         expect(
-          within(drawer).getByText(/Capabilities answered using Compatible with Sonarr\./),
+          within(drawer).getByText(
+            /Capabilities answered using Compatible with Sonarr\. · Capabilities · Direct/,
+          ),
+        ).toBeInTheDocument(),
+      WAIT,
+    );
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit Indexer One" })[0]!);
+    const ixDrawer = await screen.findByRole("dialog", { name: "Indexer One" }, WAIT);
+    fireEvent.click(within(ixDrawer).getByRole("button", { name: /^Test$/ }));
+    await waitFor(
+      () =>
+        expect(
+          calls(fake, "POST", "/test/indexer").filter((c) => c.path === "/test/indexer"),
+        ).toHaveLength(1),
+      WAIT,
+    );
+    await waitFor(
+      () =>
+        expect(
+          within(ixDrawer).getByText("Identity: Compatible with Sonarr · Manual test · Direct"),
         ).toBeInTheDocument(),
       WAIT,
     );
@@ -124,7 +145,7 @@ describe("Sources › Indexers identity rules", () => {
     expect(screen.getByText("2 rules")).toBeInTheDocument();
 
     // Indexer drawer reflects the media-type split accurately instead of Default.
-    fireEvent.click(screen.getByRole("button", { name: "Edit Indexer One" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit Indexer One" })[0]!);
     const ixDrawer = await screen.findByRole("dialog", { name: "Indexer One" }, WAIT);
     expect(
       within(ixDrawer).getByText(

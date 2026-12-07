@@ -5,17 +5,23 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // deriveVideo evaluates the advertised direct-play alternatives before release
 // selection. Detailed codec predicates remain attached for playback planning.
-func deriveVideo(c *core.ClientCaps, p DeviceProfile) {
+func deriveVideo(c *core.ClientCaps, p DeviceProfile, android bool) {
 	declared := false
 	profileDV := false
 	profileDVEnhancement := false
 	height := 0
 	heightCond := ""
+	explicit := false
+	var decoderHeights map[string]int
+	if android {
+		decoderHeights = make(map[string]int)
+	}
 	for _, dp := range p.DirectPlayProfiles {
 		if !strings.EqualFold(dp.Type, "video") && dp.Type != "" {
 			continue
@@ -25,6 +31,7 @@ func deriveVideo(c *core.ClientCaps, p DeviceProfile) {
 			limit := 0
 			limitCond := ""
 			dvDeclared := false
+			hdrDeclared := false
 			ranges := map[string]bool{"SDR": true, "HDR10": true, "HDR10PLUS": true, "HLG": true, "DOVI": true, "DOVIWITHHDR10": true, "DOVIWITHHLG": true, "DOVIWITHSDR": true, "DOVIWITHEL": true, "DOVIWITHELHDR10PLUS": true}
 			for _, cp := range p.CodecProfiles {
 				if !strings.EqualFold(cp.Type, "video") || len(cp.ApplyConditions) > 0 {
@@ -54,6 +61,13 @@ func deriveVideo(c *core.ClientCaps, p DeviceProfile) {
 				}
 				for _, cond := range cp.Conditions {
 					prop, op := strings.ToLower(cond.Property), strings.ToLower(cond.Condition)
+					if android && (prop == "videolevel" || prop == "level") && (op == "lessthanequal" || op == "equals") {
+						level, _ := strconv.Atoi(cond.Value)
+						if h := clientreg.DecoderLevelHeight(codec, level); h > 0 && (limit == 0 || h < limit) {
+							limit = h
+							limitCond = fmt.Sprintf("%s %s %s", cond.Property, cond.Condition, cond.Value)
+						}
+					}
 					if (prop == "height" || prop == "videoheight" || prop == "width" || prop == "videowidth") && (op == "lessthanequal" || op == "equals") {
 						n, _ := strconv.Atoi(cond.Value)
 						if prop == "width" || prop == "videowidth" {
@@ -83,8 +97,9 @@ func deriveVideo(c *core.ClientCaps, p DeviceProfile) {
 					if prop != "videorangetype" && prop != "videorange" {
 						continue
 					}
-					if (op == "equals" || op == "equalsany") && strings.Contains(strings.ToUpper(cond.Value), "DOVI") {
-						dvDeclared = true
+					hdrDeclared = hdrDeclared || op == "equals" || op == "equalsany" || op == "notequals"
+					if op == "equals" || op == "equalsany" {
+						dvDeclared = dvDeclared || strings.Contains(strings.ToUpper(cond.Value), "DOVI")
 					}
 					for r := range ranges {
 						match := false
@@ -102,6 +117,22 @@ func deriveVideo(c *core.ClientCaps, p DeviceProfile) {
 					}
 				}
 			}
+			if android {
+				name := codec
+				if name == "h265" {
+					name = "hevc"
+				}
+				if previous, seen := decoderHeights[name]; !seen || (previous > 0 && (limit == 0 || limit > previous)) {
+					decoderHeights[name] = limit
+				}
+				explicit = explicit || limit > 0
+				if limit == 0 {
+					limit, limitCond = 1080, "Android mobile fallback"
+					if clientreg.UHDDecoder(codec) {
+						limit, limitCond = 2160, "direct-play decoder declaration"
+					}
+				}
+			}
 			// An unrestricted alternative makes the aggregate height unrestricted.
 			if limit == 0 {
 				height = -1
@@ -110,13 +141,21 @@ func deriveVideo(c *core.ClientCaps, p DeviceProfile) {
 				height = limit
 				heightCond = limitCond
 			}
-			if codec == "hevc" || codec == "h265" || codec == "av1" || codec == "vp9" {
+			if clientreg.UHDDecoder(codec) && (!android || hdrDeclared) {
 				c.HDR10 = c.HDR10 || ranges["HDR10"] || ranges["HDR10PLUS"] || ranges["HLG"] || (dvDeclared && (ranges["DOVIWITHHDR10"] || ranges["DOVIWITHHLG"]))
 				if codec == "hevc" || codec == "h265" {
 					profileDV = profileDV || (dvDeclared && (ranges["DOVI"] || ranges["DOVIWITHHDR10"] || ranges["DOVIWITHHLG"] || ranges["DOVIWITHSDR"] || ranges["DOVIWITHEL"] || ranges["DOVIWITHELHDR10PLUS"]))
 					profileDVEnhancement = profileDVEnhancement || (dvDeclared && (ranges["DOVIWITHEL"] || ranges["DOVIWITHELHDR10PLUS"]))
 				}
 			}
+		}
+	}
+	for codec, limit := range decoderHeights {
+		if limit > 0 {
+			if c.VideoMaxHeights == nil {
+				c.VideoMaxHeights = make(map[string]int)
+			}
+			c.VideoMaxHeights[codec] = limit
 		}
 	}
 	c.DolbyVision = c.DolbyVision || profileDV
@@ -130,7 +169,7 @@ func deriveVideo(c *core.ClientCaps, p DeviceProfile) {
 		}
 	}
 	if declared {
-		c.ExplicitMaxHeight = true
+		c.ExplicitMaxHeight = c.ExplicitMaxHeight || !android || (explicit && height <= 1080)
 		if height > 0 && (c.MaxHeight == 0 || height < c.MaxHeight) {
 			c.MaxHeight = height
 			if heightCond != "" {

@@ -959,6 +959,11 @@ func TestConcurrentStress(t *testing.T) {
 		t.Fatalf("%d Gets returned data that was never Put for that key", n)
 	}
 	checkInvariants(t, c)
+	// Unlinks the stress run queued can still be pending: finish them before
+	// comparing the disk with the index.
+	c.evictMu.Lock()
+	c.drainPendingUnlinks()
+	c.evictMu.Unlock()
 	if du, n := diskUsage(t, c); du != mustUsed(c) || n != c.segCountSafe() {
 		t.Fatalf("disk=%d,%d index=%d,%d", du, n, mustUsed(c), c.segCountSafe())
 	}

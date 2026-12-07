@@ -76,6 +76,10 @@ func (p *fakeVariantPlayback) PrepareVariant(_ context.Context, u *core.User, k 
 	return ps, nil
 }
 
+func (p *fakeVariantPlayback) PrepareExactVariant(ctx context.Context, u *core.User, k core.RatingKey, caps core.ClientCaps, release string) (*core.PlaySession, error) {
+	return p.PrepareVariant(ctx, u, k, caps, release)
+}
+
 // resumedFact is the test double for playback.Manager.ResumedTracks: one
 // probe per viewer and title. It does not apply profile, source, or block
 // policy; the playback package tests those gates.
@@ -429,7 +433,7 @@ func TestVariantPartDirectPlay(t *testing.T) {
 	}
 }
 
-func TestVariantFallsBackWithoutVariantPlayback(t *testing.T) {
+func TestExplicitVariantDoesNotFallBackWithoutVariantPlayback(t *testing.T) {
 	plain := newFakePlayback(sampleInfo)
 	f := newVariantFixture(t, plain)
 	f.get(t, "/library/metadata/"+fightClub.Key.String())
@@ -437,8 +441,8 @@ func TestVariantFallsBackWithoutVariantPlayback(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
-	if plain.prepared != 1 {
-		t.Errorf("fallback prepared=%d, want 1 (normal Prepare)", plain.prepared)
+	if plain.prepared != 0 {
+		t.Errorf("explicit version prepared %d automatic sources", plain.prepared)
 	}
 }
 

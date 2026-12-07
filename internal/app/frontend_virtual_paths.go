@@ -12,6 +12,7 @@ import (
 )
 
 type surfaceVirtualPaths struct {
+	background *appWork
 	experience frontend.Experience
 	base       func(context.Context, *http.Request) (string, error)
 	enabled    func() bool
@@ -74,12 +75,14 @@ func (s surfaceVirtualPaths) scheduleIndex(viewer *core.Viewer, device core.Devi
 	}
 	s.index.filling = stamp
 	copied := *viewer
+	if !s.background.start(func(ctx context.Context) { s.fillIndex(ctx, &copied, device, stamp) }) {
+		s.index.filling = ""
+	}
 	s.index.mu.Unlock()
-	go s.fillIndex(&copied, device, stamp)
 }
 
-func (s surfaceVirtualPaths) fillIndex(viewer *core.Viewer, device core.Device, stamp string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+func (s surfaceVirtualPaths) fillIndex(parent context.Context, viewer *core.Viewer, device core.Device, stamp string) {
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	full, err := experience.IndexVirtualPaths(ctx, s.virtualPathCatalog(), viewer, device)
 	s.index.mu.Lock()

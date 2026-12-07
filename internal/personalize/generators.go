@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/state"
 )
 
 // generator proposes candidate rows of one kind.
@@ -138,13 +139,18 @@ func (e *Engine) continueItems(ctx context.Context, user *core.User, limit int) 
 
 // continueFrom resolves in-progress statuses to Continue Watching items.
 func (e *Engine) continueFrom(ctx context.Context, sts []core.WatchStatus) []candItem {
-	keys := make([]core.RatingKey, len(sts))
-	for i, ws := range sts {
-		keys[i] = ws.Key
+	keys := make([]core.RatingKey, 0, len(sts))
+	for _, ws := range sts {
+		if !state.ContinueFinished(ws) {
+			keys = append(keys, ws.Key)
+		}
 	}
 	preloadTitles(ctx, e.catalog, keys)
 	var out []candItem
 	for i, ws := range sts {
+		if state.ContinueFinished(ws) {
+			continue
+		}
 		t, err := e.catalog.Get(ctx, ws.Key)
 		if err != nil || t == nil {
 			continue
@@ -154,6 +160,24 @@ func (e *Engine) continueFrom(ctx context.Context, sts []core.WatchStatus) []can
 			reason = fmt.Sprintf("%d%% watched", int(math.Round(100*float64(ws.ViewOffset)/float64(ws.Duration))))
 		}
 		out = append(out, candItem{t: *t, base: rankScore(i, len(sts)), qual: quality(t), reason: reason})
+	}
+	return out
+}
+
+// oneResumePerShow keeps the newest eligible episode after viewer and
+// library filters have run. The candidates follow watch-state recency.
+func oneResumePerShow(items []candItem) []candItem {
+	seen := map[core.RatingKey]bool{}
+	out := items[:0]
+	for _, item := range items {
+		show := item.t.EpisodeShowKey()
+		if show != 0 {
+			if seen[show] {
+				continue
+			}
+			seen[show] = true
+		}
+		out = append(out, item)
 	}
 	return out
 }

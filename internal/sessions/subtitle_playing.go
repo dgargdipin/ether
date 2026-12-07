@@ -56,7 +56,7 @@ func (b *Broker) currentSubtitleSession(ctx context.Context, a frontend.SessionA
 // isCurrentStartedSource checks a session snapshot against the current owner.
 func (b *Broker) isCurrentStartedSource(s *brokerSession) bool {
 	return !s.live && !s.queued && !s.outgoing && s.format != "" &&
-		b.owners.isCurrent("broker", s.public.ViewerID, s.clientID, s.public.Item, s.playbackID, s.playID)
+		b.owners.isCurrent(s.ownerSurface(), s.public.ViewerID, s.clientID, s.public.Item, s.playbackID, s.playID)
 }
 
 func (s *brokerSession) matchesMediaSource(handle string, defaultSource bool) bool {

@@ -111,4 +111,86 @@ describe("Catalog title drawer", () => {
     fireEvent.click(within(drawer).getByRole("radio", { name: /All countries/ }));
     await waitFor(() => expect(within(drawer).getByText(/Cannes/)).toBeInTheDocument());
   });
+
+  it("uploads a manual NZB on a movie title page and surfaces it in Availability", async () => {
+    const { fake } = renderAppWith(`/catalog?title=${movie.key}`, respond);
+    const drawer = await screen.findByRole("dialog", { name: "Glass Orchard" });
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Metadata" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add NZB" }));
+
+    const addDrawer = await screen.findByRole("dialog", { name: "Add NZB" });
+    expect(within(addDrawer).getByText("Glass Orchard (2026)")).toBeInTheDocument();
+
+    const fileInput = within(addDrawer).getByLabelText(/^NZB file/);
+    const badFile = new File(["not xml"], "broken.nzb", { type: "application/x-nzb" });
+    fireEvent.change(fileInput, { target: { files: [badFile] } });
+    fireEvent.click(within(addDrawer).getByRole("button", { name: "Add NZB" }));
+    expect(await within(addDrawer).findByRole("alert")).toHaveTextContent(
+      "file is not a valid NZB",
+    );
+
+    const nzbXml =
+      '<nzb><file subject="8f4a9b2c1d0e.mkv" poster="p"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="4294967296" number="1">seg-movie-1@example</segment></segments></file></nzb>';
+    const goodFile = new File([nzbXml], "8f4a9b2c1d0e{secret}.nzb", {
+      type: "application/x-nzb",
+    });
+    fireEvent.change(fileInput, { target: { files: [goodFile] } });
+    fireEvent.change(within(addDrawer).getByLabelText(/Release name \(optional\)/), {
+      target: { value: "Glass.Orchard.2026.1080p.WEB-DL.DDP5.1.H265-GRP" },
+    });
+    fireEvent.click(within(addDrawer).getByRole("button", { name: "Add NZB" }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add NZB" })).not.toBeInTheDocument(),
+    );
+    expect(calls(fake, "POST", "/releases/nzb")).toHaveLength(2);
+
+    const tabs = within(drawer).getByRole("tablist", { name: "Title sections" });
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Availability" }));
+    expect(
+      await within(drawer).findByText("Glass.Orchard.2026.1080p.WEB-DL.DDP5.1.H265-GRP"),
+    ).toBeInTheDocument();
+    expect(within(drawer).getByText(/Library/)).toBeInTheDocument();
+  });
+
+  it("uploads a manual NZB for a specific episode from the episode actions menu", async () => {
+    const { fake } = renderAppWith(`/catalog?title=${show.key}`, respond);
+    const drawer = await screen.findByRole("dialog", { name: "Harbor Lights" });
+    const tabs = within(drawer).getByRole("tablist", { name: "Title sections" });
+
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Episodes" }));
+    const epRow = await within(drawer).findByRole("button", { name: /Part 2/ });
+    fireEvent.click(epRow);
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "More actions" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add NZB" }));
+
+    const addDrawer = await screen.findByRole("dialog", { name: "Add NZB" });
+    expect(within(addDrawer).getByText("Harbor Lights S2 · E2 · Part 2")).toBeInTheDocument();
+
+    const epNzb =
+      '<nzb><file subject="Harbor.Lights.S02E02.mkv" poster="p"><groups><group>alt.binaries.tv</group></groups><segments><segment bytes="1073741824" number="1">seg-ep-2@example</segment></segments></file></nzb>';
+    const fileInput = within(addDrawer).getByLabelText(/^NZB file/);
+    fireEvent.change(fileInput, {
+      target: {
+        files: [
+          new File([epNzb], "Harbor.Lights.S02E02.1080p.WEB-DL.H264.nzb", {
+            type: "application/x-nzb",
+          }),
+        ],
+      },
+    });
+    fireEvent.click(within(addDrawer).getByRole("button", { name: "Add NZB" }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Add NZB" })).not.toBeInTheDocument(),
+    );
+    expect(calls(fake, "POST", "/releases/nzb")).toHaveLength(1);
+
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Availability" }));
+    expect(
+      await within(drawer).findByText("Harbor.Lights.S02E02.1080p.WEB-DL.H264"),
+    ).toBeInTheDocument();
+  });
 });

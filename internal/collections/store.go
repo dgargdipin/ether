@@ -98,7 +98,6 @@ type specRow struct {
 	owner     int64
 	spec      core.CollectionSpec
 	rawSpec   string
-	enabled   bool
 	createdAt time.Time
 	updatedAt time.Time
 	lastBuilt time.Time
@@ -134,7 +133,6 @@ func (r *specRow) view() core.CollectionSpec {
 	s.ID = r.publicID()
 	s.BuiltIn = r.builtin
 	s.OwnerUserID = r.owner
-	s.Enabled = r.enabled
 	s.RatingKey = r.key().String()
 	s.ItemCount = r.itemCount
 	s.Warnings = append([]string(nil), r.warnings...)
@@ -151,14 +149,14 @@ func (r *specRow) view() core.CollectionSpec {
 	return s
 }
 
-const specCols = `id,slug,builtin,owner_user_id,spec_json,enabled,created_at,updated_at,last_built_at,item_count,warnings_json,build_hash,changed_at`
+const specCols = `id,slug,builtin,owner_user_id,spec_json,created_at,updated_at,last_built_at,item_count,warnings_json,build_hash,changed_at`
 
 func scanSpecRow(sc interface{ Scan(...any) error }, extra ...any) (*specRow, error) {
 	var r specRow
-	var builtin, enabled int
+	var builtin int
 	var specJSON, warnJSON string
 	var created, updated, built, changed int64
-	dest := []any{&r.id, &r.slug, &builtin, &r.owner, &specJSON, &enabled, &created, &updated, &built,
+	dest := []any{&r.id, &r.slug, &builtin, &r.owner, &specJSON, &created, &updated, &built,
 		&r.itemCount, &warnJSON, &r.buildHash, &changed}
 	if err := sc.Scan(append(dest, extra...)...); err != nil {
 		return nil, err
@@ -168,7 +166,6 @@ func scanSpecRow(sc interface{ Scan(...any) error }, extra ...any) (*specRow, er
 	}
 	r.rawSpec = specJSON
 	r.builtin = builtin != 0
-	r.enabled = enabled != 0
 	r.createdAt = unixStamp(created)
 	r.updatedAt = unixStamp(updated)
 	r.lastBuilt = unixStamp(built)
@@ -233,6 +230,7 @@ func (s *Service) loadRows(ctx context.Context) ([]*specRow, error) {
 }
 
 func (s *Service) forgetRowMemo(ctx context.Context) {
+	reqmemo.Forget(ctx, fmt.Sprintf("ether-row-specs:%p", s))
 	reqmemo.Forget(ctx, fmt.Sprintf("collections-rows:%p", s))
 	reqmemo.ForgetPrefix(ctx, fmt.Sprintf("collections-name-candidates:%p:", s))
 	reqmemo.ForgetPrefix(ctx, fmt.Sprintf("collections-lastchance:%p:", s))
@@ -436,6 +434,7 @@ func specJSON(sp core.CollectionSpec) (string, error) {
 	// Server-maintained fields are columns, not part of the document.
 	sp.ID, sp.UpdatedAt, sp.LastBuiltAt, sp.ItemCount = "", nil, nil, 0
 	sp.BuiltIn, sp.RatingKey, sp.Warnings, sp.OwnerUserID = false, "", nil, 0
+	sp.RowPluginID, sp.RowPluginName, sp.Updates = "", "", ""
 	b, err := json.Marshal(sp)
 	return string(b), err
 }
@@ -468,9 +467,9 @@ func (s *Service) insertSpecTx(ctx context.Context, tx *sql.Tx, sp core.Collecti
 		return 0, err
 	}
 	now := s.now().Unix()
-	args := append([]any{id, owner, store.BoolInt(sp.Enabled), now, now}, specDocumentArgs(js)...)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO collections_specs(id,slug,builtin,owner_user_id,enabled,created_at,updated_at,spec_json,browse_group,browse_rank,browse_type,browse_mode)
-		VALUES(?, '', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args...); err != nil {
+	args := append([]any{id, owner, now, now}, specDocumentArgs(js)...)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO collections_specs(id,slug,builtin,owner_user_id,created_at,updated_at,spec_json,browse_group,browse_rank,browse_type,browse_mode)
+		VALUES(?, '', 0, ?, ?, ?, ?, ?, ?, ?, ?)`, args...); err != nil {
 		return 0, err
 	}
 	return id, nil
@@ -493,8 +492,8 @@ func (s *Service) writeSpecUpdate(ctx context.Context, id int64, sp core.Collect
 	if err != nil {
 		return err
 	}
-	q := `UPDATE collections_specs SET ` + specDocumentColumns + `,enabled=?,updated_at=?`
-	args := append(specDocumentArgs(js), store.BoolInt(sp.Enabled), s.now().Unix())
+	q := `UPDATE collections_specs SET ` + specDocumentColumns + `,updated_at=?`
+	args := append(specDocumentArgs(js), s.now().Unix())
 	if setWarnings {
 		wj, _ := json.Marshal(warnings)
 		if warnings == nil {
@@ -509,8 +508,8 @@ func (s *Service) writeSpecUpdate(ctx context.Context, id int64, sp core.Collect
 	q += ` WHERE id=?`
 	args = append(args, id)
 	if expected != nil {
-		q += ` AND spec_json=? AND enabled=?`
-		args = append(args, expected.rawSpec, store.BoolInt(expected.enabled))
+		q += ` AND spec_json=?`
+		args = append(args, expected.rawSpec)
 	}
 	res, err := s.db.ExecContext(ctx, q, args...)
 	if err != nil {
@@ -525,7 +524,19 @@ func (s *Service) writeSpecUpdate(ctx context.Context, id int64, sp core.Collect
 	return nil
 }
 
+// SetCollectionPageCleanup wires the page engine before the collection service is served.
+func (s *Service) SetCollectionPageCleanup(run func(context.Context, func() error) error) {
+	s.withCollectionPageCleanup = run
+}
+
 func (s *Service) deleteRow(ctx context.Context, id int64) error {
+	if s.withCollectionPageCleanup != nil {
+		return s.withCollectionPageCleanup(ctx, func() error { return s.deleteRowTx(ctx, id, true) })
+	}
+	return s.deleteRowTx(ctx, id, false)
+}
+
+func (s *Service) deleteRowTx(ctx context.Context, id int64, prunePages bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -540,6 +551,16 @@ func (s *Service) deleteRow(ctx context.Context, id int64) error {
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=?`, id); err != nil {
 		return err
+	}
+	if prunePages {
+		if err := pruneCollectionPageRows(ctx, tx, func(src core.RowSource) bool {
+			return src.ReferencesCollection(func(ref string) bool {
+				n, err := strconv.ParseInt(strings.TrimSpace(ref), 10, 64)
+				return err == nil && n == id
+			})
+		}); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -714,7 +735,7 @@ func specFromFilter(c core.Collection) core.CollectionSpec {
 	sp := core.CollectionSpec{
 		Name: c.Title, Description: c.Summary, MediaType: MediaMixed,
 		Sources: []core.CollectionSource{{Kind: "catalog"}}, Match: MatchAll,
-		Refresh: RefreshLive, Enabled: true, Sort: string(c.Sort), SortDesc: c.Sort != core.SortTitle,
+		Refresh: RefreshLive, Sort: string(c.Sort), SortDesc: c.Sort != core.SortTitle,
 		Artwork:      core.CollectionArtwork{Mode: "auto"},
 		BrowseInApps: true,
 	}

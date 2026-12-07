@@ -38,6 +38,12 @@ func (m *Manager) sessionFitsSelection(s *session, caps core.ClientCaps, prefer 
 			return false
 		}
 	}
+	if !exact && isAutoVersionSelector(prefer) {
+		req := core.ResolveRequest{Title: s.title, Client: caps, User: &s.user, Prefer: prefer}
+		if !m.ownerPinAllowsRequest(req, g.releaseID()) || !m.preferenceAllows(s, g.releaseID(), nil) {
+			return false
+		}
+	}
 	if caps.QualityRuleMaxHeight > 0 && g.res != nil {
 		g.mu.Lock()
 		exceeds := exceedsRuleHeight(caps.QualityRuleMaxHeight, g.res.Release, g.info)

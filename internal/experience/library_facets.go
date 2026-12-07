@@ -274,7 +274,7 @@ func (s *Service) FilterFacets(ctx context.Context, viewer *core.Viewer, device 
 					}
 					return values, err
 				}
-				if lib.Source == core.LibraryCatalog {
+				if lib.Source == core.LibraryCatalog || lib.Source == core.LibraryCollection {
 					values, _, err := s.filterLibraryFacets(ctx, viewer, lib, queryName)
 					if len(values) > 256 {
 						values = values[:256]

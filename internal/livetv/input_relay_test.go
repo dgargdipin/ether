@@ -255,6 +255,10 @@ func TestFFmpegArgvCarriesNoProviderURLOrHeaders(t *testing.T) {
 					// A continuous encoder's raw frames, never provider data.
 					continue
 				}
+				if i >= 2 && args[i-2] == "-f" && args[i-1] == "lavfi" {
+					// A synthetic source (the startup feature probe), never provider data.
+					continue
+				}
 				inputs = append(inputs, args[i+1])
 				if args[0] == "ffprobe" && contains(args, "-show_streams") {
 					analysis = true

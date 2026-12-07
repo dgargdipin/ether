@@ -1,6 +1,6 @@
 import { fireEvent, screen, waitFor, within, cleanup } from "@testing-library/react";
 import { afterEach, it, expect } from "vitest";
-import { renderApp } from "./harness";
+import { calls, renderApp } from "./harness";
 afterEach(cleanup);
 it.each([
   "Trakt",
@@ -22,15 +22,13 @@ it.each([
     f.state.config.trakt.enabled = false;
     f.state.config.simkl = { enabled: false, clientId: "", clientSecret: "" };
     f.state.config.llm.enabled = false;
+    f.state.config.llm.model = "";
     f.state.config.openSubtitles.enabled = false;
     f.state.config.subdl.enabled = false;
     f.state.config.subsource.enabled = false;
     f.state.config.markers = { theIntroDb: false, apiKey: "" };
   });
-  const toggle =
-    name === "TMDB"
-      ? await screen.findByRole("button", { name: "Set up TMDB" })
-      : await screen.findByRole("switch", { name: name + " enabled" });
+  const toggle = await screen.findByRole("switch", { name: name + " enabled" });
   await waitFor(() => expect(toggle).toBeEnabled());
   fireEvent.click(toggle);
   const dialog = await screen.findByRole("dialog");
@@ -58,6 +56,21 @@ it.each([
   };
   cleanup();
   renderApp("/services/" + routes[name], {}, (f) => {
+    if (name === "OMDb and MDBList") {
+      const fetch = f.fetch;
+      f.fetch = (input, init) =>
+        String(input).endsWith("/discovery/ratings/settings")
+          ? Promise.resolve(
+              Response.json({
+                enabled: true,
+                provider: "omdb",
+                apiKey: "[configured]",
+                backupProvider: "",
+                backupApiKey: "",
+              }),
+            )
+          : fetch(input, init);
+    }
     f.state.config.trakt.enabled = true;
     f.state.config.simkl = { enabled: true, clientId: "", clientSecret: "" };
     f.state.config.llm.enabled = true;
@@ -88,7 +101,7 @@ it.each([
   await waitFor(() =>
     expect(
       screen.getByRole("tab", {
-        name: name === "OMDb and MDBList" ? "Ratings" : name,
+        name,
       }),
     ).toHaveAttribute("aria-selected", "true"),
   );
@@ -139,13 +152,12 @@ it("keeps the TMDB overview switch editable when the environment owns the key", 
     f.state.config.catalog.tmdbKey = "";
     f.state.config.catalog.tmdbDisabled = true;
   });
-  const manage = await screen.findByRole("link", { name: "Manage TMDB" });
-  const toggle = screen.getByRole("switch", { name: "TMDB enabled" });
-  expect(toggle).toBeEnabled();
+  const toggle = await screen.findByRole("switch", { name: "TMDB enabled" });
+  await waitFor(() => expect(toggle).toBeEnabled());
   expect(toggle).not.toBeChecked();
   fireEvent.click(toggle);
   await waitFor(() => expect(fake.state.config.catalog.tmdbDisabled).toBe(false));
-  fireEvent.click(manage);
+  fireEvent.click(await screen.findByRole("link", { name: "Manage TMDB" }));
   expect(await screen.findByLabelText("TMDB API key")).toBeDisabled();
 });
 
@@ -182,10 +194,238 @@ it("enables and disables MDBList and Ratings from /services/overview", async () 
   );
 });
 
-it("opens MDBList setup drawer when routed to /services/mdblist while disabled", async () => {
+it("offers setup on Overview when a disabled integration URL is opened", async () => {
   renderApp("/services/mdblist", {}, (f) => {
     f.state.config.mdblist = { enabled: false };
   });
-  const dialog = await screen.findByRole("dialog");
-  expect(within(dialog).getByRole("button", { name: "Save and enable" })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: "Set up MDBList" })).toBeInTheDocument();
+  expect(screen.queryByRole("tab", { name: "MDBList" })).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("configures, pauses and resumes TheTVDB without discarding the key", async () => {
+  const { fake } = renderApp("/services");
+  const setup = await screen.findByRole("button", { name: "Set up TheTVDB" });
+  await waitFor(() => expect(setup).toBeEnabled());
+  fireEvent.click(setup);
+  const drawer = await screen.findByRole("dialog", { name: "Set up TheTVDB" });
+  fireEvent.change(within(drawer).getByLabelText("TheTVDB API key"), {
+    target: { value: "tvdb-key" },
+  });
+  fireEvent.click(within(drawer).getByRole("button", { name: "Save and enable" }));
+  fireEvent.click(await screen.findByRole("link", { name: "Manage TheTVDB" }));
+  expect(await screen.findByRole("tab", { name: "TheTVDB" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  const on = await screen.findByRole("switch", { name: "TheTVDB account enabled" });
+  await waitFor(() => expect(on).toBeEnabled());
+  fireEvent.click(on);
+  const off = await screen.findByRole("switch", { name: "TheTVDB enabled" });
+  await waitFor(() => expect(off).not.toBeChecked());
+  expect(fake.state.config.catalog.tvdbKey).toBe("••••");
+  expect(calls(fake, "PUT", "/config/catalog").at(-1)?.body).toEqual({ tvdbDisabled: true });
+  expect(screen.queryByRole("tab", { name: "TheTVDB" })).toBeNull();
+  await waitFor(() => expect(off).toBeEnabled());
+  fireEvent.click(off);
+  expect(await screen.findByRole("link", { name: "Manage TheTVDB" })).toBeVisible();
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("manages multiple Radarr instances inline, and hides the tab after the last is removed", async () => {
+  const { fake } = renderApp("/services");
+  fireEvent.click(await screen.findByRole("link", { name: "Manage Radarr" }));
+  expect(await screen.findByRole("tab", { name: "Radarr" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  const home = within(await screen.findByRole("region", { name: "Home server" }));
+  expect(home.getByLabelText("Name")).toHaveValue("Home server");
+  expect(home.queryByRole("button", { name: /Manage/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Add Radarr" }));
+  const add = within(screen.getByRole("region", { name: "Add Radarr" }));
+  fireEvent.change(add.getByLabelText("Name"), { target: { value: "Movies archive" } });
+  fireEvent.change(add.getByLabelText("Server URL"), { target: { value: "http://archive:7878" } });
+  fireEvent.change(add.getByLabelText("API key"), { target: { value: "arr-key" } });
+  fireEvent.click(add.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("region", { name: "Movies archive" })).toBeVisible();
+  expect(home.getByLabelText("Name")).toBeVisible();
+  for (const name of ["Movies archive", "Home server"]) {
+    const row = within(screen.getByRole("region", { name }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(row.getByLabelText("Name")).toHaveValue(name);
+    fireEvent.click(row.getByRole("button", { name: "Remove connection" }));
+    fireEvent.click(row.getByRole("button", { name: "Remove connection" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name })).toBeNull());
+  }
+  const setup = await screen.findByRole("button", { name: "Set up Radarr" });
+  expect(screen.queryByRole("tab", { name: "Radarr" })).toBeNull();
+  fireEvent.click(setup);
+  expect(await screen.findByRole("dialog", { name: "Set up Radarr" })).toBeVisible();
+  expect(calls(fake, "DELETE", "/arr-integrations/")).toHaveLength(2);
+});
+
+it("opens a catalogue plugin and PosterFlow as integration tabs", async () => {
+  renderApp("/services");
+  for (const name of ["Open Library", "PosterFlow"]) {
+    fireEvent.click(await screen.findByRole("link", { name: `Manage ${name}` }));
+    expect(await screen.findByRole("heading", { name })).toBeVisible();
+    expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getAllByRole("tab", { name: "Overview" })[0]!);
+  }
+});
+
+it("defaults a new Arr connection to read only and saves only the editable settings", async () => {
+  const { fake } = renderApp("/services");
+  fireEvent.click(await screen.findByRole("link", { name: "Manage Radarr" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Add Radarr" }));
+  const add = within(screen.getByRole("region", { name: "Add Radarr" }));
+  expect(add.getByRole("button", { name: "Connection mode" })).toHaveTextContent("Read only");
+  expect(add.queryByLabelText("Ether URL for live updates")).toBeNull();
+  expect(add.getByLabelText("Path in Radarr")).not.toBeVisible();
+  fireEvent.change(add.getByLabelText("Name"), { target: { value: "Read-only library" } });
+  fireEvent.change(add.getByLabelText("Server URL"), { target: { value: "http://archive:7878" } });
+  fireEvent.change(add.getByLabelText("API key"), { target: { value: "arr-key" } });
+  fireEvent.click(add.getByRole("button", { name: "Save" }));
+  const row = within(await screen.findByRole("region", { name: "Read-only library" }));
+  fireEvent.click(row.getByRole("button", { name: "Connection mode" }));
+  fireEvent.click(await screen.findByRole("option", { name: "Full integration" }));
+  fireEvent.click(row.getByText("Advanced", { selector: "summary" }));
+  fireEvent.change(row.getByLabelText("Ether URL for live updates"), {
+    target: { value: "http://ether:32400" },
+  });
+  fireEvent.click(row.getByRole("button", { name: "Load options" }));
+  await waitFor(() => expect(row.getByRole("button", { name: "Quality profile" })).toBeEnabled());
+  fireEvent.click(row.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(calls(fake, "PUT", "/arr-integrations/")).toHaveLength(1));
+  const payload = calls(fake, "PUT", "/arr-integrations/")[0]?.body;
+  expect(payload).toMatchObject({ mode: "full", webhookBaseUrl: "http://ether:32400" });
+  expect(payload).not.toHaveProperty("live");
+  expect(payload).not.toHaveProperty("readOnly");
+});
+
+it("defaults Ether downloads on in full mode and saves the switch off", async () => {
+  const { fake } = renderApp("/services/radarr");
+  const toggle = await screen.findByRole("switch", { name: "Ether handles downloads" });
+  expect(toggle).toBeChecked();
+  expect(screen.getByText("Download client registered", { exact: false })).toBeVisible();
+  fireEvent.click(toggle);
+  expect(toggle).not.toBeChecked();
+  expect(screen.queryByLabelText("Completed folder in Ether")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(calls(fake, "PUT", "/arr-integrations/demo-radarr").at(-1)?.body).toMatchObject({
+      mode: "full",
+      handleDownloads: false,
+    }),
+  );
+});
+
+it("locks Ether downloads on a connection provisioned by the environment", async () => {
+  renderApp("/services/sonarr", {}, (fake) => {
+    const fetch = fake.fetch;
+    fake.fetch = (input, init) =>
+      String(input).endsWith("/arr-integrations") && (!init?.method || init.method === "GET")
+        ? Promise.resolve(
+            Response.json([
+              {
+                id: "locked",
+                kind: "sonarr",
+                name: "Provisioned TV",
+                url: "http://sonarr:8989",
+                apiKey: "••••",
+                mode: "full",
+                readOnly: true,
+                managedBy: "ETHER_ARR_INTEGRATIONS",
+              },
+            ]),
+          )
+        : fetch(input, init);
+  });
+  const toggle = await screen.findByRole("switch", { name: "Ether handles downloads" });
+  expect(toggle).toBeChecked();
+  expect(toggle).toBeDisabled();
+  expect(screen.getByText("Set by the ETHER_ARR_INTEGRATIONS environment variable.")).toBeVisible();
+});
+
+it("opens the linked connection inline with its detected address and folder", async () => {
+  renderApp("/services/overview?arr=demo-radarr");
+  expect(await screen.findByText("Ether address http://ether.example:32400")).toBeVisible();
+  expect(
+    screen.getByText("Radarr sees this folder as /downloads/ether", { exact: false }),
+  ).toBeVisible();
+  expect(screen.queryByLabelText("Ether address for the download client")).toBeNull();
+  expect(screen.getByLabelText("Path in Radarr")).not.toBeVisible();
+  expect(screen.getByText("Ether URL for live updates", { exact: false })).not.toBeVisible();
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Change",
+      description: "Ether address http://ether.example:32400",
+    }),
+  );
+  expect(screen.getByLabelText("Ether address for the download client")).toHaveValue("");
+  expect(screen.getByLabelText("Completed folder in Ether")).not.toBeVisible();
+  fireEvent.click(screen.getByText("Advanced", { selector: "summary" }));
+  expect(screen.getByLabelText("Completed folder in Ether")).toBeVisible();
+  expect(screen.getByLabelText("Path in Radarr")).toBeVisible();
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Change",
+      description: "Radarr sees this folder as /downloads/ether",
+    }),
+  );
+  expect(screen.getByLabelText("Completed folder as Radarr sees it")).toBeVisible();
+});
+
+it("shows folder guidance and mappings when Sonarr cannot see the mount", async () => {
+  renderApp("/services/sonarr");
+  expect(
+    await screen.findByText(
+      "Share Ether’s completed folder with Sonarr, then enter the folder path it sees.",
+    ),
+  ).toBeVisible();
+  expect(screen.getByLabelText("Completed folder as Sonarr sees it")).toBeVisible();
+  expect(screen.getByLabelText("Path in Sonarr")).toBeVisible();
+  expect(screen.getByLabelText("Mount path in Ether")).toBeVisible();
+  expect(screen.getByText("Ether URL for live updates", { exact: false })).toBeVisible();
+  expect(screen.getByLabelText("Completed folder in Ether")).not.toBeVisible();
+});
+
+it("defaults RemuxDB off, toggles on from its card, edits Base URL under Advanced, and respects locks", async () => {
+  const { fake } = renderApp("/services/overview");
+  const toggle = await screen.findByRole("switch", { name: "RemuxDB enabled" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(toggle).not.toBeChecked();
+  expect(
+    screen.getByText(
+      "Fills in real video, audio and subtitle tracks before Play, sending only the IMDb ID (with season and episode) and a random ID per start.",
+    ),
+  ).toBeInTheDocument();
+
+  fireEvent.click(toggle);
+  await waitFor(() => expect(fake.state.config.remuxdb?.enabled).toBe(true));
+  expect(calls(fake, "PUT", "/config/remuxdb").at(-1)?.body).toEqual({ enabled: true });
+
+  fireEvent.click(await screen.findByRole("link", { name: "Manage RemuxDB" }));
+  expect(await screen.findByRole("tab", { name: "RemuxDB" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.queryByLabelText("Base URL")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+  fireEvent.change(screen.getByLabelText("Base URL"), {
+    target: { value: "https://remux.example" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(fake.state.config.remuxdb?.baseUrl).toBe("https://remux.example"));
+
+  cleanup();
+  renderApp("/services/overview", {}, (f) => {
+    f.state.config.remuxdb = { enabled: false, baseUrl: "" };
+    f.state.boot.locked = ["remuxdb.enabled"];
+  });
+  const lockedToggle = await screen.findByRole("switch", { name: "RemuxDB enabled" });
+  expect(lockedToggle).toBeDisabled();
+  expect(screen.getByText("Fixed by operator policy")).toBeVisible();
 });

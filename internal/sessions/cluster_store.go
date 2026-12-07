@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // clusterStore uses historical table names with protocol-neutral content.
@@ -107,7 +108,9 @@ func (c clusterStore) putOnce(ctx context.Context, s frontend.Session, sourceID 
 	}
 	// Queued broker rows (active=2) can serve media beside the current item.
 	active := 1
-	if c.policy == nil || !c.policy(s.Protocol).ExternalAdmission {
+	// Raw range bindings are local to each broker. Each broker retires its
+	// own replaced or idle files without interrupting reads on another node.
+	if s.Protocol != "webdav" && !s.StaticRead && (c.policy == nil || !c.policy(s.Protocol).ExternalAdmission) {
 		if queued {
 			active = 2
 			if _, err = tx.ExecContext(ctx, `UPDATE plex_sessions SET active=0 WHERE active=2 AND user_id=? AND surface=? AND device_id=? AND protocol=?`, s.ViewerID, s.Protocol, d.ID, s.Protocol); err != nil {
@@ -159,10 +162,22 @@ func (c clusterStore) putOnce(ctx context.Context, s frontend.Session, sourceID 
 	if c.policy != nil && c.policy(s.Protocol).ExternalAdmission {
 		managed = 0
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO plex_sessions(id,node_id,user_id,session_key,data,updated_at,protocol,surface,device_id,device_data,active,broker_managed,multiview_group,multiview_tile) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, s.ID, c.node, s.ViewerID, key, string(data), now.UnixMilli(), s.Protocol, s.Protocol, d.ID, string(device), active, managed, mvGroup, mvTile); err != nil {
+	staticRead := 0
+	if s.StaticRead {
+		staticRead = 1
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO plex_sessions(id,node_id,user_id,session_key,data,updated_at,protocol,surface,device_id,device_data,active,broker_managed,multiview_group,multiview_tile,static_read) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, s.ID, c.node, s.ViewerID, key, string(data), now.UnixMilli(), s.Protocol, s.Protocol, d.ID, string(device), active, managed, mvGroup, mvTile, staticRead); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (c clusterStore) retireOtherItems(ctx context.Context, viewerID int64, protocol frontend.Protocol, device string, item core.RatingKey) error {
+	itemExpr := store.JSONInt(store.DialectOf(c.db), "data", "item")
+	_, err := c.db.ExecContext(ctx, `UPDATE plex_sessions SET active=0
+		WHERE active IN (1,2,3) AND user_id=? AND surface=? AND device_id=? AND protocol=?
+		AND `+itemExpr+`<>?`, viewerID, protocol, device, protocol, item)
+	return err
 }
 
 // promoteQueued elects the queued row and preserves only the local outgoing
@@ -294,7 +309,7 @@ type remoteSession struct {
 }
 
 func (c clusterStore) list(ctx context.Context, cutoff time.Time, live map[string]bool) ([]remoteSession, error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT node_id,user_id,data,protocol,device_data FROM plex_sessions WHERE node_id<>? AND protocol IS NOT NULL AND active IN (1,2,3) AND updated_at>=?`, c.node, cutoff.UnixMilli())
+	rows, err := c.db.QueryContext(ctx, `SELECT node_id,user_id,data,protocol,device_data,static_read FROM plex_sessions WHERE node_id<>? AND protocol IS NOT NULL AND active IN (1,2,3) AND updated_at>=?`, c.node, cutoff.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -304,7 +319,8 @@ func (c clusterStore) list(ctx context.Context, cutoff time.Time, live map[strin
 		var node, data, protocol string
 		var device sql.NullString
 		var viewer int64
-		if err := rows.Scan(&node, &viewer, &data, &protocol, &device); err != nil {
+		var staticRead int
+		if err := rows.Scan(&node, &viewer, &data, &protocol, &device, &staticRead); err != nil {
 			return nil, err
 		}
 		if live != nil && !live[node] {
@@ -316,7 +332,7 @@ func (c clusterStore) list(ctx context.Context, cutoff time.Time, live map[strin
 			continue
 		}
 		d.Client = ""
-		sess := frontend.Session{ID: e.ID, ViewerID: viewer, Protocol: frontend.Protocol(protocol), Item: e.Item, Channel: e.Channel, ClientSessionID: e.ClientSessionID, Device: d, StartedAt: e.StartedAt}
+		sess := frontend.Session{StaticRead: staticRead != 0, ID: e.ID, ViewerID: viewer, Protocol: frontend.Protocol(protocol), Item: e.Item, Channel: e.Channel, ClientSessionID: e.ClientSessionID, Device: d, StartedAt: e.StartedAt}
 		if e.MultiviewGroup != "" {
 			sess.Multiview = &frontend.MultiviewTarget{GroupID: e.MultiviewGroup, Tile: e.MultiviewTile}
 		}

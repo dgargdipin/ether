@@ -54,7 +54,7 @@ export function browseFields(kind?: MediaKind): [string, string][] {
             (f.indexed || f.type === "people") &&
             !["year", "rating", "released"].includes(f.key),
         )
-        .map((f): [string, string] => [f.key, f.label]),
+        .map((f): [string, string] => [f.key, pluginFieldLabel(f.key, kind)]),
     ];
   return [
     ["__group", t("Rules")],

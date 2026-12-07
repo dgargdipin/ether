@@ -188,10 +188,22 @@ describe("calendar page", () => {
   it.each(["{Enter}", " "])("opens an empty day with %j", async (key) => {
     const user = userEvent.setup();
     renderAppWith("/calendar/month", () => undefined);
-    const grid = await screen.findByRole("grid", { name: "Release calendar" }, WAIT);
-    const cell = within(grid)
-      .getAllByRole("gridcell")
-      .find((day) => within(day).queryAllByRole("listitem").length === 0)!;
+    // The mock schedule is dated relative to today, so a month can be full.
+    // Step forward until a month has an empty day.
+    const title = () => screen.getByRole("heading", { level: 2, name: /\d{4}|–/ }).textContent;
+    let cell: HTMLElement | undefined;
+    for (let month = 0; month < 12 && !cell; month++) {
+      const grid = await screen.findByRole("grid", { name: "Release calendar" }, WAIT);
+      cell = within(grid)
+        .getAllByRole("gridcell")
+        .find((day) => within(day).queryAllByRole("listitem").length === 0);
+      if (!cell) {
+        const before = title();
+        fireEvent.keyDown(window, { key: "j" });
+        await waitFor(() => expect(title()).not.toBe(before), WAIT);
+      }
+    }
+    if (!cell) throw new Error("no empty day in the next twelve months");
     cell.focus();
     await user.keyboard(key);
     const drawer = await screen.findByRole("dialog", {}, WAIT);

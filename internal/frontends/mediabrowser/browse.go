@@ -547,6 +547,10 @@ func (i *instance) browseRoutes() error {
 					}
 				}
 			}
+			if viewID := facetView(r); purpose == frontend.RowNextUp && viewID != "" && (viewID != "invalid" || !scoped) {
+				titles = i.libraryTitleFilter(r, v, viewID, titles)
+				spans = nil
+			}
 			offset := queryInt(r, "StartIndex", 0)
 			limit := queryInt(r, "Limit", 50)
 			page := paging.Slice(titles, offset, limit)
@@ -811,7 +815,7 @@ func (i *instance) browseRoutes() error {
 	endpoints := []struct {
 		path    string
 		handler http.HandlerFunc
-	}{{"/UserViews", views}, {"/Users/{userId}/Views", views}, {"/Items/Latest", func(w http.ResponseWriter, r *http.Request) { i.libraryActivity(w, r, true) }}, {"/Users/{userId}/Items/Latest", func(w http.ResponseWriter, r *http.Request) { i.libraryActivity(w, r, true) }}, {"/UserItems/Resume", func(w http.ResponseWriter, r *http.Request) { i.libraryActivity(w, r, false) }}, {"/Users/{userId}/Items/Resume", func(w http.ResponseWriter, r *http.Request) { i.libraryActivity(w, r, false) }}, {"/Shows/NextUp", rowHandler(frontend.RowNextUp, false)}, {"/Items", i.items}, {"/Users/{userId}/Items", i.items}, {"/Items/{id}/Similar", i.similar}, {"/Items/{id}/Collections", i.itemCollections}, {"/Items/{id}/Ancestors", i.ancestors}, {"/Items/{id}/LocalTrailers", i.localTrailers}, {"/Items/{id}/SpecialFeatures", i.specialFeatures}, {"/Users/{userId}/Items/{id}/LocalTrailers", i.localTrailers}, {"/Users/{userId}/Items/{id}/SpecialFeatures", i.specialFeatures}, {"/Items/{id}/Intros", i.intros}, {"/Users/{userId}/Items/{id}/Intros", i.intros}, {"/Search/Hints", i.search}, {"/Genres", i.facets("genre")}, {"/MusicGenres", i.facets("musicgenre")}, {"/Studios", i.facets("studio")}, {"/Persons", i.facets("person")}, {"/Shows/{id}/Seasons", i.children}, {"/Shows/{id}/Episodes", i.episodes}, {"/Shows//Episodes", i.episodes}, {"/Items/{id}", detail}, {"/Users/{userId}/Items/{id}", detail}}
+	}{{"/UserViews", views}, {"/Users/{userId}/Views", views}, {"/Items/Latest", func(w http.ResponseWriter, r *http.Request) { i.libraryActivity(w, r, true) }}, {"/Users/{userId}/Items/Latest", func(w http.ResponseWriter, r *http.Request) { i.libraryActivity(w, r, true) }}, {"/UserItems/Resume", func(w http.ResponseWriter, r *http.Request) { i.libraryActivity(w, r, false) }}, {"/Users/{userId}/Items/Resume", func(w http.ResponseWriter, r *http.Request) { i.libraryActivity(w, r, false) }}, {"/Shows/NextUp", rowHandler(frontend.RowNextUp, false)}, {"/Items", i.items}, {"/Users/{userId}/Items", i.items}, {"/Items/{id}/Similar", i.similar}, {"/Items/{id}/Collections", i.itemCollections}, {"/Items/{id}/Ancestors", i.ancestors}, {"/Items/{id}/LocalTrailers", i.localTrailers}, {"/Items/{id}/SpecialFeatures", i.specialFeatures}, {"/Users/{userId}/Items/{id}/LocalTrailers", i.localTrailers}, {"/Users/{userId}/Items/{id}/SpecialFeatures", i.specialFeatures}, {"/Items/{id}/Intros", i.intros}, {"/Users/{userId}/Items/{id}/Intros", i.intros}, {"/Search/Hints", i.search}, {"/Genres", i.facets("genre")}, {"/MusicGenres", i.facets("musicgenre")}, {"/Studios", i.facets("studio")}, {"/Tags", i.facets("tag")}, {"/Persons", i.facets("person")}, {"/Shows/{id}/Seasons", i.children}, {"/Shows/{id}/Episodes", i.episodes}, {"/Shows//Episodes", i.episodes}, {"/Items/{id}", detail}, {"/Users/{userId}/Items/{id}", detail}}
 	for _, e := range endpoints {
 		if err := add("GET", e.path, e.handler); err != nil {
 			return err
@@ -981,6 +985,9 @@ sortKeys:
 
 	if values := route.Query(r.URL.Query(), "Genres"); len(values) == 1 && values[0] != "" {
 		q.Filter.Genres = splitCSV(values[0])
+	}
+	for _, value := range route.Query(r.URL.Query(), "Tags") {
+		q.Filter.Tags = append(q.Filter.Tags, splitCSV(value)...)
 	}
 	queryYears(&q, route.Query(r.URL.Query(), "Years"))
 	for name, op := range map[string]string{"MinPremiereDate": ">=", "MaxPremiereDate": "<="} {
@@ -1301,7 +1308,7 @@ func (i *instance) search(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_, token, _ := i.viewer(r)
-	parent := route.Query(r.URL.Query(), "parentId")
+	parent := libraryParents(r)
 	if len(parent) == 1 && strings.EqualFold(parent[0], catchUpViewID()) {
 		var hints []any
 		total := 0
@@ -1324,19 +1331,24 @@ func (i *instance) search(w http.ResponseWriter, r *http.Request) {
 	var result frontend.SearchPage
 	var live []any
 	var extra []any
-	if len(parent) == 1 && parent[0] != "" {
-		if id, pe := ids.ParseGUID(ids.View, parent[0]); pe == nil && !ids.PersonalView(id) && i.scopedSearchView(r, v, parent[0], id) {
-			libQ := q
-			libQ.Filter.Query = terms[0]
-			page, le := i.host.Experience.LibraryItems(r.Context(), v, device(r), ids.Decimal(id), libQ)
-			if le != nil {
-				http.Error(w, "Unavailable", 503)
-				return
-			}
-			result.Page = page
-			goto hintsBuilt
+	if !unscopedLibraryRequest(r) {
+		libQ := q
+		libQ.Filter.Query = terms[0]
+		view := facetView(r)
+		if requestedSpecialItems(r) == specialBoxSets || collectionView(r) == "" {
+			result, err = i.searchPage(r, v, terms[0], q)
+		} else if view != "invalid" {
+			result.Page, err = i.host.Experience.LibraryItems(r.Context(), v, device(r), view, libQ)
+		} else if key, e := ids.ParseRatingKeyGUID(firstLibraryParent(r)); e == nil {
+			result.Page, err = i.host.Experience.Children(r.Context(), v, device(r), key, libQ)
 		}
+		if err != nil && !errors.Is(err, frontend.ErrNotFound) {
+			http.Error(w, "Unavailable", 503)
+			return
+		}
+		goto hintsBuilt
 	}
+
 	{
 		var e error
 		live, e = i.liveSearchItems(r, v, token, terms[0], len(parent) == 0 || parent[0] == "")
@@ -1436,7 +1448,7 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	if i.catchUpBrowse(w, r, v, token, r.URL.Query().Get("ParentId"), isCatchUpRecursive(r)) {
+	if i.catchUpBrowse(w, r, v, token, firstLibraryParent(r), isCatchUpRecursive(r)) {
 		return
 	}
 	if itemIDs := route.Query(r.URL.Query(), "Ids"); len(itemIDs) == 1 && frontend.IsCatchUpGUID(itemIDs[0]) {
@@ -1455,11 +1467,12 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := itemQuery(r)
-	if q.Favorite == nil && !q.FilterByProviderIDs && i.writeLiveSearchItems(w, r, v) {
+	if unscopedLibraryRequest(r) && q.Favorite == nil && !q.FilterByProviderIDs && i.writeLiveSearchItems(w, r, v) {
 		return
 	}
 	if liveChannelTypesOnly(r) {
-		if q.FilterByProviderIDs {
+		parent, _ := ids.ParseGUID(ids.View, firstLibraryParent(r))
+		if q.FilterByProviderIDs || !unscopedLibraryRequest(r) && parent != liveTVViewNumber {
 			i.replyItems(w, r, i.queryResult([]any{}, 0, q.Offset))
 			return
 		}
@@ -1468,10 +1481,10 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 		i.writeLiveChannelItems(w, r, v)
 		return
 	}
-	if i.writeLiveItemsByID(w, r, v) {
+	if unscopedLibraryRequest(r) && i.writeLiveItemsByID(w, r, v) {
 		return
 	}
-	if parent := route.Query(r.URL.Query(), "ParentId"); len(parent) == 1 && i.liveTVEnabled(r.Context(), v) {
+	if parent := libraryParents(r); len(parent) == 1 && i.liveTVEnabled(r.Context(), v) {
 		// Opening the Live TV folder (Jellyfin Web's Live TV library) browses
 		// its channels; without this the folder 404'd while /LiveTv/Channels
 		// worked. Answer the same channel list.
@@ -1491,7 +1504,7 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 	if i.writeItemsByID(w, r, v, q) {
 		return
 	}
-	parent := route.Query(r.URL.Query(), "ParentId")
+	parent := libraryParents(r)
 	if len(parent) > 1 {
 		http.Error(w, "Bad Request", 400)
 		return
@@ -1517,7 +1530,7 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 		i.writeBoxSets(w, r, v, q)
 		return
 	case specialPlaylists:
-		if q.FilterByProviderIDs {
+		if q.FilterByProviderIDs || !unscopedLibraryRequest(r) {
 			i.replyItems(w, r, i.queryResult([]any{}, 0, q.Offset))
 			return
 		}
@@ -1528,12 +1541,18 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid navigation anchor", http.StatusBadRequest)
 		return
 	}
+	if len(parent) == 1 {
+		if id, e := ids.ParseGUID(ids.View, parent[0]); e == nil && ids.PersonalView(id) {
+			i.writePersonalItems(w, r, v, id, q)
+			return
+		}
+	}
 	if err := i.resolveFilters(r, v, &q); err != nil {
-		http.Error(w, "Invalid filter", 400)
+		i.replyItems(w, r, i.queryResult([]any{}, 0, q.Offset))
 		return
 	}
 	var page frontend.Page
-	if search := q.Filter.Query; search != "" && !q.FilterByProviderIDs && i.searchableParent(r, v, parent) {
+	if search := q.Filter.Query; search != "" && !q.FilterByProviderIDs {
 		if q.Favorite == nil {
 			if only, excluded := personTypesOnly(q); only {
 				if excluded {
@@ -1546,6 +1565,8 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+	if search := q.Filter.Query; search != "" && !q.FilterByProviderIDs && unscopedLibraryRequest(r) {
 		// /Items?searchTerm= is how Jellyfin and Emby apps search. Answer it
 		// from the title index with a bounded window, not a library walk
 		// filtered by name.
@@ -1581,22 +1602,23 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if artistKey, ok := artistParentKey(r); ok && (len(parent) == 0 || parent[0] == "" || func() bool { _, e := ids.ParseGUID(ids.View, parent[0]); return e == nil }()) {
-		artistQuery := q
-		artistQuery.Recursive = true
-		page, err = i.host.Experience.Children(r.Context(), v, device(r), artistKey, artistQuery)
+		if i.libraryAllowsParent(r, v, artistKey) {
+			artistQuery := q
+			artistQuery.Recursive = true
+			page, err = i.host.Experience.Children(r.Context(), v, device(r), artistKey, artistQuery)
+		}
 	} else if albumKey, ok := singleAlbumID(r); ok && (len(parent) == 0 || parent[0] == "" || func() bool { _, e := ids.ParseGUID(ids.View, parent[0]); return e == nil }()) {
 		// AlbumIds=<album> lists that album's tracks whether or not a view
 		// ParentId was included.
-		page, err = i.host.Experience.Children(r.Context(), v, device(r), albumKey, q)
+		if i.libraryAllowsParent(r, v, albumKey) {
+			page, err = i.host.Experience.Children(r.Context(), v, device(r), albumKey, q)
+		}
 	} else if viewID, ok := i.viewForRequestedTypes(r, v, q); ok && (len(parent) == 0 || parent[0] == "") {
 		// IncludeItemTypes names only kinds one plugin library presents
 		// (MusicAlbum, AudioBook, Book…): list that library, not the server.
 		page, err = i.host.Experience.LibraryItems(r.Context(), v, device(r), viewID, q)
-	} else if len(parent) == 0 || parent[0] == "" {
+	} else if unscopedLibraryRequest(r) {
 		page, err = i.host.Experience.LibraryItems(r.Context(), v, device(r), "", q)
-	} else if id, e := ids.ParseGUID(ids.View, parent[0]); e == nil && ids.PersonalView(id) {
-		i.writePersonalItems(w, r, v, id)
-		return
 	} else if id, e := ids.ParseGUID(ids.View, parent[0]); e == nil {
 		// SortBy=Random: a bounded random window of the library, shuffled so
 		// the request stays O(1) independent of library size. The reply still
@@ -1640,7 +1662,11 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if errors.Is(err, frontend.ErrNotFound) {
-			http.NotFound(w, r)
+			if q.StartAt != 0 || q.AdjacentTo != 0 {
+				http.NotFound(w, r)
+				return
+			}
+			i.replyItems(w, r, i.queryResult([]any{}, 0, q.Offset))
 			return
 		}
 		http.Error(w, "Unavailable", 503)
@@ -1702,6 +1728,7 @@ func (i *instance) writeItemsByID(w http.ResponseWriter, r *http.Request, v *fro
 			page.Items = append(page.Items, detail.Title)
 		}
 	}
+	page.Items = i.libraryTitleFilter(r, v, facetView(r), page.Items)
 	page.Items = slices.DeleteFunc(page.Items, func(title frontend.Title) bool {
 		return title.Key.IsPluginKey() && !q.MatchesItemTypes(title)
 	})
@@ -1714,40 +1741,19 @@ func (i *instance) writeItemsByID(w http.ResponseWriter, r *http.Request, v *fro
 // O(1) independent of total catalog size.
 const maxRandomBrowseWindow = 500
 
-// scopedSearchView reports whether a view GUID must search within itself
-// (plugin libraries and scoped built-in/custom libraries) instead of the global
-// title index.
-func (i *instance) scopedSearchView(r *http.Request, v *frontend.Viewer, parentGUID string, id int64) bool {
-	if i.pluginView(r, v, parentGUID) {
-		return true
-	}
-	if sr, ok := i.host.Experience.(frontend.LibraryScopeReader); ok {
-		if _, scoped, err := sr.LibraryBrowseFilter(r.Context(), v, ids.Decimal(id), frontend.Filter{}); err == nil && scoped {
-			return true
-		}
-	}
-	return false
-}
-
-// searchableParent reports whether a search may use the global title index:
-// no parent, or an unscoped library view. Searches inside a show, season,
-// personal library, plugin library, custom library or library-scoped built-in
-// library filter that view directly.
-func (i *instance) searchableParent(r *http.Request, v *frontend.Viewer, parent []string) bool {
-	if len(parent) == 0 || parent[0] == "" {
-		return true
-	}
-	id, err := ids.ParseGUID(ids.View, parent[0])
-	if err != nil || ids.PersonalView(id) {
-		return false
-	}
-	return !i.scopedSearchView(r, v, parent[0], id)
+// Only a root request may use the global search indexes.
+func unscopedLibraryRequest(r *http.Request) bool {
+	return facetView(r) == ""
 }
 
 func (i *instance) similar(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
 		http.Error(w, "Unauthorized", 401)
+		return
+	}
+	q := itemQuery(r)
+	if i.catchUpNoRelatedItems(w, r, r.PathValue("id"), i.queryResult([]any{}, 0, q.Offset)) {
 		return
 	}
 	if i.host.Experience == nil {
@@ -1759,8 +1765,12 @@ func (i *instance) similar(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	q := itemQuery(r)
+	q.SearchView = facetView(r)
 	p, err := i.host.Experience.Similar(r.Context(), v, device(r), key, q)
+	if errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrNotAvailable) && q.SearchView != "" {
+		i.replyItems(w, r, i.queryResult([]any{}, 0, q.Offset))
+		return
+	}
 	if err != nil {
 		http.Error(w, "Unavailable", 503)
 		return

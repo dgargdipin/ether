@@ -81,7 +81,7 @@ cp "$BDJ_WINDOWS_JDK/release" "$stage/licenses/OpenJDK-release"
 cp "$here/NOTICE" "$here/build-inputs.sha256" "$stage/"
 cp "$here/../../LICENSE" "$stage/licenses/Ether-GPL-3.0.txt"
 cp "$work/libbluray-1.3.4.tar.bz2" "$work/freetype-2.14.2.tar.xz" "$here"/prepare*.py \
-  "$here"/host.c "$here"/host-windows.rc "$here"/host-windows.manifest \
+  "$here"/touch-support.inc "$here"/host.c "$here"/host-windows.rc "$here"/host-windows.manifest \
   "$here"/build-windows*.sh "$here"/fetch-input.sh "$here"/jre-windows.sh "$stage/source/"
 
 sh "$here/build-windows-jre.sh" "$stage"
@@ -90,5 +90,7 @@ for member in jre/bin/java.exe jre/bin/server/jvm.dll \
   test -s "$stage/$member" || { echo "Missing Windows BD-J bundle member: $member" >&2; exit 1; }
 done
 archive=ether-bdj-windows-amd64.tar.gz
+# This bundle reports a mouse device and dispatches pointer input by location.
+touch "$stage/pointer-input-v1" "$stage/touch-state-v1"
 tar -czf "$out/$archive" -C "$stage" .
 (cd "$out" && sha256sum "$archive" > "$archive.sha256")

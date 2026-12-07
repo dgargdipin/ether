@@ -38,7 +38,13 @@ func (i *instance) artists(albumArtists bool) http.HandlerFunc {
 			jsonReply(w, i.queryResult([]any{}, 0, offset))
 			return
 		}
+		searchTerm := ""
+		if terms := route.Query(r.URL.Query(), "SearchTerm"); len(terms) > 0 {
+			searchTerm = strings.TrimSpace(terms[0])
+		}
+
 		targetViewID := facetView(r)
+		policy, _ := i.host.Experience.(frontend.GlobalSearchPolicy)
 		var target *frontend.View
 		for idx := range views {
 			vw := views[idx]
@@ -50,6 +56,9 @@ func (i *instance) artists(albumArtists bool) http.HandlerFunc {
 				continue
 			}
 			if mediaBrowserCollectionType(vw) == "music" {
+				if searchTerm != "" && vw.PluginID != "" && policy != nil && !policy.PluginInGlobalSearch(r.Context(), vw.PluginID) {
+					continue
+				}
 				target = &vw
 				break
 			}
@@ -57,11 +66,6 @@ func (i *instance) artists(albumArtists bool) http.HandlerFunc {
 		if target == nil {
 			jsonReply(w, i.queryResult([]any{}, 0, offset))
 			return
-		}
-
-		searchTerm := ""
-		if terms := route.Query(r.URL.Query(), "SearchTerm"); len(terms) > 0 {
-			searchTerm = strings.TrimSpace(terms[0])
 		}
 
 		favoriteOnly := favoritesRequested(r)
@@ -158,14 +162,30 @@ func (i *instance) artistByName(w http.ResponseWriter, r *http.Request) {
 	// Try synthetic plugin artist ID directly first (O(1) indexed lookup).
 	pid := frontend.PluginPersonID(name)
 	fid := frontend.FacetID("person", strconv.FormatInt(pid, 10))
-	if i.writePersonItem(w, r, v, fid) {
+	viewID := facetView(r)
+	if viewID == "" && i.writePersonItem(w, r, v, fid) {
 		return
+	}
+	if viewID != "" {
+		if reader, ok := i.host.Experience.(frontend.PeopleReader); ok {
+			people, err := reader.People(r.Context(), v, device(r), frontend.PeopleQuery{ViewID: viewID, Query: name, Limit: 20, PluginResultsOnly: true})
+			if err == nil {
+				for _, person := range people {
+					if person.ID == fid && strings.EqualFold(person.Name, name) {
+						person.KnownFor = "MusicArtist"
+						grants, images := i.issuePersonGrants(r, []frontend.PersonDetail{person})
+						i.replyItems(w, r, i.personItemDTO(person, grants[0], images[0], true))
+						return
+					}
+				}
+			}
+		}
 	}
 	// Fallback: search hierarchical MusicArtist items by exact title.
 	views, err := i.host.Experience.Views(r.Context(), v)
 	if err == nil {
 		for _, vw := range views {
-			if mediaBrowserCollectionType(vw) != "music" {
+			if mediaBrowserCollectionType(vw) != "music" || viewID != "" && vw.ID != viewID {
 				continue
 			}
 			page, err := i.host.Experience.LibraryItems(r.Context(), v, device(r), vw.ID, frontend.ItemQuery{

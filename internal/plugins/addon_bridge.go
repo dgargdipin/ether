@@ -130,3 +130,12 @@ func (m *Manager) PackageFiles(ctx context.Context, id string) (map[string][]byt
 	}
 	return m.store.files(ctx, id, rec.Version)
 }
+
+// PackageFile reads one artifact from the plugin's enabled installation.
+func (m *Manager) PackageFile(ctx context.Context, id, filename string) ([]byte, bool) {
+	rec, err := m.Get(ctx, id)
+	if err != nil || !rec.Enabled {
+		return nil, false
+	}
+	return m.store.file(ctx, id, rec.Version, filename)
+}

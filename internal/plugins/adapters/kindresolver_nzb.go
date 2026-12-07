@@ -20,6 +20,8 @@ import (
 type PluginNZBStore interface {
 	PluginReleaseIndexer(context.Context, core.Release) (id, name string)
 	PluginReleaseReferences(context.Context, []core.Release) ([]string, []string)
+	PluginFolderFileReferences(context.Context, string, []string) []string
+	ResolvePluginFolderFile(context.Context, string, string) (string, error)
 	RequestPluginNZB(context.Context, string, core.Release) ([]byte, string, error)
 	PluginLegacyReferences(context.Context, []core.Release) []string
 	ResolvePluginTorrent(context.Context, core.Release) (core.Release, error)

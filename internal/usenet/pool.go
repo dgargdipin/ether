@@ -35,6 +35,8 @@ type pool struct {
 	bodyClaimed   [numPriorities]int // workers holding a dequeued flight
 	bodyFlights   map[bodyKey]*bodyFlight
 	bodyAdmission *prioSem
+	raisedBodies  int           // registered raised flights, guarded by bodyMu
+	raisedChanged chan struct{} // closed on completion or capacity changes
 	bodyBatches   atomic.Int64
 	bodyPipelined atomic.Int64
 	key           string // unique per pool instance (provider id + generation)
@@ -114,7 +116,20 @@ type pool struct {
 	latMu    sync.Mutex
 	latency  ewma // command round trip
 	fetching ewma // whole article
+	// solo holds the newest first replies of BODY batches (later pipelined
+	// replies include the earlier transfers in both times); soloNext is the
+	// slot the next one overwrites.
+	solo     [readAheadGateSamples]soloSample
+	soloNext int
+	pipeOpen bool // read-ahead pipelining gate, with hysteresis
 	liveLat  latencyWindow
+
+	// firstByte is the first body line of an unpipelined BODY: how soon an
+	// article's bytes start to arrive, beside fetching (all of them).
+	firstByte ewma
+
+	// onBatchStarted, set only by tests, runs once a BODY batch is on the wire.
+	onBatchStarted func()
 
 	// Head-of-line hedges this provider served for another stalled live fetch.
 	hedges      atomic.Int64
@@ -564,27 +579,24 @@ func (p *pool) dialConn(ctx context.Context, probe uint64, hedge, wakeIdle bool)
 			return nil, errAtLimit
 		}
 	}
+	if p.limit.dialing == 0 {
+		p.limit.dialPeak = p.live
+	}
+	widenGeneration := p.limit.widenGeneration
 	p.live++
 	p.limit.dialing++
 	p.mu.Unlock()
 	// Re-check the breaker: another request may have tripped it while we
 	// waited for a slot.
 	if err := p.brk.allow(); err != nil {
-		p.mu.Lock()
-		p.live--
-		p.limit.dialing--
-		p.mu.Unlock()
+		p.releaseFailedDial()
 		return nil, err
 	}
 	c, err := p.dialWithDiagnostics(ctx, "usenet: connection dialed", probe != 0,
 		socketDialPolicy{hedge: hedge, wakeIdle: wakeIdle})
-	p.mu.Lock()
-	p.limit.dialing--
 	if err != nil {
-		p.live--
-	}
-	p.mu.Unlock()
-	if err != nil {
+		// Keep this dial in the wave until its refusal is accounted for.
+		defer p.releaseFailedDial()
 		switch {
 		case ctxErr(ctx) != nil:
 			return nil, ctxErr(ctx)
@@ -603,7 +615,7 @@ func (p *pool) dialConn(ctx context.Context, probe uint64, hedge, wakeIdle bool)
 			p.log.Error("usenet: provider rejected credentials; disabled until a login probe succeeds or its settings change", "outcome", logredact.ErrorKind(err), "retry_in", d)
 		case errors.Is(err, ErrServiceUnavailable) && !isDialOutageReply(err) &&
 			(!hedge || statedConnLimit(err) > 0 || isHedgeCapacityReply(err)) &&
-			p.refused(err, p.establishedCount()):
+			p.refused(err, widenGeneration):
 			// The server is up and serving our other connections (the
 			// account is at its real connection limit, now learned), or it
 			// is still tearing down a socket we closed. Either way keep the
@@ -629,6 +641,13 @@ func (p *pool) dialConn(ctx context.Context, probe uint64, hedge, wakeIdle bool)
 	return c, nil
 }
 
+func (p *pool) releaseFailedDial() {
+	p.mu.Lock()
+	p.live--
+	p.limit.dialing--
+	p.mu.Unlock()
+}
+
 // establishedCount excludes handshakes that have not proved usable yet.
 func (p *pool) establishedCount() int {
 	p.mu.Lock()
@@ -648,8 +667,9 @@ func (p *pool) put(c *Conn, prio core.Priority) {
 		p.mu.Lock()
 		p.heldLocked()
 		widened = p.widenLocked(now)
-		if p.closed || p.live > p.effectiveLocked() {
-			// Closed, or above a size that shrank while c was in use.
+		if p.closed || p.live-p.limit.dialing > p.effectiveLocked() {
+			// Pending handshakes above a learned cap may still be refused.
+			// Trim only established sockets that exceed the effective size.
 			p.live--
 			p.limit.closing++
 			p.mu.Unlock()
@@ -1544,8 +1564,9 @@ type ProviderStats struct {
 	Errors     int64 `json:"errors"`
 	Dials      int64 `json:"dials"`
 
-	AvgLatency       time.Duration `json:"avgLatency"`   // command round trip (EWMA)
-	AvgFetchTime     time.Duration `json:"avgFetchTime"` // whole article (EWMA)
+	AvgLatency       time.Duration `json:"avgLatency"`                 // command round trip (EWMA)
+	AvgFetchTime     time.Duration `json:"avgFetchTime"`               // whole article (EWMA)
+	AvgFirstByteTime time.Duration `json:"avgFirstByteTime,omitempty"` // unpipelined BODY until its body data starts (EWMA)
 	TCPDialTime      time.Duration `json:"tcpDialTime"`
 	TLSHandshakeTime time.Duration `json:"tlsHandshakeTime"`
 	GreetingTime     time.Duration `json:"greetingTime"`
@@ -1632,6 +1653,7 @@ func (p *pool) stats() ProviderStats {
 	p.latMu.Lock()
 	st.AvgLatency = time.Duration(p.latency.v)
 	st.AvgFetchTime = time.Duration(p.fetching.v)
+	st.AvgFirstByteTime = time.Duration(p.firstByte.v)
 	st.LiveFetchP50, _ = p.liveLat.median()
 	p.latMu.Unlock()
 	st.Hedges = p.hedges.Load()

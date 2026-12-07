@@ -96,10 +96,10 @@ func TestMediaBrowserAuthoredHLSURLs(t *testing.T) {
 				if strings.HasPrefix(kind, "distributed") {
 					ladder := &playlistURLLadder{fakeMediaSession: &fakeMediaSession{}}
 					if kind != "distributed-vod-no-abr" {
-						ladder.rungs = []core.HLSRung{{ID: "base", Bandwidth: 4000000}}
+						ladder.rungs = []core.HLSRung{{ID: "base", Bandwidth: 4000000, Codec: "h264"}}
 					}
 					if kind == "distributed-vod-abr" {
-						ladder.rungs = append(ladder.rungs, core.HLSRung{ID: "720p", Bandwidth: 2000000})
+						ladder.rungs = append(ladder.rungs, core.HLSRung{ID: "720p", Bandwidth: 2000000, Codec: "h264"})
 					}
 					deps.DistributedHLS = &playlistURLDistributed{session: ladder}
 				}

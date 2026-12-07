@@ -1,13 +1,10 @@
 package livetv
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
-	"runtime"
-	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -18,16 +15,16 @@ import (
 // Use the same 701 channels and 12s/20s programme items as the bulk atomicity
 // fixture. Short media must not make a metadata edit re-materialize the guide.
 func TestGuideSnapshotBulkMetadataMemory(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	db, err := store.OpenMemory(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
-	// Exercise the real owner-save and publication methods with an idle
-	// maintenance scheduler, making heap sampling independent of ticker timing.
-	s := &Service{o: Options{DB: db, Now: func() time.Time { return now }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, ctx: ctx}
+	// Use the offline service path so warm saves publish the whole fixture
+	// lineup without a live worker or per-channel viewer demand.
+	s := &Service{o: Options{DB: db, Now: func() time.Time { return now }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}
 	ids := make([]string, 701)
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -54,71 +51,39 @@ func TestGuideSnapshotBulkMetadataMemory(t *testing.T) {
 	if !s.Enabled() {
 		t.Fatal("fixture has no channels enabled")
 	}
-	runtime.GC()
-	var before runtime.MemStats
-	runtime.ReadMemStats(&before)
-	var peak atomic.Uint64
-	peak.Store(before.HeapAlloc)
-	sample := func() {
-		var m runtime.MemStats
-		runtime.ReadMemStats(&m)
-		for old := peak.Load(); m.HeapAlloc > old; old = peak.Load() {
-			if peak.CompareAndSwap(old, m.HeapAlloc) {
-				break
-			}
-		}
-	}
-	stop, done := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(10 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				sample()
-			case <-stop:
-				return
-			}
-		}
-	}()
-	defer func() { close(stop); <-done }()
-	started := time.Now()
 	if err = s.refreshVirtualGuide(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.refreshTimelineGuide(ctx); err != nil {
 		t.Fatal(err)
 	}
-	sample()
-	s.virtualGuide.mu.RLock()
-	originals := make(map[string]*compactProgrammes, len(ids))
-	rows := 0
-	uniqueRows := map[*compactProgrammeRow]int{}
+	// Identical channels must share the backing tables for each horizon.
+	// Count retained capacity directly so unrelated allocations and GC cannot
+	// affect the memory assertion.
+	guide := s.virtualGuide.entries[ids[0]]
+	timeline := s.virtualGuide.timeline[ids[0]]
 	for _, id := range ids {
 		entry := s.virtualGuide.entries[id]
-		if entry == nil || entry.raw == nil {
-			s.virtualGuide.mu.RUnlock()
-			t.Fatalf("missing snapshot for %s", id)
+		extended := s.virtualGuide.timeline[id]
+		if entry == nil || entry.raw == nil || entry.raw != guide.raw ||
+			entry.playback != guide.raw || entry.guide != guide.raw {
+			t.Fatalf("channel %s does not share the compact guide table", id)
 		}
-		originals[id] = entry.raw
-		rows += len(entry.raw.rows)
-		if len(entry.raw.rows) > 0 {
-			uniqueRows[&entry.raw.rows[0]] = len(entry.raw.rows)
+		if extended == nil || extended.raw == nil || extended.raw != timeline.raw ||
+			extended.playback != timeline.raw || extended.guide != timeline.raw {
+			t.Fatalf("channel %s does not share the compact timeline table", id)
 		}
-	}
-	s.virtualGuide.mu.RUnlock()
-	s.virtualGuide.mu.RLock()
-	timelineTables := map[*compactProgrammes]bool{}
-	for _, entry := range s.virtualGuide.timeline {
-		timelineTables[entry.playback] = true
-		if entry.until.Before(now.Add(28 * 24 * time.Hour)) {
-			t.Fatal("short timeline horizon")
+		if extended.until.Before(now.Add(28 * 24 * time.Hour)) {
+			t.Fatalf("short timeline horizon for %s", id)
 		}
 	}
-	s.virtualGuide.mu.RUnlock()
-	t.Logf("timeline_channels=%d unique_timeline_tables=%d", len(ids), len(timelineTables))
-	initial := time.Since(started)
+	const rowBudget = 8 << 20
+	rowBytes := uintptr(cap(guide.raw.rows)+cap(timeline.raw.rows)) * unsafe.Sizeof(compactProgrammeRow{})
+	if len(guide.raw.rows) == 0 || len(timeline.raw.rows) == 0 || rowBytes > rowBudget {
+		t.Fatalf("compact guide and timeline row storage: %d bytes, want populated tables within %d bytes", rowBytes, rowBudget)
+	}
+	guideTable := guide.raw
+	builds := s.virtualGuide.builds.Load()
 	first, err := s.Channel(ctx, ids[0])
 	if err != nil {
 		t.Fatal(err)
@@ -128,17 +93,14 @@ func TestGuideSnapshotBulkMetadataMemory(t *testing.T) {
 	// Metadata reuse must also outlive the former thirty-second rebuild TTL.
 	now = now.Add(time.Minute)
 	favorite := true
-	updateStart := time.Now()
 	n, err := s.UpdateChannels(ctx, ChannelBatch{IDs: ids, Favorite: &favorite})
 	if err != nil || n != len(ids) {
 		t.Fatalf("bulk favorite: n=%d err=%v", n, err)
 	}
-	updateElapsed := time.Since(updateStart)
-	sample()
 	s.virtualGuide.mu.RLock()
 	for _, id := range ids {
 		entry := s.virtualGuide.entries[id]
-		if entry == nil || entry.raw != originals[id] {
+		if entry == nil || entry.raw != guideTable {
 			t.Errorf("metadata update rebuilt schedule for %s", id)
 			break
 		}
@@ -163,10 +125,9 @@ func TestGuideSnapshotBulkMetadataMemory(t *testing.T) {
 	if _, err = s.SaveChannel(ctx, c); err != nil {
 		t.Fatal(err)
 	}
-	sample()
 	s.virtualGuide.mu.RLock()
 	entry := s.virtualGuide.entries[c.ID]
-	retained := entry != nil && entry.raw == originals[c.ID]
+	retained := entry != nil && entry.raw == guideTable
 	s.virtualGuide.mu.RUnlock()
 	if !retained {
 		t.Fatal("record metadata update rebuilt its schedule")
@@ -175,19 +136,10 @@ func TestGuideSnapshotBulkMetadataMemory(t *testing.T) {
 	if string(windowBefore) != string(windowAfter) {
 		t.Fatal("metadata update changed programme output")
 	}
+	if extra := s.virtualGuide.builds.Load() - builds; extra != 0 {
+		t.Fatalf("metadata edits compiled %d new schedules", extra)
+	}
 	if size := unsafe.Sizeof(compactProgrammeRow{}); size > 32 {
 		t.Fatalf("compact programme row grew to %d bytes", size)
 	}
-	storedRows := 0
-	for _, n := range uniqueRows {
-		storedRows += n
-	}
-	const limit = uint64(512 << 20)
-	delta := peak.Load() - before.HeapAlloc
-	t.Logf("channels=%d logical_rows=%d full Programme=%d bytes compact row=%d bytes initial=%s metadata_update=%s baseline_heap=%d peak_heap=%d incremental_peak=%d bound=%d", len(ids), rows, unsafe.Sizeof(Programme{}), unsafe.Sizeof(compactProgrammeRow{}), initial, updateElapsed, before.HeapAlloc, peak.Load(), delta, limit)
-	t.Logf("unique_row_tables=%d stored_rows=%d row_storage_bytes=%d", len(uniqueRows), storedRows, uintptr(storedRows)*unsafe.Sizeof(compactProgrammeRow{}))
-	if delta > limit {
-		t.Fatalf("701-channel warm and metadata update exceeded 512 MiB incremental peak heap: %d bytes", delta)
-	}
-	runtime.KeepAlive(s)
 }

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Popover } from "@braedonsaunders/appkit-ui";
 import { Check, ChevronDown, Tv } from "lucide-react";
 import { apiFetch } from "../lib/api";
+import { Link } from "react-router-dom";
 import { t } from "../i18n";
 
 type PlayerID = "vela" | "jellyfin";
@@ -14,8 +15,10 @@ export function WatchButton({
   app,
   popoverSide = "bottom",
   variant = "ghost",
+  showSetupLink = false,
 }: {
   app?: "vela";
+  showSetupLink?: boolean;
   popoverSide?: "top" | "bottom";
   variant?: "ghost" | "outline";
 } = {}) {
@@ -48,6 +51,7 @@ export function WatchButton({
     };
   }, []);
   const offered = app ? players.filter((player) => player.id === app) : players;
+  const hasMenu = offered.length > 1 || showSetupLink;
   const selected = offered.find((player) => player.id === preferred) ?? offered[0];
   if (!selected) return null;
 
@@ -99,7 +103,7 @@ export function WatchButton({
       <button
         type="button"
         disabled={busy}
-        className={`${buttonClass} px-3 ${offered.length > 1 ? "rounded-l-md" : "rounded-md"}`}
+        className={`${buttonClass} px-3 ${hasMenu ? "rounded-l-md" : "rounded-md"}`}
         title={error ? t("Could not open the web player. Try again.") : playerName(selected.id)}
         aria-label={t("Open the web player")}
         onClick={() => void launch(selected.id)}
@@ -107,7 +111,7 @@ export function WatchButton({
         <Tv size={16} aria-hidden />
         {t("Watch")}
       </button>
-      {offered.length > 1 && (
+      {hasMenu && (
         <Popover
           open={open}
           onOpenChange={setOpen}
@@ -146,6 +150,16 @@ export function WatchButton({
                 {playerName(player.id)}
               </button>
             ))}
+            {showSetupLink ? (
+              <Link
+                role="menuitem"
+                to="/recommendations"
+                onClick={() => setOpen(false)}
+                className="block rounded-md border-t border-border px-3 py-2 text-sm text-primary hover:bg-surface-hover"
+              >
+                {t("Change what viewers see first → Home screens")}
+              </Link>
+            ) : null}
           </div>
         </Popover>
       )}

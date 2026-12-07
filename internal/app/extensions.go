@@ -21,7 +21,7 @@ import (
 func (a *App) extensionHandlers() map[string]http.Handler {
 	m := map[string]http.Handler{"safety/policies": a.safety.Handler()}
 	m["viewer-plex-defaults"] = route.Leaf(a.users.PlexDefaultsHandler())
-	m["simkl"] = simkl.Handler(simkl.HandlerDeps{Device: a.simklDevice, Service: a.simklService, Enabled: func() bool { c := a.cfg.Get().Simkl; return c.Enabled && c.ClientID != "" }, Viewer: func(ctx context.Context, id int64) bool {
+	m["simkl"] = simkl.Handler(simkl.HandlerDeps{Device: a.simklDevice, Service: a.simklService, Enabled: a.simklEnabled, Viewer: func(ctx context.Context, id int64) bool {
 		users, err := a.users.Users(ctx)
 		if err != nil {
 			return false
@@ -57,13 +57,7 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 		m["activity"] = a.stats.ActivityHandler()
 	}
 	m["indexer-order"] = route.Leaf(a.indexerOrderHandler())
-	m["indexer-usage"] = route.Leaf(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a.indexers == nil {
-			http.NotFound(w, r)
-			return
-		}
-		a.indexers.UsageHandler().ServeHTTP(w, r)
-	}))
+	m["indexer-usage"] = route.Leaf(http.HandlerFunc(a.serveIndexerUsage))
 	if a.notifications != nil {
 		m["notifications"] = a.notifications.Handler()
 	}
@@ -86,7 +80,7 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 	if a.sites != nil {
 		m["indexer-sites"] = a.sites.Handler(cardigann.HandlerDeps{
 			Indexers: func() []config.Indexer { return a.cfg.Get().Indexers },
-			Unredact: func(ix config.Indexer) config.Indexer { return admin.UnredactIndexer(ix, a.cfg.Get()) },
+			Unredact: func(ix config.Indexer) config.Indexer { return admin.UnredactIndexer(ix, a.cfg.Read()) },
 			OnChange: a.publishDashboard,
 		})
 	}
@@ -125,4 +119,12 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 	adoptionHandlers(a, m)
 	a.extensibilityHandlers(m)
 	return m
+}
+
+func (a *App) serveIndexerUsage(w http.ResponseWriter, r *http.Request) {
+	if a.indexers == nil {
+		http.NotFound(w, r)
+		return
+	}
+	a.indexers.UsageHandler().ServeHTTP(w, r)
 }

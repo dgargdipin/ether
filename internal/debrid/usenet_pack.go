@@ -49,7 +49,7 @@ func hasUnnamedFiles(data []byte) bool {
 		return false
 	}
 	for _, f := range doc.Files {
-		if f.Info.Kind == nzb.KindUnknown && f.Bytes() >= minUnnamedBytes {
+		if (f.Info.Kind == nzb.KindUnknown || (f.Obfuscated && f.Info.Kind != nzb.KindPar2)) && f.Bytes() >= minUnnamedBytes {
 			return true
 		}
 	}
@@ -132,15 +132,13 @@ func EpisodeNZB(data []byte, t *core.ReleaseTarget) ([]byte, error) {
 		return nil, err
 	}
 	units := packUnits(doc)
-	var chosen []packUnit
+	chosen := pickPackUnits(units, t)
 	var extra map[string]string
-	if u := pickPackUnit(units, t); u != nil {
-		chosen = []packUnit{*u}
-	} else if opaque := opaqueArchives(units, t); len(opaque) > 0 {
+	if len(chosen) == 0 {
 		// No file name carries the episode, but an archive set whose name
 		// says nothing may hold the season. Keep it whole and tell the stream
 		// engine which member to play; it rejects the release if none matches.
-		chosen = opaque
+		chosen = opaqueArchives(units, t)
 		hint := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode}
 		for _, n := range t.Aliases {
 			if n.Season > 0 && n.Episode > 0 {
@@ -393,10 +391,9 @@ func packUnits(doc *nzb.NZB) []packUnit {
 	return units
 }
 
-// pickPackUnit returns the largest unit whose name carries the target
-// episode within plausible pack episode size bounds, or nil. The release
-// itself already matched the series, so the check is the episode number alone.
-func pickPackUnit(units []packUnit, t *core.ReleaseTarget) *packUnit {
+// pickPackUnits returns the plausible units for the target episode. Keeping
+// multiple versions lets playback retry the same episode after a bad probe.
+func pickPackUnits(units []packUnit, t *core.ReleaseTarget) []packUnit {
 	sized := make([]releaseparse.PackSizedFile, 0, len(units))
 	for _, u := range units {
 		if fileCourMatchesTarget(u.name+".mkv", t) {
@@ -405,9 +402,8 @@ func pickPackUnit(units []packUnit, t *core.ReleaseTarget) *packUnit {
 	}
 	sizeGate := releaseparse.NewPackEpisodeSizeGate(sized, t.Season, t.Cour)
 
-	var best, seasonCounted *packUnit
-	for i := range units {
-		u := &units[i]
+	var best, seasonCounted []packUnit
+	for _, u := range units {
 		if !fileCourMatchesTarget(u.name+".mkv", t) || !sizeGate.Accept(u.name+".mkv", u.bytes) {
 			continue
 		}
@@ -427,21 +423,18 @@ func pickPackUnit(units []packUnit, t *core.ReleaseTarget) *packUnit {
 		if info.Cour > 0 && t.Cour == info.Cour && t.CourEpisode > 0 {
 			if releaseparse.EpisodeMatches(info, t.Season, t.CourEpisode) ||
 				releaseparse.EpisodeMatchesAbsolute(info, t.CourEpisode) {
-				if best == nil || u.bytes > best.bytes {
-					best = u
-				}
+				best = append(best, u)
 				continue
 			}
 			// A unit numbered within the season ("S04.Part.2.S04E17")
 			// stands in only when none carries the cour-relative number.
-			if ok && !info.CourRelative && releaseparse.EpisodeMatches(info, t.Season, t.Episode) &&
-				(seasonCounted == nil || u.bytes > seasonCounted.bytes) {
-				seasonCounted = u
+			if ok && !info.CourRelative && releaseparse.EpisodeMatches(info, t.Season, t.Episode) {
+				seasonCounted = append(seasonCounted, u)
 			}
 			continue
 		}
-		if ok && (best == nil || u.bytes > best.bytes) {
-			best = u
+		if ok {
+			best = append(best, u)
 		}
 	}
 	if best == nil {

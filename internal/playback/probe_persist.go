@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -380,21 +382,37 @@ func (m *Manager) WithCachedVariantInfo(ctx context.Context, user *core.User, ti
 					enrichEstimatedFromDebridMeta(&out[i], title, filePath, size)
 				}
 			}
+			if out[i].Info.Estimated && m.deps.ExternalMediaInfo != nil {
+				var filePath string
+				if m.deps.DebridFileMeta != nil {
+					filePath, _, _ = m.deps.DebridFileMeta(probeRel)
+				}
+				if info, ok := m.deps.ExternalMediaInfo(title, probeRel, filePath); ok {
+					if info.FileSize <= 0 {
+						info.FileSize = out[i].Info.FileSize
+					}
+					out[i].Info = info
+				}
+			}
 			if !out[i].Info.Estimated && out[i].Info.Size > 0 && out[i].Release.Size <= 0 {
 				out[i].Release.Size = out[i].Info.Size
 			}
 		}
-		if out[i].Availability != core.VersionUnavailable {
+		// A per-language version's streams default to its language's
+		// track, probe or estimate alike; the shared probe is not
+		// mutated (MarkDefaultAudioLanguage copies).
+		if lang := core.VersionSlotLanguage(out[i].ID); lang != "" {
+			out[i].Info = releasepolicy.MarkDefaultAudioLanguage(out[i].Info, lang)
+		}
+		unconfirmedPack := out[i].Availability == core.VersionFetch && releaseparse.TorrentNeedsFileCacheConfirmation(out[i].Release)
+		if out[i].Availability != core.VersionUnavailable && !unconfirmedPack {
 			relID := out[i].Release.ID
 			var uid int64
 			if user != nil {
 				uid = user.ID
 			}
-			if relID != "" && relID != out[i].ID && m.hasLiveOrCachedRelease(uid, title.Key, relID) {
+			if relID != "" && m.hasLiveOrCachedRelease(uid, title.Key, relID) {
 				out[i].Availability = core.VersionInstant
-				out[i].AvailabilityNote = ""
-			} else if !out[i].Info.Estimated && len(out[i].Info.Streams) > 0 && (out[i].Availability == "" || out[i].Availability == core.VersionFetch) {
-				out[i].Availability = core.VersionCached
 				out[i].AvailabilityNote = ""
 			}
 		}

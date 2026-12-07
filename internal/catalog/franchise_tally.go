@@ -779,6 +779,21 @@ func (c *Catalog) FranchiseFilteredPage(ctx context.Context, f core.Filter, offs
 	if err != nil {
 		return nil, 0, err
 	}
+	if f.CollectionMembers != 0 {
+		items, _, _, err := c.FranchisesInSmallFilterAfter(ctx, f, "", offset, limit, afterCount, afterID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !exactTotal {
+			return items, offset + len(items), nil
+		}
+		var total int
+		err = c.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT t.collection_id)
+			FROM catalog_titles t
+			JOIN catalog_franchises f ON f.collection_id=t.collection_id AND f.member_count>=2
+			WHERE t.collection_id>0 AND `+memberWhere, args...).Scan(&total)
+		return items, total, err
+	}
 	where := ` WHERE f.member_count>=2 AND EXISTS (
 		SELECT 1 FROM catalog_titles t WHERE t.collection_id=f.collection_id AND (` + memberWhere + `)
 		LIMIT 1 OFFSET 0

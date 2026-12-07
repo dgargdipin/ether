@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -286,13 +287,19 @@ func TestPreviewMatchesHubs(t *testing.T) {
 	}
 	for i, r := range p.Rows {
 		// Recently Added sits at slot 8 or later; on a shorter page, last.
-		if r.HubID == "tv.recentlyadded.2" && !r.Hidden && i < min(recentlyAddedMinSlot, len(p.Rows))-1 {
+		if r.HubID == "tv.recentlyadded.2" && !r.Hidden && i < min(recentlyAddedMinSlot, len(pageVisibleIDs(p.Rows)))-1 {
 			t.Fatalf("recently added at row %d: %v", i+1, kindsOf(p.Rows))
 		}
 	}
 	hubs, _ := h.e.SectionHubsFor(ctx, &u, core.TypeShow, sec, 12)
-	if len(hubs) != len(p.Rows)-2 {
-		t.Fatalf("section hubs %v vs preview %d rows", hubIDsOf(hubs), len(p.Rows))
+	var previewRecommendations []string
+	for _, row := range p.Rows {
+		if !row.Hidden && row.Kind != KindContinue && row.Kind != KindRecentlyAdded {
+			previewRecommendations = append(previewRecommendations, row.HubID)
+		}
+	}
+	if got := hubIDsOf(hubs); !slices.Equal(got, previewRecommendations) {
+		t.Fatalf("section hubs %v vs preview %v", got, previewRecommendations)
 	}
 	for _, hb := range hubs {
 		for _, it := range hb.Items {
@@ -354,7 +361,7 @@ func TestOverridesAndLayoutPersist(t *testing.T) {
 		}
 	}
 
-	saved, err := h.e.SavePage(ctx, rpage(core.PageHome, prow(KindTrending, core.PlacementHide, 0)))
+	saved, err := h.e.SavePage(ctx, rpage(core.PageHome, prow(KindTrending, core.PlacementPinned, 1)))
 	if err != nil || len(saved.Rows) != 1 || saved.UpdatedAt.IsZero() || saved.Revision != 1 {
 		t.Fatalf("save page = %+v %v", saved, err)
 	}
@@ -365,7 +372,7 @@ func TestOverridesAndLayoutPersist(t *testing.T) {
 	}
 	defer e2.Close()
 	got, ok := e2.Page(ctx, core.PageHome)
-	if !ok || len(got.Rows) != 1 || got.Rows[0].Source.Kind != KindTrending || got.Rows[0].Placement.Mode != core.PlacementHide {
+	if !ok || len(got.Rows) != 1 || got.Rows[0].Source.Kind != KindTrending || got.Rows[0].Placement.Mode != core.PlacementPinned {
 		t.Fatalf("persisted page = %+v", got)
 	}
 	os, _ := e2.store.overrides(ctx, 1)

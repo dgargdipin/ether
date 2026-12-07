@@ -120,7 +120,7 @@ func TestNodeSettingsOverlayAndClusterSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Even an old/malformed shared document must not override node-local roles.
-	merged, err := config.MergeShared(cfg.Get(), []byte(`{"server":{"nodeRoles":["transcode"],"internalAddress":"http://bad"}}`))
+	merged, err := config.MergeShared(cfg.Read(), []byte(`{"server":{"nodeRoles":["transcode"],"internalAddress":"http://bad"}}`))
 	if err != nil {
 		t.Fatal(err)
 	}

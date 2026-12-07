@@ -175,6 +175,6 @@ func (h *Handler) handleOutboundRule(w http.ResponseWriter, r *http.Request) {
 	case len(errs) > 0:
 		writeValidationError(w, errs)
 	default:
-		writeJSON(w, http.StatusOK, map[string]any{"config": effectiveRedacted(h.deps.Config.Get())})
+		writeJSON(w, http.StatusOK, map[string]any{"config": effectiveRedacted(h.deps.Config.Read())})
 	}
 }

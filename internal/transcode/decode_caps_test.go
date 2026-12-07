@@ -72,7 +72,7 @@ func TestDecodeCapabilityGraphs(t *testing.T) {
 	}
 }
 
-// Cold/warm admission, bounded waiting and rejection persistence are coupled:
+// Cold/warm admission and bounded waiting are coupled:
 // the first HDR run must neither stall nor assume support, and a later run may
 // use only the exact device/profile/chroma result, including after a restart.
 func TestDecodeToneMapAdmission(t *testing.T) {
@@ -148,48 +148,143 @@ func TestDecodeToneMapAdmission(t *testing.T) {
 			t.Fatal("next run did not see completed probe")
 		}
 	})
-	t.Run("persistence-build-and-runtime-rejection", func(t *testing.T) {
-		db := store.OpenTest(t)
-		binary := filepath.Join(t.TempDir(), "ffmpeg")
-		if err := os.WriteFile(binary, []byte("build one"), 0600); err != nil {
-			t.Fatal(err)
+}
+
+func waitDecodeProbe(c *decodeProbeCache, key decodeKey) {
+	c.mu.Lock()
+	done := c.pending[key]
+	c.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+func TestDecodeCapabilityPersistenceAndRecovery(t *testing.T) {
+	db := store.OpenTest(t)
+	binary := filepath.Join(t.TempDir(), "ffmpeg")
+	if err := os.WriteFile(binary, []byte("build one"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hw := core.HWAccel{Name: AccelVideoToolbox}
+	video := &main10DecodeSample
+	key := sourceDecodeKey(hw, video)
+	now := time.Unix(100, 0)
+	workDir := t.TempDir()
+	newCache := func(r Runner) *decodeProbeCache {
+		c := newDecodeProbeCache(r, binary, "ffprobe", workDir, map[string]bool{"libx265": true})
+		c.db, c.now, c.node, c.etherVersion = db, func() time.Time { return now }, "node one", "0.3.30"
+		c.identity = func(context.Context) string { return "driver one" }
+		t.Cleanup(c.close)
+		return c
+	}
+	failRunner := &fakeRunner{runFunc: func(context.Context, Command) error {
+		t.Error("valid stored result unexpectedly reprobed")
+		return errors.New("unexpected probe")
+	}}
+	goodRunner := main10ProbeRunner(nil)
+	c := newCache(goodRunner)
+	c.identifyBuild()
+	// This is the exact kind of key and reason written by the old code.
+	host, _ := os.Hostname()
+	legacy := fmt.Sprintf(`[3,%q,"videotoolbox","","hevc","main 10","yuv420p10le",10]`, host)
+	if _, err := db.Exec(`INSERT INTO transcode_decode_caps(build, source, supported, reason) VALUES(?,?,0,?)`,
+		c.build, legacy, "runtime decoder rejection"); err != nil {
+		t.Fatal(err)
+	}
+	c.supports(hw, video)
+	waitDecodeProbe(c, key)
+	if !c.supports(hw, video) {
+		t.Fatal("old poisoned verdict survived the upgrade")
+	}
+	c.close()
+
+	// Confirm a bad stream using the known-good sample; the positive stays
+	// visible while that controlled probe is running.
+	started, release := make(chan struct{}), make(chan struct{})
+	c = newCache(&fakeRunner{runFunc: func(ctx context.Context, cmd Command) error {
+		if contains(cmd.Args, "-hwaccel") {
+			close(started)
+			<-release
 		}
-		info := mustParse(t, "mkv_hevc_hdr10.json")
-		hw := core.HWAccel{Name: AccelVideoToolbox}
-		newCache := func(r Runner) *decodeProbeCache {
-			c := newDecodeProbeCache(r, binary, "ffprobe", t.TempDir(), map[string]bool{"libx265": true})
-			c.db = db
-			return c
+		return goodRunner.Run(ctx, cmd)
+	}})
+	c.supports(hw, video)
+	waitDecodeProbe(c, key)
+	c.reject(hw, video)
+	<-started
+	if !c.supports(hw, video) {
+		t.Error("stream failure disabled hardware in another session")
+	}
+	close(release)
+	waitDecodeProbe(c, key)
+	c.close()
+
+	c = newCache(failRunner)
+	c.supports(hw, video)
+	waitDecodeProbe(c, key)
+	if !c.supports(hw, video) {
+		t.Fatal("stream rejection replaced persisted success")
+	}
+	c.close()
+
+	c = newCache(&fakeRunner{runFunc: func(ctx context.Context, cmd Command) error {
+		if contains(cmd.Args, "-hwaccel") {
+			return errors.New("device rejected the controlled sample")
 		}
-		c := newCache(main10ProbeRunner(nil))
-		if !c.supportsWithin(hw, info.Video(), time.Second) {
-			t.Fatal("initial probe denied")
-		}
-		c.close()
-		fail := &fakeRunner{runFunc: func(context.Context, Command) error {
-			t.Error("stored result unexpectedly reprobed")
-			return errors.New("unexpected probe")
-		}}
-		c = newCache(fail)
-		if !c.supportsWithin(hw, info.Video(), time.Second) {
-			t.Fatal("stored admission lost")
-		}
-		c.reject(hw, info.Video())
-		c.close()
-		c = newCache(fail)
-		if c.supportsWithin(hw, info.Video(), time.Second) {
-			t.Fatal("runtime rejection resurrected")
-		}
-		c.close()
-		if err := os.WriteFile(binary, []byte("build two"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		c = newCache(main10ProbeRunner(nil))
-		defer c.close()
-		if !c.supportsWithin(hw, info.Video(), time.Second) {
-			t.Fatal("new FFmpeg build reused old rejection")
-		}
-	})
+		return goodRunner.Run(ctx, cmd)
+	}})
+	c.supports(hw, video)
+	waitDecodeProbe(c, key)
+	c.reject(hw, video)
+	waitDecodeProbe(c, key)
+	if c.supports(hw, video) || !c.retries[key].at.Equal(now.Add(time.Minute)) {
+		t.Fatal("controlled failure did not produce a temporary negative")
+	}
+	c.close()
+
+	c = newCache(failRunner)
+	c.supports(hw, video)
+	waitDecodeProbe(c, key)
+	if c.supports(hw, video) {
+		t.Fatal("unexpired negative did not survive restart")
+	}
+	c.close()
+
+	for _, tc := range []struct {
+		name   string
+		change func(*decodeProbeCache)
+	}{
+		{"new node", func(c *decodeProbeCache) { c.node = "node two" }},
+		{"new release", func(c *decodeProbeCache) { c.etherVersion = "0.3.31" }},
+		{"new driver", func(c *decodeProbeCache) { c.identity = func(context.Context) string { return "driver two" } }},
+		{"new build", func(c *decodeProbeCache) {
+			c.ffmpeg = filepath.Join(workDir, "ffmpeg-two")
+			if err := os.WriteFile(c.ffmpeg, []byte("build two"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCache(goodRunner)
+			tc.change(c)
+			c.supports(hw, video)
+			waitDecodeProbe(c, key)
+			if !c.supports(hw, video) {
+				t.Fatal("changed probe identity reused a previous negative")
+			}
+			c.close()
+		})
+	}
+
+	c = newCache(goodRunner)
+	c.supports(hw, video)
+	waitDecodeProbe(c, key)
+	now = now.Add(time.Minute)
+	c.retryExpired()
+	waitDecodeProbe(c, key)
+	if !c.supports(hw, video) {
+		t.Fatal("background retry did not recover the expired negative")
+	}
 }
 
 func main10ProbeRunner(release <-chan struct{}) Runner {
@@ -207,4 +302,28 @@ func main10ProbeRunner(release <-chan struct{}) Runner {
 		}
 		return nil
 	}}
+}
+
+func TestWindowsIntelDecodeFallsBackToVerifiedD3D11(t *testing.T) {
+	good := main10ProbeRunner(nil)
+	r := &fakeRunner{runFunc: func(ctx context.Context, cmd Command) error {
+		switch argValue(cmd.Args, "-hwaccel") {
+		case "qsv":
+			return errors.New("QSV surface cannot be downloaded")
+		case "d3d11va":
+			if !contains(cmd.Args, intelD3D11Device) || argValue(cmd.Args, "-vf") != "hwdownload,format=p010le" {
+				t.Error("D3D11 probe omitted the Intel device or Main10 download")
+			}
+		}
+		return good.Run(ctx, cmd)
+	}}
+	c := newDecodeProbeCache(r, "ffmpeg", "ffprobe", t.TempDir(), map[string]bool{"libx265": true})
+	t.Cleanup(c.close)
+	c.goos = "windows"
+	hw := core.HWAccel{Name: AccelQSV, Encoders: []string{"h264_qsv"}}
+	c.supports(hw, &main10DecodeSample)
+	waitDecodeProbe(c, sourceDecodeKey(hw, &main10DecodeSample))
+	if got := c.route(hw, &main10DecodeSample); got != "d3d11va" {
+		t.Fatalf("decode route = %q, want d3d11va", got)
+	}
 }

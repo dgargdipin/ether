@@ -14,7 +14,11 @@ import (
 // personalize registries and publish descriptors the same way, with their
 // plugin id as Owner.
 func (a *App) registerCollectionDescriptors(r *extend.Registry) error {
-	if err := r.Register(collections.BuiltinDescriptors()...); err != nil {
+	ds := collections.BuiltinDescriptors()
+	if a.collections != nil {
+		ds = a.collections.SourceDescriptors()
+	}
+	if err := r.Register(ds...); err != nil {
 		return err
 	}
 	if a.personalize == nil {

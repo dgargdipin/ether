@@ -70,7 +70,7 @@ func testSpecialistExecutableSupervisor(t *testing.T, role config.NodeRole) {
 				if err != nil {
 					return nil, err
 				}
-				sourceCfg := cfg.Get()
+				sourceCfg := cfg.Read()
 				sourceCfg.Transcode.FFprobePath = probePath
 				if err := a.buildSourceRole(ctx, sourceCfg); err != nil {
 					return nil, err
@@ -78,7 +78,7 @@ func testSpecialistExecutableSupervisor(t *testing.T, role config.NodeRole) {
 				if err := a.buildPrivateCredentials(); err != nil {
 					return nil, err
 				}
-				if err := a.buildClusterPlayback(ctx, cfg.Get()); err != nil {
+				if err := a.buildClusterPlayback(ctx, cfg.Read()); err != nil {
 					return nil, err
 				}
 				created <- a

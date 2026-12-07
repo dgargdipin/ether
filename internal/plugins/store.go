@@ -1353,6 +1353,11 @@ func (s *storage) redactKnown(ctx context.Context, plugin, value string) string 
 			}
 		}
 	}
+	for field := range secretFieldNames(row.Schema, settingsSecrets(record)) {
+		if _, valueFromEnv := contentEnvironment(record.Manifest, field); valueFromEnv != "" {
+			value = redactSavedSecret(value, valueFromEnv)
+		}
+	}
 	// Install settings can carry a declared secret before the owner saves
 	// it through Configure, which splits these values into row.Secrets.
 	if len(row.Settings) > 0 {

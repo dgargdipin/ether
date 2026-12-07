@@ -185,6 +185,9 @@ func TestAndroidDVVariantDelivery(t *testing.T) {
 			}{
 				{"P7 FEL or MEL", 7, 6, "smpte2084", true, true, true},
 				{"P8.1", 8, 1, "smpte2084", true, true, false},
+				{"P8 Blu-ray remux", 8, 6, "smpte2084", true, true, true},
+				{"P8 Blu-ray remux without HDR10 color facts", 8, 6, "smpte2084", false, false, false},
+				{"P8 Blu-ray remux without PQ", 8, 6, "arib-std-b67", true, false, false},
 				{"P8.4", 8, 4, "arib-std-b67", true, false, false},
 				{"P8 unknown base", 8, 0, "smpte2084", true, false, false},
 				{"unknown profile", 0, 0, "unknown", true, false, false},
@@ -198,6 +201,9 @@ func TestAndroidDVVariantDelivery(t *testing.T) {
 					v.DolbyVisionProfile = tc.profile
 					v.DolbyVisionCompatibilityID = tc.compat
 					v.ColorTransfer = tc.transfer
+					if tc.profile == 8 && tc.compat == 6 && !tc.dv {
+						v.ColorPrimaries = ""
+					}
 					caps := hdr10TV
 					caps.Platform = "Android"
 					caps.Device = "SHIELD Android TV"

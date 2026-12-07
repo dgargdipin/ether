@@ -85,16 +85,17 @@ func (a *App) buildFlows() {
 	}
 
 	eng := flows.NewEngine(flows.EngineOptions{
-		Store:      st,
-		DB:         a.db,
-		Bus:        a.eventBus,
-		Events:     a.eventRegistry,
-		Actions:    actionReg,
-		Triggers:   triggers,
-		Cluster:    a.cluster,
-		ClusterBus: cbus,
-		NodeID:     a.clusterNodeID(),
-		Logger:     logger,
+		ScheduleRetentionExternally: true,
+		Store:                       st,
+		DB:                          a.db,
+		Bus:                         a.eventBus,
+		Events:                      a.eventRegistry,
+		Actions:                     actionReg,
+		Triggers:                    triggers,
+		Cluster:                     a.cluster,
+		ClusterBus:                  cbus,
+		NodeID:                      a.clusterNodeID(),
+		Logger:                      logger,
 		OnRunUpdated: func(run flows.Run) {
 			if a.streamRT == nil {
 				return

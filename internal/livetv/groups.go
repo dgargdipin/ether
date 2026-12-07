@@ -24,6 +24,7 @@ func normGroup(name string) string { return strings.ToLower(strings.TrimSpace(na
 func sourceGroups(cs []Channel) []SourceGroup {
 	var out []SourceGroup
 	at := map[string]int{}
+	seenLabels := map[string]bool{}
 	for _, c := range cs {
 		key := normGroup(c.Group)
 		i, ok := at[key]
@@ -31,6 +32,10 @@ func sourceGroups(cs []Channel) []SourceGroup {
 			i = len(out)
 			at[key] = i
 			out = append(out, SourceGroup{Name: strings.TrimSpace(c.Group)})
+		}
+		if c.Group != out[i].Name && !seenLabels[c.Group] {
+			out[i].ProviderNames = append(out[i].ProviderNames, c.Group)
+			seenLabels[c.Group] = true
 		}
 		out[i].Channels++
 		if c.adult {

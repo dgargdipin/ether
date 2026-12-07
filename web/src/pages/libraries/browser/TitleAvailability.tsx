@@ -37,11 +37,13 @@ export function TitleAvailability({
   schedule,
   episodeKey,
   onEpisodeKey,
+  revision = 0,
 }: {
   title: TitleDetail;
   schedule: ShowSchedule | null;
   episodeKey: string | null;
   onEpisodeKey: (key: string) => void;
+  revision?: number;
 }) {
   const today = localToday();
   const isShow = title.type === "show";
@@ -67,7 +69,10 @@ export function TitleAvailability({
     : title.title;
   const evidence = useReleaseEvidence(title.key, title.type);
   const movieUnreleased =
-    !isShow && (!title.releaseDate || title.releaseDate > today) && !title.homeReleaseDate;
+    !isShow &&
+    !revision &&
+    (!title.releaseDate || title.releaseDate > today) &&
+    !title.homeReleaseDate;
 
   return (
     <div className="catalog-tab">
@@ -107,11 +112,12 @@ export function TitleAvailability({
         </Notice>
       ) : searchKey ? (
         <Sources
-          key={searchKey}
+          key={`${searchKey}:${revision}`}
           searchKey={searchKey}
           name={searchName}
           episode={picked}
           today={today}
+          forceFresh={revision > 0}
         />
       ) : null}
     </div>
@@ -176,18 +182,20 @@ function Sources({
   name,
   episode,
   today,
+  forceFresh = false,
 }: {
   searchKey: string;
   name: string;
   episode?: ScheduleEpisode;
   today: string;
+  forceFresh?: boolean;
 }) {
   const [fresh, setFresh] = useState(0);
   const result = useAsync<ConsoleSearch>(
-    (signal) => releaseConsole.search(searchKey, { fresh: fresh > 0 }, signal),
-    [searchKey, fresh],
+    (signal) => releaseConsole.search(searchKey, { fresh: forceFresh || fresh > 0 }, signal),
+    [searchKey, forceFresh, fresh],
   );
-  if (episode && episodeState(episode, today) === "upcoming")
+  if (episode && !forceFresh && episodeState(episode, today) === "upcoming")
     return <Notice icon={<Clock size={16} />}>{t("This episode has not aired yet.")}</Notice>;
   if (result.error) return <ErrorPanel error={result.error} onRetry={() => void result.reload()} />;
   if (!result.data)
@@ -271,6 +279,7 @@ function commonReason(rows: ConsoleRelease[]): string {
 
 function ReleaseCard({ r, primary }: { r: ConsoleRelease; primary?: boolean }) {
   const range = rangeLabel(r.release.info);
+  const indexerLabel = r.release.indexer === "Library" ? t("Library") : r.release.indexer;
   return (
     <article className={cn("catalog-release", primary && "is-primary")}>
       <div className="flex items-center gap-2">
@@ -288,7 +297,7 @@ function ReleaseCard({ r, primary }: { r: ConsoleRelease; primary?: boolean }) {
         {r.release.name}
       </p>
       <p className="catalog-release-meta">
-        {[formatBytes(r.release.size), r.release.indexer, r.release.info.group]
+        {[formatBytes(r.release.size), indexerLabel, r.release.info.group]
           .filter(Boolean)
           .join(" · ")}
       </p>

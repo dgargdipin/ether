@@ -61,7 +61,7 @@ func (a *App) registerBuiltinTools(c *tools.Catalogue) error {
 	if a.onair != nil {
 		deps.OnAir = a.onair
 	}
-	built := builtin.All(deps)
+	built := append(builtin.All(deps), a.arrTools()...)
 	if err := c.Register(built...); err != nil {
 		return err
 	}
@@ -1083,7 +1083,7 @@ func (qs *appQualityRulesService) ExplainQuality(ctx context.Context, req builti
 }
 
 func (qs *appQualityRulesService) ValidateQuality(ctx context.Context, mutate func(*config.Quality) error) (config.Quality, error) {
-	next := qs.a.cfg.Get()
+	next := qs.a.cfg.Clone()
 	if err := mutate(&next.Quality); err != nil {
 		return config.Quality{}, err
 	}

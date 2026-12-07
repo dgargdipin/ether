@@ -37,7 +37,7 @@ func (c *Catalog) ScopedOwnedCollectionSelection(ctx context.Context, owner int6
 }
 
 func newOwnedCollectionSelection(db *sql.DB, now time.Time, owner int64, typ core.MediaType, scope string, scopeArgs []any) *OwnedCollectionSelection {
-	base := ` FROM collections_specs s WHERE enabled=1 AND (owner_user_id=0 OR owner_user_id=?)
+	base := ` FROM collections_specs s WHERE (owner_user_id=0 OR owner_user_id=?)
 		AND (browse_mode<0 OR (browse_mode>0 AND (?='' OR browse_type IN (?, 'mixed'))))`
 	witness := `(browse_mode=1 AND last_built_at<>0 AND build_hash<>'' AND EXISTS (
 		SELECT 1 FROM collections_members cm JOIN catalog_titles t ON t.key=cm.key

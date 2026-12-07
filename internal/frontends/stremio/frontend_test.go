@@ -504,7 +504,15 @@ func TestStreamNamesTheAutoVersion(t *testing.T) {
 	}
 }
 
-func TestNuvioTVStreamCopiesDolbySurround(t *testing.T) {
+func (f *lazyFixture) IssueHLS(_ context.Context, credential string, request frontend.PlanRequest, output frontend.StreamRequest) (string, error) {
+	if credential != "grant" || request.Protocol != "stremio" || request.Item.TMDB() != 42 || output.Format != frontend.StreamHLS {
+		return "", errors.New("wrong HLS scope")
+	}
+	f.issuedReq = &request
+	return "/sessions/lazy/scoped/hls/master.m3u8", nil
+}
+
+func TestStreamDeliveryForNativeAndWebClients(t *testing.T) {
 	lazy := &lazyFixture{}
 	host := frontend.Host{
 		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
@@ -513,12 +521,11 @@ func TestNuvioTVStreamCopiesDolbySurround(t *testing.T) {
 		Experience: frontendtest.Experience{}, Sessions: frontendtest.Sessions{}, LazyStreams: lazy,
 		Capabilities: frontendtest.Capabilities{BuildFunc: func(_ context.Context, req frontend.CapabilityRequest) (frontend.CapabilityResult, error) {
 			device := req.Device
-			c := frontend.ClientCaps{Protocol: device.Protocol, Product: device.Product, Platform: device.Platform, AudioCodecs: device.AudioCodecs}
+			c := frontend.ClientCaps{Protocol: device.Protocol, Product: device.Product, Platform: device.Platform, AudioCodecs: device.AudioCodecs, VideoCodecs: device.VideoCodecs, Containers: device.Containers}
 			defaults := frontend.PlaybackDefaultsForClient(c, nil)
-			if len(c.AudioCodecs) == 0 {
-				c.AudioCodecs = defaults.Audio
+			if len(c.AudioCodecs) == 0 && defaults.ID != "generic" {
+				c.AudioCodecs, c.VideoCodecs, c.Containers = defaults.Audio, defaults.Video, defaults.Containers
 			}
-			c.VideoCodecs, c.Containers = defaults.Video, defaults.Containers
 			return frontend.CapabilityResult{Client: c}, nil
 		}},
 		ClientIP:        func(*http.Request) (netip.Addr, bool) { return netip.MustParseAddr("192.168.1.7"), true },
@@ -528,22 +535,46 @@ func TestNuvioTVStreamCopiesDolbySurround(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/stremio/grant/stream/movie/tmdb:42.json", nil)
-	req.Header.Set("User-Agent", "Nuvio/1.2.0")
-	w := httptest.NewRecorder()
-	inst.Handler().ServeHTTP(w, req)
-	if w.Code != http.StatusOK || lazy.issuedReq == nil {
-		t.Fatalf("stream response = %d %s", w.Code, w.Body.String())
-	}
-	for _, codec := range []string{"ac3", "eac3"} {
-		info := frontend.MediaInfo{Container: "mkv", Streams: []frontend.StreamInfo{
-			{Index: 0, Type: "video", Codec: "h264", Height: 1080},
-			{Index: 1, Type: "audio", Codec: codec, Channels: 6},
-		}}
-		plan := lazy.issuedReq
-		d := frontend.DecideTranscode(info, plan.Caps, plan.Intent.Options, frontend.TranscodePolicy{})
-		if !d.VideoCopy || !d.AudioCopy || d.AudioCodec != codec {
-			t.Fatalf("%s decision = %+v", codec, d)
-		}
+	const browser = "Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+	for _, tc := range []struct {
+		name, agent, origin string
+		web                 bool
+	}{
+		{name: "Nuvio TV", agent: "Nuvio/1.2.0"},
+		{name: "Nuvio iOS", agent: "Nuvio/1.2.0 CFNetwork/1568.100.1"},
+		{name: "Stremio Android", agent: "okhttp/4.12.0"},
+		{name: "Stremio desktop", agent: "libmpv"},
+		{name: "Unidentified WebView", agent: browser},
+		{name: "Unidentified add-on client"},
+		{name: "Stremio Web", agent: browser, origin: "https://web.stremio.com", web: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lazy.issuedReq = nil
+			req := httptest.NewRequest(http.MethodGet, "/stremio/grant/stream/movie/tmdb:42.json", nil)
+			req.Header.Set("User-Agent", tc.agent)
+			req.Header.Set("Origin", tc.origin)
+			w := httptest.NewRecorder()
+			inst.Handler().ServeHTTP(w, req)
+			if w.Code != http.StatusOK || lazy.issuedReq == nil {
+				t.Fatalf("stream response = %d %s", w.Code, w.Body.String())
+			}
+			for _, codec := range []string{"ac3", "eac3", "dts", "dtshd"} {
+				info := frontend.MediaInfo{Container: "mkv", Streams: []frontend.StreamInfo{
+					{Index: 0, Type: "video", Codec: "h264", Height: 1080},
+					{Index: 1, Type: "audio", Codec: codec, Channels: 6},
+				}}
+				plan := lazy.issuedReq
+				d := frontend.DecideTranscode(info, plan.Caps, plan.Intent.Options, frontend.TranscodePolicy{})
+				if tc.web {
+					if !strings.Contains(w.Body.String(), "/hls/master.m3u8") || plan.Intent.Options.Protocol != frontend.ProtocolHLS ||
+						d.Container != "fmp4" || !d.VideoCopy || d.AudioCopy || d.AudioCodec != "aac" {
+						t.Fatalf("web %s decision = %+v, response = %s", codec, d, w.Body.String())
+					}
+				} else if !strings.Contains(w.Body.String(), "/scoped/file") || !d.VideoCopy || !d.AudioCopy || d.AudioCodec != codec || d.Container != "mkv" ||
+					d.Kind != frontend.DecisionDirectPlay {
+					t.Fatalf("native %s decision = %+v, response = %s", codec, d, w.Body.String())
+				}
+			}
+		})
 	}
 }

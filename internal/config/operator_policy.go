@@ -388,18 +388,12 @@ func (s *Store) prepareUpdate(raw Config, edit func(*Config) error) (Config, err
 }
 
 // Call with the writer lock or snapshot lock held, or during Open.
-func (s *Store) storedConfig() Config {
-	if len(s.settingLocks) == 0 && s.sources.sourceFileLocks == nil {
-		return s.cfg
-	}
-	return s.rawConfig
-}
+func (s *Store) storedConfig() Config { return s.rawConfig }
 
 func (s *Store) setConfigs(raw Config) {
-	if len(s.settingLocks) > 0 || s.sources.sourceFileLocks != nil {
-		s.rawConfig = raw
-	}
-	s.cfg = s.effectiveConfig(raw)
+	s.rawConfig = clone(raw)
+	effective := clone(s.effectiveConfig(raw))
+	s.snapshot.Store(&effective)
 }
 
 func (c Config) OperatorPolicy() operatorpolicy.Policy { return c.operatorPolicy }

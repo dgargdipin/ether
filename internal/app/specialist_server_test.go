@@ -28,7 +28,7 @@ func TestServerRoleConstructionBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	if err = a.buildServerRole(context.Background(), cfg.Get()); err != nil {
+	if err = a.buildServerRole(context.Background(), cfg.Read()); err != nil {
 		t.Fatal(err)
 	}
 	if a.frontends == nil || a.frontends.broker == nil || a.brokerPlayback == nil || a.brokerTranscoder == nil || a.registrar == nil || a.handler == nil {

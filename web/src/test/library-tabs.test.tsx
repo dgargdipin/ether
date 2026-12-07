@@ -36,7 +36,7 @@ describe("Library tabs page", () => {
     expect(screen.getByRole("switch", { name: "Display Library tab" })).toBeChecked();
 
     // The rows tab's rows live in the Recommendations designer.
-    expect(screen.getByText("Rows arranged in Recommendations")).toBeInTheDocument();
+    expect(screen.getByText("Rows arranged in Home screens")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Edit rows on Recommendations" })).toHaveAttribute(
       "href",
       "/recommendations?page=library%3A2%2Frecommended",

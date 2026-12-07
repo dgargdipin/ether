@@ -34,6 +34,7 @@ import {
 import { useQuality } from "../releases/useQuality";
 import {
   librariesApi,
+  appTitle,
   publishedTo,
   type AppSwitchPatch,
   type Library,
@@ -50,6 +51,7 @@ import { TitlesComeFrom } from "./TitlesComeFrom";
 import { NarrowingEditor } from "./NarrowingEditor";
 import {
   DeleteGuardChoice,
+  formatCatalogueHierarchy,
   formatItemStorageSummary,
   formatStoredCapSummary,
   formatSyncStatusLine,
@@ -119,8 +121,12 @@ const APP_ORDER: PresentationAppKey[] = [
   "silo",
 ];
 
-function initialAppSwitches(resolved: ResolvedPresentations): AppSwitchPatch {
-  const out: AppSwitchPatch = { adapterOnly: Boolean(resolved.adapterOnly) };
+function initialAppSwitches(library: Library): AppSwitchPatch {
+  const resolved = library.presentations;
+  const out: AppSwitchPatch = {
+    adapterOnly: Boolean(resolved.adapterOnly),
+    adapters: Object.fromEntries((library.adapterApps ?? []).map((app) => [app.id, app.visible])),
+  };
   for (const app of resolved.apps) {
     out[app.app] = app.available ? app.enabled : false;
   }
@@ -139,28 +145,13 @@ function previewPresent(resolved: ResolvedPresentations, switches: AppSwitchPatc
   return next;
 }
 
-function appTitle(app: PresentationAppKey): string {
-  switch (app) {
-    case "vela":
-      return "Vela";
-    case "plex":
-      return "Plex";
-    case "mediaBrowser":
-      return t("Jellyfin & Emby");
-    case "stremio":
-      return "Stremio";
-    case "xtream":
-      return "Xtream";
-    case "silo":
-      return "Silo";
-  }
-}
-
 function libraryKindValue(lib: Library): string {
   if (lib.source === "plugin") {
     const kind = lib.kind?.label?.trim() || lib.kindKey || lib.name;
     const plugin = lib.pluginName?.trim() || lib.pluginId?.trim() || "";
-    return plugin ? t("{kind} from {plugin}", { kind, plugin }) : kind;
+    return plugin && kind.toLocaleLowerCase() !== plugin.toLocaleLowerCase()
+      ? t("{kind} from {plugin}", { kind, plugin })
+      : kind;
   }
   return lib.mediaType === "show" ? t("TV shows") : t("Movies");
 }
@@ -328,6 +319,24 @@ function PresentationsEditor({
           }
         />
       ) : null}
+      {library.adapterApps?.map((app) => (
+        <SettingsRow
+          key={app.id}
+          title={app.label}
+          control={
+            <Switch
+              aria-label={t("Show in {app}", { app: app.label })}
+              checked={switches.adapters?.[app.id] ?? app.visible}
+              onChange={(e) =>
+                onChange({
+                  ...switches,
+                  adapters: { ...switches.adapters, [app.id]: e.target.checked },
+                })
+              }
+            />
+          }
+        />
+      ))}
     </SettingsSection>
   );
 }
@@ -574,7 +583,12 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
         : Promise.resolve([]),
     [library.source],
   );
-  const registry = useAsync((signal) => librariesApi.catalogueSources(signal), []);
+  const pluginCatalogue =
+    library.source === "plugin" && Boolean(library.kind?.library.catalogueField);
+  const registry = useAsync(
+    (signal) => librariesApi.catalogueSources(signal, { librarySources: pluginCatalogue }),
+    [pluginCatalogue],
+  );
   const cache = useAsync(
     (signal) =>
       library.source === "plugin" ? librariesApi.cache(library.id, signal) : Promise.resolve(null),
@@ -601,7 +615,7 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
       name: library.name,
       hidden: library.hidden,
       cardShape: storedCardShape,
-      presentApps: initialAppSwitches(resolvedPresentations),
+      presentApps: initialAppSwitches(library),
       sources: library.sources ?? [],
       collectionId: library.collectionId,
       metadataSource: library.metadataSource ?? "",
@@ -617,8 +631,26 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
   if (library.source === "plugin" && cache.loading && !cache.data) return <LoadingRows />;
   if (!draft) return <LoadingRows />;
   const adapterOnly = Boolean(draft.presentApps.adapterOnly);
-  const sourceNames =
-    registry.data?.filter((source) => draft.sources.includes(source.id)).map(sourceLabel) ?? [];
+  const attachedSources =
+    registry.data?.filter((source) => draft.sources.includes(source.id)) ?? [];
+  const sourceNames = attachedSources.map(sourceLabel);
+  const hierarchy = formatCatalogueHierarchy(library);
+  const loadInProgress = attachedSources.some(({ health }) => health === "loading");
+  const catalogueHealth = attachedSources.some(
+    ({ health }) => health === "error" || health === "attention",
+  )
+    ? "warn"
+    : attachedSources.some(({ health }) => health === "ok")
+      ? "ok"
+      : undefined;
+  const guard = library.source === "plugin" && resolveDeleteGuard(library.sync);
+  const summaryHealth = guard
+    ? "warn"
+    : library.sync?.lastError
+      ? "error"
+      : library.source === "plugin"
+        ? catalogueHealth
+        : health.find((item) => item.id === "catalog")?.level;
   const save = async () => {
     setSaving(true);
     setError(null);
@@ -643,6 +675,11 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
             patch[app.app] = draft.presentApps[app.app];
           }
         }
+        for (const [id, visible] of Object.entries(draft.presentApps.adapters ?? {})) {
+          if (visible !== stored.presentApps.adapters?.[id]) {
+            (patch.adapters ??= {})[id] = visible;
+          }
+        }
         body.presentApps = patch;
       }
       if (JSON.stringify(draft.sources) !== JSON.stringify(stored.sources))
@@ -665,11 +702,15 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
       setSaving(false);
     }
   };
-  const summaryLibrary = {
+  const shown = publishedTo({
     ...library,
     hidden: draft.hidden,
     present: previewPresent(resolvedPresentations, draft.presentApps),
-  };
+    adapterApps: library.adapterApps?.map((app) => ({
+      ...app,
+      visible: draft.presentApps.adapters?.[app.id] ?? app.visible,
+    })),
+  });
   return (
     <>
       <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_300px]">
@@ -834,10 +875,11 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
           </div>
           {library.itemCount !== undefined ? (
             <p className="mt-4 text-2xl font-semibold">
-              {tn(library.itemCount, "{count} title", "{count} titles")}
+              {hierarchy ?? tn(library.itemCount, "{count} title", "{count} titles")}
             </p>
           ) : null}
-          {library.source === "plugin" &&
+          {!hierarchy &&
+          library.source === "plugin" &&
           typeof (library.storedItems ?? library.itemCount) === "number" &&
           typeof library.maxPluginItems === "number" &&
           library.maxPluginItems > 0 ? (
@@ -848,45 +890,22 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
               )}
             </p>
           ) : null}
-          <div className="mt-3">
-            {library.source === "plugin" && library.sync?.running ? (
+          {library.sync?.running || loadInProgress ? (
+            <div className="mt-3">
               <Badge variant="secondary" className="gap-1">
                 <RefreshCw size={11} className="animate-spin" aria-hidden />
-                {library.sync.phase === "reindexing" ? t("Reindexing") : t("Syncing")}
+                {library.sync?.phase === "reindexing"
+                  ? t("Reindexing")
+                  : loadInProgress
+                    ? t("Importing…")
+                    : t("Syncing")}
               </Badge>
-            ) : (
-              <LevelBadge
-                label={
-                  library.source === "plugin" && resolveDeleteGuard(library.sync)
-                    ? t("Needs review")
-                    : sourceNames.length > 0 &&
-                        registry.data
-                          ?.filter((s) => draft.sources.includes(s.id))
-                          .every((s) => s.health === "unknown")
-                      ? t("Not loaded yet")
-                      : undefined
-                }
-                level={
-                  library.source === "plugin" && resolveDeleteGuard(library.sync)
-                    ? "warn"
-                    : library.sync?.lastError
-                      ? "error"
-                      : sourceNames.length > 0 &&
-                          registry.data
-                            ?.filter((s) => draft.sources.includes(s.id))
-                            .every((s) => s.health === "unknown")
-                        ? "unknown"
-                        : registry.data?.some(
-                              (source) =>
-                                draft.sources.includes(source.id) &&
-                                ["error", "attention"].includes(source.health),
-                            )
-                          ? "warn"
-                          : (health.find((item) => item.id === "catalog")?.level ?? "unknown")
-                }
-              />
-            )}
-          </div>
+            </div>
+          ) : summaryHealth && summaryHealth !== "unknown" ? (
+            <div className="mt-3">
+              <LevelBadge label={guard ? t("Needs review") : undefined} level={summaryHealth} />
+            </div>
+          ) : null}
           <p className="mt-4 text-sm text-fg-muted">
             {t("Titles from: {sources}", { sources: sourceNames.join(", ") })}
           </p>
@@ -895,23 +914,8 @@ export function LibrarySettings({ library, onSaved }: { library: Library; onSave
               ? t("Hidden from apps")
               : setupBlocked
                 ? t("Waiting for plugin setup")
-                : publishedTo(summaryLibrary).length
-                  ? t("In apps: {apps}", {
-                      apps: publishedTo(summaryLibrary)
-                        .map(
-                          (app) =>
-                            ({
-                              vela: "Vela",
-                              mediaBrowser: t("Jellyfin & Emby"),
-                              plex: "Plex",
-                              stremio: "Stremio",
-                              xtream: "Xtream",
-                              silo: "Silo",
-                              adapter: t("Its own app"),
-                            })[app] ?? app,
-                        )
-                        .join(", "),
-                    })
+                : shown.length
+                  ? t("In apps: {apps}", { apps: shown.join(", ") })
                   : t("Not shown in any app yet")}
           </p>
         </aside>
@@ -954,7 +958,12 @@ function PluginLibrarySyncSection({
   const [busyAction, setBusyAction] = useState<"sync" | "full" | "keep" | "force" | null>(null);
   const running = Boolean(library.sync?.running);
   const guard = running ? null : resolveDeleteGuard(library.sync);
-  const capSummary = formatItemStorageSummary(library);
+  const capSummary =
+    library.containerCount !== undefined &&
+    library.storedItems !== undefined &&
+    library.maxPluginItems
+      ? formatStoredCapSummary(library.storedItems, library.maxPluginItems)
+      : formatItemStorageSummary(library);
   const status = guard
     ? ""
     : formatSyncStatusLine(library.sync, {

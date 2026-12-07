@@ -61,6 +61,36 @@ describe("Sources", () => {
     expect(fake.state.config.usenet.releaseHealth).toEqual({ lookup: false });
   });
 
+  it("saves early article starts from the Usenet page, off by default", async () => {
+    const { fake } = renderApp("/sources/usenet");
+    const early = await screen.findByRole("switch", { name: "Send article starts early" }, WAIT);
+    expect(early).not.toBeChecked();
+    expect(early).toBeEnabled();
+    fireEvent.click(early);
+    await waitFor(() => {
+      expect(calls(fake, "PUT", "/config/usenet")[0]?.body).toEqual({ serveArticlePrefix: true });
+    }, WAIT);
+    await waitFor(() => expect(early).toBeChecked(), WAIT);
+  });
+
+  it("shows early article starts locked when its environment variable sets it", async () => {
+    const { fake } = renderApp("/sources/usenet", {}, (server) => {
+      server.state.config.usenet.serveArticlePrefix = true;
+      server.state.boot.locked = ["usenet.serveArticlePrefix"];
+      server.state.boot.environmentLocks = {
+        "usenet.serveArticlePrefix": "ETHER_USENET_SERVE_ARTICLE_PREFIX",
+      };
+    });
+    const early = await screen.findByRole("switch", { name: "Send article starts early" }, WAIT);
+    expect(early).toBeChecked();
+    expect(early).toBeDisabled();
+    expect(
+      screen.getByText("Set by the ETHER_USENET_SERVE_ARTICLE_PREFIX environment variable."),
+    ).toBeInTheDocument();
+    fireEvent.click(early);
+    expect(calls(fake, "PUT", "/config/usenet")).toHaveLength(0);
+  });
+
   it("enables bounded repair without changing provider credentials", async () => {
     const { fake } = renderApp("/sources/usenet", {}, (server) => {
       server.state.config.usenet.loadMode = "balanced";
@@ -765,6 +795,7 @@ describe("Release selection", () => {
     expect(calls(fake, "PUT", "/config/resolver")[0]!.body).toEqual({
       sameQualityAlternatives: 3,
       offerHigherVersions: false,
+      languageVersions: false,
     });
   });
 

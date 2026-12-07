@@ -67,11 +67,12 @@ func (s *Server) checkStartStall(pr *Request, key frontend.RatingKey, state stri
 		s.log.Warn("playback start stalled: segments delivered but the player never advanced",
 			"key", key, "client", pr.ClientID, "product", pr.Product, "platform", pr.Platform, "session", id,
 			"position", offset, "requested", live.RequestedPosition(), "videoCopy", d.VideoCopy, "stripDolbyVision", d.StripDolbyVision, "audioCopy", d.AudioCopy, "audio", d.AudioCodec)
-		if v != nil && d.VideoCopy && v.DolbyVision && !d.StripDolbyVision && frontend.HasHDR10Base(v, e.caps) {
+		if v != nil && d.VideoCopy && v.DolbyVision && !d.StripDolbyVision && frontend.HasHDR10Base(v, e.caps) &&
+			!e.caps.OwnerPlayback.DV && !e.caps.OwnerPlayback.DVProfiles {
 			s.starts.Remember(frontend.StartHintKey{UserID: pr.User.ID, ClientID: pr.ClientID, Key: key}, now)
 			return stallTextDV
 		}
-		if surroundCopied(pr, d) {
+		if surroundCopied(pr, d) && !e.caps.OwnerPlayback.SupportsAudio(d.AudioCodec) {
 			s.starts.Remember(surroundHintKey(pr), now)
 			return stallTextAudio
 		}

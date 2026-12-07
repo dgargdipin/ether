@@ -212,11 +212,11 @@ func TestSurfaceCapabilitiesOverrideDeviceMatchingAcrossProtocols(t *testing.T) 
 	on := true
 	if err := a.cfg.Update(func(c *config.Config) error {
 		c.Clients.Overrides = []core.ClientCapabilityOverride{
-			{Product: "Swiftfin", Device: "Bedroom Apple TV", Force: true, MaxHeight: 1080, DolbyVision: &on, DolbyVisionProfiles: []int{5, 7, 8}},
-			{Product: "Silo", Platform: "tvOS", Device: "Living Room", Force: true, MaxHeight: 1080, HDR10: &on},
-			{Product: "Vela", Platform: "iOS", Device: "Den iPad", Force: true, MaxHeight: 720},
+			{Product: "Swiftfin", Device: "Bedroom Apple TV", AudioCodecs: []string{"truehd"}, MaxHeight: 1080, DolbyVision: &on, DolbyVisionProfiles: []int{5, 7, 8}},
+			{Product: "Silo", Platform: "tvOS", Device: "Living Room", AudioCodecs: []string{"truehd"}, MaxHeight: 1080, HDR10: &on},
+			{Product: "Vela", Platform: "iOS", Device: "Den iPad", AudioCodecs: []string{"truehd"}, MaxHeight: 720},
 			{Product: "Stremio", Platform: "Desktop", Force: true, MaxHeight: 1080},
-			{Product: "CustomDual", Device: "Friendly Label", Force: true, MaxHeight: 720},
+			{Product: "CustomDual", Device: "Friendly Label", AudioCodecs: []string{"truehd"}, MaxHeight: 720},
 		}
 		return nil
 	}); err != nil {
@@ -235,12 +235,18 @@ func TestSurfaceCapabilitiesOverrideDeviceMatchingAcrossProtocols(t *testing.T) 
 		{"stremio", caps.DeviceInfo{Product: "Stremio", Platform: "Desktop"}, 1080},
 		{"jellyfin", caps.DeviceInfo{Product: "CustomDual", Device: "Hardware Model", DeviceName: "Friendly Label"}, 720},
 	} {
+		tc.dev.MaxHeight = 480
+		tc.dev.AudioCodecs = []string{"opus", "ac3"}
 		got, err := (surfaceCapabilities{app: a, surface: tc.surface}).Build(lan, frontend.CapabilityRequest{
 			Viewer: &core.Viewer{ID: 1},
 			Device: tc.dev,
 		})
 		if err != nil {
 			t.Fatalf("%s %+v: %v", tc.surface, tc.dev, err)
+		}
+		if tc.surface != "stremio" && (!got.Client.SupportsAudio("truehd") ||
+			!got.Client.SupportsAudio("aac") || !got.Client.SupportsAudio("ac3") || !got.Client.SupportsAudio("opus")) {
+			t.Errorf("%s %+v: audio merge lost a codec: %v", tc.surface, tc.dev, got.Client.AudioCodecs)
 		}
 		if got.Client.MaxHeight != tc.wantH {
 			t.Fatalf("%s %+v: MaxHeight = %d, want %d", tc.surface, tc.dev, got.Client.MaxHeight, tc.wantH)

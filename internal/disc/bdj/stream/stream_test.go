@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -147,7 +149,9 @@ func TestRepeatedPlaylistStaysInMenuStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	state, err := s.Advance(t.Context())
-	if err != nil || state.Mode != "" || s.State().Mode != disc.Stream {
+	// The playlist opens navigation, so Advance may publish the stream state;
+	// it must never hand off to a title.
+	if err != nil || state.Mode == disc.Play || s.State().Mode != disc.Stream || !s.State().NavigationReady {
 		t.Fatalf("Advance = %q, %v, current mode %q", state.Mode, err, s.State().Mode)
 	}
 }
@@ -284,6 +288,135 @@ func TestLiveHLSBufferBlockingReloadAndDiscontinuity(t *testing.T) {
 	}
 }
 
+func TestInputWaitsForAuthoredNavigation(t *testing.T) {
+	ctx := t.Context()
+	sidecar := NewFakeSidecar(FakeSidecarConfig{})
+	s, err := NewSession(disc.Disc{Context: ctx}, sidecar, WithEncoderDisabled(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := s.PushOverlay(ctx, OverlayUpdate{Cmd: OverlayFlush, Plane: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range []MediaEvent{
+		{Kind: MediaEventTitle, Title: 1},
+		{Kind: MediaEventPlaylist, Playlist: -1}, // PLAYLIST_STOP
+		{Kind: MediaEventTime, PTS: 90000},
+	} {
+		if err := s.PushMediaEvent(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := disc.DiscInput{Action: "key", Key: "down"}
+	var notReady disc.NavigationNotReady
+	if _, err := s.HandleInput(ctx, input); !errors.As(err, &notReady) {
+		t.Fatalf("early input error = %v, want NavigationNotReady", err)
+	}
+	if keys, _, _ := sidecar.RecordedInputs(); len(keys) != 0 || s.State().NavigationReady {
+		t.Fatalf("early input reached sidecar or opened gate: keys = %+v", keys)
+	}
+
+	if err := s.PushMediaEvent(ctx, MediaEvent{Kind: MediaEventPlaylist, Playlist: 0}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.Advance(ctx)
+	if err != nil || !state.NavigationReady {
+		t.Fatalf("authored playlist did not publish readiness: %+v, %v", state, err)
+	}
+	if _, err := s.HandleInput(ctx, input); err != nil {
+		t.Fatal(err)
+	}
+	if keys, _, _ := sidecar.RecordedInputs(); len(keys) != 1 || keys[0].Key != input.Key {
+		t.Fatalf("applied keys = %+v, want one %q", keys, input.Key)
+	}
+}
+
+func TestInputWaitsForPlaylistOrGraphicsMenuSettle(t *testing.T) {
+	for _, trigger := range []string{"playlist", "graphics-settle"} {
+		t.Run(trigger, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				var logs bytes.Buffer
+				sidecar := NewFakeSidecar(FakeSidecarConfig{})
+				s, err := NewSession(disc.Disc{Context: ctx, Logger: slog.New(slog.NewTextHandler(&logs, nil))}, sidecar, WithEncoderDisabled(true))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+
+				paint := func(plane uint8) {
+					t.Helper()
+					for _, update := range []OverlayUpdate{
+						{Cmd: OverlayInit, Plane: plane, CanvasWidth: 1, CanvasHeight: 1},
+						{Cmd: OverlayDraw, Plane: plane, Rect: disc.Rect{Width: 1, Height: 1},
+							Stride: 4, Format: PixelFormatBGRA, Pixels: []byte{255, 255, 255, 255}},
+						{Cmd: OverlayFlush, Plane: plane},
+					} {
+						if err := s.PushOverlay(ctx, update); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				activateMenu := func() {
+					t.Helper()
+					if err := s.PushMediaEvent(ctx, MediaEvent{Kind: MediaEventMenu, MenuActive: true}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				input := disc.DiscInput{Action: "key", Key: "down"}
+				assertBlocked := func(signal string) {
+					t.Helper()
+					var notReady disc.NavigationNotReady
+					if _, err := s.HandleInput(ctx, input); !errors.As(err, &notReady) {
+						t.Fatalf("input after %s = %v, want NavigationNotReady", signal, err)
+					}
+					if keys, _, _ := sidecar.RecordedInputs(); len(keys) != 0 || s.State().NavigationReady {
+						t.Fatalf("%s opened navigation or relayed input: keys = %+v", signal, keys)
+					}
+				}
+
+				if trigger == "playlist" {
+					paint(1)
+					time.Sleep(graphicsNavigationSettle)
+					synctest.Wait()
+					assertBlocked("visible plane-1 flush alone")
+					activateMenu()
+					assertBlocked("menu became active before playlist")
+					if err := s.PushMediaEvent(ctx, MediaEvent{Kind: MediaEventPlaylist, Playlist: 1, MenuActive: true}); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					activateMenu()
+					paint(0)
+					time.Sleep(graphicsNavigationSettle)
+					synctest.Wait()
+					assertBlocked("menu active with only plane 0 visible")
+					paint(1)
+					assertBlocked("visible interactive menu before settle")
+				}
+
+				time.Sleep(graphicsNavigationSettle)
+				synctest.Wait()
+				state, err := s.Advance(ctx)
+				if err != nil || !state.NavigationReady {
+					t.Fatalf("%s did not publish readiness: %+v, %v", trigger, state, err)
+				}
+				if log := logs.String(); !strings.Contains(log, "trigger="+trigger) || strings.Count(log, "BD-J navigation gate resolved") != 1 {
+					t.Fatalf("expected one navigation gate resolution from %s, logs: %s", trigger, log)
+				}
+				if _, err := s.HandleInput(ctx, input); err != nil {
+					t.Fatal(err)
+				}
+				if keys, _, _ := sidecar.RecordedInputs(); len(keys) != 1 || keys[0].Key != input.Key {
+					t.Fatalf("relayed keys = %+v, want one %q", keys, input.Key)
+				}
+			})
+		})
+	}
+}
+
 func TestHandoffUsesAuthoredSeekInsteadOfHostClock(t *testing.T) {
 	var target disc.PlaybackTarget
 	s, err := NewSession(disc.Disc{Context: t.Context(), Playback: func(_ context.Context, next disc.PlaybackTarget) (disc.PlaybackPlan, error) {
@@ -372,6 +505,7 @@ func TestShrek2RecordedTitleStartsWithMenuStillActive(t *testing.T) {
 				_ = s.PushOverlay(ctx, OverlayUpdate{Cmd: OverlayInit, Plane: 1, CanvasWidth: 1, CanvasHeight: 1})
 				_ = s.PushOverlay(ctx, OverlayUpdate{Cmd: OverlayDraw, Plane: 1, Rect: disc.Rect{Width: 1, Height: 1}, Format: PixelFormatRGBA, Pixels: []byte{0, 0, 0, 255}})
 				push(MediaEvent{Kind: MediaEventMenu, MenuActive: true})
+				push(MediaEvent{Kind: MediaEventPlaylist, Playlist: 1, MenuActive: true})
 				if _, err := s.HandleInput(ctx, disc.DiscInput{Action: "key", Key: "ok"}); err != nil {
 					t.Fatal(err)
 				}
@@ -417,7 +551,7 @@ func TestStreamToPlayHandoffAndPopup(t *testing.T) {
 		fake = NewFakeSidecar(FakeSidecarConfig{
 			Width:           1280,
 			Height:          720,
-			MenuPlaylist:    -1,
+			MenuPlaylist:    1,
 			MainPlaylist:    800,
 			MainDurationSec: 7200,
 			MainChapters:    14,
@@ -607,8 +741,8 @@ func TestStreamToPlayHandoffAndPopup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stop key: %v", err)
 	}
-	if endedState.Mode != disc.Ended || endedState.Reason != "stopped" {
-		t.Fatalf("expected ended/stopped, got %+v", endedState)
+	if endedState.Mode != disc.Ended || endedState.Reason != "runtime_exited" || endedState.Message == "" {
+		t.Fatalf("expected ended/runtime_exited, got %+v", endedState)
 	}
 }
 
@@ -636,17 +770,21 @@ func TestPlayHandoffFailureStaysInStreamMode(t *testing.T) {
 	defer sess.Close()
 
 	_ = sess.PushMediaEvent(ctx, MediaEvent{Kind: MediaEventPlaylist, Playlist: 800, DurationSeconds: 3600, MainFeature: true})
-	select {
-	case <-notifyCh:
-	case <-time.After(1 * time.Second):
-		t.Fatalf("expected handoff notification")
-	}
-	adv, err := sess.Advance(ctx)
-	if err != nil {
-		t.Fatalf("Advance: %v", err)
-	}
-	if adv.Mode != "" {
-		t.Fatalf("expected unchanged stream mode on Playback error, got %q", adv.Mode)
+	// The playlist selection first opens navigation (one notification), then
+	// the debounced handoff fires (a second). Neither may leave stream mode.
+	for range 2 {
+		select {
+		case <-notifyCh:
+		case <-time.After(1 * time.Second):
+			t.Fatalf("expected handoff notification")
+		}
+		adv, err := sess.Advance(ctx)
+		if err != nil {
+			t.Fatalf("Advance: %v", err)
+		}
+		if adv.Mode == disc.Play {
+			t.Fatalf("Playback error must not hand off to play mode")
+		}
 	}
 	if sess.State().Mode != disc.Stream {
 		t.Fatalf("session mode = %q, want stream", sess.State().Mode)
@@ -692,7 +830,7 @@ func TestEndToEndFakeSidecarFFmpegStreamAndGlassToGlassLatency(t *testing.T) {
 		fake = NewFakeSidecar(FakeSidecarConfig{
 			Width:           640,
 			Height:          360,
-			MenuPlaylist:    -1,
+			MenuPlaylist:    1,
 			MainPlaylist:    800,
 			MainDurationSec: 5400,
 		})
@@ -1033,4 +1171,254 @@ func httpGetBytes(t *testing.T, url string) []byte {
 		t.Fatalf("GET %s status %d: %s", url, resp.StatusCode, fmt.Sprintf("%q", string(body)))
 	}
 	return body
+}
+
+type pointerTestSidecar struct{ *FakeSidecar }
+
+func (pointerTestSidecar) SupportsPointer() bool { return true }
+
+func TestPointerPressHitsPlayInFittedPortraitPicture(t *testing.T) {
+	ctx := t.Context()
+	fake := NewFakeSidecar(FakeSidecarConfig{Width: 1280, Height: 720})
+	eng := NewEngine(func() Sidecar { return pointerTestSidecar{fake} },
+		WithEncoderDisabled(true), WithPlaySwitchDebounce(time.Millisecond))
+	t.Cleanup(func() { _ = eng.Close() })
+	notify := make(chan struct{}, 1)
+	played := -1
+	state, err := eng.Start(ctx, disc.Disc{
+		Context: ctx,
+		Request: disc.DiscSessionRequest{Viewport: disc.Viewport{Width: 800, Height: 1200}, Pointer: true},
+		Notify: func() {
+			select {
+			case notify <- struct{}{}:
+			default:
+			}
+		},
+		Playback: func(_ context.Context, target disc.PlaybackTarget) (disc.PlaybackPlan, error) {
+			played = *target.Playlist
+			return disc.PlaybackPlan{"sessionId": "play"}, nil
+		},
+	})
+	if err != nil || state.Stream == nil || !state.Stream.Pointer || state.Stream.Width != 800 || state.Stream.Height != 450 {
+		t.Fatalf("start = %+v, %v", state, err)
+	}
+	if _, err := eng.Input(ctx, disc.DiscInput{Action: "key", Key: "down"}); err != nil || fake.Focus() != 1 {
+		t.Fatalf("focus = %d, key error = %v", fake.Focus(), err)
+	}
+	// Vela subtracts the 375px letterbox before normalizing the touch.
+	x, y := 120.0/800, (545.0-375)/450
+	state, err = eng.Input(ctx, disc.DiscInput{Action: "pointer", Kind: "press", X: &x, Y: &y})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pointers, _ := fake.RecordedInputs()
+	if len(pointers) != 1 || pointers[0].X != 192 || pointers[0].Y != 272 || fake.Focus() != 0 {
+		t.Fatalf("pointer routed to %+v, focus = %d", pointers, fake.Focus())
+	}
+	timeout := time.After(time.Second)
+	for state.Mode != disc.Play {
+		select {
+		case <-timeout:
+			t.Fatal("tap on Play did not hand off")
+		case <-notify:
+			state, err = eng.Advance(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if played != 800 {
+		t.Fatalf("tap handed off playlist %d, want 800", played)
+	}
+}
+
+func TestWarmBackCallsAuthoredTopMenuOnRetainedSidecar(t *testing.T) {
+	ctx := t.Context()
+	fake := NewFakeSidecar(FakeSidecarConfig{Width: 320, Height: 180, MenuPlaylist: 1})
+	eng := NewEngine(func() Sidecar { return fake }, WithEncoderDisabled(true))
+	defer eng.Close()
+
+	state, err := eng.Start(ctx, disc.Disc{
+		Format: disc.BDJ, Context: ctx,
+		Request: disc.DiscSessionRequest{Start: "topMenu"},
+		Stream:  func(http.Handler) (string, error) { return "/menu/", nil },
+	})
+	if err != nil || state.Mode != disc.Stream {
+		t.Fatalf("initial state = %q, %v", state.Mode, err)
+	}
+	s := eng.session
+	s.mu.Lock()
+	s.mode = disc.Play
+	s.state = disc.DiscState{Mode: disc.Play, NavigationReady: true, Menus: &disc.DiscMenus{Top: true}}
+	s.topMenuAvail = true
+	s.mu.Unlock()
+
+	state, err = eng.Input(ctx, disc.DiscInput{Action: "key", Key: "back"})
+	if err != nil || state.Mode != disc.Stream || state.Stream == nil || !s.canvas.Visible() {
+		t.Fatalf("warm Back state = %+v, %v", state, err)
+	}
+	keys, _, _ := fake.RecordedInputs()
+	if len(keys) != 1 || keys[0].Key != "topMenu" {
+		t.Fatalf("sidecar keys = %v, want a single topMenu", keys)
+	}
+}
+
+type warmMenuFake struct {
+	*FakeSidecar
+	topRejected, popupResponds bool
+	popupDraws                 bool
+	popupFeed                  Feed
+	keys                       []disc.DiscKey
+}
+
+func (f *warmMenuFake) SendKey(ctx context.Context, ev KeyEvent) error {
+	f.keys = append(f.keys, ev.Key)
+	switch {
+	case ev.Key == "topMenu" && f.topRejected:
+		return f.feed.PushMediaEvent(ctx, MediaEvent{Kind: MediaEventMenuInput, MenuKey: ev.Key, MenuResult: MenuInputMasked})
+	case ev.Key == "popupMenu" && f.popupDraws:
+		for _, upd := range []OverlayUpdate{
+			{Cmd: OverlayInit, CanvasWidth: 320, CanvasHeight: 180},
+			{Cmd: OverlayDraw, Rect: disc.Rect{Y: 120, Width: 320, Height: 60}, Format: PixelFormatBGRA, Pixels: solidBGRA(320, 60, 0, 0, 255, 255)},
+			{Cmd: OverlayFlush},
+		} {
+			if err := f.popupFeed.PushOverlay(ctx, upd); err != nil {
+				return err
+			}
+		}
+		return nil
+	case ev.Key == "popupMenu" && f.popupResponds:
+		// Some authored menus switch playlists before drawing any overlay.
+		return f.feed.PushMediaEvent(ctx, MediaEvent{Kind: MediaEventPlaylist, Playlist: 2, DurationSeconds: 10})
+	default:
+		return nil
+	}
+}
+
+func TestWarmMenuFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		controls                   MediaEvent
+		topRejected, popupResponds bool
+		keys                       []disc.DiscKey
+	}{
+		{
+			name:          "masked top skips to popup",
+			controls:      MediaEvent{TopMenu: true, TopMenuMasked: true, PopupAvailable: true},
+			popupResponds: true, keys: []disc.DiscKey{"popupMenu"},
+		},
+		{
+			name:          "absent top skips to popup",
+			controls:      MediaEvent{PopupAvailable: true},
+			popupResponds: true, keys: []disc.DiscKey{"popupMenu"},
+		},
+		{
+			name:        "native mask changed after last snapshot",
+			controls:    MediaEvent{TopMenu: true, PopupAvailable: true},
+			topRejected: true, popupResponds: true, keys: []disc.DiscKey{"topMenu", "popupMenu"},
+		},
+		{
+			name:          "silent top falls back to popup",
+			controls:      MediaEvent{TopMenu: true, PopupAvailable: true},
+			popupResponds: true, keys: []disc.DiscKey{"topMenu", "popupMenu"},
+		},
+		{
+			name:     "neither command changes navigation",
+			controls: MediaEvent{TopMenu: true, PopupAvailable: true},
+			keys:     []disc.DiscKey{"topMenu", "popupMenu"},
+		},
+		{
+			name:     "both masked",
+			controls: MediaEvent{TopMenu: true, TopMenuMasked: true, PopupAvailable: true, PopupMasked: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				fake := &warmMenuFake{
+					FakeSidecar: NewFakeSidecar(FakeSidecarConfig{Width: 320, Height: 180, MenuPlaylist: 1}),
+					topRejected: tc.topRejected, popupResponds: tc.popupResponds,
+				}
+				eng := NewEngine(func() Sidecar { return fake }, WithEncoderDisabled(true))
+				defer eng.Close()
+				if _, err := eng.Start(ctx, disc.Disc{
+					Format: disc.BDJ, Context: ctx,
+					Request: disc.DiscSessionRequest{Start: "topMenu"},
+					Stream:  func(http.Handler) (string, error) { return "/menu/", nil },
+				}); err != nil {
+					t.Fatal(err)
+				}
+				s := eng.Session()
+				s.mu.Lock()
+				s.mode = disc.Play
+				s.state = disc.DiscState{Mode: disc.Play, NavigationReady: true, Menus: &disc.DiscMenus{}}
+				s.currentPlaylist = 0
+				s.mu.Unlock()
+				tc.controls.Kind = MediaEventMenuControls
+				if err := s.PushMediaEvent(ctx, tc.controls); err != nil {
+					t.Fatal(err)
+				}
+
+				// rc.51 Vela sends topMenu for the Back gesture.
+				state, err := eng.Input(ctx, disc.DiscInput{Action: "key", Key: "topMenu"})
+				if tc.popupResponds {
+					if err != nil || state.Mode != disc.Stream {
+						t.Fatalf("warm menu returned mode %s, error %v", state.Mode, err)
+					}
+				} else {
+					var unavailable disc.WarmMenuUnavailable
+					if !errors.As(err, &unavailable) {
+						t.Fatalf("warm menu error = %v, want WarmMenuUnavailable", err)
+					}
+					if err := s.PushMediaEvent(ctx, MediaEvent{Kind: MediaEventMenu, MenuActive: true}); err != nil {
+						t.Fatal(err)
+					}
+					if state := s.State(); state.Mode != disc.Play {
+						t.Fatalf("late menu event changed state to %s", state.Mode)
+					}
+				}
+				if !slices.Equal(fake.keys, tc.keys) {
+					t.Fatalf("sent keys %v, want %v", fake.keys, tc.keys)
+				}
+			})
+		})
+	}
+}
+
+func TestTouchStatePublishesTargetsAndUnsupportedOutcome(t *testing.T) {
+	ctx := t.Context()
+	s, err := NewSession(disc.Disc{
+		Format: disc.BDJ, Context: ctx, Request: disc.DiscSessionRequest{Pointer: true},
+		Stream: func(http.Handler) (string, error) { return "/menu/", nil },
+	}, nil, WithEncoderDisabled(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := s.PushTouch(ctx, TouchUpdate{Strategy: disc.TapUnsupported}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.Advance(ctx)
+	if err != nil || state.Stream == nil || state.Stream.Touch == nil {
+		t.Fatalf("touch was not published: %+v, %v", state, err)
+	}
+	touch := state.Stream.Touch
+	if !touch.PointerUnsupported || touch.LastTap == nil ||
+		touch.LastTap.Number != 1 || touch.LastTap.Strategy != disc.TapUnsupported {
+		t.Fatalf("unsupported tap = %+v", touch)
+	}
+
+	target := disc.Rect{X: 100, Y: 30, Width: 160, Height: 40}
+	if err := s.PushTouch(ctx, TouchUpdate{Targets: []disc.Rect{target}}); err != nil {
+		t.Fatal(err)
+	}
+	touch = s.State().Stream.Touch
+	if touch.PointerUnsupported || len(touch.Targets) != 1 || touch.Targets[0] != target {
+		t.Fatalf("updated targets = %+v", touch)
+	}
+	touch.Targets[0].X = 0
+	if got := s.State().Stream.Touch.Targets[0]; got != target {
+		t.Fatalf("caller mutated session targets: %+v", got)
+	}
 }

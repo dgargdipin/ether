@@ -1,8 +1,11 @@
 package core
 
+import "slices"
+
 // ClientCapabilityOverride is an owner edit of one registry client.
 // Nil slices and zero numbers leave the registry value in place.
-// Runtime declarations win unless Force is set for the edited facts.
+// Device and registry device edits take precedence over runtime declarations.
+// App defaults can also be made authoritative with Force.
 type ClientCapabilityOverride struct {
 	Force   bool   `json:"force,omitempty"`
 	ID      string `json:"id,omitempty"`
@@ -33,4 +36,38 @@ type ClientCapabilityOverride struct {
 	// unaffected. Applies even when Force is false.
 	AlwaysEncodeVideo bool   `json:"alwaysEncodeVideo,omitempty"`
 	Notes             string `json:"notes,omitempty"`
+}
+
+// AddAudioCodecs unions owner additions with the decoder list in declaration order.
+func AddAudioCodecs(codecs, additions []string) []string {
+	if len(additions) == 0 {
+		return codecs
+	}
+	out := slices.Clone(codecs)
+	for _, codec := range additions {
+		if canonicalAudioCodec(codec) == "" {
+			continue
+		}
+		if !slices.ContainsFunc(out, func(existing string) bool {
+			return canonicalAudioCodec(existing) == canonicalAudioCodec(codec)
+		}) {
+			out = append(out, canonicalAudioCodec(codec))
+		}
+	}
+	return out
+}
+
+// OwnerPlaybackCaps identifies device facts that take precedence over the
+// source's client profile. Streaming targets still govern converted output.
+type OwnerPlaybackCaps struct {
+	Audio                                                              []string
+	Video, Containers, Subtitles, Height, Bitrate, HDR, DV, DVProfiles bool
+}
+
+func (o OwnerPlaybackCaps) Active() bool {
+	return len(o.Audio) > 0 || o.Video || o.Containers || o.Subtitles || o.Height || o.Bitrate || o.HDR || o.DV || o.DVProfiles
+}
+
+func (o OwnerPlaybackCaps) SupportsAudio(codec string) bool {
+	return (ClientCaps{AudioCodecs: o.Audio}).SupportsAudio(codec)
 }

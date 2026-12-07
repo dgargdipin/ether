@@ -123,6 +123,24 @@ export default function Playback() {
         configKey="server"
         endpoint="server"
         groups={S.STREAM_LIMITS}
+        fieldHelp={(field, { config, streamLimit }) => {
+          if (field.key !== "maxStreams" || !streamLimit) return field.help;
+          const { effective, usenetConnections } = streamLimit;
+          const current =
+            config.server.maxStreams > 0
+              ? t("Current limit for all playback: {count}", { count: effective })
+              : effective > 0
+                ? t("Current Usenet stream limit: {count} ({connections} connections).", {
+                    count: effective,
+                    connections: usenetConnections,
+                  })
+                : t("No automatic limit is in effect.");
+          return (
+            <>
+              {field.help} {current}
+            </>
+          );
+        }}
         label={t("Who can watch at once")}
       />
       <ConfigSection

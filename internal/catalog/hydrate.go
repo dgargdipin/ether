@@ -106,6 +106,11 @@ func (c *Catalog) startHydration(ctx context.Context, refreshKey string, block b
 		<-c.hydrateSlots
 		return h
 	}
+	if !c.beginBackground() {
+		c.hydrateMu.Unlock()
+		<-c.hydrateSlots
+		return nil
+	}
 	if c.hydrating == nil {
 		c.hydrating = make(map[string]*hydration)
 	}
@@ -123,6 +128,7 @@ func (c *Catalog) startHydration(ctx context.Context, refreshKey string, block b
 	}
 	bg, cancel := context.WithTimeout(bg, hydrateBudget)
 	go func() {
+		defer c.background.Done()
 		defer cancel()
 		h.val, h.err = fetch(bg)
 		if h.err != nil && !errors.Is(bg.Err(), context.DeadlineExceeded) {
@@ -215,6 +221,10 @@ func (c *Catalog) loadSeasonsLater(ctx context.Context, showID int64, seasons []
 		c.hydrateMu.Unlock()
 		return
 	}
+	if !c.beginBackground() {
+		c.hydrateMu.Unlock()
+		return
+	}
 	if c.seasonLoading == nil {
 		c.seasonLoading = make(map[int64]chan struct{})
 	}
@@ -223,6 +233,7 @@ func (c *Catalog) loadSeasonsLater(ctx context.Context, showID int64, seasons []
 	c.hydrateMu.Unlock()
 	bg, cancel := context.WithTimeout(store.DetachQueryStats(reqmemo.With(context.WithoutCancel(ctx))), hydrateBudget)
 	go func() {
+		defer c.background.Done()
 		defer cancel()
 		worker := context.WithValue(context.WithValue(bg, deferAiredCountsKey{}, true), waitBudgetKey{}, struct{}{})
 		if len(seasons) == 0 {

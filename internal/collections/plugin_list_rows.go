@@ -62,7 +62,7 @@ func (s *Service) pluginListSpec(kind SourceKind, kindID string, params map[stri
 	sp := core.CollectionSpec{
 		Name: name, MediaType: mediaType,
 		Sources: []core.CollectionSource{{Kind: kindID, Params: params}},
-		Match:   MatchAll, Sort: "source", Limit: listRowLimit, Refresh: RefreshDaily, Enabled: true,
+		Match:   MatchAll, Sort: "source", Limit: listRowLimit, Refresh: RefreshDaily,
 	}
 	Normalize(&sp)
 	return sp

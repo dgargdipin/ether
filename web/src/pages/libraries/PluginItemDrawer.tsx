@@ -14,6 +14,8 @@ import {
   type MatchRecord,
 } from "./api";
 
+import { pluginFieldLabel, pluginKindLabel } from "./browser/pluginRuleValue";
+
 /** Seconds as m:ss or h:mm:ss for fields a plugin declares as durations. */
 function durationText(v: unknown): string {
   const n = typeof v === "number" ? v : Number(v);
@@ -75,20 +77,26 @@ export function PluginItemDrawer({
   };
 
   return (
-    <Drawer open onClose={onClose} title={item?.title ?? t("Item")} size="lg">
+    <Drawer
+      open
+      onClose={onClose}
+      title={item?.title ?? t("Item")}
+      size="lg"
+      bodyClassName="min-w-0 overflow-x-hidden overflow-y-auto px-4 py-5 sm:px-6"
+    >
       {detail.loading && !data ? <LoadingRows /> : null}
       {detail.error ? (
         <ErrorPanel error={detail.error} onRetry={() => void detail.reload()} />
       ) : null}
       {item ? (
-        <div className="flex flex-col gap-5">
+        <div className="flex min-w-0 flex-col gap-5">
           <div className="plugin-item-head">
             {artUrl(item) ? (
               <img className="plugin-item-art" src={artUrl(item)} alt="" loading="lazy" />
             ) : null}
             <div>
               <p className="text-sm text-fg-muted">
-                {kind?.levels.find((l) => l.key === item.level)?.label ?? item.level}
+                {pluginKindLabel(item.level, kind?.levels.find((l) => l.key === item.level)?.label)}
                 {formatItemDate(item, kind?.library.dateDisplay)
                   ? ` · ${formatItemDate(item, kind?.library.dateDisplay)}`
                   : ""}
@@ -124,7 +132,7 @@ export function PluginItemDrawer({
                   if (!text) return null;
                   return (
                     <div key={f.key}>
-                      <dt>{f.label}</dt>
+                      <dt>{pluginFieldLabel(f.key, kind)}</dt>
                       <dd>{text}</dd>
                     </div>
                   );

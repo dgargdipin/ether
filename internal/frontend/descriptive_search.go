@@ -69,6 +69,13 @@ type TypeAheadSearcher interface {
 	AISearchVisible(context.Context, *Viewer, []RatingKey) ([]Title, error)
 }
 
+// GlobalSearchPolicy is the host's plugin participation policy. Cached
+// search pages may recheck it when settings change between requests.
+type GlobalSearchPolicy interface {
+	PluginInGlobalSearch(context.Context, string) bool
+	GlobalSearchTitles(context.Context, []Title) []Title
+}
+
 type TypeAheadPage struct {
 	SearchPage
 	Confident bool

@@ -29,6 +29,9 @@ func (i *instance) specialFeatures(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) writeExtras(w http.ResponseWriter, r *http.Request, trailers bool) {
+	if i.catchUpNoRelatedItems(w, r, r.PathValue("id"), []any{}) {
+		return
+	}
 	detail, ok := i.authorizedItem(w, r)
 	if !ok {
 		return

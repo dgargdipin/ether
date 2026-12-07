@@ -17,16 +17,17 @@ import (
 
 // twoServers builds two Plex front ends sharing one database (on PostgreSQL:
 // one schema) and an in-memory cluster bus, as two cluster nodes would.
-func twoServers(t *testing.T) (*fixture, *fixture, *clusterbus.Hub) {
+func twoServers(t *testing.T, options ...func(*testServerDeps)) (*fixture, *fixture, *clusterbus.Hub) {
 	t.Helper()
 	db := store.OpenTest(t)
 	hub := clusterbus.NewHub()
 	mk := func(name string) *fixture {
-		f := newFixture(func(d *testServerDeps) {
+		cluster := func(d *testServerDeps) {
 			d.DB = db
 			d.Host.Sessions = sessions.NewLocalRuntime(sessions.LocalRuntimeDeps{DB: db, Cluster: hub.Node(name), SessionHeartbeat: 50 * time.Millisecond})
 			d.DisableEnrichment = true
-		})
+		}
+		f := newFixture(append([]func(*testServerDeps){cluster}, options...)...)
 		t.Cleanup(func() {
 			f.srv.Close()
 			if f.broker != nil {

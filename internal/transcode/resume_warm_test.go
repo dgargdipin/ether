@@ -97,6 +97,7 @@ func TestResumeChildDeliveryIsTheSessionsDelivery(t *testing.T) {
 	m := newTestManager(t, fr, config.Transcode{}, WithBuffering(24*time.Second, 2*time.Minute, 3*time.Minute))
 	info := mustParse(t, "mp4_h264_aac.json")
 	info.Duration = 10 * time.Minute
+	info.Keyframes = everyKeyframe(info.Duration, DefaultSegmentDuration)
 	d := core.Decision{Kind: core.DecisionRemux, Container: ContainerMatroska, VideoCopy: true, AudioCopy: true, AudioStream: 1}
 	hs, err := m.StartHLS(t.Context(), core.HLSRequest{SessionID: "mkv-resume", InputURL: "http://127.0.0.1:1/source", Info: info, Decision: d, ResumeHint: 140 * time.Second})
 	if err != nil {

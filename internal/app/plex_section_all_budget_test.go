@@ -260,7 +260,6 @@ FROM seq`,
 			MediaType:    string(mediaType),
 			Sort:         "popularity",
 			SortDesc:     true,
-			Enabled:      true,
 			BrowseInApps: browse,
 		}
 		if cID > 50 {
@@ -272,7 +271,7 @@ FROM seq`,
 			tx.Rollback()
 			t.Fatal(err)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO collections_specs(id,slug,builtin,owner_user_id,spec_json,enabled,created_at,updated_at,last_built_at,item_count,warnings_json,build_hash,changed_at) VALUES(?,'',0,?,?,1,?,?,?,25,'[]',?,?)`,
+		if _, err := tx.ExecContext(ctx, `INSERT INTO collections_specs(id,slug,builtin,owner_user_id,spec_json,created_at,updated_at,last_built_at,item_count,warnings_json,build_hash,changed_at) VALUES(?,'',0,?,?,?,?,?,25,'[]',?,?)`,
 			cID, owner.ID, string(rawSpec), now.Unix(), now.Unix(), now.Unix(), fmt.Sprintf("h-%d", cID), now.Unix()); err != nil {
 			tx.Rollback()
 			t.Fatal(err)

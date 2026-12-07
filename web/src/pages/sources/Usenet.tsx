@@ -13,6 +13,7 @@ import {
   EmptyState,
   Select,
   SettingsSection,
+  Switch,
   confirmDialog,
   toast,
 } from "@braedonsaunders/appkit-ui";
@@ -29,6 +30,7 @@ import { api, newId } from "../../lib/api";
 import { formatBytes, formatThroughput, isPlainObject } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import type { EtherConfig, UsenetProvider } from "../../lib/types";
+import { environmentLockNote } from "../settings/SchemaForm";
 import { ReleaseHealthSettings } from "./ReleaseHealthSettings";
 import { PluginSourceCards, SourceCard, usenetFix } from "./cards";
 import {
@@ -221,7 +223,11 @@ export function UsenetProviders({
   addNonce?: number | null;
 } = {}) {
   const { boot, dashboard, refreshDashboard } = useApp();
-  const isFileSource = (id: string) => boot.sourcesFile?.usenet?.includes(id) ?? false;
+  const isDeclaredSource = (id: string) => boot.sourcesFile?.usenet?.includes(id) ?? false;
+  const sourceLockNote = (id: string) =>
+    boot.sourcesFile?.usenetEnvironment?.includes(id)
+      ? environmentLockNote("ETHER_USENET_PROVIDERS")
+      : undefined;
   const config = useAsync(() => api.getSection<EtherConfig["usenet"]>("usenet"), [importVersion]);
   const seenAdd = useRef(0);
   const [repairDraft, setRepairDraft] = useState<NonNullable<
@@ -233,6 +239,8 @@ export function UsenetProviders({
   const [error, setError] = useState<unknown>(null);
   const [saving, setSaving] = useState(false);
   const [savingLoad, setSavingLoad] = useState(false);
+  const [savingPrefix, setSavingPrefix] = useState(false);
+  const prefixLock = boot.environmentLocks?.["usenet.serveArticlePrefix"];
   const { tests, runTest, reset } = useTests();
 
   const cfg = config.data?.value;
@@ -290,6 +298,20 @@ export function UsenetProviders({
       toastError(t("Couldn't save server load"), e);
     } finally {
       setSavingLoad(false);
+    }
+  }
+
+  async function setArticlePrefix(serveArticlePrefix: boolean) {
+    if (!cfg || savingPrefix || prefixLock) return;
+    setSavingPrefix(true);
+    try {
+      await api.putSection("usenet", { serveArticlePrefix });
+      toast.success(t("Setting saved"));
+      await config.reload();
+    } catch (e) {
+      toastError(t("Couldn't save"), e);
+    } finally {
+      setSavingPrefix(false);
     }
   }
 
@@ -381,7 +403,7 @@ export function UsenetProviders({
       const remaining = providers.filter((_, j) => j !== index);
       const list = boot.sourcesFile?.usenet?.length
         ? remaining
-        : orderProviders(remaining, isFileSource);
+        : orderProviders(remaining, isDeclaredSource);
       await commit(list, t("Provider removed"));
       setEditing(null);
     } catch (e) {
@@ -393,7 +415,10 @@ export function UsenetProviders({
 
   async function reorder(list: typeof providers) {
     try {
-      await commit(orderProviders(list, isFileSource), t("Provider order saved"));
+      await commit(
+        orderProviders(list, isDeclaredSource, sourceLockNote),
+        t("Provider order saved"),
+      );
     } catch (e) {
       toastError(t("Couldn't reorder providers"), e);
     }
@@ -414,7 +439,7 @@ export function UsenetProviders({
   const primaries = providers.filter((p) => p.enabled && !p.backfill).length;
   const draft = editing?.draft;
   const fileLocked = Boolean(
-    editing && editing.index < providers.length && isFileSource(editing.draft.id),
+    editing && editing.index < providers.length && isDeclaredSource(editing.draft.id),
   );
   const selectedStatus = live.find((p) => p.id === draft?.id);
   const set = (patch: Partial<UsenetProvider>) =>
@@ -467,7 +492,7 @@ export function UsenetProviders({
             getId={(p) => p.id}
             className="space-y-3"
             onReorder={(next) => void reorder(next)}
-            canDrag={(p) => !isFileSource(p.id)}
+            canDrag={(p) => !isDeclaredSource(p.id)}
             renderItem={(p, handle, i) => {
               const stat = live.find((s) => s.id === p.id);
               const label = providerName(p, i);
@@ -486,8 +511,10 @@ export function UsenetProviders({
                   problem={usenetFix(p.enabled, stat?.state, stat?.lastError)}
                   meta={
                     <>
-                      {isFileSource(p.id) ? (
-                        <Badge variant="outline">{t("From the sources file")}</Badge>
+                      {isDeclaredSource(p.id) ? (
+                        <Badge variant="outline">
+                          {sourceLockNote(p.id) ?? t("From the sources file")}
+                        </Badge>
                       ) : null}
                       {!p.enabled ? <Badge variant="secondary">{t("Disabled")}</Badge> : null}
                       {stat ? (
@@ -507,13 +534,13 @@ export function UsenetProviders({
                       i={i}
                       n={providers.length}
                       onMove={(d) => void reorder(swap(providers, i, i + d))}
-                      disabled={isFileSource(p.id)}
+                      disabled={isDeclaredSource(p.id)}
                     />
                   }
-                  handle={isFileSource(p.id) ? undefined : handle}
-                  fileLocked={isFileSource(p.id)}
+                  handle={isDeclaredSource(p.id) ? undefined : handle}
+                  fileLocked={isDeclaredSource(p.id)}
                   editLabel={
-                    isFileSource(p.id)
+                    isDeclaredSource(p.id)
                       ? t("View {name}", { name: label })
                       : t("Edit {name}", { name: label })
                   }
@@ -589,6 +616,25 @@ export function UsenetProviders({
             >
               {t("Configure speed")}
             </Button>
+          }
+        />
+        <SettingsRow
+          setting="serveArticlePrefix"
+          title={t("Send article starts early")}
+          description={
+            prefixLock
+              ? environmentLockNote(prefixLock)
+              : t(
+                  "After a seek, the player gets the start of the article it waits for while the rest downloads, before the article is checked. If the checked article differs, that response stops and the player asks again.",
+                )
+          }
+          control={
+            <Switch
+              aria-label={t("Send article starts early")}
+              checked={cfg?.serveArticlePrefix === true}
+              disabled={!cfg || savingPrefix || Boolean(prefixLock)}
+              onChange={(e) => void setArticlePrefix(e.currentTarget.checked)}
+            />
           }
         />
       </Section>
@@ -753,6 +799,7 @@ export function UsenetProviders({
 
       <RecordDrawer
         fileLocked={fileLocked}
+        lockNote={editing ? sourceLockNote(editing.draft.id) : undefined}
         afterFields={
           savedProvider?.host && (
             <SourceConnection

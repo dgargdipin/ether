@@ -216,22 +216,34 @@ func TestSweepPreMigrateRemovesLegacyGenerationsAndAgedSnapshots(t *testing.T) {
 		t.Fatalf("fresh pre-migrate snapshot removed prematurely: %v", err)
 	}
 
-	// An incomplete marker protects even an aged snapshot.
-	aged := time.Now().Add(-PreMigrateMaxAge - time.Hour)
+	// Aging the current snapshot makes it eligible for scheduled upkeep.
+	// Reopening still keeps the snapshot available for recovery.
+	now := time.Now()
+	aged := now.Add(-PreMigrateMaxAge - time.Hour)
 	if err := os.Chtimes(dst, aged, aged); err != nil {
 		t.Fatal(err)
 	}
+	db.Close()
+	db, err = OpenPath(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dst); err != nil {
+		t.Fatalf("startup retired an aged recovery snapshot: %v", err)
+	}
+
+	// An incomplete marker protects even an aged snapshot.
 	if err := os.WriteFile(dst+preMigrateIncomplete, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sweepPreMigrate(ctx, db, path, time.Now())
+	sweepPreMigrate(ctx, db, path, now)
 	if _, err := os.Stat(dst); err != nil {
 		t.Fatalf("incomplete aged snapshot was removed: %v", err)
 	}
 	_ = os.Remove(dst + preMigrateIncomplete)
 
 	// Once clean and past PreMigrateMaxAge, sweepPreMigrate retires .bak and its .files.
-	sweepPreMigrate(ctx, db, path, time.Now())
+	sweepPreMigrate(ctx, db, path, now)
 	if _, err := os.Stat(dst); !os.IsNotExist(err) {
 		t.Fatalf("aged pre-migrate snapshot survived sweep: %v", err)
 	}

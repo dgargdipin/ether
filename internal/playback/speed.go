@@ -391,14 +391,19 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	}
 	hls, hasHLS := m.deps.HLSLookup(s.id)
 	hasHLS = hasHLS && hls != nil
-	if hasHLS && m.checkEncoderSpeed(s, g, hls, time.Now()) {
-		return // encoder-bound output is not evidence against the provider
-	}
 	var recovery core.RecoveryBuffer
 	seekSource, tracksSeeks := hls.(core.RecoveryBufferSource)
 	if tracksSeeks {
 		recovery = seekSource.RecoveryBuffer()
 		s.noteSpeedSeek(recovery.SeekAt, m.opts.SpeedGrace)
+	}
+	blocked := g.reads.longest(now)
+	if (tracksSeeks || (!hasHLS && decision == core.DecisionDirectPlay)) &&
+		m.checkStartupStarvation(s, g, recovery, blocked, now) {
+		return
+	}
+	if hasHLS && m.checkEncoderSpeed(s, g, hls, time.Now()) {
+		return // encoder-bound output is not evidence against the provider
 	}
 	m.noteTimelineStall(s, now)
 	m.observeTimelineStall(s, now)
@@ -455,7 +460,6 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		srcDelivery, hasDelivery = rep.SourceDelivery(), true
 	}
 
-	blocked := g.reads.longest(now)
 	s.speedMu.Lock()
 	minWin := minObservationWindow(m.opts.SpeedGrace)
 	readBps, readOK := s.speed.rateWindow(now, minWin)
@@ -477,7 +481,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	grace := now.Before(s.graceUntil) || age < m.opts.SpeedGrace
 	// A source that stopped delivering bytes cannot produce completed-read
 	// samples. A live blocked read is evidence; a quiet/paused encoder is not.
-	sourceBps := fetch
+	sourceBps, sourceMeasured := fetch, ok
 	if blocked >= 6*time.Second {
 		fetch, ok = 0, true
 	}
@@ -599,7 +603,10 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	if tracksSeeks {
 		stillNeeded = func() bool { return seekSource.RecoveryBuffer().SeekAt == recovery.SeekAt }
 	}
-	m.backgroundDownFailover(s, g, at, sourceBps, stillNeeded)
+	m.startDownFailover(s, g, at, failoverOpts{
+		reason: "source slower than playback", down: true, sourceBps: sourceBps, sourceMeasured: sourceMeasured,
+		followPlayer: true, preserveBuffer: true, stillNeeded: stillNeeded,
+	})
 }
 
 // noteFailedDownFailover bounds unsuccessful adaptation attempts without
@@ -620,14 +627,6 @@ func (m *Manager) noteFailedDownFailover(s *session, tried []string) {
 	}
 	s.downMisses++
 	s.mu.Unlock()
-}
-
-// backgroundDownFailover runs a speed-triggered failover off the monitor.
-func (m *Manager) backgroundDownFailover(s *session, g *generation, at time.Duration, sourceBps float64, stillNeeded func() bool) {
-	m.startDownFailover(s, g, at, failoverOpts{
-		reason: "source slower than playback", down: true, sourceBps: sourceBps,
-		followPlayer: true, preserveBuffer: true, stillNeeded: stillNeeded,
-	})
 }
 
 func (m *Manager) startDownFailover(s *session, g *generation, at time.Duration, opts failoverOpts) {

@@ -59,9 +59,11 @@ own public address settings. Configure the corresponding routes in your proxy.
 
 On an installation without an owner, set `ETHER_PLEX_CLAIM` to a fresh code
 from [plex.tv/claim](https://plex.tv/claim). Ether tries the code on startup
-and saves the resulting Plex connection. Remove the variable after the
-claim succeeds. The Plex account page shows that the claim came from the
-environment.
+and saves the resulting Plex connection. If the code has expired, replace it
+with a fresh one and restart. Later starts use the saved connection even if
+the variable is still set. Remove the variable after the claim succeeds. The
+Plex account page shows that the claim came from the environment, and the
+claim code itself stays out of the saved config and logs.
 
 The [environment table](install.md#environment-overrides) lists the
 integration credentials and Prowlarr connection settings available to
@@ -355,13 +357,34 @@ reads the file at startup and keeps its rows and credentials out of
 to restore the saved row, or remove the row from the list if it existed only
 in the file.
 
-Under **Sources › Usenet**, **Debrid**, and **Indexers**, these rows are
+### Provider declarations in the environment
+
+For deployments without a sources mount, `ETHER_USENET_PROVIDERS` and
+`ETHER_DEBRID_PROVIDERS` accept the same JSON arrays as `usenet.providers` and
+`debrid.providers` in the example. For example, in a shell:
+
+```sh
+export ETHER_DEBRID_PROVIDERS='[{"id":"torbox-primary","kind":"torbox","name":"TorBox","apiKeyFile":"/run/secrets/torbox","priority":10}]'
+```
+
+Environment rows take precedence over mounted rows with the same ID.
+Mounted rows in turn take precedence over saved console rows. Removing an
+environment declaration and restarting reveals the mounted or saved row
+with that ID, if one exists. Environment declarations use the same secret
+references. Use absolute paths for secret files in environment declarations.
+The console displays the environment variable that locks each row.
+
+### Viewing and ordering declared sources
+
+Under **Sources › Usenet**, **Debrid**, and **Indexers**, mounted rows are
 labelled **From the sources file**. Open **View** to see their settings and
 masked credentials. Lower priority values run first. Mounted indexers share
 one search order with console indexers and plugin sources, and the file fixes
 the priority of its rows. Leave gaps between file priorities if you want to
-move other rows between them in the console. Keep Prowlarr sync configured
-in the console. The `prowlarr-` and `plugin:` indexer ID prefixes are reserved.
+move other rows between them in the console. Prowlarr continues to sync its
+own indexers. Set its connection in the console or with `ETHER_PROWLARR_URL`
+and `ETHER_PROWLARR_API_KEY`. The `prowlarr-` and `plugin:` indexer ID prefixes
+are reserved.
 
 ## Provision Radarr and Sonarr connections
 
@@ -376,7 +399,14 @@ file. Each connection can back a library created in the console.
       "kind": "radarr",
       "name": "4K movies",
       "url": "http://radarr-4k:7878",
-      "apiKeyFile": "secrets/radarr-4k.key"
+      "apiKeyFile": "secrets/radarr-4k.key",
+      "mode": "full",
+      "webhookBaseUrl": "http://ether:32400",
+      "arrPath": "/movies",
+      "etherPath": "/mnt/media/movies",
+      "rootFolder": "/movies",
+      "qualityProfileId": 4,
+      "tagIds": [2]
     }
   ]
 }
@@ -388,6 +418,88 @@ absolute `apiKeyFile` for the credential. Give each connection a unique,
 stable ID using letters, digits, dashes or underscores. The console shows
 these connections as read-only under **Integrations › Library sources**.
 On a cluster, supply the same declarations on each eligible leader.
+
+- `mode` defaults to `readonly`. Use `full` to enable the webhook and title
+  changes. Read-only connections poll and can offer mapped media files.
+- `webhookBaseUrl` is the Ether base address as seen from the Arr. If omitted,
+  Ether uses `ETHER_PUBLIC_URL` when set. Route `POST /ether/arr/webhook/<connection-id>`
+  to Ether's console listener and forward the Authorization header. Ether
+  creates a separate Basic authentication secret for each connection.
+- `arrPath` and `etherPath` map the shared library folder. Use an absolute
+  path for the Ether folder and mount it on the nodes that serve playback.
+  If library files are symlinks and the mount paths differ, also set
+  `arrMountPath` and `etherMountPath`, for example `/debrid` and `/mnt/zurg`.
+  Keep both folders available on the playback nodes. Ether reports reachability
+  from local file checks made during playback and source selection. This also
+  covers `.strm` links. Ether opens third-party HTTP or HTTPS links using byte
+  ranges and resolves its own links internally. The HTTP path blocks loopback,
+  link-local and cloud metadata targets, including redirect targets.
+- On Windows, Ether needs access to the symlink or junction target as the
+  account running the Ether service. A drive letter created in an interactive
+  sign-in session, including an rclone mount or a `subst` drive, may be
+  invisible to a service running as `LocalSystem`. Use a mount available to
+  the service account or a UNC share that the account can read. Set
+  `arrMountPath` to the target prefix in the link and `etherMountPath` to the
+  path the service can open. If the console reports an unreachable symlink
+  target, check access from the service account on the playback host.
+- `rootFolder`, `qualityProfileId`, and `tagIds` supply the Add title defaults.
+  Ether always includes the `ether` tag.
+- Sonarr also accepts `seasonFolder` and `monitor`. Use `all` (the default),
+  `future`, `missing`, `existing`, `firstSeason`, `latestSeason`, or `none`.
+
+[Radarr and Sonarr libraries in the user guide](user-guide.md#radarr-and-sonarr-libraries)
+
+### Let Ether handle downloads
+
+Connections start in **Read only** mode. In **Full integration**, **Ether
+handles downloads** is enabled by default. Radarr or Sonarr still chooses
+releases with its own monitoring, quality profiles, and custom formats. Ether
+registers and tests a qBittorrent client and, when Usenet is configured, a
+SABnzbd client. Turn the option off to keep using your own download clients.
+Returning to **Read only** removes the download clients Ether registered.
+
+To provision the equivalent settings, add these properties to the connection
+in the mounted file or the `ETHER_ARR_INTEGRATIONS` array.
+
+```json
+{
+  "mode": "full",
+  "handleDownloads": true,
+  "downloadClient": {
+    "etherUrl": "http://ether:32450",
+    "completedPath": "/data/arr-completed",
+    "remotePath": "/downloads/ether"
+  }
+}
+```
+
+- **Ether address** is the URL the arr and any player opening the stream links
+  can reach. If omitted, Ether tries its published and LAN addresses and uses the
+  first one the arr can reach through its download-client test.
+- **Completed folder in Ether** defaults to `arr-completed` under Ether's data
+  directory. Mount the folder in both containers and give Ether write access
+  and the arr permission to read the files. Keep it separate from imported
+  media. On a cluster, use a shared mount with identical paths on eligible nodes.
+- **Completed folder as the arr sees it** defaults to the same path. Set it when
+  the arr mounts the same files at a different path and auto-detection cannot
+  find the shared folder. Ether verifies the path with a temporary probe file
+  before registering a client. You can set either the shared mount or the
+  exact per-connection path the arr sees.
+
+Cached torrent grabs and playable NZBs produce one `.strm` file per video.
+The arr imports those files and can then report the title as available to
+Overseerr or Jellyseerr. Ether records matching releases as preferred for its
+clients and serves the titles directly to Plex clients. A separate Plex Media
+Server cannot play these `.strm` files reliably. Jellyfin, Kodi, and Infuse can
+use the authenticated links if they can reach the configured Ether address.
+Imported links remain playable when the download entry is removed. Treat the
+links as credentials and keep them private.
+
+For a submitted download URL, configure its Newznab or Torznab origin in
+Ether. Magnet, torrent file, and NZB file submissions do not need that origin
+to be configured. Ether rejects a torrent it cannot resolve during the grab.
+For unavailable NZBs, it reports a failed entry to the arr.
+
 
 ## Usenet streaming speed
 

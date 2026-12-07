@@ -95,6 +95,8 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 	r.Put("/groups", s.ownerGroupsRoute)
 	r.Post("/groups", s.ownerGroupsRoute)
 	r.Post("/groups/preview", s.ownerGroupPreviewRoute)
+	r.Post("/groups/guide-tabs", s.addGuideTabsRoute)
+	r.Post("/groups/bulk", s.ownerGroupBatchRoute)
 	r.Put("/groups/order", s.ownerGroupsOrderRoute)
 	r.Put("/groups/{id}", s.ownerGroupItemRoute)
 	r.Patch("/groups/{id}", s.ownerGroupItemRoute)
@@ -155,6 +157,98 @@ func (s *Service) ownerHandler(logos channelLogoFetcher) http.Handler {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox")
 		w.Header().Set("Cache-Control", "private, max-age=300")
 		_, _ = w.Write(data)
+	})
+	r.Get("/channels/{id}/programme-art/{programme}", func(w http.ResponseWriter, r *http.Request) {
+		channel := chi.URLParam(r, "id")
+		id := chi.URLParam(r, "programme")
+		stamp, found := strings.CutPrefix(id, channel+"-")
+		ms, err := strconv.ParseInt(stamp, 10, 64)
+		if !found || err != nil || ms <= 0 {
+			http.NotFound(w, r)
+			return
+		}
+		ctx := r.Context()
+		at := time.UnixMilli(ms)
+		viewer := &core.User{IsOwner: true}
+		if raw := r.URL.Query().Get("viewer"); raw != "" {
+			id, parseErr := strconv.ParseInt(raw, 10, 64)
+			users, ok := s.o.Users.(interface {
+				PolicyUser(context.Context, int64) (*core.User, error)
+			})
+			if parseErr != nil || id <= 0 || !ok {
+				http.NotFound(w, r)
+				return
+			}
+			viewer, err = users.PolicyUser(ctx, id)
+			if err != nil || viewer == nil {
+				http.NotFound(w, r)
+				return
+			}
+			ctx = core.WithLiveApp(ctx, "vela")
+		}
+		items, err := s.GuideForChannels(ctx, viewer, at, at.Add(time.Millisecond), []string{channel})
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		for _, p := range items {
+			if p.ID != id {
+				continue
+			}
+			var data []byte
+			var ct string
+			for _, path := range []string{p.Item.Art, p.Item.Thumb} {
+				if key, element, ok := ParseArtworkRef(path); ok && s.o.Catalog != nil {
+					path = ""
+					if title, readErr := s.o.Catalog.Get(core.WithCatalogViewer(ctx, viewer), key); readErr == nil && title != nil {
+						path = title.PosterPath
+						if element == "art" {
+							path = title.BackdropPath
+						}
+					}
+				}
+				if core.ValidArtworkPath(path) && s.o.ImageURL != nil {
+					path = s.o.ImageURL(path, "w780")
+				}
+				if strings.HasPrefix(path, "https://") || strings.HasPrefix(path, "http://") {
+					data, ct, _ = logos.GetUntrustedURL(ctx, path)
+				}
+				if len(data) != 0 {
+					break
+				}
+			}
+			if len(data) == 0 {
+				if c, err := s.Channel(ctx, channel); err == nil {
+					for _, logo := range []struct {
+						path  string
+						guide bool
+					}{{c.Logo, false}, {s.GuideChannelLogo(ctx, c), true}} {
+						if logo.path != "" {
+							data, ct, _ = logos.GetUntrustedURL(s.ChannelLogoContext(ctx, c, logo.path, logo.guide), logo.path)
+						}
+						if len(data) != 0 {
+							break
+						}
+					}
+				}
+			}
+			if len(data) == 0 {
+				data, ct, err = raster.ChannelLogo(ctx, id+"|"+p.Item.Title, "", p.Item.Title, artwork.RasterOptions{Format: "png", Width: 480})
+			} else if strings.HasPrefix(ct, "image/svg+xml") {
+				data, ct, err = raster.Rasterize(ctx, id, data, artwork.RasterOptions{Format: "png", Width: 480})
+			}
+			if err != nil || len(data) == 0 {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", ct)
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+			w.Header().Set("Cache-Control", "private, max-age=300")
+			_, _ = w.Write(data)
+			return
+		}
+		http.NotFound(w, r)
 	})
 	r.Post("/channels/{id}/rundown", func(w http.ResponseWriter, r *http.Request) {
 		viewer, err := strconv.ParseInt(r.URL.Query().Get("viewer"), 10, 64)

@@ -440,6 +440,41 @@ func patchSourceJSON(t *testing.T, s *Service, id string, fields map[string]any)
 	}
 }
 
+func TestGuideWindowUsesPublishedVirtualSchedule(t *testing.T) {
+	ctx := t.Context()
+	now := guideTestNow.UTC()
+	s := testService(t, Options{Now: func() time.Time { return now }})
+	c := testChannel()
+	if _, err := s.SaveChannel(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	builds := s.virtualGuide.builds.Load()
+	read := func() GuideWindowChannel {
+		t.Helper()
+		window, err := s.GuideWindowForChannels(ctx, ownerUser(), now, now.Add(time.Hour), []string{c.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return window.Channels[0]
+	}
+	if got := read(); got.State != GuideWindowUnavailable || len(got.Programmes) != 0 || s.virtualGuide.builds.Load() != builds {
+		t.Fatalf("cold guide read must leave schedule preparation to maintenance: state=%s programmes=%d", got.State, len(got.Programmes))
+	}
+	if err := s.refreshVirtualGuide(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.State != GuideWindowReady || len(got.Programmes) == 0 {
+		t.Fatalf("published schedule missing from guide window: state=%s programmes=%d", got.State, len(got.Programmes))
+	}
+	c.Enabled = false
+	if _, err := s.SaveChannel(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.State != GuideWindowUnavailable || len(got.Programmes) != 0 {
+		t.Fatalf("disabled channel leaked a published schedule: state=%s programmes=%d", got.State, len(got.Programmes))
+	}
+}
+
 func TestGuideWindowRefreshPreservesAccountHealth(t *testing.T) {
 	ctx := t.Context()
 	var clock atomic.Int64
@@ -448,7 +483,8 @@ func TestGuideWindowRefreshPreservesAccountHealth(t *testing.T) {
 	if _, err := s.o.DB.ExecContext(ctx, `INSERT INTO livetv_sources(id,data) VALUES('provider','{"id":"provider","account":{"status":"Active"}}')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.sourceEntry(ctx, "provider"); err != nil {
+	channels := []Channel{{SourceID: "provider"}}
+	if _, err := s.loadGuideWindowSources(ctx, channels, s.o.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.o.DB.ExecContext(ctx, `UPDATE livetv_sources SET data='{"id":"provider","account":{"status":"Expired"}}' WHERE id='provider'`); err != nil {
@@ -456,7 +492,7 @@ func TestGuideWindowRefreshPreservesAccountHealth(t *testing.T) {
 	}
 	now := time.Unix(0, clock.Add(int64(authCacheTTL)))
 	rev := s.healthRev.Load()
-	if _, err := s.loadGuideWindowSources(ctx, []Channel{{SourceID: "provider"}}, now); err != nil {
+	if _, err := s.loadGuideWindowSources(ctx, channels, now); err != nil {
 		t.Fatal(err)
 	}
 	entry, err := s.sourceEntry(ctx, "provider")

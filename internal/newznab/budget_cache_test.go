@@ -15,6 +15,7 @@ import (
 func TestSearchErrorClassification(t *testing.T) {
 	budget := fmt.Errorf("budget: %w", core.ErrBudgetExhausted)
 	foreground := fmt.Errorf("foreground: %w", core.ErrForegroundOnly)
+	unsupported := fmt.Errorf("category capability: %w", ErrCategoryUnsupported)
 	release := core.Release{Name: "available", Size: 10}
 	tests := []struct {
 		name      string
@@ -31,6 +32,8 @@ func TestSearchErrorClassification(t *testing.T) {
 		{"empty success then busy", []searchOutcome{{}, {err: core.ErrIndexerHostBusy}}, core.ErrIndexerHostBusy, 0},
 		{"all budget", []searchOutcome{{err: budget}, {err: budget}}, core.ErrBudgetExhausted, 0},
 		{"skipped and budget", []searchOutcome{{skipped: true}, {err: budget}}, core.ErrBudgetExhausted, 0},
+		{"unsupported and budget", []searchOutcome{{err: unsupported}, {err: budget}}, core.ErrBudgetExhausted, 0},
+		{"unsupported and busy", []searchOutcome{{err: unsupported}, {err: core.ErrIndexerHostBusy}}, core.ErrIndexerHostBusy, 0},
 		{"all skipped", []searchOutcome{{skipped: true}}, nil, 0},
 		{"successful empty control", []searchOutcome{{}}, nil, 0},
 	}

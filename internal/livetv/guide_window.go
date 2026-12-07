@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	_ "github.com/braedonsaunders/ether/internal/viewerpolicy" // registers the durable source-policy epoch
 )
 
 const (
@@ -44,6 +46,51 @@ type guideWindowSourceInfo struct {
 	failed              bool
 	hasAnyGuideChannels bool
 	src                 Source
+	auth                authEntry
+}
+
+// Source policy changes advance viewer_policy_epoch on every node. Cache
+// source metadata at that generation because inline uploads can contain the
+// entire playlist and XMLTV feed in the stored source row.
+type guideWindowSourceCache struct {
+	mu         sync.Mutex
+	generation int64
+	entries    map[string]guideWindowSourceInfo
+}
+
+func (c *guideWindowSourceCache) get(ids []string) (int64, map[string]guideWindowSourceInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cached := make(map[string]guideWindowSourceInfo, len(ids))
+	for _, id := range ids {
+		if info, ok := c.entries[id]; ok {
+			cached[id] = info
+		}
+	}
+	return c.generation, cached
+}
+
+func (c *guideWindowSourceCache) put(gen int64, id string, info guideWindowSourceInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if gen < c.generation {
+		return
+	}
+	if gen > c.generation || c.entries == nil {
+		c.generation = gen
+		c.entries = make(map[string]guideWindowSourceInfo)
+	}
+	if len(c.entries) < 512 {
+		c.entries[id] = info
+	}
+}
+
+// Keep the presence of uploaded content for source kind classification.
+func inlineSourceMarker(content string) string {
+	if strings.TrimSpace(content) != "" {
+		return "inline"
+	}
+	return ""
 }
 
 type guideWindowChannelMeta struct {
@@ -169,39 +216,30 @@ func normalizeWindowProgrammes(ps []Programme) []Programme {
 	return out
 }
 
-func (s *Service) allowedWindowProgramme(ctx context.Context, u *core.User, c Channel, p *Programme, titleMemo map[core.RatingKey]*core.Title) bool {
-	if p != nil && p.policyTag != nil {
-		tag := p.policyTag
-		var lookup func(context.Context, core.RatingKey) (*core.Title, error)
-		if tag.catalog {
-			lookup = func(context.Context, core.RatingKey) (*core.Title, error) { return tag.title, nil }
-		}
-		return s.allowedWithLookup(ctx, u, c, p, lookup, false)
+// guideWindowChannels reuses the current decoded lineup when available. A
+// cold or invalidated lineup reads only the requested rows.
+func (s *Service) guideWindowChannels(ctx context.Context, ids []string) (map[string]Channel, int64, error) {
+	var epoch int64
+	if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&epoch); err != nil {
+		return nil, 0, err
 	}
-	var lookup func(context.Context, core.RatingKey) (*core.Title, error)
-	if s.o.Catalog != nil {
-		base := s.o.Catalog.Get
-		if c.Personal != nil {
-			if cached, ok := s.o.Catalog.(interface {
-				CachedGet(context.Context, core.RatingKey) (*core.Title, error)
-			}); ok {
-				base = cached.CachedGet
+	selected := make(map[string]Channel, len(ids))
+	c := &s.chanSnap
+	c.mu.Lock()
+	current := c.list != nil && c.generation == epoch
+	if current {
+		for _, id := range ids {
+			if index, ok := c.byID[id]; ok {
+				selected[id] = c.list[index]
 			}
-		}
-		lookup = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
-			if titleMemo != nil {
-				if t, ok := titleMemo[key]; ok {
-					return t, nil
-				}
-			}
-			t, err := base(ctx, key)
-			if err == nil && titleMemo != nil && t != nil {
-				titleMemo[key] = t
-			}
-			return t, err
 		}
 	}
-	return s.allowedWithLookup(ctx, u, c, p, lookup, false)
+	c.mu.Unlock()
+	if current {
+		return selected, epoch, nil
+	}
+	selected, err := s.readChannelsByIDs(ctx, ids, selected)
+	return selected, epoch, err
 }
 
 // GuideWindowForChannels returns complete overlap coverage of [from, until) for
@@ -255,7 +293,7 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 		return GuideWindow{}, err
 	}
 
-	selected, err := s.channelsByIDs(ctx, ids)
+	selected, epoch, err := s.guideWindowChannels(ctx, ids)
 	if err != nil {
 		return GuideWindow{}, err
 	}
@@ -273,6 +311,14 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 	if err != nil {
 		return GuideWindow{}, err
 	}
+
+	auth := make(map[string]authEntry, len(sources))
+	for id, info := range sources {
+		if info.exists {
+			auth[id] = info.auth
+		}
+	}
+	ctx = context.WithValue(ctx, exportSourcesKey{}, auth)
 
 	var virtualChannels []Channel
 	var virtualPositions []int
@@ -292,19 +338,39 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 		}
 	}
 
+	rated := strings.TrimSpace(u.MaxContentRating) != "" || strings.TrimSpace(pol.MaxRating) != ""
+	var virtualEntries map[string]*virtualGuideSnapshot
+	var currentPersonal context.Context
+	var virtualPreparing bool
 	if len(virtualChannels) > 0 {
-		if err := s.warmGuideWindowVirtual(ctx, virtualChannels, now); err != nil {
+		virtualEntries = s.guideWindowVirtualEntries(virtualChannels, epoch)
+		// The existing demand-driven maintenance loop publishes the shared
+		// guide. Window reads never wait for it or build a multi-day schedule.
+		for _, c := range virtualChannels {
+			if c.Enabled {
+				s.noteVirtualGuideDemand(c.ID, false)
+			}
+		}
+		if rated {
+			currentPersonal, err = s.withExportPersonalGuide(ctx, u, virtualChannels, now, now.Add(time.Second))
+			if err != nil {
+				return GuideWindow{}, err
+			}
+		}
+		ctx, err = s.withExportPersonalGuide(ctx, u, virtualChannels, from, until)
+		if err != nil {
 			return GuideWindow{}, err
 		}
 	}
 
-	titleMemo := make(map[core.RatingKey]*core.Title)
-
-	rated := strings.TrimSpace(u.MaxContentRating) != "" || strings.TrimSpace(pol.MaxRating) != ""
+	policy := newSearchPolicyCache(s)
 	if rated {
 		if len(iptvChannels) > 0 {
 			airing, err := s.programmesAt(ctx, iptvChannels, now)
 			if err != nil {
+				return GuideWindow{}, err
+			}
+			if err := policy.preloadProgrammes(ctx, airing); err != nil {
 				return GuideWindow{}, err
 			}
 			keptC := iptvChannels[:0]
@@ -316,7 +382,7 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 					p.ID = fmt.Sprintf("%s-%d", c.ID, p.Start.UnixMilli())
 					current = &p
 				}
-				if s.allowedWindowProgramme(ctx, u, c, current, titleMemo) {
+				if s.allowedProgrammeWithLookup(ctx, u, c, current, policy.lookup(c)) {
 					keptC = append(keptC, c)
 					keptP = append(keptP, iptvPositions[i])
 				}
@@ -327,21 +393,37 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 		if len(virtualChannels) > 0 {
 			keptC := virtualChannels[:0]
 			keptP := virtualPositions[:0]
+			current := make(map[int]Programme, len(virtualChannels))
 			for i, c := range virtualChannels {
-				pc := s.personalChannel(ctx, c, u)
-				if pc.Personal == nil {
-					s.virtualGuide.mu.RLock()
-					entry := s.virtualGuide.entries[c.ID]
-					s.virtualGuide.mu.RUnlock()
+				var ps []Programme
+				if c.Personal != nil {
+					ps, err = s.personalProgrammes(currentPersonal, c, u, now, now.Add(time.Second))
+					if err != nil && currentPersonal.Err() != nil {
+						return GuideWindow{}, currentPersonal.Err()
+					}
+				} else if entry := virtualEntries[c.ID]; entry != nil && !now.Before(entry.from) && !now.Add(time.Second).After(entry.until) {
+					ps = s.readyProgrammes(c, entry.guide.slice(c.ID, now, now.Add(time.Second)))
+				}
+				if len(ps) > 0 {
+					current[i] = ps[0]
+				}
+			}
+			if err := policy.preloadProgrammes(ctx, current); err != nil {
+				return GuideWindow{}, err
+			}
+			for i, c := range virtualChannels {
+				if c.Personal == nil {
+					entry := virtualEntries[c.ID]
 					if entry == nil || now.Before(entry.from) || now.Add(time.Second).After(entry.until) {
+						virtualPreparing = true
 						continue
 					}
 				}
-				var current *Programme
-				if ps := s.viewerSchedule(ctx, pc, now, now.Add(time.Second)); len(ps) > 0 {
-					current = &ps[0]
+				var airing *Programme
+				if p, ok := current[i]; ok {
+					airing = &p
 				}
-				if s.allowedWindowProgramme(ctx, u, pc, current, titleMemo) {
+				if s.allowedProgrammeWithLookup(ctx, u, c, airing, policy.lookup(c)) {
 					keptC = append(keptC, c)
 					keptP = append(keptP, virtualPositions[i])
 				}
@@ -367,48 +449,68 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 	totalProgrammes := 0
 	dur := until.Sub(from)
 
-	for i, c := range virtualChannels {
-		reqIdx := virtualPositions[i]
-		pc := s.personalChannel(ctx, c, u)
+	type virtualWindow struct {
+		programmes []Programme
+		nextChange time.Time
+	}
+	virtualWindows := make(map[string]virtualWindow, len(virtualChannels))
+	var virtualKeys []core.RatingKey
+	for _, c := range virtualChannels {
 		var raw []Programme
 		var nextChange time.Time
-		if pc.Personal != nil {
-			ps, err := s.personalProgrammes(ctx, pc, u, from, until)
-			if err != nil {
-				if ctx.Err() != nil {
-					return GuideWindow{}, ctx.Err()
-				}
+		if c.Personal != nil {
+			guide, _ := ctx.Value(exportPersonalGuideKey{}).(exportPersonalGuide)
+			if _, prepared := guide.channels[c.ID]; !prepared {
+				virtualPreparing = true
 				continue
+			}
+			ps, err := s.personalProgrammes(ctx, s.personalChannel(ctx, c, u), u, from, until)
+			if err != nil {
+				return GuideWindow{}, err
 			}
 			raw = ps
 			anchor := time.Unix(0, 0).UTC()
-			s.virtualGuide.mu.RLock()
-			if entry := s.virtualGuide.entries[c.ID]; entry != nil && !entry.built.IsZero() {
+			if entry := virtualEntries[c.ID]; entry != nil && !entry.built.IsZero() {
 				anchor = entry.built
 			}
-			s.virtualGuide.mu.RUnlock()
 			nextChange = stepAfter(anchor, now, virtualGuideIdleWindow)
 		} else {
-			s.virtualGuide.mu.RLock()
-			entry := s.virtualGuide.entries[c.ID]
-			s.virtualGuide.mu.RUnlock()
-			if entry == nil || from.Before(entry.from) || until.After(entry.until) {
-				if s.serviceContext() != nil {
-					s.noteVirtualGuideDemand(false)
-				} else {
-					s.wakeVirtualGuide()
-				}
+			entry := virtualEntries[c.ID]
+			if entry == nil {
+				virtualPreparing = true
 				continue
 			}
-			raw = s.virtualProgrammes(c, from, until, "guide")
+			if from.Before(entry.from) || until.After(entry.until) {
+				continue
+			}
+			raw = s.readyProgrammes(c, entry.guide.slice(c.ID, from, until))
+			s.mu.Lock()
+			s.demandReadinessLocked(c.ID, 24*time.Hour)
+			s.mu.Unlock()
 			nextChange = stepAfter(entry.built, now, time.Hour)
 		}
+		virtualWindows[c.ID] = virtualWindow{programmes: raw, nextChange: nextChange}
+		for _, p := range raw {
+			if p.policyTag == nil && p.Item.Key != 0 {
+				virtualKeys = append(virtualKeys, p.Item.Key)
+			}
+		}
+	}
+	if err := policy.preload(ctx, virtualKeys); err != nil {
+		return GuideWindow{}, err
+	}
+	for i, c := range virtualChannels {
+		window, ok := virtualWindows[c.ID]
+		if !ok {
+			continue
+		}
+		raw := window.programmes
 		filtered := make([]Programme, 0, len(raw))
 		for _, p := range raw {
 			if !p.End.After(from) || !p.Start.Before(until) {
 				continue
 			}
-			if s.allowedWindowProgramme(ctx, u, pc, &p, titleMemo) {
+			if s.allowedProgrammeWithLookup(ctx, u, c, &p, policy.lookup(c)) {
 				filtered = append(filtered, p)
 			}
 		}
@@ -417,12 +519,12 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 		if totalProgrammes > MaxGuideWindowProgrammes {
 			return GuideWindow{}, newTooDenseError(len(ids), dur, totalProgrammes)
 		}
-		out.Channels[reqIdx] = GuideWindowChannel{
+		out.Channels[virtualPositions[i]] = GuideWindowChannel{
 			ChannelID:  c.ID,
 			State:      GuideWindowReady,
 			Programmes: filtered,
 		}
-		noteNext(nextChange)
+		noteNext(window.nextChange)
 	}
 
 	type channelSlot struct {
@@ -546,12 +648,21 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 				}
 				rows.Close()
 
+				var keys []core.RatingKey
+				for _, entry := range scanned {
+					if entry.p.Item.Key != 0 {
+						keys = append(keys, entry.p.Item.Key)
+					}
+				}
+				if err := policy.preload(ctx, keys); err != nil {
+					return GuideWindow{}, err
+				}
 				for _, entry := range scanned {
 					for _, slot := range byKey[entry.key] {
 						q := entry.p
 						q.ChannelID = slot.ch.ID
 						q.ID = fmt.Sprintf("%s-%d", slot.ch.ID, q.Start.UnixMilli())
-						if s.allowedWindowProgramme(ctx, u, slot.ch, &q, titleMemo) {
+						if s.allowedProgrammeWithLookup(ctx, u, slot.ch, &q, policy.lookup(slot.ch)) {
 							perChannel[slot.reqIdx] = append(perChannel[slot.reqIdx], q)
 							rawDelivered++
 						}
@@ -583,6 +694,9 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 			hasUnavailable = true
 			break
 		}
+	}
+	if virtualPreparing {
+		noteNext(now.Add(errVirtualGuidePreparing.RetryAfter))
 	}
 	validUntil := earliestNext
 	if hasUnavailable {
@@ -653,54 +767,70 @@ func (s *Service) loadGuideWindowSources(ctx context.Context, cs []Channel, now 
 	s.authCache.mu.Unlock()
 
 	for start := 0; start < len(ids); start += channelPageChunk {
-		end := min(start+channelPageChunk, len(ids))
-		batch := ids[start:end]
+		batch := ids[start:min(start+channelPageChunk, len(ids))]
+		gen, cached := s.guideWindowSources.get(batch)
 		values := make([]string, len(batch))
-		args := make([]any, len(batch))
+		args := make([]any, 0, len(batch)+1)
 		for i, id := range batch {
-			values[i] = "(?)"
-			args[i] = id
+			values[i] = "(?,0)"
+			if _, ok := cached[id]; ok {
+				values[i] = "(?,1)"
+			}
+			args = append(args, id)
 		}
-		rows, err := s.o.DB.QueryContext(ctx, `WITH src(id) AS (VALUES `+strings.Join(values, ",")+`)
-SELECT src.id, s.data, r.updated_ms, EXISTS(SELECT 1 FROM livetv_guide_channels g WHERE g.source_id=src.id)
-FROM src
-LEFT JOIN livetv_sources s ON s.id=src.id
-LEFT JOIN livetv_source_refresh r ON r.id=src.id`, args...)
+		args = append(args, gen)
+		rows, err := s.o.DB.QueryContext(ctx, `WITH src(id, cached) AS (VALUES `+strings.Join(values, ",")+`),
+requested AS (
+	SELECT src.id, e.generation, (src.cached=1 AND e.generation=?) AS hit
+	FROM src CROSS JOIN viewer_policy_epoch e WHERE e.id=1
+)
+SELECT q.id, q.generation, q.hit, s.data, r.updated_ms,
+	EXISTS(SELECT 1 FROM livetv_guide_channels g WHERE g.source_id=q.id)
+FROM requested q
+LEFT JOIN livetv_sources s ON s.id=q.id AND NOT q.hit
+LEFT JOIN livetv_source_refresh r ON r.id=q.id`, args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var id string
+			var generation int64
+			var hit, hasGuide bool
 			var raw []byte
 			var updatedMS sql.NullInt64
-			var hasGuide bool
-			if err = rows.Scan(&id, &raw, &updatedMS, &hasGuide); err != nil {
+			if err = rows.Scan(&id, &generation, &hit, &raw, &updatedMS, &hasGuide); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			info := guideWindowSourceInfo{hasAnyGuideChannels: hasGuide}
-			var entry authEntry
-			if raw != nil {
-				src, _, derr := s.decodeSource(raw)
-				if derr != nil {
-					rows.Close()
-					return nil, derr
+
+			info := cached[id]
+			if !hit {
+				info = guideWindowSourceInfo{auth: authEntry{adultGroups: map[string]bool{}}}
+				if raw != nil {
+					src, _, derr := s.decodeSource(raw)
+					if derr != nil {
+						rows.Close()
+						return nil, derr
+					}
+					if src.ID == "" {
+						src.ID = id
+					}
+					src.Playlist = inlineSourceMarker(src.Playlist)
+					src.Guide = inlineSourceMarker(src.Guide)
+					info.exists = true
+					info.src = src
+					info.auth = authEntryFromSource(src, now)
 				}
-				if src.ID == "" {
-					src.ID = id
-				}
-				if updatedMS.Valid && updatedMS.Int64 > src.UpdatedAt.UnixMilli() {
-					src.UpdatedAt = time.UnixMilli(updatedMS.Int64).UTC()
-				}
-				info.exists = true
-				info.src = src
-				info.failed = guideSourceFailed(src)
-				entry = authEntryFromSource(src, now)
-			} else {
-				entry = authEntry{at: now, adultGroups: map[string]bool{}}
+				s.guideWindowSources.put(generation, id, info)
 			}
+			info.hasAnyGuideChannels = hasGuide
+			if updatedMS.Valid && updatedMS.Int64 > info.src.UpdatedAt.UnixMilli() {
+				info.src.UpdatedAt = time.UnixMilli(updatedMS.Int64).UTC()
+			}
+			info.failed = guideSourceFailed(info.src)
+			info.auth.at = now
 			out[id] = info
-			s.cacheSourceEntry(id, authGen, entry)
+			s.cacheSourceEntry(id, authGen, info.auth)
 		}
 		if err = rows.Err(); err != nil {
 			rows.Close()
@@ -748,62 +878,16 @@ FROM ch`, args...)
 	return out, nil
 }
 
-// warmGuideWindowVirtual prepares cold virtual channels within the normal guide
-// wait budget without failing the entire batch when one channel is unavailable.
-func (s *Service) warmGuideWindowVirtual(ctx context.Context, cs []Channel, now time.Time) error {
-	var epoch int64
-	if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&epoch); err != nil {
-		return err
-	}
-	if s.serviceContext() != nil {
-		s.evictIdleVirtualGuide(now)
-	}
+// Pin the existing snapshots for this window while maintenance publishes
+// replacements. A stale lineup must never authorize old programming.
+func (s *Service) guideWindowVirtualEntries(cs []Channel, epoch int64) map[string]*virtualGuideSnapshot {
+	out := make(map[string]*virtualGuideSnapshot, len(cs))
 	s.virtualGuide.mu.RLock()
-	revision := s.virtualGuide.revision
-	var missing []Channel
+	defer s.virtualGuide.mu.RUnlock()
 	for _, c := range cs {
-		if !c.Enabled {
-			continue
-		}
-		entry := s.virtualGuide.entries[c.ID]
-		ok := entry != nil && entry.epoch == epoch && entry.revision == revision
-		if s.serviceContext() != nil {
-			ok = entryCoversNow(entry, c, epoch, revision, now)
-		}
-		if !ok {
-			missing = append(missing, c)
+		if entry := s.virtualGuide.entries[c.ID]; entry != nil && entry.epoch == epoch && entry.revision == s.virtualGuide.revision {
+			out[c.ID] = entry
 		}
 	}
-	s.virtualGuide.mu.RUnlock()
-	if len(missing) == 0 {
-		return nil
-	}
-	if s.serviceContext() == nil {
-		compiled := &guideCompileCache{}
-		for _, c := range missing {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			_ = s.warmSingleVirtualChannel(ctx, c, epoch, revision, now, compiled, nil)
-		}
-		return ctx.Err()
-	}
-	compiled := &guideCompileCache{}
-	flights := make([]*virtualGuideFlight, 0, len(missing))
-	for _, c := range missing {
-		flights = append(flights, s.startChannelPrep(c, epoch, revision, now, compiled, nil))
-	}
-	s.noteVirtualGuideDemand(false)
-	waitTimer := s.newTimer(virtualGuideColdWait)
-	defer waitTimer.Stop()
-	for _, f := range flights {
-		select {
-		case <-f.done:
-		case <-waitTimer.C:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return nil
+	return out
 }

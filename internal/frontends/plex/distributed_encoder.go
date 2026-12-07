@@ -84,6 +84,20 @@ func (s *Server) stopPlexHLS(id string) {
 	}
 }
 
+// retirePlexHLSForRestart seals the exact old output. Start owns the wait for
+// the public ID to become reusable, so a local replacement pays that wait
+// only once. Distributed retirement can return pending before a new start.
+func (s *Server) retirePlexHLSForRestart(ctx context.Context, id string, old frontend.HLSSession) error {
+	if owned, ok := old.(frontend.ContextEncoderRetirer); ok {
+		return owned.RetireEncoderContext(ctx)
+	}
+	if owned, ok := old.(frontend.EncoderRetirer); ok {
+		return owned.RetireEncoder()
+	}
+	s.stopPlexHLS(id)
+	return nil
+}
+
 // forwardPlexMedia runs only inside an already-authorized public media handler.
 // The typed private receiver must replay the ORIGINAL public handler (including
 // token/grant/policy middleware); mTLS peer trust is never viewer authorization.

@@ -173,6 +173,13 @@ type PutRequest struct {
 	// ProfileFP fingerprints the quality profile plus the viewer's audio
 	// and language rules at choice time (library-first rule).
 	ProfileFP string
+	// OwnerMatch binds this record explicitly to a title or episode chosen by
+	// the owner (manual NZB upload), even when the NZB filename is obfuscated.
+	OwnerMatch bool
+	TitleKey   string
+	Year       int
+	Season     int
+	Episode    int
 }
 
 // NZBIdentityLookup finds an unambiguous exact release name and size.

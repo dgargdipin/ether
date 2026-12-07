@@ -203,14 +203,18 @@ func TestMergeDiscoverParams(t *testing.T) {
 }
 
 func TestParseListURLs(t *testing.T) {
+	mdbPath := func(raw string) (string, error) {
+		path, _, err := parseMDBListURL(raw)
+		return path, err
+	}
 	good := map[string]func(string) (string, error){
 		"https://trakt.tv/users/alice/lists/my-list":           parseTraktURL,
 		"trakt.tv/users/alice/lists/123?sort=rank":             parseTraktURL,
 		"https://app.trakt.tv/lists/987":                       parseTraktURL,
 		"https://letterboxd.com/someone/list/best-of/":         parseLetterboxdURL,
 		"https://www.letterboxd.com/someone/list/best-of/by/x": parseLetterboxdURL,
-		"https://mdblist.com/lists/bob/top-picks":              parseMDBListURL,
-		"https://mdblist.com/lists/bob/top/json":               parseMDBListURL,
+		"https://mdblist.com/lists/bob/top-picks":              mdbPath,
+		"https://mdblist.com/lists/bob/top/json":               mdbPath,
 	}
 	for u, fn := range good {
 		if _, err := fn(u); err != nil {
@@ -224,7 +228,7 @@ func TestParseListURLs(t *testing.T) {
 		"https://evil.example/users/a/lists/b": parseTraktURL,
 		"ftp://trakt.tv/users/a/lists/b":       parseTraktURL,
 		"https://letterboxd.com/film/heat/":    parseLetterboxdURL,
-		"":                                     parseMDBListURL,
+		"":                                     mdbPath,
 	}
 	for u, fn := range bad {
 		if _, err := fn(u); err == nil {
@@ -318,6 +322,29 @@ func TestContentRatingRulesMatchByLevel(t *testing.T) {
 		}
 		if !ok || !reflect.DeepEqual(q, c.want) {
 			t.Errorf("%s %s pushdown %v %v", c.r.Op, c.r.Value, ok, q)
+		}
+	}
+}
+
+func TestOriginalLanguageAndOriginAreIndependent(t *testing.T) {
+	language, err := compileRules([]core.CollectionRule{cr("language", "is", "ko")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	country, err := compileRules([]core.CollectionRule{cr("country", "is", "KR")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if koreanInCanada := (&entry{lang: "ko", countriesLC: []string{"canada"}}); !language[0].matchTags(koreanInCanada) || country[0].matchTags(koreanInCanada) {
+		t.Fatal("a Korean-language Canadian title must match only the language rule")
+	}
+	if !countryEqual("ge", "georgia") {
+		t.Error("the same origin should match by code and name outside the legacy country list")
+	}
+	for _, stored := range []string{"kr", "south korea"} {
+		englishInKorea := &entry{lang: "en", countriesLC: []string{stored}}
+		if language[0].matchTags(englishInKorea) || !country[0].matchTags(englishInKorea) {
+			t.Fatalf("production origin %q must match independently of language", stored)
 		}
 	}
 }

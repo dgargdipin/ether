@@ -67,11 +67,11 @@ func TestScheduleValidate(t *testing.T) {
 }
 
 func TestRowPageValidateStructure(t *testing.T) {
-	good := RowPage{Key: PageHome, Mode: PagePersonalized, Picks: true, Rows: []Row{
+	good := RowPage{Key: PageHome, Rows: []Row{
 		{ID: "rabcdefgh", Source: RowSource{Kind: "trending"}, Scope: RowScope{Libraries: []LibraryID{1, 2}, PerLibrary: true},
 			Placement: RowPlacement{Mode: PlacementPinned, Position: 2, Audience: Audience{Mode: AudienceEveryone}}},
 		{ID: "rbcdefghi", Source: RowSource{Kind: "collection", Params: map[string]string{"collection": "12"}},
-			Placement: RowPlacement{Mode: PlacementShow, Audience: Audience{Mode: AudienceOnly, Viewers: []int64{4, 5}},
+			Placement: RowPlacement{Mode: PlacementAuto, Audience: Audience{Mode: AudienceOnly, Viewers: []int64{4, 5}},
 				When: &Schedule{Holidays: []string{HolidayChristmas}}}},
 	}, Variants: []PageVariant{{Viewer: 4, Rows: []RowOverride{{Row: "rabcdefgh", Placement: &RowPlacement{Mode: PlacementHide}}}}}}
 	if err := good.ValidateStructure(); err != nil {
@@ -79,18 +79,13 @@ func TestRowPageValidateStructure(t *testing.T) {
 	}
 	mutate := []func(p *RowPage){
 		func(p *RowPage) { p.Key = "library:0/x" },
-		func(p *RowPage) { p.Mode = "fixed" },
+		func(p *RowPage) { p.Rows[0].Placement.Mode = PlacementHide },
 		func(p *RowPage) { p.Rows[1].ID = p.Rows[0].ID },
 		func(p *RowPage) { p.Rows[0].Placement.Position = 0 },
 		func(p *RowPage) { p.Rows[1].Placement.Audience.Viewers = nil },
 		func(p *RowPage) { p.Rows[0].Look.Style = "carousel" },
 		func(p *RowPage) { p.Variants[0].Rows[0].Row = "rzzzzzzzz" },
 		func(p *RowPage) { p.Rows[0].Placement.Devices = []string{"fridge"} },
-	}
-	curated := good
-	curated.Mode = PageCurated // pins and Auto rows survive a switch to Curated
-	if err := curated.ValidateStructure(); err != nil {
-		t.Fatalf("curated page with a pinned row: %v", err)
 	}
 	for i, m := range mutate {
 		p := good

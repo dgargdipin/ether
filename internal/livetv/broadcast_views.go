@@ -22,7 +22,7 @@ import (
 // is published before the budget expires or the broadcast stops, so callers
 // never report ready before a manifest can be served.
 func awaitBroadcastCushion(ctx context.Context, lease *broadcastLease, provider bool, minSegments int) error {
-	index, err := lease.output()
+	index, err := lease.renditionOutput(false)
 	if err != nil {
 		return err
 	}
@@ -77,12 +77,13 @@ func awaitBroadcastCushion(ctx context.Context, lease *broadcastLease, provider 
 		}
 	}
 	originWait, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	lease.broadcast.awaitRenditionOrigin(originWait, lease.rendition)
+	lease.mu.Lock()
+	id := lease.rendition
+	lease.mu.Unlock()
+	lease.broadcast.awaitRenditionOrigin(originWait, id)
 	cancel()
-	if lease.broadcast.ctx.Err() != nil {
-		return core.ErrNotAvailable
-	}
-	return nil
+	_, err = lease.renditionOutput(false)
+	return err
 }
 
 // broadcastSegment is the target duration of the output a lease reads.
@@ -261,24 +262,28 @@ func (s *Service) broadcastWindow(ctx context.Context, ss *session, r *http.Requ
 		end = end.Add(-time.Duration(seconds * float64(time.Second)))
 		from = end.Add(-s.latencyPolicy().PlaylistWindow())
 	}
+	segments, err := s.broadcastPlaylistWindow(ctx, ss, index, from, end)
+	return index, segments, err
+}
+
+func (s *Service) broadcastPlaylistWindow(ctx context.Context, ss *session, index transcode.SegmentIndex, from, end time.Time) ([]transcode.Segment, error) {
 	ss.mu.Lock()
 	user := ss.user
 	ss.mu.Unlock()
-	ctx, err = s.broadcastPolicyContext(ctx, ss, &user)
+	ctx, err := s.broadcastPolicyContext(ctx, ss, &user)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	segments := index.Window(from, end)
 	if len(segments) == 0 {
-		return nil, nil, core.ErrNotAvailable
+		return nil, core.ErrNotAvailable
 	}
-
 	for _, seg := range segments {
 		if !s.broadcastSegmentAllowed(ctx, ss, seg) {
-			return nil, nil, core.ErrUnauthorized
+			return nil, core.ErrUnauthorized
 		}
 	}
-	return index, segments, nil
+	return segments, nil
 }
 
 // broadcastUsesFMP4 reports whether a client requests fMP4 HLS segments and

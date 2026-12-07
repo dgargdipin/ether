@@ -37,6 +37,7 @@ import { NewLibraryDrawer } from "./LibraryEditor";
 import { LibraryPage } from "./LibraryPage";
 import { LibraryVisibilityWarning } from "./LibraryVisibilityWarning";
 import {
+  formatCatalogueHierarchy,
   formatDeleteGuardSummary,
   formatItemStorageSummary,
   resolveDeleteGuard,
@@ -58,25 +59,6 @@ function sourceBadge(lib: Library): string {
   if (lib.source === "catalogue") return t("Catalogue sources");
   if (lib.source === "collection") return t("Collection");
   return lib.pluginName || lib.pluginId || t("Plugin");
-}
-
-function protocolLabel(key: string): string {
-  switch (key) {
-    case "vela":
-      return "Vela";
-    case "plex":
-      return "Plex";
-    case "mediaBrowser":
-      return t("Jellyfin & Emby");
-    case "stremio":
-      return "Stremio";
-    case "xtream":
-      return "Xtream";
-    case "silo":
-      return "Silo";
-    default:
-      return t("Its own app");
-  }
 }
 
 export function isDisabledPluginError(raw?: string): boolean {
@@ -298,7 +280,7 @@ function LibrariesList() {
                         : ""}
                       {lib.source === "plugin" &&
                       typeof (lib.storedItems ?? lib.itemCount) === "number"
-                        ? ` · ${formatItemStorageSummary(lib)}`
+                        ? ` · ${formatCatalogueHierarchy(lib) ?? formatItemStorageSummary(lib)}`
                         : typeof lib.itemCount === "number"
                           ? ` · ${tn(lib.itemCount, "{count} item", "{count} items", {
                               count: formatNumber(lib.itemCount, 0),
@@ -333,7 +315,7 @@ function LibrariesList() {
                       <EyeOff size={13} aria-hidden /> {t("Hidden from apps")}
                     </>
                   ) : shown.length ? (
-                    t("In apps: {apps}", { apps: shown.map(protocolLabel).join(", ") })
+                    t("In apps: {apps}", { apps: shown.join(", ") })
                   ) : (
                     t("Not shown in any app yet")
                   )}

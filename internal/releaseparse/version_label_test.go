@@ -6,6 +6,38 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+func TestVersionLabelShowsAudioLanguages(t *testing.T) {
+	rel := core.Release{Info: core.ReleaseInfo{Height: 1080, Source: core.SourceBluRay, AudioCodec: "aac", Channels: "2.0", Languages: []string{"italian", "japanese"}}}
+	if got, want := VersionLabel(rel, 0), "1080p Blu-ray · AAC 2.0 · ITA/JPN"; got != want {
+		t.Errorf("label = %q, want %q", got, want)
+	}
+	// A bare MULTI names no language, so the label stays silent.
+	rel.Info.Languages = []string{LanguageMulti}
+	if got, want := VersionLabel(rel, 0), "1080p Blu-ray · AAC 2.0"; got != want {
+		t.Errorf("bare MULTI label = %q, want %q", got, want)
+	}
+	// A probe's real tracks replace the name's declared languages.
+	probed := core.MediaInfo{Streams: []core.StreamInfo{
+		{Type: "video", Height: 1080, Width: 1920},
+		{Type: "audio", Codec: "aac", Language: "eng"},
+		{Type: "audio", Codec: "aac", Language: "ja"},
+	}}
+	if got := VersionLabelFromMedia(rel, probed); got != "1080p Blu-ray · AAC 2.0 · ENG/JPN" {
+		t.Errorf("probed label = %q", got)
+	}
+	// An estimate's invented tracks do not.
+	probed.Estimated = true
+	if got := VersionLabelFromMedia(rel, probed); got != "1080p Blu-ray · AAC 2.0" {
+		t.Errorf("estimated label = %q", got)
+	}
+	if got := LanguageCode("pt-BR"); got != "PT-BR" {
+		t.Errorf("LanguageCode(pt-BR) = %q", got)
+	}
+	if got := LanguageCode("multi"); got != "" {
+		t.Errorf("LanguageCode(multi) = %q", got)
+	}
+}
+
 func TestVersionLabelForDiscBackups(t *testing.T) {
 	for _, tc := range []struct {
 		name string

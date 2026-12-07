@@ -19,6 +19,9 @@ func TestHLSMediaGeneration(t *testing.T) {
 			m := newTestManager(t, fr, config.Transcode{})
 			request := remuxRequest(t, "generation", 2*time.Minute)
 			request.Decision.Container = container
+			if container == ContainerMatroska {
+				request.Info.Keyframes = everyKeyframe(request.Info.Duration, DefaultSegmentDuration)
+			}
 			request.LazyStart = true
 			var previous []string
 			for _, offset := range []time.Duration{0, time.Minute, time.Minute, 0} {

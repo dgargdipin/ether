@@ -582,13 +582,18 @@ func ValidKindEmptyField(decl MediaKindMeta, field string) bool {
 // authenticated viewer may call it; the viewer comes solely from the host
 // context, never from guest input.
 func (h *host) KindBrowse(ctx context.Context, kindKey string, q core.KindBrowseRequest) (core.KindPage, error) {
-	_, decl, err := h.kindCheck(ctx, kindKey, CapFrontendAdapter)
+	viewerID := screenSourceViewer(ctx, h.plugin)
+	capability := CapScreens
+	if viewerID <= 0 {
+		capability = CapFrontendAdapter
+		viewerID, _ = ViewerFromContext(ctx)
+	}
+	_, decl, err := h.kindCheck(ctx, kindKey, capability)
 	if err != nil {
 		return core.KindPage{}, err
 	}
-	viewerID, ok := ViewerFromContext(ctx)
-	if !ok || viewerID <= 0 {
-		return core.KindPage{}, fmt.Errorf("%w: kinds.browse requires an authenticated frontend adapter viewer", ErrPermissionDenied)
+	if viewerID <= 0 {
+		return core.KindPage{}, fmt.Errorf("%w: kinds.browse requires an authenticated viewer", ErrPermissionDenied)
 	}
 	if q.ParentID != "" && !ValidExternalID(q.ParentID) {
 		return core.KindPage{}, &ValidationError{Fields: []FieldError{{
@@ -830,6 +835,19 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 	need := "search"
 	switch q.Kind {
 	case "indexer_search":
+		if q.MediaKind != "" {
+			i := slices.IndexFunc(man.Ether.Contributes.MediaKinds, func(k MediaKindMeta) bool { return k.Key == q.MediaKind })
+			if i < 0 || len(man.Ether.Contributes.MediaKinds[i].SearchCategories) == 0 || q.Category != "" {
+				return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{Field: "mediaKind", Message: "must name a kind with declared search categories and be used without category"}}}
+			}
+			ids := man.Ether.Contributes.MediaKinds[i].SearchCategories
+			categories := make([]string, len(ids))
+			for i, id := range ids {
+				categories[i] = strconv.Itoa(id)
+			}
+			q.Category = strings.Join(categories, ",")
+			q.CategoryKey = r.ID + ":" + q.MediaKind
+		}
 		if strings.TrimSpace(q.Query) == "" && strings.TrimSpace(q.Category) == "" {
 			return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
 				Field:   "query",

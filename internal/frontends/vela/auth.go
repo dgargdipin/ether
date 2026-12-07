@@ -167,8 +167,19 @@ func (i *instance) auth(w http.ResponseWriter, r *http.Request) {
 		}
 		i.tokens(w, r, a, "", d)
 	case "plex/profile":
-		i.plexProfileComplete(w, r, b.SelectionToken, b.ProfileID, b.PIN, d)
-	case "plex/profiles/challenge":
+		i.plexProfileComplete(w, r, b.SelectionToken, b.ProfileID, b.PIN, d, "")
+	case plexProfileEnrollRoute:
+		_, access, err := i.viewer(r)
+		if err != nil {
+			fail(w, err, r)
+			return
+		}
+		if d.ID != requestDevice(r).ID {
+			problem(w, http.StatusBadRequest, "request", "invalid_device")
+			return
+		}
+		i.plexProfileComplete(w, r, b.SelectionToken, b.ProfileID, b.PIN, d, access)
+	case plexProfileChallengeRoute:
 		i.plexProfileChallenge(w, r, d)
 	case "refresh":
 		a, f, e := i.host.Identity.Refresh(ctx, b.RefreshToken, d)

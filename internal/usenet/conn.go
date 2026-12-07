@@ -92,8 +92,13 @@ type Conn struct {
 	idleSince time.Time
 	uses      int           // requests served (maintained by the pool)
 	lastRTT   time.Duration // command-to-status-line latency of the last command
-	wire      *atomic.Int64 // bytes read off this socket, including TLS framing
-	wireConn  *countingConn
+	// firstBody is how long the last unpipelined BODY took to start its
+	// body data; firstBodyMeasured says whether it was measured. A coarse
+	// clock (Windows ticks about once a millisecond) can measure 0.
+	firstBody         time.Duration
+	firstBodyMeasured bool
+	wire              *atomic.Int64 // bytes read off this socket, including TLS framing
+	wireConn          *countingConn
 }
 
 // aLongTimeAgo is a deadline in the past, used to interrupt blocked I/O.

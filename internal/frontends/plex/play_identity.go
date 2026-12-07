@@ -242,6 +242,20 @@ func (p *playIdentities) admittedPlayID(k playIdentityKey) string {
 	return ""
 }
 
+// admittedPartRelease returns the source actually selected for this Media.
+func (p *playIdentities) admittedPartRelease(k playIdentityKey, mediaID int64) (string, bool) {
+	if p == nil || !k.valid() {
+		return "", false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.m[k]
+	if e == nil || e.selected != mediaID || e.admittedPlayID == "" || e.admittedRelease == "" {
+		return "", false
+	}
+	return e.admittedRelease, true
+}
+
 // issueList remembers a real detail list for positional version choices.
 // Ordinary cold/singleton renders remain unresolved and can gain a picker.
 // Explicit pre-play/queue flows retain their list, including Auto, until

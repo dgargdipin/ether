@@ -32,7 +32,7 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 	}
 	if req.Type == core.TypeEpisode {
 		season, episode := releaseNumbers(rel.Info, req)
-		if rel.Target != nil && (rel.Target.Season != season || rel.Target.Episode != episode) {
+		if rel.Target != nil && !seasonSplitTarget(rel, req) && (rel.Target.Season != season || rel.Target.Episode != episode) {
 			return false
 		}
 		// Cached torrent descriptors must carry today's file-selection target.

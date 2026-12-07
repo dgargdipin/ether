@@ -302,7 +302,7 @@ func TestAdaptiveEncoderWaitsForSlotRelease(t *testing.T) {
 		go func() {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			result <- s.reserveAdaptiveRunLocked(t.Context(), 1, 0, true)
+			result <- s.reserveMediaRunLocked(t.Context(), 1, 0, true)
 		}()
 		synctest.Wait()
 		select {

@@ -111,13 +111,15 @@ type Title struct {
 	// declared MediaKindMeta level key a projected plugin item came from
 	// (empty for catalogue titles); LibraryID is the owning library, set so
 	// protocols can type and section a plugin item without a re-lookup.
-	KindLevel     string    `json:"kindLevel,omitempty"`
-	LibraryID     LibraryID `json:"-"`
-	ItemIndex     int       `json:"-"`
-	OrderedList   bool      `json:"-"` // plugin level with explicit ordered membership
-	PluginAddedAt int64     `json:"-"`
-	LandscapeCard bool      `json:"-"`
-	DateDisplay   string    `json:"-"`
+	KindLevel        string                 `json:"kindLevel,omitempty"`
+	LibraryID        LibraryID              `json:"-"`
+	ItemIndex        int                    `json:"-"`
+	OrderedList      bool                   `json:"-"` // plugin level with explicit ordered membership
+	PluginAddedAt    int64                  `json:"-"`
+	KindLaunchable   bool                   `json:"-"` // a client runtime opens this item instead of a media stream
+	KindPresentation *KindTitlePresentation `json:"-"`
+	LandscapeCard    bool                   `json:"-"`
+	DateDisplay      string                 `json:"-"`
 	// MBItemType is the MediaBrowser (Jellyfin/Emby) item type the owning
 	// kind's presentation declares for KindLevel (MusicAlbum, Audio, Book,
 	// AudioBook, …); empty for catalogue titles and for levels the kind
@@ -262,6 +264,21 @@ type ShowTrajectory struct {
 }
 
 // IsAnime uses catalogue keywords or Japanese animation metadata.
+// WatchedThreshold is the fraction of a video or audio item that counts as finished.
+const WatchedThreshold = 0.90
+
+// EpisodeShowKey identifies the series of an episode, including episodes
+// with allocated keys whose ancestry is stored on the title.
+func (t Title) EpisodeShowKey() RatingKey {
+	if t.Type != TypeEpisode {
+		return 0
+	}
+	if t.ShowKey != 0 {
+		return t.ShowKey
+	}
+	return t.Key.Parent().Parent()
+}
+
 func (t *Title) IsAnime() bool {
 	for _, k := range t.Keywords {
 		if strings.EqualFold(k, "anime") {
@@ -554,13 +571,16 @@ type User struct {
 // ClientCaps is what a Plex client can play, derived from X-Plex-* headers,
 // the client profile and its declared limits.
 type ClientCaps struct {
+	// StaticRead scopes a MediaBrowser file fallback to its own playback slot.
+	StaticRead         bool `json:"-"`
 	DVProfilesExplicit bool `json:"dvProfilesExplicit,omitempty"` // preserves an explicit empty profile set
 	// DVProfileVariants restricts client-declared profiles to the exact input variants.
 	DVProfileVariants []string `json:"dvProfileVariants,omitempty"`
 	// DVProfilesForced records an owner-forced non-empty Dolby Vision profile list.
 	DVProfilesForced bool `json:"-"`
 	// ForcedOverrideApplied records a runtime declaration replaced by an owner edit.
-	ForcedOverrideApplied bool `json:"-"`
+	ForcedOverrideApplied bool              `json:"-"`
+	OwnerPlayback         OwnerPlaybackCaps `json:"-"`
 	// Broadcast inputs are selected for the channel rendition, independently
 	// of viewer quality preferences. Exclusions last only for this airing.
 	BroadcastBitrateKbps  int      `json:"-"`
@@ -842,3 +862,15 @@ type ManualFilePage struct {
 	Items []ManualFile `json:"items"`
 	Next  string       `json:"next,omitempty"`
 }
+
+// ServerStreamLimitError identifies a refusal by the server's concurrent
+// stream cap. It also matches ErrStreamLimit for generic admission handling.
+type ServerStreamLimitError struct {
+	Limit int
+}
+
+func (e *ServerStreamLimitError) Error() string {
+	return fmt.Sprintf("%s: server is at its limit of %d streams", ErrStreamLimit, e.Limit)
+}
+
+func (e *ServerStreamLimitError) Unwrap() error { return ErrStreamLimit }

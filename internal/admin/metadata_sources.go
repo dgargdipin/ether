@@ -33,7 +33,7 @@ func (h *Handler) handleMetadataSources(w http.ResponseWriter, _ *http.Request) 
 		(tvdbKeySource == tvdb.KeySourceOwner && tvdb.EnvDefaultKey() != "")
 	cards := []metadataSourceCard{
 		{ID: core.MetadataTMDB, Name: "TMDB", KeySource: tmdbKeySource, Enabled: !cfg.TMDBDisabled, Movies: true, Shows: true},
-		{ID: core.MetadataTVDB, Name: "TheTVDB", KeySource: tvdbKeySource, HasDefault: tvdbHasDefault, Enabled: tvdbKeySource != tvdb.KeySourceNone, Movies: true, Shows: true},
+		{ID: core.MetadataTVDB, Name: "TheTVDB", KeySource: tvdbKeySource, HasDefault: tvdbHasDefault, Enabled: (!cfg.TVDBDisabled || tvdbKeySource == tvdb.KeySourceEnvironment) && tvdbKeySource != tvdb.KeySourceNone, Movies: true, Shows: true},
 	}
 	for i := range cards {
 		if source := registry.Get(cards[i].ID); source != nil {

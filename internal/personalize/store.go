@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"strconv"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -485,6 +486,8 @@ func (s *sqlStore) plays(ctx context.Context, userID int64, since time.Time) ([]
 
 // ---- overrides ---------------------------------------------------------------
 
+const preferredLanguageKind = "preferred-language"
+
 func (s *sqlStore) overrides(ctx context.Context, userID int64) ([]core.TasteOverride, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT kind, value, weight FROM personalize_overrides WHERE user_id = ?
 		ORDER BY kind, value`, userID)
@@ -503,14 +506,21 @@ func (s *sqlStore) overrides(ctx context.Context, userID int64) ([]core.TasteOve
 	return out, rows.Err()
 }
 
-// setOverrides replaces a user's overrides.
-func (s *sqlStore) setOverrides(ctx context.Context, userID int64, os []core.TasteOverride, now time.Time) error {
+// replaceOverrides updates one class of preferences without touching the other.
+func (s *sqlStore) replaceOverrides(ctx context.Context, userID int64, os []core.TasteOverride, now time.Time, languages bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM personalize_overrides WHERE user_id = ?`, userID); err != nil {
+	query := `DELETE FROM personalize_overrides WHERE user_id = ? AND kind <> ?`
+	if languages {
+		if err := store.LockKey(ctx, store.DialectOf(s.db), tx, "recommendation-languages:"+strconv.FormatInt(userID, 10)); err != nil {
+			return err
+		}
+		query = `DELETE FROM personalize_overrides WHERE user_id = ? AND kind = ?`
+	}
+	if _, err := tx.ExecContext(ctx, query, userID, preferredLanguageKind); err != nil {
 		return err
 	}
 	for _, o := range os {

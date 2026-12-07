@@ -187,9 +187,27 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 		}
 	}
 	kindSec := renderSec != nil && isPluginKindSection(*renderSec)
+	applyCollection := func(items []frontend.Title) []frontend.Title {
+		if h.CollectionEdited || hc.related != 0 || hc.searchIdentity || len(items) == 0 {
+			return items
+		}
+		edits, ok := s.recommender().(frontend.HomeCollectionSource)
+		if !ok {
+			return items
+		}
+		situation := s.hubContext(pr, hc.section)
+		situation.HomeScoped = hc.section == 0 && hc.renderSec != nil
+		candidate := h
+		candidate.Items = items
+		edited := edits.ApplyEtherHubCollection(ctx, pr.User, situation, candidate)
+		if edited.CollectionEdited {
+			h.More = edited.More
+		}
+		return edited.Items
+	}
 	build := func() []frontend.Title {
 		if kindSec {
-			return h.Items
+			return applyCollection(h.Items)
 		}
 		if loader, ok := s.catalog().(frontend.RowFactsLoader); ok {
 			h.Items = loader.LoadRowFacts(ctx, h.Items)
@@ -203,9 +221,9 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 				return unavailable(t)
 			},
 		}); sel != nil {
-			return sel.Items(ctx, pr.User, h)
+			return applyCollection(sel.Items(ctx, pr.User, h))
 		}
-		return h.Items
+		return applyCollection(h.Items)
 	}
 	// Filter the section and availability before rendering or paging. The
 	// resulting wire list is the canonical generation (including its counts).
@@ -385,6 +403,7 @@ func (s *Server) paintHubPages(ctx context.Context, pr *Request, pages []hubRend
 	batch := hubTitlePage{slots: &slotMediaPage{}}
 	if len(all) > 0 {
 		ctx = s.withSeriesRows(ctx, pr.User, all)
+		s.preloadUltraBlur(ctx, all)
 		batch.state = s.stateFor(ctx, pr, all)
 		if pr.User != nil {
 			if pre, ok := s.playback().(resumePagePreloader); ok {
@@ -422,6 +441,11 @@ func (s *Server) paintHubPages(ctx context.Context, pr *Request, pages []hubRend
 		}
 	}
 	ctx = context.WithValue(ctx, hubTitlePageKey{}, batch)
+	if len(all) > 0 {
+		// Shelf pages share track memory and show-language lookups. Preload
+		// the rendered cards together, including any that request streams.
+		ctx = s.preloadPageStreams(ctx, pr, all, renderOpts{media: true, detailEpisodes: true})
+	}
 	out := make([]model.Hub, 0, len(pages))
 	for _, page := range pages {
 		out = append(out, page.paint(ctx))
@@ -695,7 +719,11 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 	if source, ok := s.recommender().(collectionCardHubSource); ok {
 		hubs = append(hubs, source.CollectionCardHubs(ctx, pr.User, hc, count)...)
 	}
-	includeContinue := !metadataOptionOn(q.Get("excludeContinueWatching"))
+	excludeContinue := metadataOptionOn(q.Get("excludeContinueWatching"))
+	layout, hasLayout := s.recommender().(frontend.HomeLayoutStampSource)
+	composed := hasLayout && layout.ViewerHomeLayoutStamp() != "" && selected == nil
+	// A hidden progress row still claims its Designer slot, as on scoped Home.
+	includeContinue := !excludeContinue || composed
 	progress := s.homeProgressSpecs(ctx, pr, selected, includeContinue, count)
 	var discovery []frontend.Hub
 	for _, spec := range s.discoveryHubs(ctx, pr, count) {
@@ -760,6 +788,13 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		},
 	}
 	rows, served := assembly.Rows(hubs, includeContinue, promotedOnly, true, frontend.HomePurpose)
+	if excludeContinue && composed {
+		rows = slices.DeleteFunc(rows, func(row model.Hub) bool {
+			return row.HubIdentifier == "home.continue" || row.HubIdentifier == "home.ondeck"
+		})
+		delete(served, "home.continue")
+		delete(served, "home.ondeck")
+	}
 	mc.Hub = heroReadyHomeHubs(stableHomeHubs(pr, rows))
 	if pr.HasPage {
 		total := len(mc.Hub)
@@ -1273,7 +1308,7 @@ func (s *Server) findHub(ctx context.Context, pr *Request, id string, sections [
 	if !singleKindSection {
 		// A Home availability shelf also opens from a pinned library block.
 		// Discover it again if the original emitted snapshot has expired.
-		libraryPage := section != 0 && native != "availability.movies" && native != "availability.episodes"
+		libraryPage := section != 0 && !strings.HasPrefix(native, "availability.")
 		for _, h := range s.discoveryHubsFor(ctx, pr, count, libraryPage) {
 			if !matchHubID(h.ID, candidates) || !s.hubInSections(h.Hub, sections) {
 				continue

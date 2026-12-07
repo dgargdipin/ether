@@ -30,7 +30,7 @@ func Builtins() []Builtin {
 			}},
 			{ID: "streams", Title: extend.T("Who can watch at once"), Description: extend.T("Leave these at the defaults unless too many people are watching at the same time."), Fields: []Field{}, More: []Field{
 				{Key: "defaultStreamLimit", Label: extend.T("Streams per viewer"), Kind: KindNumber, Help: extend.T("Default simultaneous streams for each viewer. 0 = unlimited."), Min: F(0), Step: F(1)},
-				{Key: "maxStreams", Label: extend.T("Server-wide limit"), Kind: KindNumber, Help: extend.T("0 derives the limit from your Usenet connections."), Min: F(0), Step: F(1)},
+				{Key: "maxStreams", Label: extend.T("Server-wide limit"), Kind: KindNumber, Help: extend.T("With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up."), Min: F(0), Step: F(1)},
 			}},
 		}}},
 		// PLEX
@@ -94,6 +94,7 @@ func Builtins() []Builtin {
 				{Key: "sameQualityAlternatives", Label: extend.T("Same-quality versions to offer"), Kind: KindNumber, Help: extend.T("Listed after Auto in the app's version menu."), Min: F(0), Max: F(config.MaxSameQualityAlternatives), Step: F(1)},
 				{Key: "alternativesPerResolution", Label: extend.T("Offer alternatives at every resolution"), Kind: KindBool, Help: extend.T("Apply the alternatives count to each available resolution, up to seven versions total. Auto stays first; profile and device limits still apply.")},
 				{Key: "alternativesPerSource", Label: extend.T("Offer each source at every resolution"), Kind: KindBool, Help: extend.T("Keep one WEB-DL, Blu-ray and Remux choice at each resolution in Play Version when available. Auto still follows your profile.")},
+				{Key: "languageVersions", Label: extend.T("Offer a version in each audio language"), Kind: KindBool, Help: extend.T("After Auto, the version menu adds the best copy it can find in each of the viewer's other audio languages, up to three. Auto does not change.")},
 				{Key: "offerHigherVersions", Label: extend.T("Offer higher versions"), Kind: KindBool, Help: extend.T("Version menus can list releases taller than the profile. Off keeps the ceiling you set. HDR and file-size limits still apply.")},
 			}},
 		}}},
@@ -251,7 +252,7 @@ func Builtins() []Builtin {
 			}},
 			{ID: "streams", Title: extend.T("Who can watch at once"), Description: extend.T("Leave these at the defaults unless too many people are watching at the same time."), Fields: []Field{}, More: []Field{
 				{Key: "defaultStreamLimit", Label: extend.T("Streams per viewer"), Kind: KindNumber, Help: extend.T("Default simultaneous streams for each viewer. 0 = unlimited."), Min: F(0), Step: F(1)},
-				{Key: "maxStreams", Label: extend.T("Server-wide limit"), Kind: KindNumber, Help: extend.T("0 derives the limit from your Usenet connections."), Min: F(0), Step: F(1)},
+				{Key: "maxStreams", Label: extend.T("Server-wide limit"), Kind: KindNumber, Help: extend.T("With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up."), Min: F(0), Step: F(1)},
 			}},
 			{ID: "node", Title: extend.T("This computer"), Description: extend.T("These apply only to this computer. Every other setting is shared by the cluster."), Fields: []Field{
 				{Key: "port", Label: extend.T("Port"), Kind: KindNumber, Help: extend.T("Plex apps expect 32400. A restart is needed after changing it."), Min: F(1), Max: F(65535), Step: F(1)},

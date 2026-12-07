@@ -1,13 +1,14 @@
 package raster
 
 import (
+	"image"
+	"image/color"
+	"image/draw"
+	"math"
 	"runtime"
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/onair/scene"
-	"image"
-	"image/color"
-	"math"
 )
 
 // parallelLines runs fn over disjoint [lo,hi) ranges of n lines. Pixel
@@ -200,57 +201,92 @@ func box(src, dst *image.RGBA, radius int, horizontal bool) {
 		}
 	})
 }
+func boxRadius(radius float64) int {
+	return max(1, int(math.Round(radius*.57735)))
+}
+
 func blur(src *image.RGBA, radius float64) *image.RGBA {
 	if radius <= 0 {
 		return src
 	}
-	dst := image.NewRGBA(src.Bounds())
-	tmp := image.NewRGBA(src.Bounds())
-	copy(tmp.Pix, src.Pix)
-	r := max(1, int(math.Round(radius*.57735)))
+	return blurWithScratch(&scratch{}, src, boxRadius(radius), src.Rect)
+}
+
+func blurWithScratch(pool *scratch, src *image.RGBA, radius int, bounds image.Rectangle) *image.RGBA {
+	tmp := pool.rgba(bounds)
+	dst := pool.rgba(bounds)
+	draw.Draw(tmp, src.Rect, src, src.Rect.Min, draw.Src)
 	for j := 0; j < 3; j++ {
-		box(tmp, dst, r, true)
-		box(dst, tmp, r, false)
+		box(tmp, dst, radius, true)
+		box(dst, tmp, radius, false)
 	}
+	pool.release(dst.Pix)
 	return tmp
 }
-func (r *render) finish(dst, src *image.RGBA, l scene.Layer, alpha float64, clip *image.Alpha) {
+
+func (r *render) finish(dst *surface, src *image.RGBA, l scene.Layer, alpha float64, clip *image.Alpha) {
+	if src.Rect.Empty() {
+		return
+	}
 	r.behaviours(src, l)
+	// Each of the three box passes grows support by one radius. Keep
+	// the original frame edge wherever the filter would replicate it.
 	if l.Blur > 0 {
-		src = blur(src, l.Blur*float64(r.w)/1920)
+		radius := boxRadius(l.Blur * float64(r.w) / 1920)
+		src = blurWithScratch(r.scratch, src, radius, src.Rect.Inset(-3*radius).Intersect(dst.limit))
+		defer r.scratch.release(src.Pix)
 	}
 	if l.Glow > 0 {
-		gl := blur(src, l.Glow*float64(r.w)/1920)
-		composite(dst, gl, alpha, clip, "screen")
+		radius := boxRadius(l.Glow * float64(r.w) / 1920)
+		gl := blurWithScratch(r.scratch, src, radius, src.Rect.Inset(-3*radius).Intersect(dst.limit))
+		composite(dst.include(r.scratch, clippedBounds(gl.Rect, clip)), gl, alpha, clip, "screen")
+		r.scratch.release(gl.Pix)
 	}
-	composite(dst, src, alpha, clip, l.Blend)
+	composite(dst.include(r.scratch, clippedBounds(src.Rect, clip)), src, alpha, clip, l.Blend)
 }
+
+func clippedBounds(bounds image.Rectangle, clip *image.Alpha) image.Rectangle {
+	if clip != nil {
+		return bounds.Intersect(clip.Rect)
+	}
+	return bounds
+}
+
 func composite(dst, src *image.RGBA, alpha float64, clip *image.Alpha, mode string) {
 	alpha = max(0, min(1, alpha))
-	parallelLines(dst.Rect.Dy(), func(lo, hi int) {
-		compositeRows(dst, src, alpha, clip, mode, lo, hi)
+	bounds := clippedBounds(dst.Rect.Intersect(src.Rect), clip)
+	if bounds.Empty() || alpha == 0 {
+		return
+	}
+	parallelLines(bounds.Dy(), func(lo, hi int) {
+		compositeRows(dst, src, alpha, clip, mode, bounds, lo, hi)
 	})
 }
 
-func compositeRows(dst, src *image.RGBA, alpha float64, clip *image.Alpha, mode string, lo, hi int) {
-	for y := lo; y < hi; y++ {
-		for x := 0; x < dst.Rect.Dx(); x++ {
-			i := y*src.Stride + x*4
-			j := y*dst.Stride + x*4
+func compositeRows(dst, src *image.RGBA, alpha float64, clip *image.Alpha, mode string, bounds image.Rectangle, lo, hi int) {
+	blend := mode != "" && mode != "normal"
+	for y := bounds.Min.Y + lo; y < bounds.Min.Y+hi; y++ {
+		sp := src.Pix[src.PixOffset(bounds.Min.X, y):][:bounds.Dx()*4]
+		dp := dst.Pix[dst.PixOffset(bounds.Min.X, y):][:bounds.Dx()*4]
+		var cp []byte
+		if clip != nil {
+			cp = clip.Pix[clip.PixOffset(bounds.Min.X, y):][:bounds.Dx()]
+		}
+		for i := 0; i < len(sp); i += 4 {
 			op := alpha
-			if clip != nil {
-				op *= float64(clip.Pix[y*clip.Stride+x]) / 255
+			if cp != nil {
+				op *= float64(cp[i/4]) / 255
 			}
-			sa := float64(src.Pix[i+3]) / 255 * op
+			sa := float64(sp[i+3]) / 255 * op
 			if sa == 0 {
 				continue
 			}
-			da := float64(dst.Pix[j+3]) / 255
+			da := float64(dp[i+3]) / 255
 			for c := 0; c < 3; c++ {
-				s := float64(src.Pix[i+c]) / 255 * op
-				d := float64(dst.Pix[j+c]) / 255
+				s := float64(sp[i+c]) / 255 * op
+				d := float64(dp[i+c]) / 255
 				v := s + d*(1-sa)
-				if mode != "" && mode != "normal" && da > 0 {
+				if blend && da > 0 {
 					su, du := s/sa, d/da
 					b := su
 					switch mode {
@@ -267,35 +303,39 @@ func compositeRows(dst, src *image.RGBA, alpha float64, clip *image.Alpha, mode 
 					}
 					v = s*(1-da) + d*(1-sa) + sa*da*b
 				}
-				dst.Pix[j+c] = uint8(max(0, min(255, v*255+.5)))
+				dp[i+c] = uint8(max(0, min(255, v*255+.5)))
 			}
-			dst.Pix[j+3] = uint8((sa+da*(1-sa))*255 + .5)
+			dp[i+3] = uint8((sa+da*(1-sa))*255 + .5)
 		}
 	}
 }
+
 func (r *render) post(dst *image.RGBA, effects []scene.Effect) {
 	for _, e := range effects {
 		amount := r.n(e.Amount, 0)
 		seed := e.Seed + uint32(r.b.Number("seed", 7))
 		frame := int(r.t * 24)
+		flicker := 1.0
+		if e.Type == "flicker" {
+			flicker -= amount * random(seed, frame)
+		}
 		parallelLines(r.h, func(lo, hi int) {
 			for y := lo; y < hi; y++ {
+				rowFactor := flicker
+				if e.Type == "scanlines" && y%3 == 0 {
+					rowFactor = 1 - amount
+				}
+				dy := (float64(y)/float64(r.h) - .5) * 1.4
 				for x := 0; x < r.w; x++ {
 					i := y*dst.Stride + x*4
-					v := 1.0
+					v := rowFactor
 					offset := 0.0
 					switch e.Type {
 					case "grain":
 						offset = (random(seed, x+y*r.w+frame*100003) - .5) * min(amount, 1) * 24
-					case "scanlines":
-						if y%3 == 0 {
-							v = 1 - amount
-						}
 					case "vignette":
-						dx, dy := (float64(x)/float64(r.w)-.5)*1.4, (float64(y)/float64(r.h)-.5)*1.4
+						dx := (float64(x)/float64(r.w) - .5) * 1.4
 						v = 1 - amount*min(1, dx*dx+dy*dy)
-					case "flicker":
-						v = 1 - amount*random(seed, frame)
 					}
 					for c := 0; c < 3; c++ {
 						dst.Pix[i+c] = uint8(max(0, min(float64(dst.Pix[i+3]), float64(dst.Pix[i+c])*v+offset)))
@@ -305,18 +345,17 @@ func (r *render) post(dst *image.RGBA, effects []scene.Effect) {
 		})
 	}
 }
-func bilinear(src image.Image, x, y float64) color.RGBA {
-	b := src.Bounds()
+func bilinear(at func(int, int) color.RGBA, b image.Rectangle, x, y float64) color.RGBA {
 	x = max(float64(b.Min.X), min(float64(b.Max.X-1), x))
 	y = max(float64(b.Min.Y), min(float64(b.Max.Y-1), y))
 	ix, iy := int(math.Floor(x)), int(math.Floor(y))
-	a := color.RGBAModel.Convert(src.At(ix, iy)).(color.RGBA)
-	bb := color.RGBAModel.Convert(src.At(min(ix+1, b.Max.X-1), iy)).(color.RGBA)
-	c := color.RGBAModel.Convert(src.At(ix, min(iy+1, b.Max.Y-1))).(color.RGBA)
-	d := color.RGBAModel.Convert(src.At(min(ix+1, b.Max.X-1), min(iy+1, b.Max.Y-1))).(color.RGBA)
+	a := at(ix, iy)
+	bb := at(min(ix+1, b.Max.X-1), iy)
+	c := at(ix, min(iy+1, b.Max.Y-1))
+	d := at(min(ix+1, b.Max.X-1), min(iy+1, b.Max.Y-1))
 	return mix(mix(a, bb, x-float64(ix)), mix(c, d, x-float64(ix)), y-float64(iy))
 }
-func (r *render) sample(dst *image.RGBA, l scene.Layer, m matrix, w, h float64) {
+func (r *render) sample(dst *image.RGBA, l scene.Layer, inv matrix, w, h float64) {
 	src := r.b.Assets[r.s(l.Src)]
 	if src == nil {
 		return
@@ -326,10 +365,10 @@ func (r *render) sample(dst *image.RGBA, l scene.Layer, m matrix, w, h float64) 
 	if l.Fit != "contain" {
 		scale = max(w/float64(b.Dx()), h/float64(b.Dy()))
 	}
-	inv := m.inverse()
+	at := rgbaSampler(src)
 	tint := rgba(r.s(l.Tint))
-	for y := 0; y < r.h; y++ {
-		for x := 0; x < r.w; x++ {
+	for y := dst.Rect.Min.Y; y < dst.Rect.Max.Y; y++ {
+		for x := dst.Rect.Min.X; x < dst.Rect.Max.X; x++ {
 			p := inv.point(point{float64(x) + .5, float64(y) + .5})
 			if p.x < 0 || p.x >= w || p.y < 0 || p.y >= h {
 				continue
@@ -338,7 +377,7 @@ func (r *render) sample(dst *image.RGBA, l scene.Layer, m matrix, w, h float64) 
 			if xx < float64(b.Min.X) || xx >= float64(b.Max.X) || yy < float64(b.Min.Y) || yy >= float64(b.Max.Y) {
 				continue
 			}
-			c := bilinear(src, xx, yy)
+			c := bilinear(at, b, xx, yy)
 			if l.TintBlend == "silhouette" {
 				c.R = uint8(uint16(c.A) * uint16(tint.R) / 255)
 				c.G = uint8(uint16(c.A) * uint16(tint.G) / 255)
@@ -349,6 +388,22 @@ func (r *render) sample(dst *image.RGBA, l scene.Layer, m matrix, w, h float64) 
 				c.B = uint8(uint16(c.B) * uint16(tint.B) / 255)
 			}
 			dst.SetRGBA(x, y, c)
+		}
+	}
+}
+
+func rgbaSampler(src image.Image) func(int, int) color.RGBA {
+	switch im := src.(type) {
+	case *image.RGBA:
+		return im.RGBAAt
+	case *image.NRGBA:
+		return func(x, y int) color.RGBA {
+			r, g, b, a := im.NRGBAAt(x, y).RGBA()
+			return color.RGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: uint8(a >> 8)}
+		}
+	default:
+		return func(x, y int) color.RGBA {
+			return color.RGBAModel.Convert(src.At(x, y)).(color.RGBA)
 		}
 	}
 }
@@ -366,9 +421,9 @@ func (r *render) behaviours(src *image.RGBA, l scene.Layer) {
 			if amount == 0 {
 				amount = .5
 			}
-			for y := 0; y < r.h; y++ {
-				for x := 0; x < r.w; x++ {
-					i := y*src.Stride + x*4
+			for y := src.Rect.Min.Y; y < src.Rect.Max.Y; y++ {
+				for x := src.Rect.Min.X; x < src.Rect.Max.X; x++ {
+					i := src.PixOffset(x, y)
 					k := max(0, 1-math.Abs(float64(x)/float64(r.w)+float64(y)/float64(r.h)*.2-center)/.06) * amount
 					for c := 0; c < 3; c++ {
 						src.Pix[i+c] = uint8(float64(src.Pix[i+c]) + (float64(src.Pix[i+3])-float64(src.Pix[i+c]))*min(1, k))
@@ -382,21 +437,27 @@ func (r *render) behaviours(src *image.RGBA, l scene.Layer) {
 				amp = 3
 			}
 			dx := int(math.Round(math.Sin((r.t-p.Start)*max(1, p.Speed)*6.28) * amp * float64(r.w) / 1920))
-			copyPixels := append([]byte(nil), src.Pix...)
-			for y := 0; y < r.h; y++ {
-				for x := 0; x < r.w; x++ {
-					i := y*src.Stride + x*4
+			copyPixels := r.scratch.take(len(src.Pix))
+			copy(copyPixels, src.Pix)
+			for y := src.Rect.Min.Y; y < src.Rect.Max.Y; y++ {
+				for x := src.Rect.Min.X; x < src.Rect.Max.X; x++ {
+					i := src.PixOffset(x, y)
 					for _, c := range []int{0, 2} {
 						xx := x + dx
 						if c == 2 {
 							xx = x - dx
 						}
 						if xx >= 0 && xx < r.w {
-							src.Pix[i+c] = min(src.Pix[i+3], copyPixels[y*src.Stride+xx*4+c])
+							value := uint8(0)
+							if xx >= src.Rect.Min.X && xx < src.Rect.Max.X {
+								value = copyPixels[src.PixOffset(xx, y)+c]
+							}
+							src.Pix[i+c] = min(src.Pix[i+3], value)
 						}
 					}
 				}
 			}
+			r.scratch.release(copyPixels)
 		}
 	}
 }

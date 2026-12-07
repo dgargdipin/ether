@@ -95,6 +95,30 @@ var autoSelectionMessages = map[frontend.AutoSelectionReason][20]string{
 		"Automaattinen valinta valitsi lähteen toistoasetusten ja saatavuuden perusteella.",
 		"Automatická volba vybrala zdroj podle nastavení přehrávání a dostupnosti.",
 	},
+	frontend.AutoEncoderBusy:     {"Ether selected a version that can play without video encoding because all video encoder slots were occupied."},
+	frontend.AutoEncoderDisabled: {"Ether selected a version that can play without video encoding because video transcoding is disabled."},
+	frontend.AutoSourceBelow4K: {
+		"Ether selected a source below 4K based on playback preferences and availability.",
+		"Ether hat anhand der Wiedergabeeinstellungen und der Verfügbarkeit eine Quelle unterhalb von 4K ausgewählt.",
+		"Ether seleccionó una fuente de resolución inferior a 4K según las preferencias de reproducción y la disponibilidad.",
+		"Ether a sélectionné une source de résolution inférieure à la 4K selon les préférences de lecture et la disponibilité.",
+		"Ether ha scelto una fonte con risoluzione inferiore al 4K in base alle preferenze di riproduzione e alla disponibilità.",
+		"Ether は、再生設定とソースの利用状況に基づき、4K 未満のソースを選びました。",
+		"Ether가 재생 환경설정과 사용 가능 여부에 따라 4K 미만의 소스를 선택했습니다.",
+		"Ether koos op basis van afspeelvoorkeuren en beschikbaarheid een bron onder 4K.",
+		"Ether valgte en kilde under 4K basert på avspillingsinnstillinger og tilgjengelighet.",
+		"Ether wybrał źródło o rozdzielczości poniżej 4K na podstawie preferencji odtwarzania i dostępności.",
+		"O Ether selecionou uma fonte com resolução inferior a 4K com base nas preferências de reprodução e na disponibilidade.",
+		"Ether выбрал источник с разрешением ниже 4K с учётом настроек воспроизведения и доступности.",
+		"Ether valde en källa med lägre upplösning än 4K utifrån uppspelningsinställningar och tillgänglighet.",
+		"Ether, oynatma tercihlerine ve kullanılabilirliğe göre 4K'nın altında bir kaynak seçti.",
+		"Ether вибрав джерело з роздільною здатністю нижче за 4K з огляду на налаштування відтворення та доступність.",
+		"Ether 根据播放偏好和可用性选择了低于 4K 的片源。",
+		"Ether 依據播放偏好和可用性選擇了低於 4K 的來源。",
+		"Ether valgte en kilde under 4K ud fra afspilningsindstillinger og tilgængelighed.",
+		"Ether valitsi alle 4K:n lähteen toistoasetusten ja saatavuuden perusteella.",
+		"Ether vybral zdroj s rozlišením nižším než 4K podle nastavení přehrávání a dostupnosti.",
+	},
 }
 
 func autoSelectionReason(code frontend.AutoSelectionReason, languages string) object {
@@ -103,5 +127,56 @@ func autoSelectionReason(code frontend.AutoSelectionReason, languages string) ob
 		return nil
 	}
 	_, locale := language.MatchStrings(downloadLocaleMatcher, languages)
-	return object{"code": code, "message": messages[locale]}
+	message := messages[locale]
+	if message == "" {
+		message = messages[0]
+	}
+	return object{"code": code, "message": message}
+}
+
+// Each row follows the order of downloadLocaleMatcher. Layout phrases include
+// the packing when known so translators can choose the natural word order.
+var stereoVersionMessages = [20][7]string{
+	{"Side by Side", "Half Side by Side", "Full Side by Side", "Top/Bottom", "Half Top/Bottom", "Full Top/Bottom", "Multiview"},
+	{"Nebeneinander", "Nebeneinander, halbe Breite", "Nebeneinander, volle Breite", "Übereinander", "Übereinander, halbe Höhe", "Übereinander, volle Höhe", "Mehrere Ansichten"},
+	{"Lado a lado", "Lado a lado, ancho medio", "Lado a lado, ancho completo", "Arriba y abajo", "Arriba y abajo, altura media", "Arriba y abajo, altura completa", "Varias vistas"},
+	{"Côte à côte", "Côte à côte, demi-largeur", "Côte à côte, pleine largeur", "Haut et bas", "Haut et bas, demi-hauteur", "Haut et bas, pleine hauteur", "Vues multiples"},
+	{"Affiancate", "Affiancate, larghezza dimezzata", "Affiancate, larghezza piena", "Sopra e sotto", "Sopra e sotto, altezza dimezzata", "Sopra e sotto, altezza piena", "Viste multiple"},
+	{"左右", "左右（幅半分）", "左右（幅そのまま）", "上下", "上下（高さ半分）", "上下（高さそのまま）", "マルチビュー"},
+	{"좌우", "좌우, 절반 너비", "좌우, 전체 너비", "상하", "상하, 절반 높이", "상하, 전체 높이", "다중 시점"},
+	{"Naast elkaar", "Naast elkaar, halve breedte", "Naast elkaar, volle breedte", "Boven en onder", "Boven en onder, halve hoogte", "Boven en onder, volle hoogte", "Meerdere weergaven"},
+	{"Side ved side", "Side ved side, halv bredde", "Side ved side, full bredde", "Over og under", "Over og under, halv høyde", "Over og under, full høyde", "Flere visninger"},
+	{"Obok siebie", "Obok siebie, połowa szerokości", "Obok siebie, pełna szerokość", "Góra i dół", "Góra i dół, połowa wysokości", "Góra i dół, pełna wysokość", "Wiele widoków"},
+	{"Lado a lado", "Lado a lado, meia largura", "Lado a lado, largura total", "Acima e abaixo", "Acima e abaixo, meia altura", "Acima e abaixo, altura total", "Várias vistas"},
+	{"Рядом", "Рядом, половинная ширина", "Рядом, полная ширина", "Сверху и снизу", "Сверху и снизу, половинная высота", "Сверху и снизу, полная высота", "Несколько ракурсов"},
+	{"Sida vid sida", "Sida vid sida, halv bredd", "Sida vid sida, full bredd", "Över och under", "Över och under, halv höjd", "Över och under, full höjd", "Flera vyer"},
+	{"Yan yana", "Yan yana, yarım genişlik", "Yan yana, tam genişlik", "Üst üste", "Üst üste, yarım yükseklik", "Üst üste, tam yükseklik", "Çoklu görünüm"},
+	{"Поруч", "Поруч, половинна ширина", "Поруч, повна ширина", "Зверху та знизу", "Зверху та знизу, половинна висота", "Зверху та знизу, повна висота", "Кілька ракурсів"},
+	{"左右并排", "左右并排（半宽）", "左右并排（全宽）", "上下排列", "上下排列（半高）", "上下排列（全高）", "多视角"},
+	{"左右並排", "左右並排（半寬）", "左右並排（全寬）", "上下排列", "上下排列（半高）", "上下排列（全高）", "多視角"},
+	{"Side om side", "Side om side, halv bredde", "Side om side, fuld bredde", "Over og under", "Over og under, halv højde", "Over og under, fuld højde", "Flere visninger"},
+	{"Vierekkäin", "Vierekkäin, puolikas leveys", "Vierekkäin, täysi leveys", "Päällekkäin", "Päällekkäin, puolikas korkeus", "Päällekkäin, täysi korkeus", "Useita näkymiä"},
+	{"Vedle sebe", "Vedle sebe, poloviční šířka", "Vedle sebe, plná šířka", "Nad sebou", "Nad sebou, poloviční výška", "Nad sebou, plná výška", "Více pohledů"},
+}
+
+func stereoVersionLabel(label string, stereo *stereo3D, languages string) string {
+	var phrase int
+	switch stereo.Layout {
+	case "side-by-side":
+		phrase = 0
+	case "top-bottom":
+		phrase = 3
+	case "multiview":
+		phrase = 6
+	default:
+		return "3D · " + label
+	}
+	switch stereo.Packing {
+	case "half":
+		phrase++
+	case "full":
+		phrase += 2
+	}
+	_, locale := language.MatchStrings(downloadLocaleMatcher, languages)
+	return "3D · " + stereoVersionMessages[locale][phrase] + " · " + label
 }

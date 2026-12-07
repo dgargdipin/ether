@@ -33,7 +33,7 @@ func latestPlayedQuery(r *http.Request) (bool, bool, error) {
 // path can scope to that item instead of 404ing: Jellyfin for Roku asks
 // /UserItems/Resume?parentId=<series> to show a resume button (#421).
 func activityView(r *http.Request) (string, bool, error) {
-	values := route.Query(r.URL.Query(), "ParentId")
+	values := libraryParents(r)
 	if len(values) > 1 {
 		return "", false, errors.New("ambiguous parent")
 	}
@@ -53,7 +53,7 @@ func activityView(r *http.Request) (string, bool, error) {
 // activityParentKey is the series or season a resume query is scoped to, or 0
 // when ParentId is absent or names a library view.
 func activityParentKey(r *http.Request) frontend.RatingKey {
-	values := route.Query(r.URL.Query(), "ParentId")
+	values := libraryParents(r)
 	if len(values) != 1 || values[0] == "" {
 		return 0
 	}
@@ -144,6 +144,13 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 			}
 			return
 		}
+	}
+	// Infuse Direct requests a Latest shelf for each UserViews folder.
+	// Keep its library navigation intact and use the Designer folders for
+	// shelf content. The unscoped Latest endpoint still serves recent media.
+	if latest && view != "" && i.hasDesignerHome() && strings.EqualFold(device(r).Client, "Infuse-Direct") {
+		i.replyItems(w, r, []any{})
+		return
 	}
 	service, ok := i.host.Experience.(frontend.LibraryActivity)
 	if !ok {

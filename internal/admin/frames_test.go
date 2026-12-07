@@ -63,7 +63,7 @@ func TestDashboardFramePolicy(t *testing.T) {
 			}
 			check("frame-ancestors 'none'", "DENY")
 			found := false
-			for _, e := range admin.ValidateConfig(store.Get()) {
+			for _, e := range admin.ValidateConfig(store.Read()) {
 				if e.Field == "server.webFrameOrigins" {
 					found = true
 				}

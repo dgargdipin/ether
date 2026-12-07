@@ -69,6 +69,14 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 		budgets := s.budgets()
 		sources := s.d.Feeds.FeedSources()
 		if f, ok := sourceByID(sources, source); ok && resource == "hit" {
+			if f.UnlimitedDailyLimit {
+				if kind == verifyCheck || live.CustomBudgets() {
+					if err := s.spendTotal(ctx, kind, budgets, sources, n); err != nil {
+						return err
+					}
+				}
+				return s.pace(ctx, f.ID)
+			}
 			limit := int64(budgets.IndexerAllowance(f.DailyLimit))
 			var headRoom int64
 			if kind != headPoll {
@@ -110,7 +118,7 @@ func (s *Service) spendTotal(ctx context.Context, kind requestKind, budgets conf
 	if kind != headPoll {
 		var feeds []core.ReleaseFeed
 		for _, f := range sources {
-			if f.Supported && selected(budgets.IndexerIDs, f.ID) {
+			if f.Supported && selected(budgets.IndexerIDs, f.ID) && (!f.UnlimitedDailyLimit || budgets.CustomBudgets()) {
 				feeds = append(feeds, f)
 			}
 		}
@@ -154,6 +162,9 @@ func (s *Service) headPollsLeft(ctx context.Context, budgets config.Availability
 // stretched so head polls take at most half of the indexer's allowance.
 func pollInterval(f core.ReleaseFeed, budgets config.Availability) time.Duration {
 	interval := time.Duration(max(5, budgets.PollMinutes)) * time.Minute
+	if f.UnlimitedDailyLimit {
+		return interval
+	}
 	polls := budgets.IndexerAllowance(f.DailyLimit) / 2
 	if f.DailyFeedLimit > 0 {
 		// Head polls use at most half the feed quota, leaving pages for
@@ -193,17 +204,29 @@ func sourceByID(sources []core.ReleaseFeed, id string) (core.ReleaseFeed, bool) 
 // head polls. A gap waits for the next head poll otherwise, instead of
 // asking for a denial every minute.
 func (s *Service) pageRoom(ctx context.Context, f core.ReleaseFeed, budgets config.Availability) (bool, error) {
-	own, err := s.headPollsLeft(ctx, budgets, []core.ReleaseFeed{f})
-	if err != nil {
-		return false, err
+	if f.UnlimitedDailyLimit {
+		if !budgets.CustomBudgets() {
+			return true, nil
+		}
+	} else {
+		own, err := s.headPollsLeft(ctx, budgets, []core.ReleaseFeed{f})
+		if err != nil {
+			return false, err
+		}
+		if s.used(ctx, indexerBucket(f.ID))+own >= int64(budgets.IndexerAllowance(f.DailyLimit)) {
+			return false, nil
+		}
+		if f.DailyFeedLimit > 0 && s.used(ctx, feedPagesBucket(f.ID))+own >= int64(f.DailyFeedLimit) {
+			return false, nil
+		}
 	}
-	if s.used(ctx, indexerBucket(f.ID))+own >= int64(budgets.IndexerAllowance(f.DailyLimit)) {
-		return false, nil
+	var feeds []core.ReleaseFeed
+	for _, src := range s.d.Feeds.FeedSources() {
+		if !src.UnlimitedDailyLimit || budgets.CustomBudgets() {
+			feeds = append(feeds, src)
+		}
 	}
-	if f.DailyFeedLimit > 0 && s.used(ctx, feedPagesBucket(f.ID))+own >= int64(f.DailyFeedLimit) {
-		return false, nil
-	}
-	all, err := s.headPollsLeft(ctx, budgets, s.d.Feeds.FeedSources())
+	all, err := s.headPollsLeft(ctx, budgets, feeds)
 	if err != nil {
 		return false, err
 	}

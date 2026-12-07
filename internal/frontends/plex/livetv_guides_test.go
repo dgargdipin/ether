@@ -434,3 +434,24 @@ func TestGuideTabsStableAcrossCalendarDayAndChannelFiltering(t *testing.T) {
 		t.Fatalf("next calendar day tabs = %v, want [Next Day Doc]", nextDayTitles)
 	}
 }
+
+func TestGuideFiltersIncludeBulkAddedProviderTabs(t *testing.T) {
+	f, service := newClockLiveFixture(t, func() time.Time { return fixedNow }, livetv.Source{
+		ID: "playlist", Name: "Playlist",
+		Playlist: "#EXTM3U\n#EXTINF:-1 group-title=\" Local News \",Channel 1\nhttp://127.0.0.1:9/1.m3u8\n" +
+			"#EXTINF:-1 group-title=\"Weekend Sports\",Channel 2\nhttp://127.0.0.1:9/2.m3u8\n",
+	})
+	if got := readProviderGuideFilters(t, f); len(got) != 0 {
+		t.Fatalf("unlinked provider groups produced Plex tabs: %v", got)
+	}
+	result, err := service.AddGuideTabs(t.Context(), livetv.GuideTabSelection{
+		SourceID: "playlist", Names: []string{"Weekend Sports", "Local News"},
+	})
+	if err != nil || result.Added != 2 {
+		t.Fatalf("add tabs = %+v, %v", result, err)
+	}
+	want := []string{"Local News", "Weekend Sports"}
+	if got := filterTitles(readProviderGuideFilters(t, f)); !slices.Equal(got, want) {
+		t.Fatalf("bulk Plex tabs = %v, want %v", got, want)
+	}
+}

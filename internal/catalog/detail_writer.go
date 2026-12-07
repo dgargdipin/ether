@@ -62,8 +62,12 @@ func (c *Catalog) writeDetail(ctx context.Context, t core.Title, o upsertOpts, e
 	}
 	dw := &c.detailWrites
 	dw.mu.Lock()
-	dw.pending = append(dw.pending, w)
 	start := !dw.flushing
+	if start && !c.beginBackground() {
+		dw.mu.Unlock()
+		return sql.ErrConnDone
+	}
+	dw.pending = append(dw.pending, w)
 	dw.flushing = true
 	dw.mu.Unlock()
 	if start {
@@ -79,6 +83,7 @@ func (c *Catalog) writeDetail(ctx context.Context, t core.Title, o upsertOpts, e
 }
 
 func (c *Catalog) flushDetailsLoop() {
+	defer c.background.Done()
 	dw := &c.detailWrites
 	for {
 		dw.mu.Lock()

@@ -77,6 +77,7 @@ type Payload struct {
 	// stream link, Headers the request headers it requires and Origin the
 	// owner-configured addon origin. Link and Headers can carry the
 	// addon's credentials.
+	MediaLink      bool              `json:"mediaLink,omitempty"` // owner-managed HTTP file link
 	OnDemand       bool              `json:"onDemand,omitempty"`
 	PluginStream   bool              `json:"pluginStream,omitempty"`
 	StreamProvider string            `json:"streamProvider,omitempty"`

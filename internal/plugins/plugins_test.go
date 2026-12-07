@@ -255,6 +255,8 @@ func TestHelloLifecycle(t *testing.T) {
 
 func TestFailurePolicyDisables(t *testing.T) {
 	env := newTestEnv(t)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	env.m.now = func() time.Time { return now }
 	ctx := context.Background()
 	rec := env.installHello(t, "1.0.0")
 	env.fake.mu.Lock()
@@ -262,6 +264,7 @@ func TestFailurePolicyDisables(t *testing.T) {
 	env.fake.mu.Unlock()
 	for i := 0; i < 5; i++ {
 		_, _ = env.m.CheckHealth(ctx, rec.ID)
+		now = now.Add(10 * time.Second)
 	}
 	got, err := env.m.Get(ctx, rec.ID)
 	if err != nil {
@@ -286,6 +289,61 @@ func TestFailurePolicyDisables(t *testing.T) {
 	}
 	if h, err := env.m.CheckHealth(ctx, rec.ID); err != nil || h.Status != "ok" {
 		t.Fatalf("health after re-enable: %+v %v", h, err)
+	}
+}
+
+func TestRetryableFailuresKeepPluginEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		hint   string
+		delay  time.Duration
+	}{
+		{"rate limit capped", 429, `{"message":"Upstream is cooling down"}`, "600", 5 * time.Minute},
+		{"unavailable without hint", 503, `{"message":"Upstream is cooling down"}`, "", time.Second},
+		{"unavailable with HTTP date", 503, `{"message":"Upstream is cooling down"}`, "Thu, 01 Jan 2026 00:02:00 GMT", 2 * time.Minute},
+		{"declared rate limit", 502, `{"error":{"code":"rate_limited","message":"Upstream is cooling down","retryAfterSeconds":30}}`, "", 30 * time.Second},
+		{"declared outage", 502, `{"error":{"code":"upstream_unavailable","message":"Upstream is cooling down"}}`, "", time.Second},
+		{"declared retryable", 502, `{"error":{"retryable":true,"message":"Upstream is cooling down"}}`, "", time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			env.m.now = func() time.Time { return now }
+			ctx := context.Background()
+			rec := env.installHello(t, "1.0.0")
+			probes := 0
+			env.fake.routes["/ether/health"] = func(Request) (Response, error) {
+				probes++
+				return Response{Status: tc.status, Body: json.RawMessage(tc.body), Headers: map[string]string{"retry-after": tc.hint}}, nil
+			}
+			for range 5 {
+				h, err := env.m.CheckHealth(ctx, rec.ID)
+				if err != nil || h.Status != "error" || h.Reason != "Upstream is cooling down" || h.LastError != h.Reason ||
+					len(h.Failures) != 0 || h.Restarts != 0 || !h.NextRetry.Equal(now.Add(tc.delay)) {
+					t.Fatalf("retryable response: health = %+v, err = %v", h, err)
+				}
+			}
+			got, err := env.m.Get(ctx, rec.ID)
+			if err != nil || !got.Enabled || len(env.notices) != 0 {
+				t.Fatalf("enabled = %t, notices = %v, err = %v", got.Enabled, env.notices, err)
+			}
+			if tc.delay >= time.Minute {
+				lastHealth := map[string]time.Time{rec.ID: now.Add(-time.Minute)}
+				now = now.Add(tc.delay - time.Second)
+				env.m.runOnce(ctx, lastHealth)
+				if probes != 5 {
+					t.Fatalf("health probe ran during backoff: %d calls", probes)
+				}
+				delete(env.fake.routes, "/ether/health")
+				now = now.Add(time.Second)
+				env.m.runOnce(ctx, lastHealth)
+				if h, _ := env.m.HealthOf(ctx, rec.ID); h.Status != "ok" {
+					t.Fatalf("health probe did not resume after backoff: %+v", h)
+				}
+			}
+		})
 	}
 }
 

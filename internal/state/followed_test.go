@@ -58,3 +58,30 @@ func TestFollowedShowsGroupsEpisodesByViewerAndShow(t *testing.T) {
 		t.Fatalf("future since: %+v %v", none, err)
 	}
 }
+
+func TestCalendarFollowedReadsOnlyCandidateActivity(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	s := New(db, Options{})
+	viewer := int64(1)
+	watchedShow, resumedShow, otherShow := core.ShowKey(1), core.ShowKey(2), core.ShowKey(3)
+	movie := core.MovieKey(8)
+	// The fourth row has state but no play activity. The fifth row belongs
+	// to another viewer, even though the episode key is in a requested range.
+	_, err := db.ExecContext(ctx, `INSERT INTO state_watch(user_id,rating_key,view_count,view_offset_ns)
+		VALUES (1,?,1,0),(1,?,0,100),(1,?,1,0),(1,?,0,0),(2,?,1,0)`,
+		core.EpisodeKey(1, 0, 4), core.EpisodeKey(2, 1, 2), movie,
+		core.EpisodeKey(3, 1, 1), core.EpisodeKey(3, 1, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []core.RatingKey{watchedShow, resumedShow, otherShow}
+	for i := int64(100); i < 210; i++ {
+		keys = append(keys, core.ShowKey(i))
+	}
+	keys = append(keys, movie, movie, core.MovieKey(9))
+	got, err := s.CalendarFollowed(ctx, viewer, keys)
+	if err != nil || len(got) != 3 || !got[watchedShow] || !got[resumedShow] || !got[movie] {
+		t.Fatalf("unexpected followed keys: %v, %v", got, err)
+	}
+}

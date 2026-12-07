@@ -155,7 +155,8 @@ func TestPausedHLSResumesThroughFrontendRoutes(t *testing.T) {
 				if err := json.Unmarshal(rec.Body.Bytes(), &plan); err != nil || len(plan.MediaSources) == 0 || plan.MediaSources[0].TranscodingURL == "" {
 					t.Fatalf("missing Jellyfin HLS: %s", rec.Body)
 				}
-				playback = play{plan.MediaSources[0].TranscodingURL, header, func(state string) {
+				// Like Jellyfin, TranscodingUrl is relative to the server base.
+				playback = play{"/jellyfin" + plan.MediaSources[0].TranscodingURL, header, func(state string) {
 					call("POST", "/jellyfin/Sessions/Playing/Progress", fmt.Sprintf(`{"ItemId":%q,"PlaySessionId":%q,"PositionTicks":440000000,"IsPaused":%t}`, guid, plan.PlaySessionID, state == "paused"), header)
 				}}
 			case "vela":

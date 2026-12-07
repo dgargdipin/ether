@@ -74,6 +74,23 @@ export function formatItemStorageSummary(
     : countLabel;
 }
 
+export function formatCatalogueHierarchy(library: Library): string | null {
+  const { itemCount, containerCount } = library;
+  if (itemCount === undefined || containerCount === undefined) return null;
+  const root = library.kind?.levels[0];
+  const label = containerCount === 1 ? root?.label : root?.labelPlural;
+  const titles = tn(itemCount, "{count} title", "{count} titles", {
+    count: formatNumber(itemCount, 0),
+  });
+  return label
+    ? t("{titles} across {count} {groups}", {
+        titles,
+        count: formatNumber(containerCount, 0),
+        groups: label.toLocaleLowerCase(),
+      })
+    : titles;
+}
+
 export function formatStoredCapSummary(used: number, limit: number): string {
   return t("{used} stored (storage limit {limit})", {
     used: formatNumber(used, 0),

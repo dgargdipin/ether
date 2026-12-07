@@ -47,25 +47,22 @@ type legacyTargets struct {
 // stored spec without them (browseInApps = the old Collections tab switch)
 // and returns them. It is idempotent: a spec already rewritten has none.
 func (s *Service) TakeLegacyPlacements(ctx context.Context) ([]LegacyPlacement, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, slug, spec_json, enabled FROM collections_specs`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, slug, spec_json FROM collections_specs`)
 	if err != nil {
 		return nil, err
 	}
 	type stored struct {
-		id      int64
-		slug    string
-		raw     string
-		enabled bool
+		id   int64
+		slug string
+		raw  string
 	}
 	var all []stored
 	for rows.Next() {
 		var st stored
-		var enabled int
-		if err := rows.Scan(&st.id, &st.slug, &st.raw, &enabled); err != nil {
+		if err := rows.Scan(&st.id, &st.slug, &st.raw); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		st.enabled = enabled != 0
 		all = append(all, st)
 	}
 	rows.Close()
@@ -90,7 +87,7 @@ func (s *Service) TakeLegacyPlacements(ctx context.Context) ([]LegacyPlacement, 
 		if pid == "" {
 			pid = fmt.Sprint(st.id)
 		}
-		p := LegacyPlacement{ID: pid, MediaType: mediaType, Enabled: st.enabled, HomeRow: t.HomeRow, SectionRow: t.SectionRow}
+		p := LegacyPlacement{ID: pid, MediaType: mediaType, Enabled: true, HomeRow: t.HomeRow, SectionRow: t.SectionRow}
 		var users any
 		if len(t.Users) > 0 && json.Unmarshal(t.Users, &users) == nil {
 			if list, ok := users.([]any); ok {

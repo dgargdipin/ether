@@ -581,3 +581,99 @@ func TestPersonalHomePublishesAllCompatibleRowsInDesignerOrder(t *testing.T) {
 		t.Fatalf("views in Designer order: %v", names)
 	}
 }
+
+type testDesignerHome struct{ frontend.ProfileRowPages }
+
+func (testDesignerHome) ViewerHomeLayoutStamp() string { return "saved" }
+
+func TestSavedDesignerHomeProjectsActivityInOrder(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 1}
+	movie := frontend.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "A movie"}
+	rows := []frontend.Row{
+		{ID: "home.trending", Title: "Trending Today", Items: []frontend.Title{movie}},
+		{ID: "home.continue", Title: "Continue Watching", Purpose: frontend.RowContinue, Items: []frontend.Title{movie}, Layout: frontend.RowLayout{Present: core.RowPresentation{RowID: "resume"}}},
+		{ID: "home.popular", Title: "Top 250 Movies", Items: []frontend.Title{movie}},
+	}
+	exp := subsetLatestExperience{Experience: frontendtest.Experience{
+		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+			return []frontend.View{{ID: "1", Name: "Movies", Type: core.TypeMovie}}, nil
+		},
+		RowsFunc: func(context.Context, frontend.RowRequest) ([]frontend.Row, error) { return rows, nil },
+		UserDataFunc: func(context.Context, *frontend.Viewer, []frontend.RatingKey) (map[frontend.RatingKey]frontend.WatchStatus, error) {
+			return nil, nil
+		},
+	}, latest: map[string][]frontend.LatestItem{"1": {{Title: movie}}}}
+	host := frontend.Host{Experience: exp, ProfileRowPages: testDesignerHome{}, Identity: frontendtest.Identity{
+		ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil },
+	}}
+	userID, _ := ids.GUID(ids.User, viewer.ID)
+	movieView, _ := ids.GUID(ids.View, 1)
+	want := []string{"Trending Today", "Continue Watching", "Top 250 Movies", "Movies"}
+	for _, surface := range []frontend.Frontend{Jellyfin{MachineID: "test"}, Emby{MachineID: "test"}} {
+		t.Run(string(surface.Describe().ID), func(t *testing.T) {
+			inst, err := surface.Mount(t.Context(), host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer inst.Close(context.Background())
+			get := func(path, client string, dst any) {
+				t.Helper()
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				r.Header.Set("X-Emby-Token", "grant")
+				r.Header.Set("X-Emby-Device-Id", "tv")
+				r.Header.Set("X-Emby-Client", client)
+				w := httptest.NewRecorder()
+				inst.Handler().ServeHTTP(w, r)
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), dst) != nil {
+					t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+				}
+			}
+			var views struct{ Items []struct{ ID, Name string } }
+			get("/Users/"+userID+"/Views", "Infuse-Direct", &views)
+			var names, order []string
+			for _, view := range views.Items {
+				names = append(names, view.Name)
+				order = append(order, view.ID)
+			}
+			if !slices.Equal(names, want) {
+				t.Fatalf("views = %v, want %v", names, want)
+			}
+			var user struct {
+				Configuration struct{ OrderedViews, LatestItemsExcludes []string }
+			}
+			get("/Users/"+userID, "Infuse-Direct", &user)
+			if !slices.Equal(user.Configuration.OrderedViews, order) || !slices.Equal(user.Configuration.LatestItemsExcludes, []string{movieView}) {
+				t.Errorf("home configuration = %+v, want order %v and excludes %s", user.Configuration, order, movieView)
+			}
+			latestPath := "/Items/Latest?userId=" + userID + "&parentId="
+			var latest []struct{ Name string }
+			get(latestPath+views.Items[1].ID, "Infuse-Direct", &latest)
+			if len(latest) != 1 || latest[0].Name != movie.Title {
+				t.Errorf("Continue Watching Latest = %v", latest)
+			}
+			get(latestPath+movieView, "Infuse-Direct", &latest)
+			if len(latest) != 0 {
+				t.Errorf("Infuse library Latest = %v, want empty", latest)
+			}
+			get(latestPath+movieView, "Emby Web", &latest)
+			if len(latest) != 1 || latest[0].Name != movie.Title {
+				t.Errorf("library Latest = %v, want %s", latest, movie.Title)
+			}
+			if surface.Describe().ID == "emby" {
+				var sections struct {
+					Items []struct{ CollectionID, SectionType string }
+				}
+				get("/Users/"+userID+"/HomeSections", "Emby Web", &sections)
+				var latestIDs []string
+				for _, section := range sections.Items {
+					if section.SectionType != "SmallLibraryTiles" {
+						latestIDs = append(latestIDs, section.CollectionID)
+					}
+				}
+				if !slices.Equal(latestIDs, order[:len(order)-1]) {
+					t.Errorf("Emby HomeSections = %v, want %v", latestIDs, order[:len(order)-1])
+				}
+			}
+		})
+	}
+}

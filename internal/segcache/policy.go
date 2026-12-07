@@ -213,11 +213,18 @@ func (c *Cache) flushExperience() {
 	c.expMu.Unlock()
 }
 
-func (c *Cache) Sweep() {
+func (c *Cache) Sweep() { _ = c.SweepContext(context.Background()) }
+
+// SweepContext expires old releases and checks for cancellation between
+// releases. Entries removed from the index are unlinked before yielding.
+func (c *Cache) SweepContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.shared != nil {
 		c.shared.sweep(true)
 		c.trimPool()
-		return
+		return ctx.Err()
 	}
 	prot, shrank := c.protected()
 	c.evictMu.Lock() // a floor measurement must not see these bytes half-freed
@@ -226,7 +233,7 @@ func (c *Cache) Sweep() {
 	if c.closed {
 		c.mu.Unlock()
 		c.evictMu.Unlock()
-		return
+		return nil
 	}
 	if shrank || c.protShrank.Swap(false) {
 		c.parkDirty = true
@@ -234,6 +241,9 @@ func (c *Cache) Sweep() {
 	now := c.now()
 	var victims []*entry
 	for _, r := range c.rels {
+		if ctx.Err() != nil {
+			break
+		}
 		if c.pinnedLocked(r.id) || prot[r.id] {
 			continue
 		}
@@ -252,11 +262,20 @@ func (c *Cache) Sweep() {
 		c.logger.Warn("expire cache segments", "err", err)
 	}
 	c.evictMu.Unlock()
-	c.evict()
+	if ctx.Err() == nil {
+		c.evict()
+	}
+	return ctx.Err()
 }
 
 // Run expires idle bytes even when no new streams arrive.
-func (c *Cache) Run(ctx context.Context) {
+func (c *Cache) Run(ctx context.Context) { c.run(ctx, true) }
+
+// RunAccounting keeps the volume heartbeat and capacity enforcement live.
+// The host invokes age-based expiration from scheduled maintenance.
+func (c *Cache) RunAccounting(ctx context.Context) { c.run(ctx, false) }
+
+func (c *Cache) run(ctx context.Context, expire bool) {
 	if c.passThrough {
 		return
 	}
@@ -276,7 +295,11 @@ func (c *Cache) Run(ctx context.Context) {
 			if c.shared != nil {
 				c.shared.heartbeat()
 			}
-			c.Sweep()
+			if expire {
+				_ = c.SweepContext(ctx)
+			} else {
+				c.trimPool()
+			}
 		}
 	}
 }

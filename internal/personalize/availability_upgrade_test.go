@@ -44,7 +44,7 @@ func TestUpgradeStoredAvailabilityRows(t *testing.T) {
 		return doc
 	}
 
-	for _, mode := range []string{core.PlacementHide, core.PlacementPinned, core.PlacementShow} {
+	for _, mode := range []string{core.PlacementPinned, core.PlacementAuto} {
 		t.Run(mode, func(t *testing.T) {
 			pos := 0
 			if mode == core.PlacementPinned {
@@ -53,9 +53,6 @@ func TestUpgradeStoredAvailabilityRows(t *testing.T) {
 			legacy := prow(KindNewlyAvail, mode, pos)
 			p := rpage(core.PageHome, legacy)
 			p.Revision = 7
-			if mode == core.PlacementShow {
-				p.Mode = core.PageCurated
-			}
 			viewerOverride(&p, viewer.ID, legacy.ID, core.PlacementPinned, 1)
 			if err := h.e.store.savePage(ctx, p); err != nil {
 				t.Fatal(err)
@@ -113,8 +110,8 @@ func TestUpgradeStoredAvailabilityRows(t *testing.T) {
 						}
 					}
 					if as == nil && mode == core.PlacementHide {
-						if len(shown) != 0 {
-							t.Fatalf("hidden shelves rendered: %v", shown)
+						if len(shown) != 2 || !shown[0].Ghost || !shown[1].Ghost {
+							t.Fatalf("expected placeholders for shelves with viewer overrides: %v", shown)
 						}
 						continue
 					}

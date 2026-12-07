@@ -140,20 +140,25 @@ func TestDebridCacheHintsAsksPluginsConcurrently(t *testing.T) {
 	}
 }
 
+// expiredHintDeadline models a caller whose timer has not delivered cancellation.
+type expiredHintDeadline struct{ context.Context }
+
+func (expiredHintDeadline) Deadline() (time.Time, bool) { return time.Unix(1, 0), true }
+
 // A plugin that runs out of time, on Ether's deadline or its own route
 // budget, or answers late hands nothing on, and none of these counts
 // against its health.
 func TestDebridCacheHintTimeoutsKeepPluginHealthy(t *testing.T) {
-	for name, answer := range map[string]func(context.Context) (plugins.Response, error){
-		"cancelled": func(ctx context.Context) (plugins.Response, error) {
+	for name, answer := range map[string]func(context.Context, context.CancelFunc) (plugins.Response, error){
+		"cancelled": func(ctx context.Context, cancel context.CancelFunc) (plugins.Response, error) {
+			cancel()
 			<-ctx.Done()
 			return plugins.Response{}, ctx.Err()
 		},
-		"late answer": func(ctx context.Context) (plugins.Response, error) {
-			<-ctx.Done()
+		"late answer": func(context.Context, context.CancelFunc) (plugins.Response, error) {
 			return plugins.Response{Status: 200, Body: json.RawMessage(`{"cached":{"` + hintHashA + `":["realdebrid"]}}`)}, nil
 		},
-		"route budget spent first": func(context.Context) (plugins.Response, error) {
+		"route budget spent first": func(context.Context, context.CancelFunc) (plugins.Response, error) {
 			return plugins.Response{}, &wasm.Error{Status: wasm.StatusTimeout, Message: "deadline exceeded", Trap: true}
 		},
 	} {
@@ -161,20 +166,31 @@ func TestDebridCacheHintTimeoutsKeepPluginHealthy(t *testing.T) {
 			h := newListTestHarness(t)
 			rec := installCacheHintPlugin(t, h, "community.hints.slow")
 			hints := adapters.AttachDebridCacheHints(h.mgr, debrid.NewService(config.Debrid{}, debrid.Options{}))
-			h.rt.callContext = func(ctx context.Context, req plugins.Request) (plugins.Response, error) {
-				if req.Path != "/ether/debrid/hints" {
-					return plugins.Response{Status: 404}, nil
-				}
-				return answer(ctx)
-			}
 			before, err := h.mgr.HealthOf(t.Context(), rec.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			var answers hintAnswers
-			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			hints.CacheHints(ctx, hintCands, answers.found)
+			var caller context.Context = ctx
+			if name == "late answer" {
+				// Let the runtime reply after the reported deadline while
+				// cancellation is still pending.
+				caller = expiredHintDeadline{ctx}
+			}
+			called := false
+			h.rt.callContext = func(ctx context.Context, req plugins.Request) (plugins.Response, error) {
+				if req.Path != "/ether/debrid/hints" {
+					return plugins.Response{Status: 404}, nil
+				}
+				called = true
+				return answer(ctx, cancel)
+			}
+			var answers hintAnswers
+			hints.CacheHints(caller, hintCands, answers.found)
+			if !called {
+				t.Fatal("plugin did not receive the hint request")
+			}
 			if got := answers.all(); len(got) != 0 {
 				t.Fatalf("handed on %+v", got)
 			}

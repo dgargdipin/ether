@@ -28,6 +28,8 @@ func TestIntegrationResumeSegmentFirstByte(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A far segment number comes from the full indexed VOD playlist.
+	info.Keyframes = e.keyframeIndex(t, "long.mkv")
 	caps := appleTV
 	caps.HLSContainers = []string{"mkv"}
 	opts := allow()
@@ -41,7 +43,11 @@ func TestIntegrationResumeSegmentFirstByte(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hs.ServeSegment(w, mediaRequest(hs, r, 133), 133) }))
+	s := hs.(*Session)
+	// The keyframe grid depends on the ffmpeg build, so pick a far segment
+	// from the session's own playlist rather than a fixed number.
+	far := s.total * 9 / 10
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hs.ServeSegment(w, mediaRequest(hs, r, far), far) }))
 	defer server.Close()
 	req, _ := http.NewRequestWithContext(ctx, "GET", server.URL, nil)
 	req.Header.Set("Range", "bytes=0-")
@@ -64,13 +70,12 @@ func TestIntegrationResumeSegmentFirstByte(t *testing.T) {
 	if response.StatusCode != http.StatusPartialContent {
 		t.Fatalf("segment status %d", response.StatusCode)
 	}
-	s := hs.(*Session)
 	s.mu.Lock()
 	run := s.cur
 	seq := s.runSeq
 	s.mu.Unlock()
-	if run == nil || run.startSeg != 133 || seq != 2 {
+	if run == nil || run.startSeg != far || seq != 2 {
 		t.Fatalf("far first fetch did not restart once: run=%+v count=%d", run, seq)
 	}
-	t.Logf("segment133 video-copy/audio-transcode firstByte=%s complete=%s bytes=%d runs=%d", first, elapsed, n+1, seq)
+	t.Logf("segment%d video-copy/audio-transcode firstByte=%s complete=%s bytes=%d runs=%d", far, first, elapsed, n+1, seq)
 }

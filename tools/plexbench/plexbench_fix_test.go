@@ -132,16 +132,16 @@ func TestAggregateSeekPercentileUsesIndividualSeeks(t *testing.T) {
 	// Per-stream medians would be 10, 10, 10 (p95 = 10); the one slow seek
 	// must still show up in the aggregate p95/p50 inputs.
 	streams := []streamReport{
-		{Passed: true, SeeksOK: 3, SeekP50MS: 10, SeekLatenciesMS: []float64{10, 10, 10}},
-		{Passed: true, SeeksOK: 3, SeekP50MS: 10, SeekLatenciesMS: []float64{10, 10, 5000}},
-		{Passed: true, SeeksOK: 3, SeekP50MS: 10, SeekLatenciesMS: []float64{10, 10, 10}},
+		{Passed: true, SeeksOK: 3, SeekLatenciesMS: []float64{10, 10, 10}},
+		{Passed: true, SeeksOK: 3, SeekLatenciesMS: []float64{10, 10, 5000}},
+		{Passed: true, SeeksOK: 3, SeekLatenciesMS: []float64{10, 10, 10}},
 	}
 	sum := aggregateSummary(benchConfig{}, time.Now(), time.Now().Add(time.Second), streams)
-	if sum.SeekP95MS != 5000 {
-		t.Fatalf("SeekP95MS = %v, want 5000", sum.SeekP95MS)
+	if sum.SeekP95MS == nil || *sum.SeekP95MS != 5000 {
+		t.Fatalf("SeekP95MS = %v, want 5000", seekMetric(sum.SeekP95MS))
 	}
-	if sum.SeekP50MS != 10 {
-		t.Fatalf("SeekP50MS = %v, want 10", sum.SeekP50MS)
+	if sum.SeekP50MS == nil || *sum.SeekP50MS != 10 {
+		t.Fatalf("SeekP50MS = %v, want 10", seekMetric(sum.SeekP50MS))
 	}
 }
 

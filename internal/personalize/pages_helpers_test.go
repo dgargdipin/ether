@@ -9,7 +9,7 @@ import (
 
 // Test helpers for Recommendations pages.
 
-// prow is a page row of source kind with a placement ("pinned", "show",
+// prow is a page row of source kind with a placement ("pinned",
 // "auto", "hide"); pos is a pinned row's position.
 func prow(kind, mode string, pos int) core.Row {
 	src := core.RowSource{Kind: kind}
@@ -32,12 +32,12 @@ func cutCollection(kind string) (string, bool) {
 	return "", false
 }
 
-// rpage is a Personalized page with Ether's picks on.
+// rpage builds a page from the supplied rows.
 func rpage(key core.PageKey, rows ...core.Row) core.RowPage {
 	if rows == nil {
 		rows = []core.Row{}
 	}
-	return core.RowPage{Key: key, Mode: core.PagePersonalized, Picks: true, Rows: rows}
+	return core.RowPage{Key: key, Rows: rows}
 }
 
 // libPage is a catalogue library's Recommendations page key.
@@ -75,4 +75,24 @@ func viewerOverride(p *core.RowPage, viewer int64, rowID string, mode string, po
 // previewDraft previews a section under an unsaved page.
 func previewDraft(e *Engine, ctx context.Context, user *core.User, hc core.HubContext, section string, limit int, p core.RowPage) (*core.HomePreview, error) {
 	return e.PreviewHome(withDraftPage(ctx, p), user, hc, section, limit)
+}
+
+// listedFixturePlan puts each test candidate's source on the page.
+func listedFixturePlan(key core.PageKey, rows []core.HomeRow) *pagePlan {
+	var sources []templateRow
+	seen := map[string]bool{}
+	for _, row := range rows {
+		kind, param := sourceOf(row.HubID, row.Kind)
+		if seen[kind] {
+			continue
+		}
+		seen[kind] = true
+		src := templateRow{kind: kind}
+		if kind == SourceCollection {
+			src.params = map[string]string{"collection": param}
+		}
+		sources = append(sources, src)
+	}
+	p := rpage(key, starterRows(key, sources)...)
+	return compilePage(p, true, 1, nil)
 }

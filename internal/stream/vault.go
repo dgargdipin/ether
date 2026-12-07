@@ -75,6 +75,13 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 		if err != nil {
 			return nil, err
 		}
+		if excluded := view.doc.MetaValue(nzb.MetaRuntimeExcluded); excluded != "" {
+			rel.doc.Meta = maps.Clone(rel.doc.Meta)
+			if rel.doc.Meta == nil {
+				rel.doc.Meta = make(map[string][]string)
+			}
+			rel.doc.Meta[nzb.MetaRuntimeExcluded] = []string{excluded}
+		}
 		err = rel.useTargetSlots(view)
 		e.release(view)
 		if err != nil {
@@ -88,6 +95,8 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 // Keep full-record file indexes for the vault layout, but use the resolver's
 // ordinal slots for cache reads, writes, repaired spans and presence checks.
 func (r *release) useTargetSlots(view *release) error {
+	view.infoMu.RLock()
+	defer view.infoMu.RUnlock()
 	files := make(map[string]*postedFile, len(r.files))
 	for _, pf := range r.files {
 		if len(pf.file.Segments) == 0 {
@@ -117,8 +126,15 @@ func (r *release) useTargetSlots(view *release) error {
 			}
 		}
 		selected[pf] = true
+		if pf.file.Obfuscated && !f.Obfuscated && f.Info.Kind != nzb.KindUnknown {
+			pf.file.Name, pf.file.Info, pf.file.Obfuscated = f.Name, f.Info, false
+			pf.setName(f.Name)
+		}
 		pf.segBase = v.segBase
 		base = v.segBase + f.SegmentCount() + 1
+	}
+	if _, ok := r.doc.EpisodeHint(); ok {
+		r.targetFiles = selected
 	}
 	for _, pf := range r.files {
 		if !selected[pf] {
@@ -230,6 +246,13 @@ func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
 	}
 	if m == nil || !m.Stored || len(m.Extents) == 0 || m.Size <= 0 {
 		return nil, nil
+	}
+	if b.rel.targetFiles != nil {
+		for _, x := range m.Extents {
+			if x.File < 0 || x.File >= len(b.rel.files) || !b.rel.targetFiles[b.rel.files[x.File]] {
+				return nil, nil
+			}
+		}
 	}
 	kind := planKind(l.Container)
 	switch kind {

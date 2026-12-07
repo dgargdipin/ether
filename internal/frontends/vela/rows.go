@@ -11,7 +11,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-const defaultRowItemLimit = 20
+// DefaultRowItemLimit is the number of cards in a Vela row on the first visit.
+const DefaultRowItemLimit = 20
 
 // Some row sources apply recommendation exclusions when selecting candidates.
 // Apply the viewer's current state to every rendered Vela row.
@@ -24,7 +25,7 @@ func rowTitleExcluded(title object) bool {
 // The collection's limit counts rows; only a single-row request uses it as
 // an item limit. Keep bootstrap independent of the number of shelves requested.
 func rowItemLimit(r *http.Request) int {
-	n := defaultRowItemLimit
+	n := DefaultRowItemLimit
 	if r.PathValue("id") != "" {
 		if requested, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && requested > 0 {
 			n = min(requested, 50)

@@ -55,6 +55,8 @@ type Deps struct {
 	Now              func() time.Time
 	Logger           *slog.Logger
 	ConfigGeneration func() uint64
+	// ReportDiscoveryDemand forwards coalesced viewer demand to the leader.
+	ReportDiscoveryDemand func(context.Context)
 	// Pace is the least time between two background requests to one
 	// indexer (zero: no spacing), so feeds, gap pages and title searches
 	// never burst at an indexer.
@@ -82,6 +84,8 @@ type Service struct {
 	runMu                sync.Mutex
 	wake                 chan struct{}
 	cacheSeeded          bool
+	discoveryDemand      atomic.Bool
+	discoveryReport      atomic.Int64
 	hasGateTable         bool
 	hasSeasonRevealTable bool
 	revealMu             sync.Mutex
@@ -90,7 +94,6 @@ type Service struct {
 	revealRuns           []time.Time
 	gateRev              atomic.Uint64
 	gateSeeds            map[string]gateSeedState // guarded by visibilityMu
-	lastPrune            time.Time
 	lastVerifyPolicy     string
 	checksSeeded         bool
 	checksCatalogGen     uint64
@@ -287,7 +290,7 @@ func (s *Service) budgets() config.Availability {
 			if !selected(raw.IndexerIDs, f.ID) {
 				continue
 			}
-			caps = append(caps, config.IndexerCap{ID: f.ID, DailyLimit: f.DailyLimit, PageMax: f.PageMax})
+			caps = append(caps, config.IndexerCap{ID: f.ID, DailyLimit: f.DailyLimit, Unlimited: f.UnlimitedDailyLimit, PageMax: f.PageMax})
 		}
 	}
 	return raw.Resolved(caps)
@@ -327,8 +330,34 @@ func settingsUsable(c config.Config, protocol string) bool {
 	}
 	return false
 }
+
+// RequestDiscoverySeed records demand for discovery seeding on the next
+// background cycle. Cluster bus handlers can call it without doing any I/O.
+func (s *Service) RequestDiscoverySeed() { s.discoveryDemand.Store(true) }
+
+func (s *Service) noteDiscoveryDemand() {
+	s.RequestDiscoverySeed()
+	if s.d.ReportDiscoveryDemand == nil {
+		return
+	}
+	previous := s.discoveryReport.Load()
+	now := time.Now().Unix()
+	if now-previous < int64(time.Minute/time.Second) || !s.discoveryReport.CompareAndSwap(previous, now) {
+		return
+	}
+	s.visibilityMu.Lock()
+	defer s.visibilityMu.Unlock()
+	if s.closed {
+		return
+	}
+	s.bg.Go(func() {
+		ctx, cancel := context.WithTimeout(s.bgCtx, 5*time.Second)
+		defer cancel()
+		s.d.ReportDiscoveryDemand(ctx)
+	})
+}
+
 func (s *Service) Run(ctx context.Context) {
-	s.backfillConsoleEvidence(ctx)
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -338,19 +367,25 @@ func (s *Service) Run(ctx context.Context) {
 		case <-timer.C:
 		case <-s.wake:
 		}
-		if err := s.Cycle(ctx); err != nil && !benign(err) {
+		if err := s.cycle(ctx, false); err != nil && !benign(err) {
 			s.log.Warn("availability cycle failed", "error", err)
 		}
 		timer.Reset(time.Minute)
 	}
 }
-func (s *Service) Cycle(ctx context.Context) error {
+
+// Cycle explicitly runs release maintenance, including discovery seeding.
+func (s *Service) Cycle(ctx context.Context) error { return s.cycle(ctx, true) }
+
+func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 	if !s.runMu.TryLock() {
 		return nil
 	}
 	defer s.runMu.Unlock()
+	seedDiscovery = s.discoveryDemand.Swap(false) || seedDiscovery
 	_, cfg := s.discoverySnap()
-	if !s.cacheSeeded {
+	if seedDiscovery && !s.cacheSeeded {
+		s.backfillConsoleEvidence(ctx)
 		if err := s.seedCached(ctx); err != nil {
 			return err
 		}
@@ -414,15 +449,8 @@ func (s *Service) Cycle(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := s.probeDue(ctx); err != nil && !benign(err) {
+	if err := s.probeDue(ctx, seedDiscovery); err != nil && !benign(err) {
 		s.log.Warn("availability title probe failed", "error", err)
-	}
-	now := s.now()
-	if s.lastPrune.IsZero() || schedule.Due(now, s.lastPrune, 30*time.Minute) {
-		if err := s.prune(ctx); err != nil {
-			return err
-		}
-		s.lastPrune = now
 	}
 	return nil
 }

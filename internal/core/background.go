@@ -69,8 +69,9 @@ type ReleaseFeed struct {
 	Protocol   string `json:"protocol"`
 	Supported  bool   `json:"supported"`
 	Reason     string `json:"reason,omitempty"`
-	// DailyLimit is the indexer's own cap. Zero means unlimited.
-	DailyLimit int `json:"dailyLimit,omitempty"`
+	// DailyLimit is the indexer's own cap. Zero means unspecified or unlimited.
+	DailyLimit          int  `json:"dailyLimit,omitempty"`
+	UnlimitedDailyLimit bool `json:"unlimitedDailyLimit,omitempty"`
 	// PageMax is the page size reported by caps. Zero means unknown.
 	PageMax int `json:"pageMax,omitempty"`
 	// SinglePage marks a feed that lists only its latest page (a built-in

@@ -20,7 +20,7 @@ func TestHTTPSessionContinuesActiveMuxAcrossRanges(t *testing.T) {
 	for i := range pattern {
 		pattern[i] = byte(i)
 	}
-	fr.httpPayload = bytes.Repeat(pattern, (12<<20)/len(pattern))
+	fr.httpPayload = bytes.Repeat(pattern, (progressiveWindow+(2<<20))/len(pattern))
 	m := newTestManager(t, fr, config.Transcode{})
 	hs, err := m.StartHLS(t.Context(), core.HLSRequest{
 		SessionID:   "http-opening-range",
@@ -96,17 +96,29 @@ func TestHTTPSessionContinuesActiveMuxAcrossRanges(t *testing.T) {
 		t.Fatalf("full response returned status %d and %d bytes", full.StatusCode, len(body))
 	}
 
-	// Once EOF is known, the same bytes=631- request returns precisely the
-	// requested suffix and names the complete representation length.
-	finished := get("bytes=631-", etag)
-	wantRange := fmt.Sprintf("bytes %d-%d/%d", offset, len(fr.httpPayload)-1, len(fr.httpPayload))
+	// A retained suffix remains available with the original validator
+	// after the ring has wrapped and the complete length is known.
+	const suffix = progressiveWindow - 631
+	finished := get(fmt.Sprintf("bytes=%d-", suffix), etag)
+	wantRange := fmt.Sprintf("bytes %d-%d/%d", suffix, len(fr.httpPayload)-1, len(fr.httpPayload))
 	if body := readAll(finished); finished.StatusCode != http.StatusPartialContent ||
-		finished.Header.Get("Content-Range") != wantRange || finished.ContentLength != int64(len(fr.httpPayload)-offset) ||
-		!bytes.Equal(body, fr.httpPayload[offset:]) {
+		finished.Header.Get("Content-Range") != wantRange || finished.ContentLength != int64(len(fr.httpPayload)-suffix) ||
+		!bytes.Equal(body, fr.httpPayload[suffix:]) {
 		t.Fatalf("completed range returned status %d, range %q and %d bytes", finished.StatusCode, finished.Header.Get("Content-Range"), len(body))
 	}
 	if starts := fr.startCount(); starts != 1 {
 		t.Fatalf("range requests started %d muxes", starts)
+	}
+
+	// An evicted finite range starts a fresh mux and serves the exact
+	// requested bytes, with a validator for the replacement representation.
+	replayed := get("bytes=500-630", "")
+	if body := readAll(replayed); replayed.StatusCode != http.StatusPartialContent ||
+		replayed.Header.Get("ETag") == etag || !bytes.Equal(body, fr.httpPayload[500:offset]) {
+		t.Fatalf("evicted range returned status %d and %d bytes", replayed.StatusCode, len(body))
+	}
+	if starts := fr.startCount(); starts != 2 {
+		t.Fatalf("evicted range left %d mux starts, want 2", starts)
 	}
 }
 

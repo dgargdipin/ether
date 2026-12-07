@@ -78,6 +78,28 @@ func TestSharedFrontendRemainsAvailableWhenPlexIsOff(t *testing.T) {
 	}
 }
 
+func TestSharedEmbyWebPaths(t *testing.T) {
+	a := setupTestApp(t, true)
+	if err := a.frontends.control.listeners.start(context.Background(), "emby"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/emby/web/", http.StatusOK},
+		{"/EmBy/Web/Index.HTML", http.StatusOK},
+		{"/emby/web/manifest.json", http.StatusNotFound},
+		{"/EMBY/Web/Strings/en-US.json", http.StatusNotFound},
+	} {
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if w.Code != tc.status || !bytes.Contains(w.Body.Bytes(), []byte("Infuse")) {
+			t.Errorf("%s: %d %q", tc.path, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestSharedFrontendRunsOnDualListenerTLS(t *testing.T) {
 	a := setupTestApp(t, true)
 	if err := a.frontends.registry.Register(sharedFrontend{"tls-fixture", "/stremio"}); err != nil {

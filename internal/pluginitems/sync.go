@@ -447,7 +447,7 @@ func (s *Service) SyncKind(ctx context.Context, pluginID, kindKey string, opts S
 			_, _ = s.db.ExecContext(context.Background(),
 				`UPDATE plugin_sync_state SET last_error = ?, failure_json = ?, guard_json = '' WHERE plugin_id = ? AND kind_key = ?`,
 				syncErr.Error(), failureJSON, pluginID, kindKey)
-			if !errors.Is(syncErr, plugins.ErrBusy) && !errors.Is(syncErr, errWriteChunkBudget) {
+			if !failure.IsRetryable() && !errors.Is(syncErr, plugins.ErrBusy) && !errors.Is(syncErr, errWriteChunkBudget) {
 				s.noteAttention(context.Background(), pluginID, syncErr.Error())
 			}
 			if job != nil {
@@ -1382,7 +1382,7 @@ func (s *Service) callSyncRoute(ctx context.Context, caller Caller, pluginID, ki
 		failure = plugins.DiagnoseRouteResponse(path, resp, s.now(), nil)
 	}
 	if failure != nil {
-		return false, time.Duration(failure.RetryAfterSeconds) * time.Second, failure
+		return false, failure.RetryAfter(), failure
 	}
 	if !checked && check(resp.Body) != nil {
 		return false, 0, &plugins.RouteFailure{Code: "malformed", Route: path, Status: resp.Status}
@@ -1391,7 +1391,7 @@ func (s *Service) callSyncRoute(ctx context.Context, caller Caller, pluginID, ki
 }
 
 // maxSyncRetryWait and maxSyncRetries bound how long one sync waits out a
-// plugin's rate limit (a 429 or 503 with Retry-After) before giving up.
+// plugin's retry hint before giving up.
 const (
 	maxSyncRetryWait = 2 * time.Minute
 	maxSyncRetries   = 8

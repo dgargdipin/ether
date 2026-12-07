@@ -49,6 +49,9 @@ func (e *Engine) RowInsights(ctx context.Context, days int) ([]core.RowInsight, 
 	}
 	out := make([]core.RowInsight, 0, len(report.Rows))
 	for _, row := range report.Rows {
+		if row.Kind == "other" {
+			continue // Unclassified impressions do not describe a specific row.
+		}
 		out = append(out, core.RowInsight{HubID: row.Kind, Title: row.Title, Impressions7d: row.Impressions,
 			Plays7d: row.Plays, PlayRate: float64(row.Plays) / float64(row.Impressions), LowSample: row.LowSample})
 	}

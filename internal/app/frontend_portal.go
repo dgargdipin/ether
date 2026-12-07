@@ -64,7 +64,7 @@ func (r *frontendRuntime) appAddress(ctx context.Context, id frontend.Protocol, 
 	var cfg config.Config
 	var trusted []netip.Prefix
 	if r.app != nil && r.app.cfg != nil {
-		cfg = r.app.cfg.Get()
+		cfg = r.app.cfg.Read()
 		trusted = r.app.trustedProxyPrefixes()
 	}
 
@@ -477,7 +477,7 @@ func (r *frontendRuntime) portalURLForAddr(ctx context.Context, req *http.Reques
 	var cfg config.Config
 	var trusted []netip.Prefix
 	if r.app != nil && r.app.cfg != nil {
-		cfg = r.app.cfg.Get()
+		cfg = r.app.cfg.Read()
 		trusted = r.app.trustedProxyPrefixes()
 	}
 	var interfaces []remote.InterfaceAddr
@@ -554,7 +554,7 @@ func (r *frontendRuntime) portalSecureURLForAddr(ctx context.Context, req *http.
 	var cfg config.Config
 	var trusted []netip.Prefix
 	if r.app != nil && r.app.cfg != nil {
-		cfg = r.app.cfg.Get()
+		cfg = r.app.cfg.Read()
 		trusted = r.app.trustedProxyPrefixes()
 	}
 	if base, ok := requestOriginWithPortPolicy(req, host, port, trusted, allowProxy); ok && strings.HasPrefix(base, "https://") {

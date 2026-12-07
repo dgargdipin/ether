@@ -614,7 +614,10 @@ export function buildGrantItems(detail: PluginDetail): GrantItem[] {
   if (d.viewers?.watch_history && d.viewers.watch_history !== "none") {
     items.push({
       key: "viewers.watch_history",
-      label: t("Reads watch history"),
+      label:
+        d.viewers.watch_history === "own_items"
+          ? t("See what each viewer recently played from this plugin")
+          : t("Reads watch history"),
       revocable: true,
     });
   }
@@ -781,7 +784,7 @@ export function buildPlacements(
         href = "/collections/new";
         break;
       case "rowSource":
-        area = t("Recommendations");
+        area = t("Home screens");
         href = "/recommendations";
         break;
       case "liveTVSource":

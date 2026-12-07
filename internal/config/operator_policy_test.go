@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
@@ -205,5 +206,41 @@ func TestPreferDirectVersionsEnvironmentLock(t *testing.T) {
 	})
 	if !errors.As(err, new(*OperatorLockError)) {
 		t.Fatalf("changing environment-owned setting returned %v", err)
+	}
+}
+
+func TestServeArticlePrefixEnvironmentLock(t *testing.T) {
+	const variable = "ETHER_USENET_SERVE_ARTICLE_PREFIX"
+	t.Setenv(variable, "true")
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Read().Usenet.ServeArticlePrefix {
+		t.Fatal("serveArticlePrefix not set from the environment")
+	}
+	if got := s.EnvironmentLocks()["usenet.serveArticlePrefix"]; got != variable {
+		t.Fatalf("console lock = %q, want %s", got, variable)
+	}
+	err = s.Update(func(c *Config) error {
+		c.Usenet.ServeArticlePrefix = false
+		return nil
+	})
+	if !errors.As(err, new(*OperatorLockError)) {
+		t.Fatalf("changing environment-owned setting returned %v", err)
+	}
+	for raw, want := range map[string]bool{"on": true, " ON ": true, "1": true, "TRUE": true, "off": false, "Off": false, "0": false, "f": false} {
+		t.Setenv(variable, raw)
+		if s, err := Open(t.TempDir()); err != nil || s.Read().Usenet.ServeArticlePrefix != want {
+			t.Fatalf("%s=%q: %v, want %v", variable, raw, err, want)
+		}
+	}
+	t.Setenv(variable, "sometimes")
+	if _, err := Open(t.TempDir()); err == nil || !strings.Contains(err.Error(), variable) {
+		t.Fatalf("invalid %s accepted: %v", variable, err)
+	}
+	t.Setenv(variable, "")
+	if s, err := Open(t.TempDir()); err != nil || s.Read().Usenet.ServeArticlePrefix || s.EnvironmentLock("usenet.serveArticlePrefix") != "" {
+		t.Fatalf("unset: %v", err)
 	}
 }

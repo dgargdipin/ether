@@ -1,14 +1,7 @@
 import { JellyfinWebClient } from "./JellyfinWebClient";
 import { VelaDistribution } from "./VelaDistribution";
 import { VelaSkins } from "./VelaSkins";
-import {
-  Button,
-  Input,
-  SettingsSection,
-  SearchSelect,
-  Switch,
-  confirmDialog,
-} from "@braedonsaunders/appkit-ui";
+import { Button, Input, SettingsSection, SearchSelect, Switch } from "@braedonsaunders/appkit-ui";
 import { AlertTriangle, FileUp, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
@@ -20,11 +13,11 @@ import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
 import { t } from "../../i18n";
 import { useOwnerViewerPath } from "../../components/pickers";
-import { api, apiBlob, apiFetch, imageNeedsFetch } from "../../lib/api";
+import { apiBlob, apiFetch, imageNeedsFetch } from "../../lib/api";
 import { usePageTitle } from "../../lib/document-title";
 import { isPlainObject } from "../../lib/format";
 import { useAsync, useInterval } from "../../lib/hooks";
-import { viewerStatus } from "../viewers/ViewerStatus";
+import { LANViewer } from "./LANViewer";
 import { XtreamLogins } from "./XtreamLogins";
 import { APIKeysSection } from "./APIKeysSection";
 import { AwayFromHome } from "./AwayFromHome";
@@ -1151,65 +1144,6 @@ function protocolName(id: string): string {
     default:
       return id;
   }
-}
-
-function LANViewer({
-  value,
-  onChange,
-  createLivingRoomGuest = false,
-}: {
-  value?: number;
-  onChange: (id?: number) => void;
-  createLivingRoomGuest?: boolean;
-}) {
-  const viewers = useAsync(() => api.viewers(), []);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>();
-  async function createGuest() {
-    if (
-      !(await confirmDialog({
-        title: t("Create a living-room guest"),
-        message: t("Starts with the Kids preset (PG). You can change it on the guest's profile."),
-        confirmLabel: t("Create a living-room guest"),
-      }))
-    )
-      return;
-    setBusy(true);
-    setError(undefined);
-    try {
-      const viewer = await apiFetch<{ id: number }>("/frontends/dlna/guest", {
-        method: "POST",
-        body: "{}",
-      });
-      await viewers.reload();
-      onChange(viewer.id);
-    } catch (err) {
-      setError(err);
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <div className="space-y-3 px-5 py-4">
-      <SearchSelect
-        ariaLabel={t("Browse as")}
-        placeholder={t("No viewer selected")}
-        value={value == null ? "" : String(value)}
-        onChange={(next) => onChange(next ? Number(next) : undefined)}
-        clearable
-        searchable
-        options={(viewers.data ?? [])
-          .filter((v) => ["owner", "active"].includes(viewerStatus(v)))
-          .map((v) => ({ value: String(v.id), label: v.title || v.username }))}
-      />
-      {createLivingRoomGuest ? (
-        <Button disabled={busy} onClick={() => void createGuest()}>
-          {t("Create a living-room guest")}
-        </Button>
-      ) : null}
-      {error != null && <ErrorPanel error={error} />}
-    </div>
-  );
 }
 
 /** How viewers sign in to Jellyfin, Emby and Silo, with Jellyfin's Quick Connect switch. */

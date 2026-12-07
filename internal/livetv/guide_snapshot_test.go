@@ -231,3 +231,84 @@ func TestColdVirtualGuideOnNowDegradesAndPrepares(t *testing.T) {
 		t.Fatalf("unbuilt personal snapshot err = %v, want positive RetryAfter", err)
 	}
 }
+
+// Tests can prebuild a fixture lineup without a viewer request.
+func (s *Service) refreshVirtualGuide(ctx context.Context) error {
+	return s.buildVirtualGuide(ctx, false)
+}
+func (s *Service) refreshTimelineGuide(ctx context.Context) error {
+	return s.buildTimelineGuide(ctx, false)
+}
+
+func TestGuideRefreshOnlyBuildsRequestedChannels(t *testing.T) {
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	s := testService(t, Options{Now: func() time.Time { return now }})
+	ctx := t.Context()
+	requested := testChannel()
+	unused := testChannel()
+	unused.ID, unused.Number = "unused", "2"
+	for _, c := range []Channel{requested, unused} {
+		if _, err := s.SaveChannel(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.refreshDemandedVirtualGuide(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if builds := s.virtualGuide.builds.Load(); builds != 0 {
+		t.Fatalf("idle refresh built %d snapshots", builds)
+	}
+	s.noteVirtualGuideDemand(requested.ID, true)
+	if err := s.refreshDemandedVirtualGuide(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.refreshDemandedTimelineGuide(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.virtualGuide.mu.RLock()
+	defer s.virtualGuide.mu.RUnlock()
+	if len(s.virtualGuide.entries) != 1 || s.virtualGuide.entries[requested.ID] == nil ||
+		len(s.virtualGuide.timeline) != 1 || s.virtualGuide.timeline[requested.ID] == nil {
+		t.Fatal("refresh did not constrain both snapshots to the requested channel")
+	}
+}
+
+func TestVirtualGuideAndBroadcastShareProgrammeBoundary(t *testing.T) {
+	ctx := t.Context()
+	c := podChannel()
+	c.Look.BreakPattern.Inside = false
+	c.Items = append(c.Items, Item{Key: 2, Title: "Next show", DurationMS: 24 * 60 * 1000})
+	now := c.Epoch.Add(time.Minute)
+	s := &Service{
+		o:             Options{Graphics: testGraphics{cached: true}, Now: func() time.Time { return now }},
+		reelSnapshots: map[string]*ReelSnapshot{c.reel.ID: c.reel},
+	}
+	entry, err := s.buildVirtualGuideSnapshot(ctx, c, now, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.virtualGuide.entries = map[string]*virtualGuideSnapshot{c.ID: entry}
+	guide := s.viewerGuide(ctx, c, now, now.Add(time.Hour))
+	if len(guide) < 2 || guide[0].Item.Key != 1 || guide[1].Item.Key != 2 {
+		t.Fatalf("expected the first two shows in the guide: %+v", guide)
+	}
+	boundary := guide[1].Start
+	if !guide[0].End.Equal(boundary) || !boundary.After(guide[0].Start.Add(22*time.Minute)) {
+		t.Fatal("the first guide slot must include the scheduled break")
+	}
+
+	// A reel refresh can finish before the next guide compilation. Until that
+	// snapshot is published, the switcher must keep the current guide's cuts.
+	s.reelSnapshots[c.reel.ID] = &ReelSnapshot{ID: c.reel.ID, Anchor: c.reel.Anchor}
+	now = boundary.Add(-time.Second)
+	planner := &scheduleBroadcastPlanner{s: s, channel: c, window: s.snapshotBroadcastSchedule(ctx, c, now, now.Add(12*time.Minute), false)}
+	current, next := planner.plans(now)
+	if !current.end.Equal(boundary) || next == nil || next.mediaKey != guide[1].Item.Key || !next.start.Equal(boundary) {
+		t.Fatalf("before guide boundary %v: current ends %v, next %+v", boundary, current.end, next)
+	}
+	now = boundary
+	current, _ = planner.plans(now)
+	if current.mediaKey != guide[1].Item.Key || !current.start.Equal(boundary) {
+		t.Fatalf("at guide boundary %v: on-air key %v, start %v", boundary, current.mediaKey, current.start)
+	}
+}

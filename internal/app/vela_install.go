@@ -41,7 +41,7 @@ func (a *App) ensureVelaInstalled(ctx context.Context) {
 		if st := m.Status(); st.Installed || st.Busy || st.ManagedByEnvironment {
 			return
 		}
-		if !frontendDesired(a.cfg.Get(), "vela") {
+		if !frontendDesired(a.cfg.Read(), "vela") {
 			wait = time.Hour
 			continue
 		}

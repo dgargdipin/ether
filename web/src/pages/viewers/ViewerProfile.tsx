@@ -37,6 +37,7 @@ import { titlePosterURL } from "../../lib/titles";
 import { PAGE_HOME } from "../../lib/pages";
 import { RowBody } from "../recommendations/RowVisuals";
 import { ViewerWatchlist } from "./sections/ViewerWatchlist";
+import { ViewerRecommendationLanguages } from "./ViewerRecommendationLanguages";
 import { TasteView } from "./TasteView";
 import { ViewerDashboard } from "./ViewerDashboard";
 import { ViewerAccess, ViewerAccountSync } from "./ViewerAccess";
@@ -323,6 +324,7 @@ export default function ViewerProfile() {
         <Activity viewer={v} />
       ) : tab === "taste" ? (
         <div className="space-y-8">
+          <ViewerRecommendationLanguages key={v.id} id={v.id} />
           {taste.error ? (
             <ErrorPanel error={taste.error} onRetry={() => void taste.reload()} />
           ) : !taste.data ? (
@@ -478,10 +480,10 @@ function TheirHome({ viewer }: { viewer: Viewer }) {
     <div className="space-y-4">
       <div className="flex justify-end">
         <Link
-          to={`/recommendations?page=home&as=${viewer.id}`}
+          to={`/recommendations?page=home&editing=${viewer.id}`}
           className="text-sm font-medium text-primary hover:underline"
         >
-          {t("Shape it in Recommendations →")}
+          {t("Shape it in Home screens →")}
         </Link>
       </div>
       {home.error ? (

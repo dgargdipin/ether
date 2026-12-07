@@ -256,6 +256,20 @@ func (c *KindCatalog) syncPlugin(ctx context.Context, r plugins.Record) {
 			c.log.Warn("upsert plugin library failed", "plugin", r.ID, "kind", k.Key, "err", err)
 			continue
 		}
+		if k.Library.CatalogueField != "" &&
+			(len(lib.Sources) == 0 || len(lib.Sources) == 1 && lib.Sources[0] == "plugin:"+r.ID+":"+k.Key) {
+			var sources []string
+			for _, integration := range r.Manifest.EffectiveEther().Contributes.Integrations {
+				if integration.Role == "catalog" && integration.DefaultEnabled && slices.Contains(integration.MediaKinds, k.Key) {
+					sources = append(sources, core.PluginCatalogueSourceID(r.ID, k.Key, integration.Key))
+				}
+			}
+			if len(sources) > 0 {
+				if err := c.libs.SetSources(ctx, lib.ID, sources); err != nil {
+					c.log.Warn("attach plugin catalogue sources failed", "plugin", r.ID, "kind", k.Key, "err", err)
+				}
+			}
+		}
 		// Reconcile HOW each app sees the library from the current manifest
 		// and kind shape while honoring the owner's sticky on/off switches
 		// (lib.PresentOverrides). This heals pre-W170 stale rows on startup
@@ -438,6 +452,11 @@ func (c *KindCatalog) recordAllowsCatalogSync(ctx context.Context, r plugins.Rec
 	return true
 }
 
+// PluginInGlobalSearch reports whether the plugin contributes to global search.
+func (c *KindCatalog) PluginInGlobalSearch(ctx context.Context, id string) bool {
+	return c.mgr == nil || c.mgr.PluginInGlobalSearch(ctx, id)
+}
+
 // Libraries implements experience.PluginLibraries.
 func (c *KindCatalog) Libraries(ctx context.Context) ([]core.Library, error) {
 	if c == nil || c.libs == nil {
@@ -586,12 +605,12 @@ func (c *KindCatalog) pivMemo(ctx context.Context) *pivRequestCache {
 	return cache
 }
 
-func (c *KindCatalog) buildPluginItemView(rec pluginitems.KindRecord, lib core.Library, landscape bool, it core.KindItem, title core.Title) (experience.PluginItemView, []core.KindItemPart) {
+func (c *KindCatalog) buildPluginItemView(rec pluginitems.KindRecord, lib core.Library, it core.KindItem, title core.Title) (experience.PluginItemView, []core.KindItemPart) {
 	parts := syntheticAudiobookParts(it, title)
 	view := experience.PluginItemView{
 		Library:      lib,
 		Title:        title,
-		Images:       projectImages(it.Art, landscape),
+		Images:       projectImages(it.Art, title.LandscapeCard),
 		Chapters:     extractItemDetailChapters(it, parts),
 		Unavailable:  it.Unavailable,
 		Playable:     it.Unavailable == nil && it.Playable && levelIsPlayable(rec.Decl, it.Level),
@@ -605,7 +624,6 @@ func (c *KindCatalog) rememberBrowseViews(ctx context.Context, rec pluginitems.K
 	if cache == nil || len(items) == 0 || len(items) != len(titles) {
 		return
 	}
-	landscape := lib.EffectiveCardShape(rec.Decl.Library.EffectiveCard()) == core.CardLandscape
 	cache.mu.Lock()
 	for i, it := range items {
 		if it.Key == 0 {
@@ -614,7 +632,7 @@ func (c *KindCatalog) rememberBrowseViews(ctx context.Context, rec pluginitems.K
 		if _, exists := cache.items[it.Key]; exists {
 			continue
 		}
-		view, _ := c.buildPluginItemView(rec, lib, landscape, it, titles[i])
+		view, _ := c.buildPluginItemView(rec, lib, it, titles[i])
 		cache.items[it.Key] = view
 	}
 	cache.mu.Unlock()
@@ -913,7 +931,7 @@ func (c *KindCatalog) Item(ctx context.Context, key core.RatingKey) (experience.
 	return experience.PluginItemView{
 		Library:      lib,
 		Title:        titles[0],
-		Images:       projectImages(item.Art, lib.EffectiveCardShape(rec.Decl.Library.EffectiveCard()) == core.CardLandscape),
+		Images:       projectImages(item.Art, titles[0].LandscapeCard),
 		Chapters:     extractItemDetailChapters(item, parts),
 		Unavailable:  item.Unavailable,
 		Playable:     item.Unavailable == nil && item.Playable && levelIsPlayable(rec.Decl, item.Level),
@@ -936,11 +954,10 @@ func (c *KindCatalog) projectPartView(ctx context.Context, part pluginitems.Stor
 	}
 	c.items.PinItemAsync(parentItem.Ref)
 	parentTitles := c.projectItems(ctx, rec, lib, []core.KindItem{parentItem})
-	landscape := lib.EffectiveCardShape(rec.Decl.Library.EffectiveCard()) == core.CardLandscape
 	return experience.PluginItemView{
 		Library:      lib,
 		Title:        projectPartTitle(rec, lib, parentTitles[0], part),
-		Images:       projectImages(parentItem.Art, landscape),
+		Images:       projectImages(parentItem.Art, parentTitles[0].LandscapeCard),
 		Unavailable:  parentItem.Unavailable,
 		Playable:     parentItem.Unavailable == nil && parentItem.Playable && levelIsPlayable(rec.Decl, parentItem.Level),
 		SkipContinue: shouldSkipItemContinue(rec.Decl, lib.Present, parentItem.Level),
@@ -1024,7 +1041,7 @@ func (c *KindCatalog) syntheticPartItemView(ctx context.Context, parentKey core.
 	return experience.PluginItemView{
 		Library:      lib,
 		Title:        partTitle,
-		Images:       projectImages(item.Art, lib.EffectiveCardShape(rec.Decl.Library.EffectiveCard()) == core.CardLandscape),
+		Images:       projectImages(item.Art, partTitle.LandscapeCard),
 		Playable:     item.Unavailable == nil && item.Playable && levelIsPlayable(rec.Decl, item.Level),
 		SkipContinue: shouldSkipItemContinue(rec.Decl, lib.Present, item.Level),
 		Unavailable:  item.Unavailable,
@@ -1178,12 +1195,11 @@ func (c *KindCatalog) ItemsMany(ctx context.Context, keys []core.RatingKey) (map
 			continue
 		}
 		titles := c.projectItems(ctx, rec, lib, visibleItems)
-		landscape := lib.EffectiveCardShape(rec.Decl.Library.EffectiveCard()) == core.CardLandscape
 		if pivCache != nil {
 			pivCache.mu.Lock()
 		}
 		for i, it := range visibleItems {
-			view, parts := c.buildPluginItemView(rec, lib, landscape, it, titles[i])
+			view, parts := c.buildPluginItemView(rec, lib, it, titles[i])
 			if pivCache != nil && it.Key != 0 {
 				pivCache.items[it.Key] = view
 			}
@@ -3346,27 +3362,18 @@ func scorePluginSearchHit(t core.Title, raw core.KindItem, query string) float64
 		base = 0.90
 	default:
 		qTokens := searchWords(query)
-		allInTitle := false
-		if len(qTokens) > 0 {
-			tWords := searchWords(t.Title)
-			allInTitle = len(tWords) > 0
-			for _, qt := range qTokens {
-				found := false
-				for _, tw := range tWords {
-					if strings.HasPrefix(tw, qt) {
-						found = true
-						break
-					}
-				}
-				if !found {
-					allInTitle = false
-					break
-				}
-			}
-		}
-		if allInTitle {
+		tWords := searchWords(t.Title)
+		switch {
+		case len(qTokens) > 1 &&
+			strings.Contains(" "+strings.Join(tWords, " ")+" ", " "+strings.Join(qTokens, " ")+" "):
+			base = 0.89
+		case len(qTokens) > 0 && pluginTitleHasTerms(tWords, qTokens):
 			base = 0.85
-		} else {
+		case len(qTokens) > 1:
+			// FTS can satisfy other terms through indexed fields or credits.
+			// A title hit carries more weight than those partial matches.
+			base = 0.35
+		default:
 			base = 0.60
 		}
 	}
@@ -3392,6 +3399,15 @@ func scorePluginSearchHit(t core.Title, raw core.KindItem, query string) float64
 		}
 	}
 	return base
+}
+
+func pluginTitleHasTerms(title, query []string) bool {
+	for _, term := range query {
+		if !slices.ContainsFunc(title, func(word string) bool { return strings.HasPrefix(word, term) }) {
+			return false
+		}
+	}
+	return true
 }
 
 func mapBrowseSort(sortBy core.SortOrder, desc bool) string {
@@ -3773,6 +3789,7 @@ func (c *KindCatalog) Presentation(ctx context.Context, lib core.Library) (exper
 
 	kindMedia := ResolveKindMediaClass(decl, lib.Present)
 	var rootLevel string
+	kindLevels := make([]core.KindLevelView, 0, len(decl.Levels))
 	var listLevels []string
 	var levelMedia map[string]core.MediaClass
 	var levelParents map[string]string
@@ -3784,6 +3801,20 @@ func (c *KindCatalog) Presentation(ctx context.Context, lib core.Library) (exper
 		levelRoles = make(map[string]string, len(decl.Levels))
 		for _, lv := range decl.Levels {
 			levelMedia[lv.Key] = decl.EffectiveLevelMedia(lv.Key, kindMedia)
+			presentation := lv.Presentation
+			if presentation != nil && presentation.DetailFacts != nil {
+				copyPresentation := *presentation
+				facts := slices.Clone(*presentation.DetailFacts)
+				for i := range facts {
+					facts[i].Label = plugins.ResolveTextValue(facts[i].Label, facts[i].Field, resolveText)
+				}
+				copyPresentation.DetailFacts = &facts
+				presentation = &copyPresentation
+			}
+			kindLevels = append(kindLevels, core.KindLevelView{
+				Key: lv.Key, Label: plugins.ResolveTextValue(lv.Label, lv.Key, resolveText),
+				Parent: decl.LevelParent(lv.Key), Media: levelMedia[lv.Key], Role: lv.Role, Presentation: presentation,
+			})
 			if lv.Members {
 				listLevels = append(listLevels, lv.Key)
 			}
@@ -3810,6 +3841,7 @@ func (c *KindCatalog) Presentation(ctx context.Context, lib core.Library) (exper
 		TabShelves:   tabShelves,
 		RootLevel:    rootLevel,
 		ListLevels:   listLevels,
+		KindLevels:   kindLevels,
 		LevelMedia:   levelMedia,
 		LevelParents: levelParents,
 		LevelRoles:   levelRoles,

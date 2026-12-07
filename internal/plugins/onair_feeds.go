@@ -220,7 +220,7 @@ func (m *Manager) refreshOnAir(ctx context.Context, recs []Record, now time.Time
 				tracker, _ := m.feedLogs.LoadOrStore(key, faillog.New(m.log, "plugin feed"))
 				if err != nil {
 					tracker.(*faillog.Tracker).Fail(err, "plugin", r.ID, "feed", f.ID)
-					m.RecordFailure(ctx, r.ID, "feed "+f.ID+": "+err.Error())
+					m.RecordResponseFailure(ctx, r.ID, resp, "feed "+f.ID+": "+err.Error())
 				} else {
 					tracker.(*faillog.Tracker).OK()
 				}

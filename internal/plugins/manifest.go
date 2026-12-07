@@ -327,6 +327,15 @@ func (m Manifest) Validate() error {
 		add("ether.permissions.sources", "needs the kind_resolver capability")
 	}
 	validateSettings(e.Settings, add)
+	if search := e.Search; search != nil {
+		if (search.Global == nil) == (search.GlobalSetting == "") || strings.TrimSpace(search.GlobalSetting) != search.GlobalSetting {
+			add("ether.search", "declare either global or a globalSetting key")
+		} else if settingsRef(e.Settings) == "" {
+			if err := validateGlobalSearchSetting(m, e.Settings); err != nil {
+				add("ether.search.globalSetting", err.Error())
+			}
+		}
+	}
 	usesT := strings.HasPrefix(e.Summary, "$t:") || contributesUseT(e.Contributes)
 	if usesT {
 		if _, ok := e.Strings["en"]; !ok {
@@ -418,7 +427,7 @@ func validatePermissions(p Permissions, add func(string, string)) {
 	level("ether.permissions.storage", normLevel(string(p.Storage)), "none", "durable")
 	level("ether.permissions.media", normLevel(p.Media), "none", "probe")
 	level("ether.permissions.viewers.identity", normLevel(p.Viewers.Identity), "none", "granted_viewers", "all")
-	level("ether.permissions.viewers.watch_history", normLevel(p.Viewers.WatchHistory), "none", "granted_viewers", "all")
+	level("ether.permissions.viewers.watch_history", normLevel(p.Viewers.WatchHistory), "none", "own_items", "granted_viewers", "all")
 	level("ether.permissions.viewers.write_watch_state", normLevel(p.Viewers.WriteWatchState), "none", "granted_viewers")
 	for i, s := range p.Secrets {
 		if !keyRe.MatchString(s) {
@@ -986,6 +995,7 @@ func validateContributes(m Manifest, add func(string, string)) {
 		}
 	}
 	validateMediaKinds(m, add, label)
+	validateContentIntegrations(c, add, label)
 	validateFrontendAdapters(m, add, label)
 	validateLiveFeeds(m, add, label)
 	validateSetup(e, add, label)

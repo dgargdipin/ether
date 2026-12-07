@@ -202,6 +202,10 @@ func serveSingleRangeBody(w http.ResponseWriter, r *http.Request, status int, st
 		h.Del("Content-Range")
 		h.Del("Content-Length")
 		h.Set("Cache-Control", "no-store")
+		if errors.Is(err, errStartupSourceUnavailable) {
+			http.Error(w, errStartupSourceUnavailable.Error(), http.StatusBadGateway)
+			return err
+		}
 		if errors.Is(err, errEndResponse) {
 			http.Error(w, "source changed; restart playback", http.StatusConflict)
 			return err

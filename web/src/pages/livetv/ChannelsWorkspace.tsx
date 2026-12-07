@@ -1,4 +1,12 @@
-import { Badge, Button, Checkbox, Switch, cn, confirmDialog } from "@braedonsaunders/appkit-ui";
+import {
+  Badge,
+  Button,
+  Checkbox,
+  Popover,
+  Switch,
+  cn,
+  confirmDialog,
+} from "@braedonsaunders/appkit-ui";
 import {
   ArrowRight,
   ArrowUpDown,
@@ -23,12 +31,16 @@ import { LIVE_APPS, type LiveApp, liveAppChipLabel, liveAppNote } from "./Channe
 import { ChannelBulkBar, type ChannelPatch, appStates } from "./ChannelBulkBar";
 import { ChannelLogo } from "./ChannelLogo";
 import { MoveChannelDialog } from "./MoveChannelDialog";
-import { OwnerGroupDrawer } from "./OwnerGroupDrawer";
+import { GuideTabsDrawer } from "./SourceGroups";
+import { ManageOwnerGroupsDrawer, OwnerGroupDrawer } from "./OwnerGroupDrawer";
 import {
   channelVisibleInApp,
   compileOwnerGroupMatcher,
   compressOwnerGroupMembers,
   isChannelSource,
+  normGroup,
+  type GuideTabSelection,
+  type OwnerGroupBatch,
   type ChannelAppChange,
   type ChannelSummary,
   type Coverage,
@@ -87,6 +99,22 @@ const DRAG_ACTIVATION_PX = 4;
 const AUTOSCROLL_EDGE_PX = 56;
 const DEFAULT_VIEWPORT_HEIGHT = 900;
 const collator = new Intl.Collator();
+const guideTabDismissalsKey = "ether-livetv-guide-tab-dismissals";
+
+function readGuideTabDismissals(): Set<string> {
+  try {
+    const entries: unknown = JSON.parse(localStorage.getItem(guideTabDismissalsKey) ?? "[]");
+    if (Array.isArray(entries))
+      return new Set(entries.filter((entry) => typeof entry === "string"));
+  } catch {
+    // The drawer still works when browser storage is unavailable.
+  }
+  return new Set();
+}
+
+function guideTabKey(sourceId: string, name: string): string {
+  return JSON.stringify([sourceId, normGroup(name)]);
+}
 
 function sameScope(a: TreeScope, b: TreeScope): boolean {
   if (a.kind !== b.kind) return false;
@@ -118,6 +146,8 @@ export function ChannelsWorkspace({
   busy,
   onOpenChannel,
   onSaveOwnerGroups,
+  onAddGuideTabs,
+  onUpdateOwnerGroups,
   onSetChannelsApp,
   onUpdateChannels,
   onRenumberChannels,
@@ -136,6 +166,8 @@ export function ChannelsWorkspace({
   selectedChannelId: string | null;
   busy: boolean;
   onOpenChannel: (id: string) => void;
+  onAddGuideTabs?: (selection: GuideTabSelection) => Promise<boolean>;
+  onUpdateOwnerGroups?: (batch: OwnerGroupBatch) => Promise<boolean>;
   onSaveOwnerGroups: (groups: OwnerGroup[]) => Promise<boolean>;
   onSetChannelsApp: (change: ChannelAppChange) => Promise<boolean>;
   onUpdateChannels: (ids: string[], patch: ChannelPatch) => Promise<boolean>;
@@ -156,6 +188,84 @@ export function ChannelsWorkspace({
     group: null,
   });
   const [groupBusy, setGroupBusy] = useState(false);
+  const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const groupMenuTrigger = useRef<HTMLButtonElement>(null);
+  const [dismissedGuideTabs, setDismissedGuideTabs] = useState(readGuideTabDismissals);
+  const [tabSourceId, setTabSourceId] = useState("");
+  const [manageGroups, setManageGroups] = useState(false);
+  const guideTabSources = useMemo(
+    () => sources.filter((s) => s.groups?.some((group) => group.name.trim())),
+    [sources],
+  );
+  const linkedBySource = useMemo(() => {
+    const linked = new Map<string, Set<string>>();
+    for (const group of ownerGroups) {
+      for (const member of group.groups) {
+        const names = linked.get(member.sourceId) ?? new Set<string>();
+        names.add(normGroup(member.name));
+        linked.set(member.sourceId, names);
+      }
+    }
+    return linked;
+  }, [ownerGroups]);
+  const tabSource = guideTabSources.find((s) => s.id === tabSourceId);
+  const newTabsBySource = useMemo(() => {
+    const pending = new Map<string, Set<string>>();
+    if (!onAddGuideTabs) return pending;
+    for (const source of guideTabSources) {
+      const linked = linkedBySource.get(source.id);
+      const names = new Set<string>();
+      for (const group of source.groups ?? []) {
+        const name = normGroup(group.name);
+        if (
+          group.newGuideTab &&
+          name &&
+          !linked?.has(name) &&
+          !dismissedGuideTabs.has(guideTabKey(source.id, name))
+        ) {
+          names.add(name);
+        }
+      }
+      if (names.size) pending.set(source.id, names);
+    }
+    return pending;
+  }, [onAddGuideTabs, guideTabSources, linkedBySource, dismissedGuideTabs]);
+  const newTabCount = [...newTabsBySource.values()].reduce((count, names) => count + names.size, 0);
+
+  const openGuideTabs = () => {
+    const scopedSource =
+      "sourceId" in scope
+        ? guideTabSources.find((source) => source.id === scope.sourceId)
+        : undefined;
+    const pendingSource = newTabsBySource.keys().next().value;
+    const sourceId =
+      (scopedSource && newTabsBySource.has(scopedSource.id) ? scopedSource.id : pendingSource) ??
+      scopedSource?.id ??
+      guideTabSources[0]?.id;
+    if (sourceId) setTabSourceId(sourceId);
+  };
+
+  const dismissGuideTabs = (sourceId: string, names: ReadonlySet<string>) => {
+    const next = new Set([...readGuideTabDismissals(), ...dismissedGuideTabs]);
+    for (const name of names) next.add(guideTabKey(sourceId, name));
+    try {
+      localStorage.setItem(guideTabDismissalsKey, JSON.stringify([...next]));
+    } catch {
+      // Keep the dismissal for this view even when browser storage is unavailable.
+    }
+    setDismissedGuideTabs(next);
+  };
+
+  const applyGuideTabs = async (selection: GuideTabSelection) => {
+    if (!onAddGuideTabs || groupBusy) return false;
+    setGroupBusy(true);
+    try {
+      return await onAddGuideTabs(selection);
+    } finally {
+      setGroupBusy(false);
+    }
+  };
+
   const dragIndex = useRef<number | null>(null);
   const sourceDragId = useRef<string | null>(null);
 
@@ -1182,18 +1292,71 @@ export function ChannelsWorkspace({
         <span className="text-[11px] font-semibold uppercase tracking-wider text-fg-subtle">
           {t("Your groups")}
         </span>
-        <button
-          type="button"
-          disabled={groupBusy}
-          onClick={() => {
-            setGroupsOpen(false);
-            setGroupDrawer({ open: true, group: null });
-          }}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-primary-subtle disabled:opacity-50"
+        <Popover
+          open={groupMenuOpen}
+          onOpenChange={setGroupMenuOpen}
+          align="end"
+          className="w-max max-w-[calc(100vw-1rem)] p-1"
+          trigger={
+            <button
+              ref={groupMenuTrigger}
+              type="button"
+              disabled={groupBusy}
+              aria-haspopup="dialog"
+              aria-expanded={groupMenuOpen}
+              onClick={() => setGroupMenuOpen(!groupMenuOpen)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-primary-subtle disabled:opacity-50"
+            >
+              <Plus size={12} aria-hidden />
+              {t("New")} <ChevronDown size={12} aria-hidden />
+              {newTabCount > 0 ? (
+                <Badge variant="secondary" className="bg-primary-subtle px-1 text-primary">
+                  {formatNumber(newTabCount)}
+                </Badge>
+              ) : null}
+            </button>
+          }
         >
-          <Plus size={12} />
-          {t("New")}
-        </button>
+          <div
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.stopPropagation();
+                setGroupMenuOpen(false);
+                groupMenuTrigger.current?.focus();
+              }
+            }}
+          >
+            {[
+              { label: t("New group"), action: () => setGroupDrawer({ open: true, group: null }) },
+              {
+                label: t("Import provider groups…"),
+                action: openGuideTabs,
+                disabled: !onAddGuideTabs || guideTabSources.length === 0,
+                count: newTabCount,
+              },
+              {
+                label: t("Manage groups…"),
+                action: () => setManageGroups(true),
+                disabled: !onUpdateOwnerGroups || ownerGroups.length === 0,
+              },
+            ].map(({ label, action, disabled, count }, index) => (
+              <button
+                key={label}
+                autoFocus={index === 0}
+                type="button"
+                disabled={disabled}
+                onClick={() => {
+                  setGroupMenuOpen(false);
+                  setGroupsOpen(false);
+                  action();
+                }}
+                className="flex w-full items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-start text-sm text-fg hover:bg-surface-hover focus-visible:bg-surface-hover disabled:opacity-50"
+              >
+                {label} {count ? <Badge variant="secondary">{formatNumber(count)}</Badge> : null}
+              </button>
+            ))}
+          </div>
+        </Popover>
       </div>
 
       {ownerGroups.length === 0 ? (
@@ -1388,6 +1551,11 @@ export function ChannelsWorkspace({
                       {renderCount(entry.counts)}
                     </span>
                   </div>
+                  {sources.find((source) => source.id === sid)?.autoAddGuideTabs ? (
+                    <p className="pl-6 text-xs text-fg-muted">
+                      {t("Automatically adds new guide tabs")}
+                    </p>
+                  ) : null}
                   {[...entry.groups.entries()].map(([gname, gstat]) => {
                     const label = gname || t("Ungrouped");
                     const groupActive = sameScope(scope, {
@@ -1837,7 +2005,10 @@ export function ChannelsWorkspace({
       {compactGroups ? (
         <Drawer
           open={groupsOpen}
-          onClose={() => setGroupsOpen(false)}
+          onClose={() => {
+            setGroupMenuOpen(false);
+            setGroupsOpen(false);
+          }}
           title={t("Channel groups")}
           size="sm"
         >
@@ -1873,6 +2044,37 @@ export function ChannelsWorkspace({
         onApply={(plan) => commitPlan(plan, plan.channelId)}
       />
 
+      {tabSource ? (
+        <GuideTabsDrawer
+          key={tabSource.id}
+          source={tabSource}
+          sources={guideTabSources}
+          linked={linkedBySource.get(tabSource.id) ?? new Set()}
+          newGroups={newTabsBySource.get(tabSource.id) ?? new Set()}
+          onDismiss={(names) => dismissGuideTabs(tabSource.id, names)}
+          ownerGroupCount={ownerGroups.length}
+          busy={groupBusy}
+          onSource={setTabSourceId}
+          onClose={() => setTabSourceId("")}
+          onAdd={applyGuideTabs}
+        />
+      ) : null}
+      {manageGroups && onUpdateOwnerGroups ? (
+        <ManageOwnerGroupsDrawer
+          groups={ownerGroups}
+          busy={groupBusy}
+          onClose={() => setManageGroups(false)}
+          onApply={async (batch) => {
+            if (groupBusy) return false;
+            setGroupBusy(true);
+            try {
+              return await onUpdateOwnerGroups(batch);
+            } finally {
+              setGroupBusy(false);
+            }
+          }}
+        />
+      ) : null}
       <OwnerGroupDrawer
         open={groupDrawer.open}
         group={groupDrawer.group}

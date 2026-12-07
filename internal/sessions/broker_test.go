@@ -486,7 +486,10 @@ func TestBrokerSupersededReportCannotStopReplacement(t *testing.T) {
 type fakeLadderSession struct{ fakeMediaSession }
 
 func (s *fakeLadderSession) Rungs() []core.HLSRung {
-	return []core.HLSRung{{ID: "base", Bandwidth: 2000000, Width: 1280, Height: 720}, {ID: "low", Bandwidth: 500000, Width: 640, Height: 360}}
+	return []core.HLSRung{
+		{ID: "base", Bandwidth: 2000000, Width: 1280, Height: 720, Codec: "h264"},
+		{ID: "low", Bandwidth: 500000, Width: 640, Height: 360, Codec: "h264"},
+	}
 }
 func (s *fakeLadderSession) ServeRungPlaylist(w http.ResponseWriter, _ *http.Request, rung string) {
 	_, _ = fmt.Fprintf(w, "#EXTM3U\n# %s\n00000.ts\n", rung)

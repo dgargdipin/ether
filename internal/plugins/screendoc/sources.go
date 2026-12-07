@@ -168,6 +168,13 @@ func (c *compiler) sources(doc map[string]any, out *Compiled) {
 			case "deps":
 				// Served by Ether; ignored when copied back in.
 				continue
+			case "paging":
+				if from != FromPlugin {
+					c.fail(ptr+"/paging", "only plugin sources page")
+					continue
+				}
+				src.Paging = c.paging(val, spec["args"], ptr+"/paging", out)
+				continue
 			}
 			as, ok := table[k]
 			if !ok {
@@ -189,6 +196,54 @@ func (c *compiler) sources(doc map[string]any, out *Compiled) {
 		sort.Strings(src.Deps)
 		out.Sources[id] = src
 	}
+}
+
+// paging validates a plugin source's paging declaration: the page param
+// that carries the cursor, the response's item list and its next cursor.
+// The renderer asks for the next page by re-running the source with the
+// cursor param set; Ether only checks the names line up.
+func (c *compiler) paging(val any, args any, ptr string, out *Compiled) *Paging {
+	m, ok := val.(map[string]any)
+	if !ok {
+		c.fail(ptr, "must be an object with cursorParam, itemsKey and nextKey")
+		return nil
+	}
+	names := map[string]string{}
+	for _, k := range []string{"cursorParam", "itemsKey", "nextKey"} {
+		s, _ := m[k].(string)
+		if !paramNameRe.MatchString(s) {
+			c.fail(ptr+"/"+k, "is required: a camelCase name")
+			continue
+		}
+		names[k] = s
+	}
+	for k := range m {
+		if _, known := names[k]; !known && k != "cursorParam" && k != "itemsKey" && k != "nextKey" {
+			c.fail(ptr+"/"+escapePointer(k), "paging takes no %q field", k)
+		}
+	}
+	if len(names) != 3 {
+		return nil
+	}
+	cursor := names["cursorParam"]
+	if p, declared := out.Params[cursor]; !declared || p.Type != "string" {
+		c.fail(ptr+"/cursorParam", "must name a declared string param")
+		return nil
+	}
+	hole := "{param." + cursor + "}"
+	used := false
+	if obj, ok := args.(map[string]any); ok {
+		for _, v := range obj {
+			if s, _ := v.(string); s == hole {
+				used = true
+			}
+		}
+	}
+	if !used {
+		c.fail(ptr+"/cursorParam", "the source's args must pass %s", hole)
+		return nil
+	}
+	return &Paging{CursorParam: cursor, ItemsKey: names["itemsKey"], NextKey: names["nextKey"]}
 }
 
 func (c *compiler) arg(from string, as argSpec, val any, ptr string, deps map[string]bool, out *Compiled) any {
@@ -377,6 +432,9 @@ func sourcesWire(c *Compiled) map[string]any {
 		}
 		if s.Lazy {
 			m["lazy"] = true
+		}
+		if s.Paging != nil {
+			m["paging"] = map[string]any{"cursorParam": s.Paging.CursorParam, "itemsKey": s.Paging.ItemsKey, "nextKey": s.Paging.NextKey}
 		}
 		deps := make([]string, 0, len(s.Deps))
 		for _, d := range s.Deps {

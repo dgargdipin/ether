@@ -216,12 +216,15 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 // sharedHandler chooses the longest mounted path, leaving the owner console
 // and Plex's root handler to the app's main mux.
 func (m *frontendListeners) sharedHandler(path string) http.Handler {
+	mount, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
 	m.mu.Lock()
 	var chosen frontend.Protocol
 	var matchedPrefix string
 	for id, running := range m.running {
 		for _, prefix := range running.sharedPrefixes {
-			if (path == prefix || strings.HasPrefix(path, prefix+"/")) && len(prefix) > len(matchedPrefix) {
+			// Match Emby's mount with the same case handling as its protocol router.
+			if (path == prefix || strings.HasPrefix(path, prefix+"/") ||
+				prefix == "/emby" && strings.EqualFold(mount, "emby")) && len(prefix) > len(matchedPrefix) {
 				chosen, matchedPrefix = id, prefix
 			}
 		}

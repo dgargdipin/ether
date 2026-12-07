@@ -24,9 +24,15 @@ type warmPickKey struct {
 }
 
 func recentWarmKey(req core.ResolveRequest) (warmPickKey, bool) {
+	if req.Prefer != "" || len(req.Exclude) != 0 || len(req.ExcludeReleases) != 0 {
+		return warmPickKey{}, false
+	}
+	return playPickKey(req)
+}
+
+func playPickKey(req core.ResolveRequest) (warmPickKey, bool) {
 	if req.User == nil || req.User.ID <= 0 || req.Client.ClientID == "" ||
-		req.Client.Download || req.Prefer != "" || req.PreferredOnly || req.PreferVideoCodec != "" ||
-		len(req.Exclude) != 0 || len(req.ExcludeReleases) != 0 ||
+		req.Client.Download || !core.IsAutoVersionSelector(req.Prefer) || req.PreferredOnly || req.PreferVideoCodec != "" ||
 		req.Client.BroadcastBitrateKbps > 0 || req.Client.BroadcastReadyRelease != "" {
 		return warmPickKey{}, false
 	}
@@ -34,19 +40,20 @@ func recentWarmKey(req core.ResolveRequest) (warmPickKey, bool) {
 }
 
 type recentWarmPick struct {
-	release  core.Release
-	nzb      []byte
-	verified bool
-	expires  time.Time
+	release    core.Release
+	nzb        []byte
+	verified   bool
+	optimistic bool
+	expires    time.Time
 }
 
-func (s *Service) rememberWarmPick(key warmPickKey, res *core.Resolution, unverified bool) {
+func (s *Service) rememberWarmPick(key warmPickKey, res *core.Resolution, unverified, optimistic bool) {
 	if res == nil || res.Release.Protocol != core.ProtocolUsenet || res.Release.ID == "" ||
-		(!res.HealthVerified && !unverified) || len(res.NZB) == 0 || len(res.NZB) > maxRecentWarmNZB {
+		(!res.HealthVerified && !unverified && !optimistic) || len(res.NZB) == 0 || len(res.NZB) > maxRecentWarmNZB {
 		return
 	}
 	now := s.now()
-	pick := recentWarmPick{release: res.Release, nzb: bytes.Clone(res.NZB), verified: res.HealthVerified, expires: now.Add(recentWarmPickTTL)}
+	pick := recentWarmPick{release: res.Release, nzb: bytes.Clone(res.NZB), verified: res.HealthVerified, optimistic: optimistic, expires: now.Add(recentWarmPickTTL)}
 	pick.release.Fallbacks = nil
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -55,6 +62,16 @@ func (s *Service) rememberWarmPick(key warmPickKey, res *core.Resolution, unveri
 	}
 	boundMap(s.recentWarmPicks, maxRecentWarmPicks, func(p recentWarmPick) bool { return !now.Before(p.expires) })
 	s.recentWarmPicks[key] = pick
+}
+
+func (s *Service) peekWarmPick(key warmPickKey) recentWarmPick {
+	s.mu.RLock()
+	pick := s.recentWarmPicks[key]
+	s.mu.RUnlock()
+	if !s.now().Before(pick.expires) {
+		return recentWarmPick{}
+	}
+	return pick
 }
 
 func (s *Service) takeWarmPick(key warmPickKey) recentWarmPick {
@@ -84,7 +101,7 @@ func (s *Service) reuseWarmPick(ctx context.Context, key warmPickKey, ranked []c
 		return nil
 	}
 	pick := s.takeWarmPick(key)
-	if len(pick.nzb) == 0 || s.recentlyFailedRelease(pick.release) || s.isBadRelease(pick.release) ||
+	if !rememberedVersionEligible(core.Protocol(key.surface), pick.release) || len(pick.nzb) == 0 || pick.optimistic || s.recentlyFailedRelease(pick.release) || s.isBadRelease(pick.release) ||
 		(pick.verified && s.readyPeer(ranked) >= 0) {
 		return nil
 	}
@@ -113,4 +130,53 @@ func (s *Service) reuseWarmPick(ctx context.Context, key warmPickKey, ranked []c
 		return s.acceptResolution(ctx, key.title, ranked, i, pick.nzb, tr)
 	}
 	return nil
+}
+
+// reuseVerifiedPlay admits the preceding Play's exact NZB after its optimistic
+// check has populated the verification cache. Re-rank with the current request
+// so changed policy, client limits, and playback exclusions still apply.
+func (s *Service) reuseVerifiedPlay(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, prepared *core.Resolution, pick recentWarmPick, trace *Trace) *core.Resolution {
+	// A single verified release cannot establish the best mobile quality.
+	if mobileAuto(req.Client) {
+		return nil
+	}
+	if prepared != nil && prepared.Title == req.Title.Key && len(prepared.NZB) > 0 &&
+		s.now().Before(prepared.ResolvedAt.Add(recentWarmPickTTL)) {
+		pick = recentWarmPick{release: prepared.Release, nzb: prepared.NZB}
+	} else if !pick.optimistic {
+		return nil
+	}
+	if !rememberedVersionEligible(req.Client.Protocol, pick.release) {
+		return nil
+	}
+	if pick.release.Protocol != core.ProtocolUsenet || len(pick.nzb) == 0 ||
+		pick.release.OpensOnDemand() || usesPluginRanking(profile) ||
+		s.recentlyFailedRelease(pick.release) || s.isBadRelease(pick.release) ||
+		!s.recentlyVerifiedKeys(ctx, s.allVerificationKeys(pick.release)) {
+		return nil
+	}
+	if rel, key, ok := s.LookupReleaseMeta(pick.release.ID); ok &&
+		(key != req.Title.Key || rel.IndexerID != pick.release.IndexerID ||
+			rel.NZBURL != pick.release.NZBURL || rel.NZBRef != pick.release.NZBRef ||
+			rel.SourceHash != "" && pick.release.SourceHash != "" && rel.SourceHash != pick.release.SourceHash) {
+		return nil
+	}
+	local := *trace
+	local.Candidates = nil
+	core.NotePrivate(ctx, []core.Release{pick.release})
+	ranked, _, err := s.rankCandidatesLocal(core.WithLocalResponse(ctx), req, search, profile, []core.Release{pick.release}, &local, "", false)
+	if err != nil || len(ranked) == 0 {
+		return nil
+	}
+	c := ranked[0]
+	if c.identityWeak || c.identityConflict || c.audioUnverified || !pick.matches(c.rel) ||
+		s.checkReleaseChoice(ctx, c.rel, pick.nzb) != nil || ctx.Err() != nil {
+		return nil
+	}
+	ct := &local.Candidates[c.trace]
+	ct.HealthChecked, ct.Healthy = true, true
+	ct.Reason = "reused verified play selection"
+	*trace = local
+	trace.Discovery = append(trace.Discovery, DiscoveryTrace{Path: "verified-play", Count: 1})
+	return s.acceptResolution(ctx, req.Title.Key, ranked, 0, bytes.Clone(pick.nzb), trace)
 }

@@ -368,7 +368,8 @@ func (s *Service) ViewerChoiceSummary(_ context.Context, viewer *core.Viewer, ti
 		active := !s.isBadRelease(vc.Release) && !s.recentlyFailedRelease(vc.Release) && !s.rejectedFor(title.Key, vc.Release)
 		label := VersionProfileLabel(vc.Profile)
 		if label == "" || releaseparse.DiscSourceLabel(vc.Release, "") != "" {
-			label = releaseparse.VersionQualityLabel(vc.Release)
+			media, _ := s.probedMediaFor(vc.Release)
+			label = releaseparse.VersionQualityLabel(vc.Release, media)
 		}
 		return &core.ViewerChoiceSummary{
 			Scope:     "title",
@@ -405,7 +406,7 @@ func (s *Service) MatchViewerChoice(userID int64, title *core.Title, releases []
 	if vc, ok := s.ViewerChoiceFor(userID, title.Key); ok && vc.Scope == "title" && vc.Release.ID != "" {
 		if !s.isBadRelease(vc.Release) && !s.recentlyFailedRelease(vc.Release) && !s.rejectedFor(title.Key, vc.Release) {
 			for i, rel := range releases {
-				if rel.ID == vc.Release.ID && !s.isBadRelease(rel) && !s.recentlyFailedRelease(rel) && !s.rejectedFor(title.Key, rel) {
+				if rel.ID == vc.Release.ID && !s.stereoRelease(rel) && !s.isBadRelease(rel) && !s.recentlyFailedRelease(rel) && !s.rejectedFor(title.Key, rel) {
 					return i, "title"
 				}
 			}
@@ -415,7 +416,7 @@ func (s *Service) MatchViewerChoice(userID int64, title *core.Title, releases []
 		if sk := showKeyForTitle(title); sk.Valid() {
 			if vc, ok := s.ViewerChoiceFor(userID, sk); ok && vc.Scope == "show" {
 				for i, rel := range releases {
-					if s.isBadRelease(rel) || s.recentlyFailedRelease(rel) || s.rejectedFor(title.Key, rel) {
+					if s.stereoRelease(rel) || s.isBadRelease(rel) || s.recentlyFailedRelease(rel) || s.rejectedFor(title.Key, rel) {
 						continue
 					}
 					if s.profileMatchesRelease(vc.Profile, rel) {
@@ -436,7 +437,10 @@ func (s *Service) viewerTitleChoiceForResolve(req core.ResolveRequest, exclude m
 		return nil
 	}
 	vc, ok := s.ViewerChoiceFor(req.User.ID, req.Title.Key)
-	if !ok || vc.Scope != "title" || vc.Release.ID == "" {
+	if !ok || vc.Scope != "title" || vc.Release.ID == "" || s.stereoRelease(vc.Release) {
+		return nil
+	}
+	if !rememberedVersionEligible(req.Client.Protocol, vc.Release) {
 		return nil
 	}
 	if exclude[vc.Release.ID] || excludedByRelease(req.ExcludeReleases, vc.Release) || s.isBadRelease(vc.Release) || s.recentlyFailedRelease(vc.Release) || s.rejectedFor(req.Title.Key, vc.Release) {
@@ -494,13 +498,17 @@ func (s *Service) viewerChoiceFlightKey(req core.ResolveRequest) string {
 	return ""
 }
 
-func (s *Service) matchShowChoiceCandidates(vc *ViewerChoice, cands []candidate) []candidate {
+func rememberedVersionEligible(protocol core.Protocol, r core.Release) bool {
+	return protocol != "vela" || releaseparse.DiscBackupFormat(r.Name) == ""
+}
+
+func (s *Service) matchShowChoiceCandidates(vc *ViewerChoice, cands []candidate, protocol core.Protocol) []candidate {
 	if vc == nil || len(cands) == 0 {
 		return nil
 	}
 	var out []candidate
 	for _, c := range cands {
-		if s.isBadRelease(c.rel) || s.recentlyFailedRelease(c.rel) {
+		if !rememberedVersionEligible(protocol, c.rel) || s.isBadRelease(c.rel) || s.recentlyFailedRelease(c.rel) {
 			continue
 		}
 		if s.profileMatchesRelease(vc.Profile, c.rel) {
@@ -607,15 +615,40 @@ func (s *Service) SetLocalCacheLookup(fn func(releaseID string) bool) {
 	s.cfgMu.Unlock()
 }
 
-func (s *Service) classifyVariantAvailability(ctx context.Context, titleKey core.RatingKey, rel core.Release, info core.MediaInfo, placeholder, searchWarm bool) (core.VersionAvailability, string) {
+// VersionSourceUnavailable checks only recorded failures and rejections.
+func (s *Service) VersionSourceUnavailable(titleKey core.RatingKey, rel core.Release) bool {
+	if rel.ID == "" {
+		return false
+	}
+	if s.isBadRelease(rel) || s.recentlyFailedRelease(rel) {
+		return true
+	}
+	key := versionSourceKey(titleKey, rel.ID)
+	return titleKey.Valid() && (s.rejectedFor(titleKey, rel) || s.recentlyFailedHealth(key) || s.recentlyFailedGrabKey(key))
+}
+
+func versionSourceKey(titleKey core.RatingKey, releaseID string) string {
+	return fmt.Sprintf("version:%d:%s", titleKey, releaseID)
+}
+
+func (s *Service) classifyVariantAvailability(ctx context.Context, titleKey core.RatingKey, rel core.Release, placeholder, searchWarm bool) (core.VersionAvailability, string) {
 	if placeholder {
 		if searchWarm {
 			return core.VersionUnavailable, "No matching release found"
 		}
 		return core.VersionFetch, ""
 	}
-	if s.isBadRelease(rel) || s.recentlyFailedRelease(rel) || (titleKey.Valid() && s.rejectedFor(titleKey, rel)) {
+	if s.VersionSourceUnavailable(titleKey, rel) {
 		return core.VersionUnavailable, "Release is unavailable"
+	}
+	confirmFile := releaseparse.TorrentNeedsFileCacheConfirmation(rel)
+	if confirmFile {
+		s.route.mu.Lock()
+		signals, ok := s.route.signals.(interface{ KnownCachedRelease(core.Release) bool })
+		s.route.mu.Unlock()
+		if !ok || !signals.KnownCachedRelease(rel) {
+			return core.VersionFetch, "May need to fetch before playback"
+		}
 	}
 	s.cfgMu.RLock()
 	hasLocal := s.localCacheHas
@@ -623,7 +656,7 @@ func (s *Service) classifyVariantAvailability(ctx context.Context, titleKey core
 	if hasLocal != nil && hasLocal(rel.ID) {
 		return core.VersionInstant, ""
 	}
-	if s.knownCached(rel) || s.recentlyVerified(ctx, rel.ID) || (!info.Estimated && len(info.Streams) > 0) {
+	if confirmFile || s.knownCached(rel) || s.recentlyVerified(ctx, rel.ID) {
 		return core.VersionCached, ""
 	}
 	if rel.Protocol == core.ProtocolTorrent {

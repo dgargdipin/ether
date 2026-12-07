@@ -63,9 +63,10 @@ func (s *Service) appendVisibilityForViewer(ctx context.Context, where *strings.
 
 // PreviewVisibility aggregates in the indexed item store and fetches at most
 // twelve examples per side. It never projects or loads the whole library.
-func (s *Service) PreviewVisibility(ctx context.Context, lib core.LibraryID, specs []core.LibraryExclusion, fallback string) (any, error) {
+func (s *Service) PreviewVisibility(ctx context.Context, library core.Library, specs []core.LibraryExclusion, fallback string) (any, error) {
+	lib := library.ID
 	keptSpecs, keptIndices := libraryfilter.PreviewableRules(specs)
-	policy, err := s.CompilePolicy(ctx, lib, keptSpecs, fallback)
+	policy, err := s.PreviewPolicy(ctx, library, keptSpecs, fallback)
 	if err != nil {
 		return nil, err
 	}
@@ -76,6 +77,9 @@ func (s *Service) PreviewVisibility(ctx context.Context, lib core.LibraryID, spe
 	level := ""
 	if len(rec.Decl.Levels) > 0 {
 		level = rec.Decl.Levels[0].Key
+		if rec.Decl.Library.CatalogueField != "" {
+			level = rec.Decl.Levels[len(rec.Decl.Levels)-1].Key
+		}
 	}
 	hidden, err := s.Browse(ctx, BrowseQuery{LibraryID: lib, Level: level, Policy: policy, Hidden: true, Limit: 12})
 	if err != nil {
@@ -107,7 +111,9 @@ func (s *Service) PreviewVisibility(ctx context.Context, lib core.LibraryID, spe
 		for i := range values {
 			dest[i] = &values[i]
 		}
-		if err := s.db.QueryRowContext(ctx, "SELECT "+columns+" FROM plugin_items i WHERE i.library_id=? AND i.level=?", args...).Scan(dest...); err != nil {
+		scope, scopeArgs := policy.PluginCatalogueScope()
+		args = append(args, scopeArgs...)
+		if err := s.db.QueryRowContext(ctx, "SELECT "+columns+" FROM plugin_items i WHERE i.library_id=? AND i.level=? AND ("+scope+")", args...).Scan(dest...); err != nil {
 			return nil, err
 		}
 		for i, orig := range keptIndices {
@@ -172,14 +178,40 @@ func (s *Service) ConsoleHasVisible(ctx context.Context, lib core.Library, level
 }
 
 func (s *Service) LibraryPolicy(ctx context.Context, lib core.Library) (*libraryfilter.Filter, error) {
-	if len(lib.Rules) == 0 && lib.VisibilityDefault != "hide" {
+	var keys []string
+	for _, source := range lib.Sources {
+		if key, ok := core.PluginCatalogueSourceKey(source, lib.PluginID, lib.KindKey); ok {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 && len(lib.Rules) == 0 && (lib.VisibilityDefault == "" || lib.VisibilityDefault == "show") {
 		return nil, nil
 	}
 	f, err := s.CompilePolicy(ctx, lib.ID, lib.Rules, lib.VisibilityDefault)
-	if err == nil && core.DiscoveryRulesWaived(ctx) {
+	if err != nil {
+		return nil, err
+	}
+	if len(keys) > 0 {
+		rec, err := s.GetKindByLibrary(ctx, lib.ID)
+		if err != nil {
+			return nil, err
+		}
+		if field := rec.Decl.Library.CatalogueField; field != "" {
+			f = f.WithPluginCatalogues(field, keys)
+		}
+	}
+	if core.DiscoveryRulesWaived(ctx) {
 		f = f.ForSearch()
 	}
-	return f, err
+	return f, nil
+}
+
+// PreviewPolicy applies draft rules within the selected catalogue pool.
+func (s *Service) PreviewPolicy(ctx context.Context, lib core.Library, specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	lib.Rules = specs
+	lib.VisibilityDefault = fallback
+	policy, err := s.LibraryPolicy(ctx, lib)
+	return policy.ForPluginCataloguePreview(), err
 }
 
 func (s *Service) ItemHidden(ctx context.Context, lib core.Library, ref core.ItemRef) (bool, error) {

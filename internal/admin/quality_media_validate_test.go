@@ -85,7 +85,7 @@ func TestValidateConfigAfterUpgradingDanglingQualityRules(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cfg := store.Get()
+			cfg := store.Clone()
 			cfg.Quality.Profiles[0].MinHeight = 1080
 			if errs := ValidateConfig(cfg); len(errs) != 0 {
 				t.Fatalf("saving edited profile failed validation: %v", errs)

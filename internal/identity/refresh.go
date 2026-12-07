@@ -101,6 +101,8 @@ func (g *Grants) IssueRefresh(ctx context.Context, surface, access string, devic
 // Refresh rotates a family atomically. Replaying a consumed token revokes the
 // family and its current access grant. Clients must serialize refreshes and
 // must not retry an already successful rotation with the previous token.
+// The new grant records the refreshing client's version, so an upgraded app
+// is not reported as the build that first signed in.
 func (g *Grants) Refresh(ctx context.Context, surface, token string, device core.Device) (string, string, error) {
 	old, ok := refreshHash(token)
 	if !ok || surface == "" || surface == SurfaceOwnerAPI {
@@ -166,7 +168,7 @@ func (g *Grants) Refresh(ctx context.Context, surface, token string, device core
 	if _, e = tx.ExecContext(ctx, `UPDATE identity_grants SET revoked=1 WHERE hash=? AND surface<>'owner-api'`, oldAccess); e != nil {
 		return "", "", e
 	}
-	res, e := tx.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,identity_id,surface,device_id,client,product,version,created,last_used,expires) SELECT ?,g.viewer_id,g.identity_id,g.surface,g.device_id,g.client,g.product,g.version,?,?,? FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id WHERE g.hash=? AND g.viewer_id=? AND g.surface<>'owner-api' AND u.active=1 AND (u.origin<>'dlna_guest' OR g.surface='dlna')`, ah, now, now, now+g.ttl.Milliseconds(), oldAccess, memberID)
+	res, e := tx.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,identity_id,surface,device_id,client,product,version,created,last_used,expires) SELECT ?,g.viewer_id,g.identity_id,g.surface,g.device_id,COALESCE(NULLIF(?,''),g.client),COALESCE(NULLIF(?,''),g.product),COALESCE(NULLIF(?,''),g.version),?,?,? FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id WHERE g.hash=? AND g.viewer_id=? AND g.surface<>'owner-api' AND u.active=1 AND (u.origin<>'dlna_guest' OR g.surface='dlna')`, ah, device.Client, device.Product, device.Version, now, now, now+g.ttl.Milliseconds(), oldAccess, memberID)
 	if e != nil {
 		return "", "", e
 	}

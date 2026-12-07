@@ -167,3 +167,12 @@ func (s *Session) retryQSVLocked(r *run) bool {
 	}
 	return true
 }
+
+// qsvSoftwareFilterInput selects the proven Intel decoder when the video
+// filter chain consumes system-memory frames.
+func qsvSoftwareFilterInput(route string) []string {
+	if route == "d3d11va" {
+		return []string{"-init_hw_device", intelD3D11Device, "-hwaccel", "d3d11va", "-hwaccel_device", "dx"}
+	}
+	return []string{"-hwaccel", "qsv"}
+}

@@ -27,11 +27,11 @@ func init() {
 		ON collections_specs (id) WHERE `+groupedSpecsPostgres+`;`)
 }
 
-// visitOwnedSpecs reads enabled candidates in indexed display order.
-func (s *Service) visitCollectionSpecs(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, publishedOnly bool, visit func(*specRow) (bool, error)) (bool, error) {
+// visitOwnedSpecs reads browse candidates in indexed display order.
+func (s *Service) visitCollectionSpecs(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, sharedOnly bool, visit func(*specRow) (bool, error)) (bool, error) {
 
 	var userID int64
-	if user != nil && !publishedOnly {
+	if user != nil && !sharedOnly {
 		userID = user.ID
 	}
 	var pivotBuiltin int
@@ -65,7 +65,7 @@ func (s *Service) visitCollectionSpecs(ctx context.Context, user *core.User, typ
 		}
 		for {
 			rows, err := s.db.QueryContext(ctx, `SELECT `+specCols+`,browse_anchor,browse_rank FROM collections_specs
-				WHERE enabled=1 AND builtin=? AND (browse_anchor,browse_rank,id)>(?,?,?)
+				WHERE builtin=? AND (browse_anchor,browse_rank,id)>(?,?,?)
 				AND (owner_user_id=0 OR owner_user_id=?)
 				AND (browse_mode<0 OR (browse_mode>0 AND (?='' OR browse_type IN (?, 'mixed'))))
 				ORDER BY browse_anchor,browse_rank,id LIMIT ?`, builtin, afterAnchor, afterRank, afterID, userID, typ, typ, batchSize)

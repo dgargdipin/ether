@@ -98,6 +98,12 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 		}
 		return variants.Get(title, language)
 	}
+	source.CachedVariants = func(title *core.Title, language string) (*frontend.ArtworkImages, bool) {
+		if !a.catalog.TMDBConfigured() || !hasTMDBArtwork(title) {
+			return nil, false
+		}
+		return a.tmdb.CachedArtworkVariants(title, language)
+	}
 	source.Generated = a.titlePosters()
 	source.Collages = &artworkservice.LibraryCollageCache{Dir: filepath.Join(a.opts.DataDir, "cache", "library-collages")}
 	// source.Read binds a copy of source: everything Read uses is set above.

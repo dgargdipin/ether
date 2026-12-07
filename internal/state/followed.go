@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -53,21 +54,25 @@ func (s *State) CalendarFollowed(ctx context.Context, userID int64, keys []core.
 	out := make(map[core.RatingKey]bool)
 	for start := 0; start < len(keys); start += 100 {
 		batch := keys[start:min(start+100, len(keys))]
-		query := ""
-		var args []any
-		for _, key := range batch {
+		values := make([]string, len(batch))
+		args := make([]any, 0, 3*len(batch)+1)
+		for i, key := range batch {
 			first, last := key, key
 			if key.Kind() == core.KindShow {
 				first = core.EpisodeKey(key.TMDB(), 1, 1) - 10_001
 				last = first + 9_999_999
 			}
-			if query != "" {
-				query += " UNION ALL "
-			}
-			query += "SELECT CAST(? AS BIGINT) WHERE EXISTS (SELECT 1 FROM state_watch WHERE user_id=? AND rating_key BETWEEN ? AND ? AND (view_count>0 OR view_offset_ns>0))"
-			args = append(args, int64(key), userID, int64(first), int64(last))
+			values[i] = "(CAST(? AS BIGINT),CAST(? AS BIGINT),CAST(? AS BIGINT))"
+			args = append(args, int64(key), int64(first), int64(last))
 		}
-		rows, err := s.db.QueryContext(ctx, query, args...)
+		args = append(args, userID)
+		// Use one indexed existence check per candidate without compiling a
+		// separate SELECT and state_watch subquery for each range.
+		rows, err := s.db.QueryContext(ctx, `WITH candidate_ranges(key, first_key, last_key) AS (VALUES `+strings.Join(values, ",")+`)
+			SELECT c.key FROM candidate_ranges c WHERE EXISTS (
+				SELECT 1 FROM state_watch w WHERE w.user_id=? AND w.rating_key BETWEEN c.first_key AND c.last_key
+				  AND (w.view_count>0 OR w.view_offset_ns>0) LIMIT 1 OFFSET 0
+			)`, args...)
 		if err != nil {
 			return nil, err
 		}

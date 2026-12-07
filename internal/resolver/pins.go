@@ -6,14 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // Owner pins
@@ -70,6 +74,138 @@ type Pin struct {
 
 func pinnableKey(k core.RatingKey) bool {
 	return k.Valid() && (k.Kind() == core.KindMovie || k.Kind() == core.KindEpisode)
+}
+
+// infoHashRelease builds a torrent release from a normalized 40-char hex or
+// 32-char base32 BitTorrent v1 info hash without making any network call. No
+// URL, magnet or tracker is ever read from caller input; Ether constructs a
+// bare magnet from the hash alone.
+func (s *Service) infoHashRelease(ctx context.Context, key core.RatingKey, t *core.Title, rawHash, rawName string) (core.Release, bool) {
+	hash := pinInfoHash(rawHash)
+	if hash == "" {
+		return core.Release{}, false
+	}
+	name := strings.TrimSpace(rawName)
+	var size int64
+	if name == "" && s != nil && s.vault != nil {
+		if e, err := s.vault.Entry(ctx, vault.TorrentKey(hash)); err == nil && e.Name != "" && newznab.NormalizeInfoHash(e.Name) == "" {
+			name = e.Name
+			if key.Kind() != core.KindEpisode {
+				size = e.Size
+			}
+		}
+	}
+	var info core.ReleaseInfo
+	if name != "" && newznab.NormalizeInfoHash(name) == "" {
+		info = releaseparse.Parse(name)
+	} else {
+		name = hash
+	}
+	baseID := "btih:" + hash
+	rel := core.Release{
+		ID:        baseID,
+		GUID:      "urn:btih:" + hash,
+		Indexer:   "Info hash",
+		Protocol:  core.ProtocolTorrent,
+		InfoHash:  hash,
+		MagnetURL: newznab.BareMagnet(hash),
+		Name:      name,
+		Size:      size,
+		Info:      info,
+	}
+	targetTitle := t
+	if targetTitle == nil && key.Kind() == core.KindEpisode {
+		targetTitle = &core.Title{
+			Key:     key,
+			Type:    core.TypeEpisode,
+			Season:  key.Season(),
+			Episode: key.Episode(),
+		}
+	}
+	if targetTitle != nil && s != nil {
+		sreq := s.cachedSearchRequest(targetTitle)
+		rel = withTarget(rel, sreq)
+		if key.Kind() == core.KindEpisode {
+			var target core.ReleaseTarget
+			if rel.Target != nil {
+				target = *rel.Target
+			} else {
+				target = core.ReleaseTarget{Season: sreq.Season, Episode: sreq.Episode}
+			}
+			target.PackID = baseID
+			rel.Target = &target
+			rel.ID = core.TargetReleaseID(baseID, target)
+		}
+	}
+	return rel, true
+}
+
+// learnPinnedReleaseFile fills size, file name, and (when the pin only had a
+// bare info hash) the release name and parsed info once a debrid payload is
+// resolved during playback or an on-demand health check.
+func (s *Service) learnPinnedReleaseFile(ctx context.Context, key core.RatingKey, rel core.Release, payload []byte) core.Release {
+	p, err := debrid.DecodePayload(payload)
+	if err != nil {
+		return rel
+	}
+	if rel.Size <= 0 && p.Size > 0 {
+		rel.Size = p.Size
+	}
+	fileName := p.Name()
+	if fileName == "." || fileName == "/" {
+		fileName = ""
+	}
+	if rel.FileName == "" && fileName != "" {
+		rel.FileName = fileName
+	}
+	if newznab.NormalizeInfoHash(rel.Name) != "" && fileName != "" {
+		stem := strings.TrimSuffix(fileName, path.Ext(fileName))
+		if stem != "" && newznab.NormalizeInfoHash(stem) == "" {
+			rel.Name = stem
+			rel.Info = releaseparse.Parse(stem)
+		}
+	}
+	if s == nil || key == 0 || rel.ID == "" {
+		return rel
+	}
+	s.con.mu.Lock()
+	pin, ok := s.con.pins[key]
+	if !ok || pin.Release.ID != rel.ID {
+		s.con.mu.Unlock()
+		return rel
+	}
+	changed := false
+	if pin.Release.Size <= 0 && rel.Size > 0 {
+		pin.Release.Size = rel.Size
+		changed = true
+	}
+	if pin.Release.FileName == "" && rel.FileName != "" {
+		pin.Release.FileName = rel.FileName
+		changed = true
+	}
+	if newznab.NormalizeInfoHash(pin.Release.Name) != "" && newznab.NormalizeInfoHash(rel.Name) == "" {
+		pin.Release.Name = rel.Name
+		pin.Release.Info = rel.Info
+		changed = true
+	}
+	if changed {
+		s.con.pins[key] = pin
+	}
+	s.con.mu.Unlock()
+	if changed && s.db != nil && ctx.Value(speculativeHealthKey{}) == nil {
+		s.persistBookkeeping(ctx, func(ctx context.Context) {
+			raw, err := json.Marshal(pin.Release)
+			if err != nil {
+				return
+			}
+			if _, err := s.db.ExecContext(ctx,
+				`UPDATE resolver_pins SET release_json=? WHERE rating_key=? AND release_id=? AND pinned_at=?`,
+				string(raw), int64(key), pin.Release.ID, pin.PinnedAt.Unix()); err == nil {
+				s.notifyPin(key)
+			}
+		})
+	}
+	return rel
 }
 
 // Pin pins rel to a movie or episode, replacing any earlier pin. The full
@@ -372,6 +508,8 @@ func (s *Service) pinForResolve(req core.ResolveRequest) (*Pin, string) {
 		return nil, ""
 	}
 	switch {
+	case !(req.PreferredOnly && req.Prefer == p.Release.ID) && s.stereoRelease(p.Release):
+		return nil, "skipped: 3D copies require Play Version"
 	case req.Prefer != "" && req.Prefer != p.Release.ID && !autoVersion(req.Prefer):
 		return nil, "skipped: viewer picked another version"
 	case p.Fallback && req.Prefer != "" && !autoVersion(req.Prefer):
@@ -410,12 +548,9 @@ func (s *Service) PinnedReleaseID(req core.ResolveRequest) string {
 // not blocklisted, not inside the brief failed-health window and not rejected
 // for the title. Playback resolves an eligible preference before reusing warm
 // or remembered sources and before racing alternates; once it is excluded or
-// ineligible, ordinary choices are admitted. A viewer title choice keeps its
-// precedence. A viewer show choice does not hide the preference: Resolve uses
-// the preference whenever that choice matches no candidate, and a session the
-// show choice put elsewhere is not on its preference, so it never returns to it.
+// ineligible, ordinary choices are admitted.
 func (s *Service) PreferredRelease(req core.ResolveRequest) (string, bool) {
-	if req.Title == nil || s.viewerTitleChoiceForResolve(req, nil) != nil {
+	if req.Title == nil {
 		return "", false
 	}
 	pin, _ := s.pinForResolve(req)
@@ -437,13 +572,6 @@ func (s *Service) preferenceEligible(key core.RatingKey, rel core.Release) bool 
 // matches no candidate leaves the pin in charge, so it keeps the pin here, as
 // does a viewer title choice the request excludes.
 func (s *Service) pinFlightKey(req core.ResolveRequest) string {
-	exclude := make(map[string]bool, len(req.Exclude))
-	for _, id := range req.Exclude {
-		exclude[id] = true
-	}
-	if s.viewerTitleChoiceForResolve(req, exclude) != nil {
-		return ""
-	}
 	pin, _ := s.pinForResolve(req)
 	switch {
 	case pin == nil:
@@ -483,11 +611,11 @@ func (s *Service) pinRejectReason(rel core.Release, sreq core.SearchRequest, _ c
 // among them.
 func withRelease(results []core.Release, rel core.Release) []core.Release {
 	for _, r := range results {
-		if r.ID == rel.ID {
+		if r.ID == rel.ID || (rel.ContentID != "" && r.ContentID == rel.ContentID) {
 			return results
 		}
 	}
-	if rel.Info.Title == "" && rel.Info.Height == 0 && rel.Info.Source == core.SourceUnknown {
+	if rel.Info.Title == "" && rel.Info.Height == 0 && rel.Info.Source == core.SourceUnknown && newznab.NormalizeInfoHash(rel.Name) == "" {
 		rel.Info = releaseparse.Parse(rel.Name)
 	}
 	return append(results, rel)
@@ -582,4 +710,20 @@ func (s *Service) TitlePinsRebound(ctx context.Context, keys []core.RatingKey) {
 		s.reloadPin(ctx, key)
 		s.notifyPin(key)
 	}
+}
+
+// pinInfoHash accepts what owners paste: a hex or base32 info hash, a
+// urn:btih: reference, or a whole magnet link.
+func pinInfoHash(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if h := newznab.NormalizeInfoHash(raw); h != "" {
+		return h
+	}
+	if h := newznab.InfoHashFromMagnet(raw); h != "" {
+		return newznab.NormalizeInfoHash(h)
+	}
+	if len(raw) > len("urn:btih:") && strings.EqualFold(raw[:len("urn:btih:")], "urn:btih:") {
+		return newznab.NormalizeInfoHash(raw[len("urn:btih:"):])
+	}
+	return ""
 }

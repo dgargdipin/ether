@@ -12,24 +12,29 @@ import (
 // These versions identify the announced candidate, not the frozen delivered
 // fixture. Keep the latter at 9503; every transition is applied by the binary.
 var prismCandidateMigrations = map[string]int{
-	"sessions":              11,
-	"sessions_samples":      1,
-	"viewer_policy":         9,
-	"availability":          7,
-	"availability_gate":     3,
-	"newznab":               9,
-	"newznab_limits":        2,
-	"newznab_usage":         2,
-	"capability_tickets":    1,
-	"capability_headers":    3,
-	"frontend_image_grants": 8,
-	"frontend_tickets":      3,
-	"experience_receipts":   5,
-	"handle_reservations":   2,
-	"plexwatch":             7,
-	"state_plexwatch":       6,
-	"watchsend":             2,
-	"plexmeta":              2,
+	"sessions":                   13,
+	"sessions_samples":           1,
+	"viewer_policy":              10,
+	"collections":                21,
+	"collections_addon_imports":  3,
+	"collections_personal_reads": 1,
+	"personalize":                13,
+	"resolver":                   15,
+	"availability":               7,
+	"availability_gate":          3,
+	"newznab":                    9,
+	"newznab_limits":             2,
+	"newznab_usage":              2,
+	"capability_tickets":         1,
+	"capability_headers":         3,
+	"frontend_image_grants":      8,
+	"frontend_tickets":           3,
+	"experience_receipts":        5,
+	"handle_reservations":        2,
+	"plexwatch":                  7,
+	"state_plexwatch":            6,
+	"watchsend":                  2,
+	"plexmeta":                   2,
 }
 
 func assertPrismCandidateBoundary(t *testing.T) {
@@ -58,9 +63,19 @@ func TestPrismUpgradeCandidateMigrationFailures(t *testing.T) {
 			if component == "availability" {
 				first = 5
 			}
+			if component == "collections" {
+				first = 19
+			}
+			if component == "personalize" {
+				first = 11
+			}
 			for version := first; version <= prismCandidateMigrations[component]; version++ {
 				t.Run(fmt.Sprintf("%s/%s/%d", dialect, component, version), func(t *testing.T) {
-					t.Parallel() // each case owns its database and migration replay
+					// SQLite cases use private files. PostgreSQL migrations
+					// can install extensions shared by the database.
+					if dialect == store.SQLite {
+						t.Parallel()
+					}
 					verifyPrismMigrationFailure(t, dialect, component, version)
 				})
 			}

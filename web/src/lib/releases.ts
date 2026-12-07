@@ -4,7 +4,18 @@ import type { QualityProfile, ResolverTrace, ReleasePreferenceResult } from "./t
 
 /** Release console API (/ether/api/releases): search, pins, blocklist, history. */
 
+export function releaseReasonLabel(reason: string): string {
+  if (
+    reason === "3D copies require Play Version" ||
+    reason === "skipped: 3D copies require Play Version"
+  ) {
+    return t("Choose this 3D copy in Play Version.");
+  }
+  return reason;
+}
+
 export interface ReleaseInfo {
+  stereo3d?: string;
   title?: string;
   edition?: string;
   year?: number;
@@ -29,6 +40,7 @@ export interface Release {
   id: string;
   guid?: string;
   indexer: string;
+  infoHash?: string;
   name: string;
   size: number;
   pubDate: string;
@@ -36,6 +48,12 @@ export interface Release {
   password?: boolean;
   info: ReleaseInfo;
   score: number;
+}
+
+export interface AddedNZB {
+  vaultKey: string;
+  duplicate: boolean;
+  release: Release;
 }
 
 interface FormatMatch {
@@ -98,6 +116,9 @@ export interface Pin {
   upkeepCheckedAt?: string;
 }
 
+export type PinBatchItem =
+  { key: string; releaseId: string } | { key: string; infoHash: string; name?: string };
+
 export interface ConsoleSearch {
   titleKey: string;
   titleName: string;
@@ -159,6 +180,10 @@ export interface BlockEntry {
 }
 
 export interface HistoryRecord {
+  played?: boolean;
+  playbackDevice?: string;
+  playbackReason?: string;
+  kept?: boolean;
   id: number;
   at: string;
   titleKey: string;
@@ -447,6 +472,13 @@ export const releaseConsole = {
         { method: "POST", signal },
       )
     ).items ?? [],
+  addNzb: (key: string, file: File, name?: string) => {
+    const form = new FormData();
+    form.set("key", key);
+    form.set("file", file);
+    if (name?.trim()) form.set("name", name.trim());
+    return apiFetch<AddedNZB>(`${base}/nzb`, { method: "POST", body: form });
+  },
   checkHealth: (releaseId: string, key?: string) =>
     post<HealthResult>("/health", { releaseId, key: key ?? "" }),
   forget: (key: string) => post<{ ok: boolean }>("/forget", { key }),
@@ -454,7 +486,19 @@ export const releaseConsole = {
     (await apiFetch<{ pins: Pin[] | null }>(`${base}/pins`, { signal })).pins ?? [],
   pin: (key: string, releaseId: string, note: string, fallback = false) =>
     post<Pin>("/pins", { key, releaseId, note, fallback }),
-  pinBatch: async (pins: { key: string; releaseId: string }[], note: string, fallback = false) =>
+  pinByHash: (
+    key: string,
+    infoHash: string,
+    opts: { name?: string; note?: string; fallback?: boolean } = {},
+  ) =>
+    post<Pin>("/pins", {
+      key,
+      infoHash: infoHash.trim(),
+      ...(opts.name?.trim() ? { name: opts.name.trim() } : {}),
+      note: opts.note ?? "",
+      fallback: opts.fallback ?? false,
+    }),
+  pinBatch: async (pins: PinBatchItem[], note: string, fallback = false) =>
     (await post<{ pins: Pin[] | null }>("/pins/batch", { pins, note, fallback })).pins ?? [],
   unpin: (key: string) => del(`/pins/${encodeURIComponent(key)}`),
   blocklist: async (
@@ -518,6 +562,55 @@ export const releaseConsole = {
   /** Run the automatic guide sync once and return what it changed. */
   syncQuality: () => post<QualitySyncReport>("/quality/sync", {}),
 };
+
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/**
+ * Normalize a 40-char hex or 32-char base32 BitTorrent v1 info hash, a
+ * urn:btih: reference or a magnet link to lower-case 40-char hex; returns ""
+ * for anything else.
+ */
+export function normalizeInfoHash(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^magnet:/i.test(trimmed)) {
+    const query = trimmed.slice("magnet:".length);
+    for (const xt of new URLSearchParams(query).getAll("xt")) {
+      if (!/^urn:btih:/i.test(xt)) continue;
+      const hash = normalizeBareInfoHash(xt.slice("urn:btih:".length));
+      if (hash) return hash;
+    }
+    return "";
+  }
+  return normalizeBareInfoHash(trimmed.replace(/^urn:btih:/i, ""));
+}
+
+function normalizeBareInfoHash(raw: string): string {
+  const s = raw.trim();
+  if (/^[0-9a-fA-F]{40}$/.test(s)) return s.toLowerCase();
+  if (!/^[A-Za-z2-7]{32}$/.test(s)) return "";
+  const upper = s.toUpperCase();
+  let bits = 0;
+  let value = 0;
+  let hex = "";
+  for (let i = 0; i < upper.length; i++) {
+    const idx = BASE32_ALPHABET.indexOf(upper[i]!);
+    if (idx < 0) return "";
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      hex += ((value >> bits) & 0xff).toString(16).padStart(2, "0");
+    }
+  }
+  return hex.length === 40 ? hex : "";
+}
+
+/** Whether parsed release info has known video/audio quality details. */
+export function hasReleaseQuality(info: ReleaseInfo | undefined): boolean {
+  return Boolean(
+    info && ((info.height ?? 0) > 0 || info.source || info.videoCodec || info.audioCodec),
+  );
+}
 
 /** "WEB-DL 1080p" for an imported quality gate such as "webdl-1080"; DVD has no resolution. */
 export function qualityGateLabel(gate: string): string {

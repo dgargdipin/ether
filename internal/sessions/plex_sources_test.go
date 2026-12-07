@@ -43,7 +43,10 @@ func TestPlexSourcesPreserveBoundedAdmission(t *testing.T) {
 	if err != nil || ps.ID != "picked" || p.admitted != 1 || p.waited != 2 {
 		t.Fatalf("variant admission: %+v %v %+v", ps, err, p)
 	}
-	// A base-only manager intentionally retains automatic fallback.
+	if _, err := source.Prepare(context.Background(), viewer, core.MovieKey(1), caps, "picked", true, time.Second); !errors.Is(err, core.ErrVersionUnavailable) || p.admitted != 1 || p.waited != 2 {
+		t.Fatalf("exact choice fell back to a backend without exact support: %v %+v", err, p)
+	}
+	// A base-only manager retains fallback for soft preferences.
 	source.Playback = struct{ core.Playback }{p}
 	ps, err = source.Prepare(context.Background(), viewer, core.MovieKey(1), caps, "picked", false, time.Second)
 	if err != nil || ps.ID != "auto" || p.admitted != 2 {

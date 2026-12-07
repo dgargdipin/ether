@@ -27,16 +27,23 @@ func TestBundledSidecarStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	var h http.Handler
-	var engine disc.Engine = stream.EngineFactory(
+	navigationChanged := make(chan struct{}, 1)
+	engine := stream.NewEngine(
 		Factory(Config{Bundle: bundle}),
 		stream.WithFFmpegPath(ffmpeg),
 		stream.WithHWAccel("none"),
-	)()
+	)
 	defer engine.Close()
 	state, err := engine.Start(ctx, disc.Disc{
 		Format: disc.BDJ, Context: ctx, Source: fixtureFolder(folder),
 		Request: disc.DiscSessionRequest{
 			Start: "firstPlay", Viewport: disc.Viewport{Width: 320, Height: 180}, Pointer: true,
+		},
+		Notify: func() {
+			select {
+			case navigationChanged <- struct{}{}:
+			default:
+			}
 		},
 		Stream: func(handler http.Handler) (string, error) {
 			h = http.StripPrefix("/fixture", handler)
@@ -100,6 +107,14 @@ func TestBundledSidecarStream(t *testing.T) {
 		}
 	}
 	waitColor(2) // blue on first play
+	// Graphics-only Xlets can paint before the navigation gate settles.
+	for !engine.Session().State().NavigationReady {
+		select {
+		case <-navigationChanged:
+		case <-ctx.Done():
+			t.Fatalf("fixture navigation did not become ready: %v", ctx.Err())
+		}
+	}
 	if _, err := engine.Input(ctx, disc.DiscInput{Action: "key", Key: "up"}); err != nil {
 		t.Fatal(err)
 	}

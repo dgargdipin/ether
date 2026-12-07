@@ -373,11 +373,31 @@ export function infrastructure() {
 const PURPOSES = ["feed", "availability", "playback", "warmup", "rescue", "caps", "test"];
 const SHARE = [0.42, 0.24, 0.14, 0.1, 0.05, 0.03, 0.02];
 
-export function indexerUsage() {
+export function indexerUsage(
+  configured?:
+    | {
+        id: string;
+        name: string;
+        enabled: boolean;
+        dailyLimit: number;
+        unlimitedDailyLimit?: boolean;
+        dailyGrabs: number;
+        protocol?: string;
+        kind?: string;
+      }[]
+    | null,
+) {
   const window = days(14);
   const today = window[window.length - 1]!;
   const monthStart = today.slice(0, 8) + "01";
-  const usage = (id: string, name: string, scale: number, limit: number, grabsLimit: number) => {
+  const usage = (
+    id: string,
+    name: string,
+    scale: number,
+    limit: number,
+    grabsLimit: number,
+    opts?: { enabled?: boolean; torrent?: boolean; unlimitedDailyLimit?: boolean },
+  ) => {
     const daily = window.map((day, i) => ({
       day,
       hits: Math.round(scale * load(day, i, window.length, `u${name}`)),
@@ -395,15 +415,52 @@ export function indexerUsage() {
           hits: Math.round(hits * SHARE[i]!),
           grabs: purpose === "playback" ? grabs : 0,
         })),
+        requests:
+          id === "i4" || id.startsWith("plugin:")
+            ? []
+            : [
+                {
+                  requestType: "feed",
+                  profile: id === "i1" ? "sonarr" : "ether",
+                  route: id === "i2" ? "prowlarr" : "direct",
+                  count: Math.round(hits * 0.42),
+                },
+                {
+                  requestType: "background",
+                  profile: id === "i1" ? "sonarr" : "ether",
+                  route: id === "i2" ? "prowlarr" : "direct",
+                  count: Math.round(hits * 0.34),
+                },
+                {
+                  requestType: "search",
+                  profile: id === "i1" ? "sonarr" : id === "i2" ? "radarr" : "ether",
+                  route: id === "i2" ? "prowlarr" : "direct",
+                  count: Math.round(hits * 0.19),
+                },
+                {
+                  requestType: id === "i3" ? "torrent_grab" : "nzb_grab",
+                  profile: id === "i1" ? "sabnzbd" : "ether",
+                  route: id === "i2" ? "prowlarr_redirect" : grabs > 0 ? "redirect" : "direct",
+                  count: grabs,
+                },
+                {
+                  requestType: "caps",
+                  profile: id === "i1" ? "sonarr" : "ether",
+                  route: id === "i2" ? "prowlarr" : "direct",
+                  count: Math.max(1, Math.round(hits * 0.03)),
+                },
+              ].filter((r) => r.count > 0),
       };
     };
+    const effectiveLimit = opts?.unlimitedDailyLimit ? 0 : limit;
     return {
       id,
       name,
-      enabled: true,
-      torrent: name !== "Indexer One" && name !== "Indexer Two",
-      dailyLimit: limit,
-      totalCap: limit,
+      enabled: opts?.enabled ?? true,
+      torrent: opts?.torrent ?? (name !== "Indexer One" && name !== "Indexer Two"),
+      dailyLimit: effectiveLimit,
+      ...(opts?.unlimitedDailyLimit ? { unlimitedDailyLimit: true } : {}),
+      totalCap: effectiveLimit,
       resetAt: Math.floor(Date.now() / 86_400_000) * 86_400 + 86_400,
       last24Hours: {
         searches: daily[13]!.hits,
@@ -418,15 +475,34 @@ export function indexerUsage() {
       days: daily,
     };
   };
+  const scales: Record<string, number> = { i1: 150, i2: 25, i3: 60, i4: 90 };
+  const ownerRows = configured
+    ? configured.map((ix, idx) =>
+        usage(
+          ix.id,
+          ix.name || ix.id,
+          scales[ix.id] ?? 40 + idx * 15,
+          ix.dailyLimit,
+          ix.dailyGrabs,
+          {
+            enabled: ix.enabled,
+            torrent: ix.protocol === "torrent" || ix.kind === "stremio" || ix.kind === "zilean",
+            unlimitedDailyLimit: ix.unlimitedDailyLimit,
+          },
+        ),
+      )
+    : [
+        usage("i1", "Indexer One", 150, 300, 50),
+        usage("i2", "Indexer Two", 25, 25, 10),
+        usage("i3", "Torrent Tracker", 60, 0, 0),
+        usage("i4", "Stream Addon", 90, 0, 0),
+      ];
   return {
     today,
     weekStart: window[7],
     monthStart,
     indexers: [
-      usage("i1", "Indexer One", 150, 300, 50),
-      usage("i2", "Indexer Two", 25, 25, 10),
-      usage("i3", "Torrent Tracker", 60, 0, 0),
-      usage("i4", "Stream Addon", 90, 0, 0),
+      ...ownerRows,
       // Plugin sources are search-manager rows too (internal/plugins/adapters).
       usage("plugin:community.easynews.source", "Easynews", 70, 0, 0),
       usage("plugin:org.ether.examples.anime-tosho", "Anime Tosho", 12, 1000, 300),

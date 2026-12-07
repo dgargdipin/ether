@@ -4,17 +4,18 @@ import (
 	"context"
 	"crypto/rand"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
 	"net/http"
 	"strings"
 	"time"
 )
 
-func (s *Server) observeRequest(r *http.Request, sr *statusRecorder, elapsed time.Duration) {
+func (s *Server) observeRequest(r *http.Request, sr *requestlog.Recorder, elapsed time.Duration) {
 	if s == nil || s.svc().support == nil || r == nil || sr == nil {
 		return
 	}
 	pr := FromContext(r.Context())
-	status := sr.status
+	status := sr.Status
 	if status == 0 {
 		status = http.StatusOK
 		if r.Context().Err() != nil {
@@ -22,13 +23,13 @@ func (s *Server) observeRequest(r *http.Request, sr *statusRecorder, elapsed tim
 			status = 499
 		}
 	}
-	kind := frontend.ClassifyDiagnosticRequest(r.URL.Path, status, sr.Header().Get("Content-Type"), sr.written)
+	kind := frontend.ClassifyDiagnosticRequest(r.URL.Path, status, sr.Header().Get("Content-Type"), sr.Bytes)
 	recording := s.svc().support.Recording()
 	ev := s.supportEvent(pr, kind)
 	ev.Method = r.Method
 	ev.Route = r.URL.Path
 	ev.Status = status
-	ev.Bytes = sr.written
+	ev.Bytes = sr.Bytes
 	ev.Range = supportRange(r.Header.Get("Range"))
 	if recording {
 		if kind != frontend.DiagnosticKindDevice {
@@ -41,8 +42,8 @@ func (s *Server) observeRequest(r *http.Request, sr *statusRecorder, elapsed tim
 		ev.Cancelled = r.Context().Err() != nil
 		ev.Query = frontend.SafeDiagnosticQuery(r.URL.Query())
 		ev.DBQueries, ev.DBTime = s.exp().RequestDatabaseObservation(r.Context())
-		if sr.sampling {
-			ev.Response = summarizePlexResponse(sr.sample, sr.truncated, sr.Header().Get("Content-Encoding"))
+		if sr.Sampling {
+			ev.Response = summarizePlexResponse(sr.Sample, sr.Truncated, sr.Header().Get("Content-Encoding"))
 		}
 	} else if status >= 400 && kind == frontend.DiagnosticKindDevice && pr.User != nil {
 		// ClassifyRequest maps most paths to a bare device sighting, which

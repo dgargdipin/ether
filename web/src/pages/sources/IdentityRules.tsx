@@ -101,6 +101,56 @@ export function identityShortLabel(profile: string, headers?: KVOverride[] | nul
   return identityProfileLabel(profile);
 }
 
+export function indexerRequestTypeLabel(requestType: string): string {
+  switch (requestType) {
+    case "caps":
+      return t("Capabilities");
+    case "test":
+      return t("Manual test");
+    case "search":
+      return t("Search");
+    case "feed":
+      return t("Release feed");
+    case "background":
+      return t("Background check");
+    case "nzb_grab":
+      return t("NZB download");
+    case "torrent_grab":
+      return t("Torrent download");
+    default:
+      return requestType;
+  }
+}
+
+export function indexerRouteLabel(route: string): string {
+  switch (route) {
+    case "":
+    case "direct":
+      return t("Direct");
+    case "redirect":
+      return t("Redirected");
+    case "prowlarr":
+      return t("Via Prowlarr");
+    case "prowlarr_redirect":
+      return t("Via Prowlarr (redirected)");
+    default:
+      return route;
+  }
+}
+
+export function formatIndexerTestDiagnostic(res: {
+  profile?: string;
+  requestType?: string;
+  route?: string;
+}): string | undefined {
+  if (!res.profile) return undefined;
+  return t("Identity: {identity} · {requestType} · {route}", {
+    identity: identityShortLabel(res.profile),
+    requestType: indexerRequestTypeLabel(res.requestType ?? "test"),
+    route: indexerRouteLabel(res.route ?? "direct"),
+  });
+}
+
 export function targetKindLabel(target: IdentityTargetKind): string {
   switch (target) {
     case "indexer":
@@ -863,7 +913,7 @@ function RuleEditorDrawer({
           <SettingsSection
             title={t("Identity")}
             description={t(
-              "Compatibility profiles send that app's headers for indexers that only accept specific apps. Ether's request parameters stay unchanged.",
+              "Compatibility profiles only set HTTP headers for indexers that reject unfamiliar user agents. Request parameters, search cadence, and transport stay unchanged.",
             )}
           >
             <SettingsRow
@@ -1230,6 +1280,10 @@ export function IdentityRulesDrawer({
     setTestState({ status: "running" });
     try {
       const res = await api.testIndexerIdentity(testIndexerId, rules);
+      const routeDetail = t("{requestType} · {route}", {
+        requestType: indexerRequestTypeLabel(res.requestType ?? "caps"),
+        route: indexerRouteLabel(res.route ?? "direct"),
+      });
       setTestState(
         res.ok
           ? {
@@ -1238,8 +1292,13 @@ export function IdentityRulesDrawer({
               message: t("Capabilities answered using {identity}.", {
                 identity: identityShortLabel(res.profile ?? "ether"),
               }),
+              detail: routeDetail,
             }
-          : { status: "fail", message: res.error ?? t("failed") },
+          : {
+              status: "fail",
+              message: res.error ?? t("failed"),
+              detail: formatIndexerTestDiagnostic(res),
+            },
       );
     } catch (e) {
       setTestState({ status: "fail", message: errorMessage(e) });

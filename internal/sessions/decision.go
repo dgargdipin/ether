@@ -88,6 +88,13 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 	if healthSafety && !r.PreferRemux && r.Caps.Profiles != nil && len(r.Caps.Profiles.DirectPlay) > 0 && len(r.Caps.Profiles.Transcoding) == 0 {
 		preferRemux = false
 	}
+	// Preserve explicitly enabled file audio and supported TrueHD. An optional
+	// source-change remux can change players and the segment muxer cannot carry
+	// TrueHD. A required remux still takes the negotiated output path.
+	if dec.Kind == core.DecisionDirectPlay &&
+		(r.Caps.OwnerPlayback.SupportsAudio(dec.AudioCodec) || dec.AudioCodec == "truehd" || dec.AudioCodec == "mlp") {
+		preferRemux = false
+	}
 	original := dec
 	if (preferRemux || requiresRemux) && r.Options.DirectStream && onDemand && dec.Kind == core.DecisionDirectPlay && transcoder != nil {
 		dec.Kind = core.DecisionRemux

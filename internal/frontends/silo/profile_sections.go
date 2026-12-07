@@ -156,7 +156,7 @@ func (i *instance) profileSections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saved.Rows = next
-	if len(saved.Rows) == 0 && saved.Mode == "" && saved.Length == nil {
+	if len(saved.Rows) == 0 && saved.Length == nil {
 		page.Variants = slices.DeleteFunc(page.Variants, func(p frontend.PageVariant) bool { return p.Viewer == v.ID })
 	}
 	if err := service.SaveViewerRowPage(r.Context(), page); err != nil {
@@ -257,12 +257,7 @@ func replaceSectionPlacements(page frontend.RowPage, previous []frontend.RowOver
 			place.Mode, place.Position = frontend.RowPlacementPinned, *write.Position+1
 			o.Placement = &place
 		case old[key].Placement != nil && old[key].Placement.Mode == frontend.RowPlacementHide:
-			if base := page.RowByID(o.Row); base != nil && base.Placement.Mode == frontend.RowPlacementHide {
-				place.Mode, place.Position = frontend.RowPlacementShow, 0
-				o.Placement = &place
-			} else {
-				o.Placement = nil
-			}
+			o.Placement = nil
 		default:
 			o.Placement = old[key].Placement
 		}

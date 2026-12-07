@@ -731,13 +731,8 @@ func countryEqual(have, want string) bool {
 	if have == want {
 		return true
 	}
-	if n, ok := countryNames[strings.ToUpper(have)]; ok && strings.ToLower(n) == want {
-		return true
-	}
-	if n, ok := countryNames[strings.ToUpper(want)]; ok && strings.ToLower(n) == have {
-		return true
-	}
-	return false
+	code := countryCode(have)
+	return code != "" && code == countryCode(want)
 }
 
 // countryNames maps ISO 3166-1 codes to the English names TMDB uses for

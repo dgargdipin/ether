@@ -59,6 +59,12 @@ type EditionBatch interface {
 	EditionsMany(context.Context, *core.Viewer, core.Device, []core.RatingKey) (map[core.RatingKey][]Version, error)
 }
 
+// ProjectedVersionHandles stores handles from an authoritative server-side
+// version projection. Playback still verifies authorization and eligibility.
+type ProjectedVersionHandles interface {
+	IssueProjectedVersions(context.Context, VersionScope, RatingKey, []string) (map[string]string, error)
+}
+
 // VersionHandleBatch is an optional bounded batch capability. It validates the
 // whole requested offer set once and issues all handles atomically.
 type VersionHandleBatch interface {
@@ -89,6 +95,11 @@ type VersionSlots interface {
 	VersionSlots(context.Context, core.ResolveRequest, int, bool) ([]core.ReleaseVariant, error)
 }
 
+// VersionSourceHealth exposes already-recorded source failures without probing.
+type VersionSourceHealth interface {
+	VersionSourceUnavailable(core.RatingKey, core.Release) bool
+}
+
 // VersionChoices inspects and clears a viewer's remembered version choice
 // (stored beside owner pins in the resolver).
 type VersionChoices interface {
@@ -117,4 +128,10 @@ type ListedVersionHandles interface {
 // live playback session's replacement release.
 type OfflineVersionHandles interface {
 	ResolveOfflineVersion(context.Context, VersionScope, core.RatingKey, string) (VersionTarget, error)
+}
+
+// VersionDeliveryChecker tests a version's cached facts against the surface's
+// playback negotiation. False with no error means delivery is unverified.
+type VersionDeliveryChecker interface {
+	CheckVersionDelivery(PlanRequest, ReleaseVariant) (bool, *core.VersionIneligibleError)
 }

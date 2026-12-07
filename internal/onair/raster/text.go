@@ -4,6 +4,7 @@ import (
 	"image"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/onair/fonts"
 	"github.com/braedonsaunders/ether/internal/onair/scene"
@@ -13,7 +14,7 @@ import (
 	"golang.org/x/image/math/fixed"
 )
 
-func (r *render) text(dst *image.RGBA, l scene.Layer, m matrix) {
+func (r *render) text(limit image.Rectangle, l scene.Layer, m, inv matrix) *image.RGBA {
 	id := r.s(l.Font)
 	parsed := r.parsed[id]
 	if parsed == nil {
@@ -24,12 +25,13 @@ func (r *render) text(dst *image.RGBA, l scene.Layer, m matrix) {
 		r.parsed[id] = parsed
 	}
 	if parsed == nil {
-		return
+		return nil
 	}
 	// Fall back for missing Greek/Cyrillic/Latin glyphs. A future caller can
 	// extend fonts.Bytes with the separately managed CJK font store.
 	var sfntBuffer sfnt.Buffer
-	for _, ch := range r.s(l.Text) {
+	text := r.s(l.Text)
+	for _, ch := range text {
 		index, _ := parsed.GlyphIndex(&sfntBuffer, ch)
 		if index == 0 {
 			fallback := r.parsed["notosans"]
@@ -45,7 +47,6 @@ func (r *render) text(dst *image.RGBA, l scene.Layer, m matrix) {
 	}
 	size := r.n(l.Size, 60)
 	track := r.n(l.Track, 0)
-	text := r.s(l.Text)
 	for _, b := range l.Behave {
 		if p := b.Typewriter; p != nil {
 			n := int(max(0, math.Floor((r.t-p.Start)/max(.001, p.Step))+1))
@@ -56,24 +57,28 @@ func (r *render) text(dst *image.RGBA, l scene.Layer, m matrix) {
 	// Render locally at target density, then transform the glyph mask. Faces belong to this call.
 	density := math.Hypot(m.a, m.b)
 	if density < .001 {
-		return
+		return nil
 	}
 	face, e := opentype.NewFace(parsed, &opentype.FaceOptions{Size: size * density, DPI: 72, Hinting: font.HintingNone})
 	if e != nil {
-		return
+		return nil
 	}
 	defer func() { face.Close() }()
 	measure := func(s string) float64 {
-		return float64(font.MeasureString(face, s))/64/density + float64(max(0, len([]rune(s))-1))*track
+		return float64(font.MeasureString(face, s))/64/density + float64(max(0, utf8.RuneCountInString(s)-1))*track
 	}
-	if l.Fit == "shrink" && l.MaxWidth > 0 && measure(text) > l.MaxWidth {
-		ratio := l.MaxWidth / measure(text)
+	var shrinkWidth float64
+	if l.Fit == "shrink" && l.MaxWidth > 0 {
+		shrinkWidth = measure(text)
+	}
+	if shrinkWidth > 0 && shrinkWidth > l.MaxWidth {
+		ratio := l.MaxWidth / shrinkWidth
 		size *= ratio
 		track *= ratio
 		face.Close()
 		face, _ = opentype.NewFace(parsed, &opentype.FaceOptions{Size: size * density, DPI: 72})
 		if face == nil {
-			return
+			return nil
 		}
 	}
 	lines := []string{text}
@@ -103,18 +108,21 @@ func (r *render) text(dst *image.RGBA, l scene.Layer, m matrix) {
 		lines[len(lines)-1] = string(last) + "…"
 	}
 	maxW := 0.0
-	for _, line := range lines {
-		maxW = max(maxW, measure(line))
+	widths := make([]float64, len(lines))
+	for i, line := range lines {
+		widths[i] = measure(line)
+		maxW = max(maxW, widths[i])
 	}
 	if l.MaxWidth > 0 {
 		maxW = min(maxW, l.MaxWidth)
 	}
 	if maxW <= 0 {
-		return
+		return nil
 	}
-	mask := image.NewAlpha(image.Rect(0, 0, int(math.Ceil((maxW+size)*density)), int(math.Ceil((size*1.25*float64(len(lines))+size)*density))))
+	mask := r.scratch.alpha(image.Rect(0, 0, int(math.Ceil((maxW+size)*density)), int(math.Ceil((size*1.25*float64(len(lines))+size)*density))))
+	defer r.scratch.release(mask.Pix)
 	for j, line := range lines {
-		width := measure(line)
+		width := widths[j]
 		x := size / 2
 		if l.Align == "center" {
 			x += (maxW - width) / 2
@@ -122,6 +130,10 @@ func (r *render) text(dst *image.RGBA, l scene.Layer, m matrix) {
 			x += maxW - width
 		}
 		d := font.Drawer{Dst: mask, Src: image.White, Face: face, Dot: fixed.Point26_6{X: fixed.Int26_6(x * density * 64), Y: fixed.Int26_6((size + float64(j)*size*1.15) * density * 64)}}
+		if track == 0 {
+			d.DrawString(line)
+			continue
+		}
 		prev := rune(-1)
 		for _, ch := range line {
 			if prev >= 0 {
@@ -133,7 +145,8 @@ func (r *render) text(dst *image.RGBA, l scene.Layer, m matrix) {
 	}
 	if l.Weight >= 600 {
 		radius := max(1, int(math.Round(size*density*.012)))
-		original := append([]byte(nil), mask.Pix...)
+		original := r.scratch.take(len(mask.Pix))
+		copy(original, mask.Pix)
 		for y := 0; y < mask.Rect.Dy(); y++ {
 			for x := 0; x < mask.Rect.Dx(); x++ {
 				a := original[y*mask.Stride+x]
@@ -143,6 +156,7 @@ func (r *render) text(dst *image.RGBA, l scene.Layer, m matrix) {
 				mask.Pix[y*mask.Stride+x] = a
 			}
 		}
+		r.scratch.release(original)
 	}
 	ox := -size / 2
 	if l.Align == "center" {
@@ -150,19 +164,29 @@ func (r *render) text(dst *image.RGBA, l scene.Layer, m matrix) {
 	} else if l.Align == "right" {
 		ox -= maxW
 	}
-	inv := m.inverse()
-	out := image.NewAlpha(dst.Bounds())
-	for y := 0; y < r.h; y++ {
-		for x := 0; x < r.w; x++ {
+	x0, x1 := ox, ox+float64(mask.Rect.Dx())/density
+	if l.MaxWidth > 0 && l.Align != "center" && l.Align != "right" {
+		x0, x1 = max(x0, 0), min(x1, l.MaxWidth)
+	}
+	bounds := transformedBounds(m, inv, x0, -size, x1, float64(mask.Rect.Dy())/density-size, limit)
+	if bounds.Empty() {
+		return nil
+	}
+	out := r.scratch.alpha(bounds)
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
 			p := inv.point(point{float64(x) + .5, float64(y) + .5})
 			if l.MaxWidth > 0 && l.Align != "center" && l.Align != "right" && (p.x < 0 || p.x >= l.MaxWidth) {
 				continue
 			}
 			xx, yy := (p.x-ox)*density, (p.y+size)*density
 			if xx >= 0 && yy >= 0 && xx < float64(mask.Rect.Dx()) && yy < float64(mask.Rect.Dy()) {
-				out.Pix[y*out.Stride+x] = mask.AlphaAt(int(xx), int(yy)).A
+				out.Pix[out.PixOffset(x, y)] = mask.Pix[int(yy)*mask.Stride+int(xx)]
 			}
 		}
 	}
-	r.paint(dst, out, l.Fill, m)
+	dst := r.scratch.rgba(bounds)
+	r.paint(dst, out, bounds, l.Fill, inv)
+	r.scratch.release(out.Pix)
+	return dst
 }

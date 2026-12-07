@@ -261,13 +261,13 @@ func TestStremioAddonImportPagingIDMappingAndManifestSync(t *testing.T) {
 		]
 	}`
 
-	// Paged movie catalog (IMDb + TMDB + moviedb_id across two skip pages).
+	// Paged movie catalog with an AIOMetadata IMDb resource ID and TMDB alias on page two.
 	h.fake.catalogs[adultsPrefix+"/catalog/movie/popular.json"] = `{"metas":[
 		{"id":"tt0133093","type":"movie","name":"The Matrix"},
 		{"id":"tmdb:102","type":"movie","name":"The Matrix Reloaded"}
 	]}`
 	h.fake.catalogs[adultsPrefix+"/catalog/movie/popular/skip=2.json"] = `{"metas":[
-		{"id":"custom:3","moviedb_id":103,"type":"movie","name":"The Matrix Revolutions"}
+		{"id":"tt0242653","_tmdbId":"103","type":"movie","name":"The Matrix Revolutions"}
 	]}`
 	h.fake.catalogs[adultsPrefix+"/catalog/movie/popular/skip=3.json"] = `{"metas":[]}`
 
@@ -323,8 +323,7 @@ func TestStremioAddonImportPagingIDMappingAndManifestSync(t *testing.T) {
 			FollowManifest: true,
 			Refresh:        collections.RefreshDaily,
 			MaxItems:       250,
-			Enabled:        true,
-			BrowseInApps:   true,
+
 			Items: []core.AddonCatalogImportItem{
 				{Key: popMovieKey},
 				{Key: popSeriesKey},
@@ -393,9 +392,8 @@ func TestStremioAddonImportPagingIDMappingAndManifestSync(t *testing.T) {
 		Folder:         "Kids",
 		FollowManifest: false,
 		Refresh:        collections.RefreshDaily,
-		Enabled:        true,
-		BrowseInApps:   true,
-		Items:          []core.AddonCatalogImportItem{{Key: kidsPrev.Catalogs[0].Key}},
+
+		Items: []core.AddonCatalogImportItem{{Key: kidsPrev.Catalogs[0].Key}},
 	})
 	if err != nil || kidsApplied.Created != 1 {
 		t.Fatalf("kids apply = %+v err=%v", kidsApplied, err)
@@ -482,7 +480,7 @@ func TestStremioAddonImportPagingIDMappingAndManifestSync(t *testing.T) {
 	}
 	// Owner can still unpublish a removed collection without validation rejecting the missing source.
 	unpub := removedMovie
-	unpub.Enabled = false
+	unpub.BrowseInApps = false
 	if _, err := h.cols.UpdateSpec(ctx, unpub.ID, unpub); err != nil {
 		t.Fatalf("unpublishing removed collection failed: %v", err)
 	}
@@ -600,12 +598,11 @@ func TestScheduledRunDueRespectsPerAddonBuildBudget(t *testing.T) {
 		items = append(items, core.AddonCatalogImportItem{Key: c.Key})
 	}
 	res, err := h.importer.Apply(ctx, core.AddonCatalogImportRequest{
-		URL:          h.srv.URL + "/bulk/manifest.json",
-		Folder:       "Bulk",
-		Refresh:      collections.RefreshDaily,
-		Enabled:      true,
-		BrowseInApps: true,
-		Items:        items,
+		URL:     h.srv.URL + "/bulk/manifest.json",
+		Folder:  "Bulk",
+		Refresh: collections.RefreshDaily,
+
+		Items: items,
 	})
 	if err != nil || res.Created != 6 {
 		t.Fatalf("bulk apply = %+v err=%v", res, err)

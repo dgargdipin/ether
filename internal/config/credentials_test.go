@@ -57,7 +57,7 @@ func TestConfigCredentialsEncryptedAndPortable(t *testing.T) {
 	if restored.Get().Plex.Token != s.Get().Plex.Token {
 		t.Fatal("portable restore failed")
 	}
-	got := s.Get()
+	got := s.Clone()
 	got.Usenet.Providers[0].Password = "mutated"
 	if s.Get().Usenet.Providers[0].Password == "mutated" {
 		t.Fatal("snapshot aliases config")

@@ -205,7 +205,7 @@ func parseHubKind(hubID string) string {
 		return KindRecentlyAdded
 	case hubID == "home.playlists":
 		return KindPlaylists
-	case hubID == "availability.movies", hubID == "availability.episodes":
+	case isAvailabilityHub(hubID):
 		kind, _ := sourceOf(hubID, "")
 		return kind
 	}

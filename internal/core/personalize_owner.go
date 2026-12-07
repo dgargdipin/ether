@@ -94,9 +94,14 @@ type HomeRow struct {
 	Pinned bool `json:"pinned,omitempty"`
 	// Why is the plain-English "Why here"; Note a second line ("3 skipped:
 	// shown above").
-	Why  string `json:"why,omitempty"`
-	Note string `json:"note,omitempty"`
+	Why         string `json:"why,omitempty"`
+	Note        string `json:"note,omitempty"`
+	KeptRepeats int    `json:"keptRepeats,omitempty"`
 	// HiddenCode and HiddenReason explain a row that isn't on the page.
+	DuplicateOf  string `json:"duplicateOf,omitempty"`
+	EmptyReason  string `json:"emptyReason,omitempty"`
+	EmptyCount   int    `json:"emptyCount,omitempty"`
+	MinimumCount int    `json:"minimumCount,omitempty"`
 	HiddenCode   string `json:"hiddenCode,omitempty"`
 	HiddenReason string `json:"hiddenReason,omitempty"`
 	Hidden       bool   `json:"hidden,omitempty"`
@@ -106,17 +111,25 @@ type HomeRow struct {
 	Personal bool    `json:"personal"`
 	// Flags are viewer-access flags ("3 unrated titles", "Rating not known").
 	Flags []string `json:"flags,omitempty"`
-	// Ghost marks a scheduled-away row shown faintly in the preview.
-	Ghost bool `json:"ghost,omitempty"`
+	// Ghost marks a page row shown faintly in the console preview.
+	Ghost    bool `json:"ghost,omitempty"`
+	PageFull bool `json:"pageFull,omitempty"`
+	// PreviewAs and PreviewAt suggest a viewer or time that can show the row.
+	PreviewAs int64      `json:"previewAs,omitempty"`
+	PreviewAt *time.Time `json:"previewAt,omitempty"`
 	// Present is the presentation apps receive.
-	Present     RowPresentation      `json:"present"`
-	Title       string               `json:"title"`
-	Kind        string               `json:"kind"` // e.g. "because-you-watched", "collection:<id>"
-	Reason      string               `json:"reason"`
-	Score       float64              `json:"score"` // predicted engagement used for ordering
-	Source      string               `json:"source"`
-	Items       []Title              `json:"items"`
-	ItemReasons map[RatingKey]string `json:"itemReasons,omitempty"`
+	Present       RowPresentation      `json:"present"`
+	Title         string               `json:"title"`
+	Kind          string               `json:"kind"` // e.g. "because-you-watched", "collection:<id>"
+	Reason        string               `json:"reason"`
+	Score         float64              `json:"score"` // predicted engagement used for ordering
+	Source        string               `json:"source"`
+	Items         []Title              `json:"items"`
+	DisplayName   string               `json:"displayName,omitempty"`
+	VariantLabel  string               `json:"variantLabel,omitempty"`
+	BannerSource  string               `json:"bannerSource,omitempty"`
+	SkippedTitles []SkippedRowTitle    `json:"skippedTitles,omitempty"`
+	ItemReasons   map[RatingKey]string `json:"itemReasons,omitempty"`
 	// Hub is the row as handed to the front ends.
 	Hub Hub `json:"-"`
 }

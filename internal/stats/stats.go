@@ -330,6 +330,17 @@ func (s *Service) Close(ctx context.Context) error {
 	return err
 }
 
+// WaitForShutdown joins the database writers signalled by Close, even when
+// its flush deadline expired. The store must stay open until they exit.
+func (s *Service) WaitForShutdown() {
+	if s.dash.registry != nil {
+		<-s.dash.registry.done
+	}
+	if s.timelineDone != nil {
+		<-s.timelineDone
+	}
+}
+
 // OutboxStatus reports play records held through a database outage; ok is
 // false on a standalone server.
 func (s *Service) OutboxStatus() (st store.OutboxStatus, ok bool) {

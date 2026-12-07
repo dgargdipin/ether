@@ -32,7 +32,7 @@ func TestHomeDoesNotWaitForTheFirstIndexBuild(t *testing.T) {
 	}
 	genre, _ := json.Marshal("Thriller")
 	if _, err := s.CreateSpec(ctx, core.CollectionSpec{Name: "Live Thrills", MediaType: "movie", Sources: []core.CollectionSource{{Kind: "catalog"}}, Match: "all",
-		Rules: []core.CollectionRule{{Field: "genre", Op: "is", Value: genre}}, Sort: "popularity", SortDesc: true, Refresh: RefreshLive, Enabled: true, LocalOnly: true,
+		Rules: []core.CollectionRule{{Field: "genre", Op: "is", Value: genre}}, Sort: "popularity", SortDesc: true, Refresh: RefreshLive, LocalOnly: true,
 		BrowseInApps: true}); err != nil {
 		t.Fatal(err)
 	}

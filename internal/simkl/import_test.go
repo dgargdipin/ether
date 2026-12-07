@@ -87,21 +87,21 @@ func TestCommitHistoryAtomicAndViewerScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := commitLeasedHistory(ctx, st, 1, sealed, "", "snapshot", lease, []state.ImportRecord{rec}); err != nil {
+	if _, err := commitLeasedHistory(ctx, st, 1, sealed, "", "snapshot", lease, []state.ImportRecord{rec}); err != nil {
 		t.Fatal(err)
 	}
-	if err := commitLeasedHistory(ctx, st, 1, sealed, "snapshot", "next", lease, []state.ImportRecord{rec}); err != nil {
+	if _, err := commitLeasedHistory(ctx, st, 1, sealed, "snapshot", "next", lease, []state.ImportRecord{rec}); err != nil {
 		t.Fatal(err)
 	}
 	h, err := st.History(ctx, 1, time.Time{}, 10)
 	if err != nil || len(h) != 1 || !h[0].ViewedAt.Equal(at) {
 		t.Fatalf("history %+v %v", h, err)
 	}
-	if err := commitLeasedHistory(ctx, st, 1, sealed, "snapshot", "stale", lease, []state.ImportRecord{rec}); err == nil {
+	if _, err := commitLeasedHistory(ctx, st, 1, sealed, "snapshot", "stale", lease, []state.ImportRecord{rec}); err == nil {
 		t.Fatal("stale snapshot committed")
 	}
 	rec.UserID = 2
-	if err := commitLeasedHistory(ctx, st, 1, sealed, "next", "foreign", lease, []state.ImportRecord{rec}); err == nil {
+	if _, err := commitLeasedHistory(ctx, st, 1, sealed, "next", "foreign", lease, []state.ImportRecord{rec}); err == nil {
 		t.Fatal("foreign viewer committed")
 	}
 	h, err = st.History(ctx, 2, time.Time{}, 10)

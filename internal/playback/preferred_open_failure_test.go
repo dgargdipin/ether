@@ -349,10 +349,8 @@ func TestPreferredOpenFailureReachesPin(t *testing.T) {
 	}
 }
 
-// A preference the resolve selected after a viewer's own choice failed to
-// open is reported, although the viewer choice hides it from
-// PreferredRelease; the viewer's release is not.
-func TestPreferredOpenFailureBehindViewerChoice(t *testing.T) {
+// The owner receives the pin's open failure even when a viewer has a saved choice.
+func TestPreferredOpenFailureWithViewerChoice(t *testing.T) {
 	v := mkv("V", 5<<20, time.Minute)
 	v.OpenErr = transientOpenError
 	a := mkv("A", 4<<20, time.Minute)
@@ -363,12 +361,12 @@ func TestPreferredOpenFailureBehindViewerChoice(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.m.deps.Resolver = noteForwardingPins{realPinResolver{fakeResolver: h.resolver, pins: svc}, "A"}
-	if id, _ := h.m.preferredRelease(&session{title: h.catalog.titles[movieKey], caps: defaultCaps("viewer"), user: *owner}); id != "" {
-		t.Fatalf("fixture: the viewer choice does not hide the preference: %q", id)
+	if id, _ := h.m.preferredRelease(&session{title: h.catalog.titles[movieKey], caps: defaultCaps("viewer"), user: *owner}); id != "A" {
+		t.Fatalf("fixture: expected preferred pin A, got %q", id)
 	}
 	playsB(t, h, "viewer")
 	if p, _ := svc.PinFor(movieKey); p.LastStatus != resolver.PinUnavailable || !strings.Contains(p.LastReason, "Release.A") {
-		t.Fatalf("pin after the preference failed to open behind a viewer choice: %+v", p)
+		t.Fatalf("pin after the preference failed to open with a viewer choice: %+v", p)
 	}
 }
 

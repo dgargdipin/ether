@@ -487,7 +487,8 @@ func (s *Server) prepareExtra(ctx context.Context, pr *Request, p *playRequest, 
 		s.extraPlay.put(sess)
 	}
 	s.transcodes.put(&transcodeEntry{
-		id: p.sessionID, playID: "extra:" + p.sessionID, userID: pr.User.ID,
+		localOnly: frontend.LocalPlayback(ctx),
+		id:        p.sessionID, playID: "extra:" + p.sessionID, userID: pr.User.ID,
 		clientID: pr.ClientID, key: e.Key, decision: dec, info: info,
 		caps: p.caps, opts: p.opts, offset: p.offset, updatedAt: s.now(),
 	})

@@ -14,14 +14,19 @@ import { fixed } from "../../../lib/format";
 import { t, tn } from "../../../i18n";
 import "./CatalogueResults.css";
 
+export type CatalogueCard = Pick<
+  TitleCard,
+  "key" | "title" | "poster" | "year" | "rating" | "runtimeMinutes" | "genres" | "summary"
+> & { caption?: string };
+
 export interface CatalogueResultsProps {
-  items: TitleCard[];
+  items: CatalogueCard[];
   list: boolean;
   queryKey: string;
   page: number;
   hasMore: boolean;
   loading: boolean;
-  onLoadMore: () => void;
+  onLoadMore?: () => void;
   onInspect: (key: string) => void;
   renderAction?: (key: string) => ReactNode;
   onVisibleKeys?: (keys: string[]) => void;
@@ -44,7 +49,7 @@ export function CatalogueResults({
   onVisibleKeys,
   onBulkWatchlist,
 }: CatalogueResultsProps) {
-  const [pages, setPages] = useState<{ key: string; pages: Record<number, TitleCard[]> }>({
+  const [pages, setPages] = useState<{ key: string; pages: Record<number, CatalogueCard[]> }>({
     key: queryKey,
     pages: {},
   });
@@ -152,7 +157,7 @@ export function CatalogueResults({
   useEffect(() => {
     if (nearEnd && hasMore && !loading && titles.length && requested.current !== page) {
       requested.current = page;
-      onLoadMore();
+      onLoadMore?.();
     }
   }, [nearEnd, hasMore, loading, page, titles.length, onLoadMore]);
   const moveFocus = (index: number) => {
@@ -371,7 +376,9 @@ export function CatalogueResults({
                   <div className="catalogue-result-copy">
                     <h4>{title.title}</h4>
                     {(!list || showYear) && (
-                      <span className="catalogue-col-num">{title.year || t("Year unknown")}</span>
+                      <span className="catalogue-col-num">
+                        {title.caption ?? (title.year || t("Year unknown"))}
+                      </span>
                     )}
                     {list
                       ? showRating && (

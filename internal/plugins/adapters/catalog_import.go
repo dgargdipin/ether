@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS collections_addon_imports (
 	// Add-on imports keep only "Browse in apps" (their old Collections tab
 	// switch); where their rows show is a Recommendations page now.
 	store.Register("collections_addon_imports", 2, `UPDATE collections_addon_imports SET targets_json = CASE WHEN targets_json LIKE '%"collectionsTab":false%' THEN '{"browseInApps":false}' ELSE '{"browseInApps":true}' END WHERE targets_json NOT LIKE '%browseInApps%';`)
+	store.Register("collections_addon_imports", 3, `ALTER TABLE collections_addon_imports DROP COLUMN enabled;
+ALTER TABLE collections_addon_imports DROP COLUMN targets_json;`)
+
 }
 
 const (
@@ -108,8 +111,6 @@ type storedSubscription struct {
 	FollowManifest bool
 	Refresh        string
 	MaxItems       int
-	Enabled        bool
-	BrowseInApps   bool
 	KnownKeys      []string
 	LastSyncedAt   time.Time
 	LastSummary    *core.AddonImportSummary
@@ -513,7 +514,7 @@ func (ci *CatalogImporter) Apply(ctx context.Context, req core.AddonCatalogImpor
 				sp.Folder = cfg.Folder
 				sp.SortOrder = entry.order
 				// Update params/maxItems only on the matching plugin source, preserving
-				// targets (including targets.users), rules, artwork, rotate, limit and enabled.
+				// targets (including targets.users), rules, artwork, rotation, visibility and limit.
 				for i := range sp.Sources {
 					if sp.Sources[i].Kind == kindID {
 						if it.Params != nil {
@@ -557,12 +558,13 @@ func (ci *CatalogImporter) Apply(ctx context.Context, req core.AddonCatalogImpor
 				Params:   params,
 				MaxItems: maxItems,
 			}},
-			Match:        collections.MatchAll,
-			Sort:         "source",
-			Refresh:      cfg.Refresh,
-			Artwork:      core.CollectionArtwork{Mode: "auto"},
-			BrowseInApps: cfg.BrowseInApps,
-			Enabled:      cfg.Enabled,
+			Match:   collections.MatchAll,
+			Sort:    "source",
+			Refresh: cfg.Refresh,
+			Artwork: core.CollectionArtwork{Mode: "auto"},
+
+			BrowseInApps: true,
+
 			AddonSync: &core.CollectionAddonSync{
 				AddonID:     rec.ID,
 				AddonName:   addonName,
@@ -614,13 +616,12 @@ func (ci *CatalogImporter) Apply(ctx context.Context, req core.AddonCatalogImpor
 		FollowManifest: cfg.FollowManifest,
 		Refresh:        cfg.Refresh,
 		MaxItems:       cfg.MaxItems,
-		Enabled:        cfg.Enabled,
-		BrowseInApps:   cfg.BrowseInApps,
-		KnownKeys:      knownKeys,
-		LastSyncedAt:   now,
-		LastSummary:    summary,
-		CreatedAt:      prevSub.CreatedAt,
-		UpdatedAt:      now,
+
+		KnownKeys:    knownKeys,
+		LastSyncedAt: now,
+		LastSummary:  summary,
+		CreatedAt:    prevSub.CreatedAt,
+		UpdatedAt:    now,
 	}
 	if sub.CreatedAt.IsZero() {
 		sub.CreatedAt = now
@@ -865,12 +866,13 @@ func (ci *CatalogImporter) reconcileAddon(ctx context.Context, rec plugins.Recor
 					Kind:     extend.PluginID(rec.ID, key),
 					MaxItems: sub.MaxItems,
 				}},
-				Match:        collections.MatchAll,
-				Sort:         "source",
-				Refresh:      sub.Refresh,
-				Artwork:      core.CollectionArtwork{Mode: "auto"},
-				BrowseInApps: sub.BrowseInApps,
-				Enabled:      sub.Enabled,
+				Match:   collections.MatchAll,
+				Sort:    "source",
+				Refresh: sub.Refresh,
+				Artwork: core.CollectionArtwork{Mode: "auto"},
+
+				BrowseInApps: true,
+
 				AddonSync: &core.CollectionAddonSync{
 					AddonID:     rec.ID,
 					AddonName:   addonName,
@@ -960,7 +962,7 @@ func (ci *CatalogImporter) markMissingRemoved(ctx context.Context, addonID, addo
 // Storage
 
 func (ci *CatalogImporter) getSubscription(ctx context.Context, addonID string) (storedSubscription, bool, error) {
-	row := ci.db.QueryRowContext(ctx, `SELECT addon_id,folder,name_mode,name_affix,follow_manifest,refresh,max_items,enabled,targets_json,known_keys_json,last_synced_at,last_summary_json,created_at,updated_at FROM collections_addon_imports WHERE addon_id=?`, addonID)
+	row := ci.db.QueryRowContext(ctx, `SELECT addon_id,folder,name_mode,name_affix,follow_manifest,refresh,max_items,known_keys_json,last_synced_at,last_summary_json,created_at,updated_at FROM collections_addon_imports WHERE addon_id=?`, addonID)
 	s, err := scanSubscription(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return storedSubscription{}, false, nil
@@ -972,7 +974,7 @@ func (ci *CatalogImporter) getSubscription(ctx context.Context, addonID string) 
 }
 
 func (ci *CatalogImporter) listSubscriptions(ctx context.Context) ([]storedSubscription, error) {
-	rows, err := ci.db.QueryContext(ctx, `SELECT addon_id,folder,name_mode,name_affix,follow_manifest,refresh,max_items,enabled,targets_json,known_keys_json,last_synced_at,last_summary_json,created_at,updated_at FROM collections_addon_imports ORDER BY created_at ASC, addon_id ASC`)
+	rows, err := ci.db.QueryContext(ctx, `SELECT addon_id,folder,name_mode,name_affix,follow_manifest,refresh,max_items,known_keys_json,last_synced_at,last_summary_json,created_at,updated_at FROM collections_addon_imports ORDER BY created_at ASC, addon_id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -990,21 +992,13 @@ func (ci *CatalogImporter) listSubscriptions(ctx context.Context) ([]storedSubsc
 
 func scanSubscription(sc interface{ Scan(...any) error }) (storedSubscription, error) {
 	var s storedSubscription
-	var follow, enabled int
-	var targetsJSON, knownJSON, summaryJSON string
+	var follow int
+	var knownJSON, summaryJSON string
 	var syncedAt, createdAt, updatedAt int64
-	if err := sc.Scan(&s.AddonID, &s.Folder, &s.NameMode, &s.NameAffix, &follow, &s.Refresh, &s.MaxItems, &enabled, &targetsJSON, &knownJSON, &syncedAt, &summaryJSON, &createdAt, &updatedAt); err != nil {
+	if err := sc.Scan(&s.AddonID, &s.Folder, &s.NameMode, &s.NameAffix, &follow, &s.Refresh, &s.MaxItems, &knownJSON, &syncedAt, &summaryJSON, &createdAt, &updatedAt); err != nil {
 		return storedSubscription{}, err
 	}
 	s.FollowManifest = follow != 0
-	s.Enabled = enabled != 0
-	if targetsJSON != "" {
-		var t struct {
-			BrowseInApps bool `json:"browseInApps"`
-		}
-		_ = json.Unmarshal([]byte(targetsJSON), &t)
-		s.BrowseInApps = t.BrowseInApps
-	}
 	if knownJSON != "" {
 		_ = json.Unmarshal([]byte(knownJSON), &s.KnownKeys)
 	}
@@ -1027,15 +1021,7 @@ func scanSubscription(sc interface{ Scan(...any) error }) (storedSubscription, e
 }
 
 func (ci *CatalogImporter) saveSubscription(ctx context.Context, s storedSubscription) error {
-	targetsB, err := json.Marshal(map[string]bool{"browseInApps": s.BrowseInApps})
-	if err != nil {
-		return err
-	}
-	known := s.KnownKeys
-	if known == nil {
-		known = []string{}
-	}
-	knownB, err := json.Marshal(known)
+	knownB, err := json.Marshal(s.KnownKeys)
 	if err != nil {
 		return err
 	}
@@ -1060,9 +1046,9 @@ func (ci *CatalogImporter) saveSubscription(ctx context.Context, s storedSubscri
 	}
 	_, err = ci.db.ExecContext(ctx, `
 INSERT INTO collections_addon_imports(
-  addon_id,folder,name_mode,name_affix,follow_manifest,refresh,max_items,enabled,
-  targets_json,known_keys_json,last_synced_at,last_summary_json,created_at,updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  addon_id,folder,name_mode,name_affix,follow_manifest,refresh,max_items,
+  known_keys_json,last_synced_at,last_summary_json,created_at,updated_at
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(addon_id) DO UPDATE SET
   folder=excluded.folder,
   name_mode=excluded.name_mode,
@@ -1070,14 +1056,12 @@ ON CONFLICT(addon_id) DO UPDATE SET
   follow_manifest=excluded.follow_manifest,
   refresh=excluded.refresh,
   max_items=excluded.max_items,
-  enabled=excluded.enabled,
-  targets_json=excluded.targets_json,
   known_keys_json=excluded.known_keys_json,
   last_synced_at=excluded.last_synced_at,
   last_summary_json=excluded.last_summary_json,
   updated_at=excluded.updated_at`,
-		s.AddonID, s.Folder, s.NameMode, s.NameAffix, store.BoolInt(s.FollowManifest), s.Refresh, s.MaxItems, store.BoolInt(s.Enabled),
-		string(targetsB), string(knownB), syncedAt, string(summaryB), createdAt, updatedAt,
+		s.AddonID, s.Folder, s.NameMode, s.NameAffix, store.BoolInt(s.FollowManifest), s.Refresh, s.MaxItems,
+		string(knownB), syncedAt, string(summaryB), createdAt, updatedAt,
 	)
 	return err
 }
@@ -1092,11 +1076,10 @@ func (ci *CatalogImporter) toSubscriptionView(s storedSubscription, rec *plugins
 		FollowManifest: s.FollowManifest,
 		Refresh:        s.Refresh,
 		MaxItems:       s.MaxItems,
-		Enabled:        s.Enabled,
-		BrowseInApps:   s.BrowseInApps,
-		ManagedCount:   managedCount,
-		RemovedCount:   removedCount,
-		LastSummary:    s.LastSummary,
+
+		ManagedCount: managedCount,
+		RemovedCount: removedCount,
+		LastSummary:  s.LastSummary,
 	}
 	if !s.LastSyncedAt.IsZero() {
 		t := s.LastSyncedAt.UTC()
@@ -1128,8 +1111,6 @@ type normalizedImportConfig struct {
 	FollowManifest bool
 	Refresh        string
 	MaxItems       int
-	Enabled        bool
-	BrowseInApps   bool
 }
 
 func normalizeImportConfig(req core.AddonCatalogImportRequest) (normalizedImportConfig, error) {
@@ -1176,8 +1157,6 @@ func normalizeImportConfig(req core.AddonCatalogImportRequest) (normalizedImport
 		FollowManifest: req.FollowManifest,
 		Refresh:        refresh,
 		MaxItems:       maxItems,
-		Enabled:        req.Enabled,
-		BrowseInApps:   req.BrowseInApps,
 	}, nil
 }
 

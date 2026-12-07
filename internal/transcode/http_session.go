@@ -63,6 +63,7 @@ type httpSession struct {
 	pipe            *io.PipeReader
 	spool           *audioSpool
 	mux             *progressiveMux
+	muxes           map[*progressiveMux]struct{}
 	requestSeq      uint64
 	closed          bool
 	softwareDecode  bool
@@ -119,7 +120,7 @@ func (m *Manager) startHTTP(ctx context.Context, req core.HLSRequest, life *enco
 		life: life,
 
 		log:        stub.log,
-		lastAccess: time.Now(),
+		lastAccess: m.now(),
 	}
 	// This ticket retains responsibility for HTTP registry/pipe detachment even
 	// when Start is canceled before the lazy HTTP session is returned.
@@ -178,8 +179,7 @@ func (s *httpSession) SwapInput(ctx context.Context, inputURL string, info core.
 		_ = os.Remove(s.spool.path)
 		s.spool = nil
 	}
-	s.mux.close()
-	s.mux = nil
+	s.closeProgressiveMuxesLocked()
 	s.req.InputURL = inputURL
 	s.req.Info = info
 	s.req.StartOffset = at
@@ -208,6 +208,14 @@ func (s *httpSession) Touch() {
 	s.mu.Unlock()
 }
 
+// PlaybackState keeps progressive output live when an authenticated client
+// polls while paused without an open response body.
+func (s *httpSession) PlaybackState(state string) {
+	if state == "paused" || state == "playing" {
+		s.Touch()
+	}
+}
+
 func (s *httpSession) touchMediaAccess() {
 	now := s.m.now()
 	s.mu.Lock()
@@ -226,12 +234,19 @@ func (s *httpSession) Closed() bool {
 func (s *httpSession) busy() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.mux == nil {
-		return s.proc != nil
+	return s.busyLocked()
+}
+
+func (s *httpSession) busyLocked() bool {
+	for p := range s.muxes {
+		p.mu.Lock()
+		active := len(p.readers) > 0
+		p.mu.Unlock()
+		if active {
+			return true
+		}
 	}
-	s.mux.mu.Lock()
-	defer s.mux.mu.Unlock()
-	return s.mux.readers > 0
+	return s.proc != nil
 }
 
 // rangeStartsAfterZero reports whether a Range header asks for bytes
@@ -484,7 +499,7 @@ func (s *httpSession) serveAudioSpool(w http.ResponseWriter, r *http.Request) bo
 		s.mu.Unlock()
 		return false
 	}
-	s.lastAccess = time.Now()
+	s.lastAccess = s.m.now()
 	contentType := httpContentType(s.req.Info, s.req.Decision)
 	sp, err := s.ensureAudioSpoolLocked()
 	if err != nil {
@@ -587,7 +602,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "session closed", http.StatusGone)
 		return
 	}
-	s.lastAccess = time.Now()
+	s.lastAccess = s.m.now()
 	// A nonzero range needs the existing mux's bytes. A fresh encoder emits
 	// a new header and would also interrupt the original connection (#650).
 	if rng := r.Header.Get("Range"); rng != "" && (s.forceCPU || rangeStartsAfterZero(rng)) {
@@ -644,7 +659,8 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if probe.HasSeekFrom && spec.Input == probe.Input && spec.Start == probe.Start {
 			spec.SeekFrom, spec.HasSeekFrom = probe.SeekFrom, true
 		}
-		finishTone := s.m.admitVAAPITone(&spec)
+		s.m.guardDecode(&spec, s.req.ReleaseID)
+		finishTone := s.m.admitVAAPITone(&spec, s.id)
 		if spec.vaapiToneDecision != nil && spec.vaapiToneDecision.Route == "unavailable" {
 			s.mu.Unlock()
 			s.m.recordVAAPITone(spec.vaapiToneDecision, s.log, &s.vaapiToneLogged)
@@ -654,7 +670,14 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		pr, pw := io.Pipe()
 		stderr := newTailBuffer(40)
 		args := buildArgs(spec)
-		cmd := Command{Path: s.m.ffmpeg, Args: args, Stdout: pw, Stderr: spec.Features.vaapiVulkan.watch(args, &lineWriter{fn: stderr.add})}
+		corruption := newDecodeCorruption()
+		hwDecode := hasHardwareDecode(args)
+		cmd := Command{Path: s.m.ffmpeg, Args: args, Stdout: pw, Stderr: spec.Features.vaapiVulkan.watch(args, &lineWriter{fn: func(line string) {
+			stderr.add(line)
+			if hwDecode {
+				corruption.observe(redactRTXLine(line, spec.Input, spec.commandHeaders()))
+			}
+		}})}
 		encoding := s.req.Info.Video() != nil && !s.req.Decision.VideoCopy
 		work, err := s.life.runWork(encoding)
 		if err != nil {
@@ -703,7 +726,14 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		stopCancel := context.AfterFunc(r.Context(), func() { _ = pr.CloseWithError(r.Context().Err()); proc.Stop() })
 		var started atomic.Bool
 		var timer *time.Timer
-		if timeout := s.m.opts.stallTimeout; timeout > 0 {
+		var guardDone <-chan string
+		var input io.Reader = pr
+		timeout := s.m.opts.stallTimeout
+		if hwDecode {
+			reader := &decodePipeReader{PipeReader: pr}
+			input = reader
+			guardDone = watchHTTPDecode(proc, reader, corruption, trackDecodeInput(spec.Input, lease), timeout)
+		} else if timeout > 0 {
 			timer = time.AfterFunc(timeout, func() {
 				if !started.Load() {
 					_ = pr.CloseWithError(errors.New("transcode: HTTP startup stalled"))
@@ -712,7 +742,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		buf := make([]byte, 32*1024)
-		n, readErr := pr.Read(buf)
+		n, readErr := input.Read(buf)
 		if n > 0 {
 			started.Store(true)
 		}
@@ -725,11 +755,11 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeHTTPHeaders(w, httpContentType(spec.Info, spec.Decision))
 			fw := &httpWriteTracker{writer: flushWriter{ResponseWriter: w, s: s, timeout: s.m.opts.httpWriteTimeout}}
 			if spec.usesHW() {
-				copyErr = copyHTTPMatroska(fw, io.MultiReader(bytes.NewReader(buf[:n]), pr))
+				copyErr = copyHTTPMatroska(fw, io.MultiReader(bytes.NewReader(buf[:n]), input))
 			} else {
 				_, copyErr = fw.Write(buf[:n])
 				if copyErr == nil && readErr == nil {
-					_, copyErr = io.Copy(fw, pr)
+					_, copyErr = io.Copy(fw, input)
 				}
 			}
 			clientWriteFailed = fw.failed
@@ -740,12 +770,27 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			proc.Stop()
 		}
 		<-proc.Done()
+		var reason, trigger string
+		if guardDone != nil {
+			reason = <-guardDone
+			switch reason {
+			case stalledDecodeFallback:
+				trigger = "no FFmpeg output while input was flowing"
+			case corruptDecodeFallback:
+				trigger = corruption.trigger()
+			}
+		}
 		procErr := proc.Err()
 		s.mu.Lock()
 		current := !s.closed && s.requestSeq == seq
 		streamFailed := current && r.Context().Err() == nil && !clientWriteFailed && (procErr != nil || copyErr != nil)
 		hardwareFailed := streamFailed && spec.usesHW() && procErr != nil && looksLikeEncoderFailure(stderr.String(), spec)
-		if hardwareFailed && decodeInitFailure(stderr.String(), spec) {
+		if trigger != "" {
+			s.softwareDecode = true
+			s.m.recordDecodeFallback(s.log, spec, s.id, s.req.ReleaseID, reason, trigger)
+			streamFailed = current && r.Context().Err() == nil && !clientWriteFailed
+			hardwareFailed = true
+		} else if hardwareFailed && decodeInitFailure(stderr.String(), spec) {
 			s.softwareDecode = true
 			if caps := spec.Features.decode; caps != nil {
 				caps.reject(spec.Accel, spec.Info.Video())
@@ -756,7 +801,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.m.httpHWFailedUntil.Store(time.Now().Add(5 * time.Minute).UnixNano())
 			s.log.Warn("progressive hardware encoder failed; next request will use CPU", "hwaccel", spec.Accel.Name)
 		}
-		s.lastAccess = time.Now()
+		s.lastAccess = s.m.now()
 		if s.proc == proc {
 			s.proc = nil
 		}
@@ -783,7 +828,9 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if spec.LiveInput && procErr != nil && missingLiveAudio(spec, stderr.String()) {
 				silenceAudio = true
 			}
-			s.log.Warn("http transcode produced no output; retrying")
+			if trigger == "" {
+				s.log.Warn("http transcode produced no output; retrying")
+			}
 			continue
 		}
 		http.Error(w, "transcode failed", http.StatusBadGateway)
@@ -822,8 +869,7 @@ func (s *httpSession) Close() error {
 		return nil
 	}
 	s.closed = true
-	s.mux.close()
-	s.mux = nil
+	s.closeProgressiveMuxesLocked()
 	proc := s.proc
 	pipe := s.pipe
 	spool := s.spool
@@ -938,8 +984,7 @@ func (s *httpSession) detachOwnedHTTP() {
 	s.mu.Lock()
 	s.closed = true
 	s.requestSeq++
-	s.mux.close()
-	s.mux = nil
+	s.closeProgressiveMuxesLocked()
 	proc, pipe, spool := s.proc, s.pipe, s.spool
 	s.proc, s.pipe, s.spool = nil, nil, nil
 	s.mu.Unlock()

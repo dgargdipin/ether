@@ -31,6 +31,14 @@ func kindIdentity(in core.KindInput) string {
 // HLS/DASH output, mid-stream failover across plugin candidates, stream limits
 // and session accounting — is the shared pipeline.
 func (m *Manager) PrepareKind(ctx context.Context, user *core.User, in core.KindInput, caps core.ClientCaps) (*core.PlaySession, error) {
+	return m.prepareKind(ctx, user, in, caps, "")
+}
+
+func (m *Manager) PrepareKindVersionSwitch(ctx context.Context, user *core.User, in core.KindInput, caps core.ClientCaps, active string) (*core.PlaySession, error) {
+	return m.prepareKind(ctx, user, in, caps, active)
+}
+
+func (m *Manager) prepareKind(ctx context.Context, user *core.User, in core.KindInput, caps core.ClientCaps, reuseID string) (*core.PlaySession, error) {
 	if user == nil {
 		return nil, core.ErrUnauthorized
 	}
@@ -43,7 +51,7 @@ func (m *Manager) PrepareKind(ctx context.Context, user *core.User, in core.Kind
 	}
 	exact := in.Exact && prefer != ""
 	deferSupersession := in.DeferSupersession
-	id := identity{userID: user.ID, clientID: caps.ClientID, key: in.Title.Key, surface: m.playbackSurface(string(caps.Protocol)), discNavigation: core.DiscNavigation(ctx)}
+	id := identity{userID: user.ID, clientID: caps.ClientID, key: in.Title.Key, surface: m.playbackSurface(string(caps.Protocol)), staticRead: caps.StaticRead, discNavigation: core.DiscNavigation(ctx), automaticVersion: exact && core.AutomaticVersion(ctx)}
 	if deferSupersession {
 		id.variant, id.exact = prefer, exact
 	}
@@ -77,7 +85,7 @@ func (m *Manager) PrepareKind(ctx context.Context, user *core.User, in core.Kind
 			return nil, errors.New("playback: shutting down")
 		}
 	}
-	fk := flightKey{id: id, prefer: prefer, exact: exact, deferSupersession: deferSupersession}
+	fk := flightKey{id: id, reuseID: reuseID, prefer: prefer, exact: exact, deferSupersession: deferSupersession}
 	f := m.flights[fk]
 	if f == nil {
 		parent := context.WithoutCancel(ctx)
@@ -103,6 +111,9 @@ func (m *Manager) PrepareKind(ctx context.Context, user *core.User, in core.Kind
 	case <-f.done:
 		if f.err != nil {
 			return nil, f.err
+		}
+		if f.reused != nil {
+			return f.reused, ctx.Err()
 		}
 		ps, _, err := m.snapshotForAdmission(ctx, f.sess, caps, time.Now(), 0)
 		return ps, err
@@ -249,7 +260,7 @@ func (m *Manager) openKindInitial(ctx context.Context, s *session) (*generation,
 	)
 	for attempt := 0; attempt < core.MaxVariants && ctx.Err() == nil; attempt++ {
 		g, res, err = m.openKindCandidate(ctx, s, excluded, fallback)
-		if err == nil || s.exact || res == nil || !errors.Is(err, core.ErrReleaseRejected) {
+		if err == nil || s.exact || res == nil || !(errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, core.ErrStereoRequiresVersion)) {
 			break
 		}
 		excluded = append(excluded, res.Release.ID)

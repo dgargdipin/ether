@@ -1039,6 +1039,16 @@ func (s *Service) Run(ctx context.Context, onResult func(error)) {
 	}
 }
 
+// ScheduledAttempts keeps the backup retry backoff across window checks.
+type ScheduledAttempts struct{ retry retryState }
+
+// RunScheduled performs an attempt if a backup is due and reports when to
+// retry after failure. Interrupted attempts leave the backoff alone.
+func (s *Service) RunScheduled(ctx context.Context, now time.Time, attempts *ScheduledAttempts) (time.Time, error) {
+	_, err := s.runScheduled(ctx, now, &attempts.retry)
+	return attempts.retry.next, err
+}
+
 // retryState spaces out attempts after scheduled backups fail.
 type retryState struct {
 	failures int
@@ -1067,6 +1077,9 @@ func (s *Service) runScheduled(ctx context.Context, now time.Time, r *retryState
 		}
 		limit = interval
 		snap, dest, encrypted, e = s.createDetailed(ctx, !v.SkipOnAirMedia)
+	}
+	if ctx.Err() != nil {
+		return true, ctx.Err()
 	}
 	durMS := max(time.Since(started).Milliseconds(), int64(0))
 	if e == nil {

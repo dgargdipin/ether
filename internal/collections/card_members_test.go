@@ -63,3 +63,55 @@ func TestCollectionCardSeeksVisibleMixedMembers(t *testing.T) {
 	}
 
 }
+
+func TestEtherRowCardsRespectBrowseVisibility(t *testing.T) {
+	e := newEnv(t, withOpts(collections.WithCollectionCardFilter(func(_ context.Context, _ *core.User, typ core.MediaType) (core.Filter, bool, error) {
+		return core.Filter{Type: typ}, true, nil
+	})))
+	kind := core.RowSourceInfo{Kind: "trending", Title: "Trending"}
+	viewer := &core.User{ID: 7}
+	keys := []core.RatingKey{core.MovieKey(10), core.ShowKey(20)}
+	if err := e.svc.RegisterEtherRow(kind, func(_ context.Context, got *core.User, _ core.RowSource, _ string) ([][]core.Title, error) {
+		if got.ID != viewer.ID {
+			t.Fatalf("row evaluated for viewer %d, want %d", got.ID, viewer.ID)
+		}
+		return [][]core.Title{{
+			{Key: keys[0], Type: core.TypeMovie, Title: "Movie"},
+			{Key: keys[1], Type: core.TypeShow, Title: "Show"},
+		}}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const id = "ether-row-trending"
+	if err := e.svc.EnsureEtherRow(e.ctx, id, kind.Title, core.CollectionSource{Kind: collections.EtherRowSource(kind.Kind)}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	sp, err := e.svc.GetSpec(e.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := core.ParseRatingKey(sp.RatingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cards, err := e.svc.CollectionCardHeaders(e.ctx, viewer, []core.RatingKey{key})
+	if err != nil || len(cards) != 0 {
+		t.Fatalf("cards with browsing off: %v, %v", cards, err)
+	}
+	sp.BrowseInApps = true
+	if _, err := e.svc.UpdateSpec(e.ctx, id, *sp); err != nil {
+		t.Fatal(err)
+	}
+	cards, err = e.svc.CollectionCardHeaders(e.ctx, viewer, []core.RatingKey{key})
+	if card := cards[key]; err != nil || card == nil || card.ChildCount != 2 {
+		t.Fatalf("cards with browsing on: %v, %v", cards, err)
+	}
+	first, rev, err := e.svc.CollectionCardPage(e.ctx, viewer, key, -1, 0, 1)
+	if err != nil || len(first) != 1 || first[0].Key != keys[0] || rev == "" {
+		t.Fatalf("first card page: %v, %q, %v", first, rev, err)
+	}
+	next, nextRev, err := e.svc.CollectionCardPage(e.ctx, viewer, key, first[0].Position, 1, 1)
+	if err != nil || len(next) != 1 || next[0].Key != keys[1] || nextRev != rev {
+		t.Fatalf("next card page: %v, %q, %v", next, nextRev, err)
+	}
+}

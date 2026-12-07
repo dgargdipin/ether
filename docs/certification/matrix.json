@@ -182,22 +182,89 @@
           "waiver": "Not device-tested for 0.3.0. Protocol conformance tests pass; device certification is planned."
         },
         {
-          "name": "Emby for Android TV",
-          "version": "Not tested",
+          "name": "Emby for iOS (web-shell)",
+          "version": "Version unknown",
           "results": {
-            "browse": "waived",
-            "direct": "waived",
-            "remux": "waived",
-            "transcode": "waived",
-            "resume": "waived",
-            "watched": "waived",
-            "skip_intro": "waived",
-            "subtitles": "waived",
-            "live_tv": "waived",
-            "quick_connect": "waived"
+            "browse": "unsupported",
+            "direct": "unsupported",
+            "remux": "unsupported",
+            "transcode": "unsupported",
+            "resume": "unsupported",
+            "watched": "unsupported",
+            "skip_intro": "unsupported",
+            "subtitles": "unsupported",
+            "live_tv": "unsupported",
+            "quick_connect": "unsupported"
           },
-          "support": "waived",
-          "waiver": "Not device-tested for 0.3.0. Protocol conformance tests pass; device certification is planned."
+          "support": "unsupported"
+        },
+        {
+          "name": "Emby for Android phones (web-shell)",
+          "version": "Version unknown",
+          "results": {
+            "browse": "unsupported",
+            "direct": "unsupported",
+            "remux": "unsupported",
+            "transcode": "unsupported",
+            "resume": "unsupported",
+            "watched": "unsupported",
+            "skip_intro": "unsupported",
+            "subtitles": "unsupported",
+            "live_tv": "unsupported",
+            "quick_connect": "unsupported"
+          },
+          "support": "unsupported"
+        },
+        {
+          "name": "Emby for Android TV",
+          "version": "Version unknown",
+          "results": {
+            "browse": "unsupported",
+            "direct": "unsupported",
+            "remux": "unsupported",
+            "transcode": "unsupported",
+            "resume": "unsupported",
+            "watched": "unsupported",
+            "skip_intro": "unsupported",
+            "subtitles": "unsupported",
+            "live_tv": "unsupported",
+            "quick_connect": "unsupported"
+          },
+          "support": "unsupported"
+        },
+        {
+          "name": "Emby for Windows (Microsoft Store web-shell)",
+          "version": "Version unknown",
+          "results": {
+            "browse": "unsupported",
+            "direct": "unsupported",
+            "remux": "unsupported",
+            "transcode": "unsupported",
+            "resume": "unsupported",
+            "watched": "unsupported",
+            "skip_intro": "unsupported",
+            "subtitles": "unsupported",
+            "live_tv": "unsupported",
+            "quick_connect": "unsupported"
+          },
+          "support": "unsupported"
+        },
+        {
+          "name": "Emby TV app (reported web-shell)",
+          "version": "Model and version unknown",
+          "results": {
+            "browse": "unsupported",
+            "direct": "unsupported",
+            "remux": "unsupported",
+            "transcode": "unsupported",
+            "resume": "unsupported",
+            "watched": "unsupported",
+            "skip_intro": "unsupported",
+            "subtitles": "unsupported",
+            "live_tv": "unsupported",
+            "quick_connect": "unsupported"
+          },
+          "support": "unsupported"
         },
         {
           "name": "Emby for TV (Apple TV, 2.x web-shell)",

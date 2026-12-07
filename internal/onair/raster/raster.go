@@ -2,20 +2,17 @@
 package raster
 
 import (
-	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
 	"math"
-	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/onair/scene"
 	"github.com/braedonsaunders/ether/internal/onair/signal"
 	"golang.org/x/image/font/opentype"
-	"golang.org/x/image/vector"
 )
 
 const Version = "onair-raster-4-static-detail-175"
@@ -41,11 +38,14 @@ func (m matrix) inverse() matrix {
 }
 
 type render struct {
-	b      Bindings
-	t      float64
-	w, h   int
-	parsed map[string]*opentype.Font
-	cache  map[string]layerPlate
+	b         Bindings
+	t         float64
+	w, h      int
+	parsed    map[string]*opentype.Font
+	cache     map[string]layerPlate
+	cacheable map[string]bool
+	scratch   *scratch
+	paths     map[string][]contour
 }
 
 func Render(doc scene.Document, bindings Bindings, t float64, w, h int) *image.RGBA {
@@ -56,8 +56,8 @@ func Render(doc scene.Document, bindings Bindings, t float64, w, h int) *image.R
 	if doc.Validate() != nil {
 		return dst
 	}
-	r := render{bindings, t, w, h, map[string]*opentype.Font{}, nil}
-	r.layers(dst, doc.Layers, matrix{a: float64(w) / 1920, d: float64(h) / 1080}, 1, nil)
+	r := render{b: bindings, t: t, w: w, h: h, parsed: map[string]*opentype.Font{}, scratch: &scratch{}, paths: map[string][]contour{}}
+	r.layers(&surface{dst, dst.Rect}, doc.Layers, matrix{a: float64(w) / 1920, d: float64(h) / 1080}, 1, nil)
 	r.post(dst, doc.Post)
 	return dst
 }
@@ -68,7 +68,11 @@ func (r *render) s(v any) string {
 	if v == nil {
 		return ""
 	}
-	return fmt.Sprint(scene.Eval(v, r.b.Bindings, r.t))
+	value := scene.Eval(v, r.b.Bindings, r.t)
+	if s, ok := value.(string); ok {
+		return s
+	}
+	return fmt.Sprint(value)
 }
 func random(seed uint32, i int) float64 {
 	x := (seed ^ uint32(i+1)*0x9e3779b1) * 0x85ebca6b
@@ -77,30 +81,30 @@ func random(seed uint32, i int) float64 {
 	x ^= x >> 16
 	return float64(x) / 4294967296
 }
-func (r *render) layers(dst *image.RGBA, ls []scene.Layer, parent matrix, opacity float64, clip *image.Alpha) {
+func (r *render) layers(dst *surface, ls []scene.Layer, parent matrix, opacity float64, clip *image.Alpha) {
 	for _, l := range ls {
 		if l.Hidden || (l.Start > 0 && r.t < l.Start) || (l.End > 0 && r.t >= l.End) {
 			continue
 		}
-		if r.cache != nil && clip == nil && !moving(l) && plainBlend(l) {
-			data, _ := json.Marshal(l)
-			id := string(data)
-			key := fmt.Sprint(parent, opacity)
-			plate, ok := r.cache[id]
+		if r.cache != nil && clip == nil && r.cacheable[l.ID] {
+			key := plateKey{parent, opacity}
+			plate, ok := r.cache[l.ID]
 			if !ok || plate.key != key {
-				full := image.NewRGBA(dst.Bounds())
+				tmp := surface{&image.RGBA{}, dst.limit}
 				child := *r
 				child.cache = nil
-				child.layers(full, []scene.Layer{l}, parent, opacity, nil)
-				plate = layerPlate{key: key, image: cropPlate(full)}
-				r.cache[id] = plate
+				child.layers(&tmp, []scene.Layer{l}, parent, opacity, nil)
+				plate = layerPlate{key: key, image: cropPlate(tmp.dst)}
+				r.scratch.release(tmp.dst.Pix)
+				r.cache[l.ID] = plate
 			}
-			draw.Draw(dst, plate.image.Rect, plate.image, plate.image.Rect.Min, draw.Over)
+			draw.Draw(dst.include(r.scratch, plate.image.Rect), plate.image.Rect, plate.image, plate.image.Rect.Min, draw.Over)
 			continue
 		}
 		for rep := 0; rep < max(1, l.Repeat); rep++ {
 			x, y := r.n(l.X, 0), r.n(l.Y, 0)
-			sx, sy := r.n(l.Scale, 1)*r.n(l.ScaleX, 1), r.n(l.Scale, 1)*r.n(l.ScaleY, 1)
+			scale := r.n(l.Scale, 1)
+			sx, sy := scale*r.n(l.ScaleX, 1), scale*r.n(l.ScaleY, 1)
 			rot := r.n(l.Rotate, 0)
 			alpha := opacity * r.n(l.Opacity, 1)
 			energy := r.b.Number("energy", 1)
@@ -146,173 +150,201 @@ func (r *render) layers(dst *image.RGBA, ls []scene.Layer, parent matrix, opacit
 			co, si := math.Cos(rot), math.Sin(rot)
 			m := parent.mul(matrix{co * sx, si * sx, -si * sy, co * sy, x, y})
 			seed := l.Seed + uint32(rep) + uint32(r.b.Number("seed", 7))
-			localClip := clip
-			if l.Clip != "" {
-				cs, _ := parsePath(l.Clip)
-				localClip = r.mask(cs, m, "nonzero")
-				if clip != nil {
-					for i := range localClip.Pix {
-						localClip.Pix[i] = uint8(uint16(localClip.Pix[i]) * uint16(clip.Pix[i]) / 255)
-					}
-				}
-			}
-			if l.Type == "group" {
-				if l.Blur > 0 || l.Glow > 0 || l.Blend != "" && l.Blend != "normal" || alpha != 1 {
-					tmp := image.NewRGBA(dst.Bounds())
-					r.layers(tmp, l.Layers, m, 1, localClip)
-					r.finish(dst, tmp, l, alpha, nil)
-				} else {
-					r.layers(dst, l.Layers, m, alpha, localClip)
-				}
-				continue
-			}
+			r.layer(dst, l, m, alpha, energy, seed, clip)
+		}
+	}
+}
 
-			w, h := r.n(l.W, 1920), r.n(l.H, 1080)
-			// Aligned solid rectangles need neither a full-frame mask nor a temporary.
-			if l.Type == "rect" && l.Stroke == nil && l.Blur == 0 && l.Glow == 0 && l.Reveal == nil && localClip == nil && len(l.Behave) == 0 && (l.Blend == "" || l.Blend == "normal") && m.b == 0 && m.c == 0 {
-				if _, ok := l.Fill.(string); ok {
-					a, z := m.point(point{0, 0}), m.point(point{w, h})
-					if a.x == math.Floor(a.x) && a.y == math.Floor(a.y) && z.x == math.Floor(z.x) && z.y == math.Floor(z.y) {
-						c := rgba(r.s(l.Fill))
-						op := max(0, min(1, alpha))
-						c.R = uint8(float64(c.R) * op)
-						c.G = uint8(float64(c.G) * op)
-						c.B = uint8(float64(c.B) * op)
-						c.A = uint8(float64(c.A) * op)
-						draw.Draw(dst, image.Rect(int(a.x), int(a.y), int(z.x), int(z.y)), image.NewUniform(c), image.Point{}, draw.Over)
-						continue
-					}
+func (r *render) layer(dst *surface, l scene.Layer, m matrix, alpha, energy float64, seed uint32, clip *image.Alpha) {
+	localClip := clip
+	if l.Clip != "" {
+		cs := r.path(l.Clip)
+		mask := r.mask(cs, m, "nonzero", dst.limit)
+		defer r.scratch.release(mask.Pix)
+		bounds := contourBounds(cs, m, dst.limit)
+		if clip != nil {
+			bounds = bounds.Intersect(clip.Rect)
+			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+				row := mask.Pix[mask.PixOffset(bounds.Min.X, y):]
+				parent := clip.Pix[clip.PixOffset(bounds.Min.X, y):]
+				for x := 0; x < bounds.Dx(); x++ {
+					row[x] = uint8(uint16(row[x]) * uint16(parent[x]) / 255)
 				}
 			}
-			tmp := image.NewRGBA(dst.Bounds())
-			switch l.Type {
-			case "text":
-				r.text(tmp, l, m)
-			case "image", "art", "logo":
-				r.sample(tmp, l, m, w, h)
-			case "noise":
-				source := signal.ImageAt(r.w, r.h, int64(seed), int64(max(0, r.t)*30))
-				inv := m.inverse()
-				for yy := 0; yy < r.h; yy++ {
-					for xx := 0; xx < r.w; xx++ {
-						p := inv.point(point{float64(xx), float64(yy)})
-						if p.x >= 0 && p.y >= 0 && p.x < w && p.y < h {
-							tmp.SetRGBA(xx, yy, source.RGBAAt(min(r.w-1, int(p.x/w*float64(r.w))), min(r.h-1, int(p.y/h*float64(r.h)))))
-						}
-					}
-				}
-			default:
-				var cs []contour
-				switch l.Type {
-				case "rect", "gradient":
-					cs = []contour{{[]point{{0, 0}, {w, 0}, {w, h}, {0, h}}, true}}
-				case "ellipse", "blob":
-					c := contour{closed: true}
-					for j := 0; j < 96; j++ {
-						a := float64(j) * 2 * math.Pi / 96
-						k := 1.0
-						if l.Type == "blob" {
-							k += .06*math.Sin(a*7+r.t*2+random(seed, 1)*6.28) + .03*math.Sin(a*11-r.t)
-						}
-						c.p = append(c.p, point{w/2 + math.Cos(a)*w/2*k, h/2 + math.Sin(a)*h/2*k})
-					}
-					cs = []contour{c}
-				case "path":
-					cs, _ = parsePath(l.Path)
-				case "particles":
-					for j := 0; j < l.Count; j++ {
-						xx := random(seed, j)*w + math.Sin(r.t+float64(j))*15
-						yy := math.Mod(random(seed, j+2050)*h+r.t*(8+random(seed, j+4100)*35), h)
-						rad := 1 + random(seed, j+6200)*4
-						cs = append(cs, contour{[]point{{xx - rad, yy - rad}, {xx + rad, yy - rad}, {xx + rad, yy + rad}, {xx - rad, yy + rad}}, true})
-					}
-				case "grid":
-					for j := 0; j < 24; j++ {
-						xx := float64(j-12) * w / 8
-						cs = append(cs, contour{p: []point{{w/2 + xx*.05, 0}, {w/2 + xx, h}}})
-					}
-					for j := 0; j < 16; j++ {
-						yy := math.Pow(math.Mod(float64(j)/16+r.t*.035, 1), 2) * h
-						cs = append(cs, contour{p: []point{{0, yy}, {w, yy}}})
-					}
-				}
-				if l.Fill != nil {
-					r.paint(tmp, r.mask(cs, m, l.FillRule), l.Fill, m)
-				}
-				if l.Stroke != nil {
-					r.paint(tmp, r.mask(stroke(cs, r.n(l.StrokeWidth, 1), l.Join, l.Cap), m, "nonzero"), l.Stroke, m)
-				}
+		}
+		localClip = mask.SubImage(bounds).(*image.Alpha)
+	}
+	if localClip != nil && localClip.Rect.Empty() {
+		return
+	}
+	if l.Type == "group" {
+		if l.Blur > 0 || l.Glow > 0 || l.Blend != "" && l.Blend != "normal" || alpha != 1 {
+			tmp := surface{&image.RGBA{}, dst.limit}
+			r.layers(&tmp, l.Layers, m, 1, localClip)
+			r.finish(dst, tmp.dst, l, alpha, nil)
+			r.scratch.release(tmp.dst.Pix)
+		} else {
+			r.layers(dst, l.Layers, m, alpha, localClip)
+		}
+		return
+	}
+
+	w, h := r.n(l.W, 1920), r.n(l.H, 1080)
+	// Aligned solid rectangles need neither a full-frame mask nor a temporary.
+	if l.Type == "rect" && l.Stroke == nil && l.Blur == 0 && l.Glow == 0 && l.Reveal == nil && localClip == nil && len(l.Behave) == 0 && (l.Blend == "" || l.Blend == "normal") && m.b == 0 && m.c == 0 {
+		if _, ok := l.Fill.(string); ok {
+			a, z := m.point(point{0, 0}), m.point(point{w, h})
+			if a.x == math.Floor(a.x) && a.y == math.Floor(a.y) && z.x == math.Floor(z.x) && z.y == math.Floor(z.y) {
+				c := rgba(r.s(l.Fill))
+				op := max(0, min(1, alpha))
+				c.R = uint8(float64(c.R) * op)
+				c.G = uint8(float64(c.G) * op)
+				c.B = uint8(float64(c.B) * op)
+				c.A = uint8(float64(c.A) * op)
+				bounds := image.Rect(int(a.x), int(a.y), int(z.x), int(z.y)).Intersect(dst.limit)
+				draw.Draw(dst.include(r.scratch, bounds), bounds, image.NewUniform(c), image.Point{}, draw.Over)
+				return
 			}
-			if l.Reveal != nil {
-				u := scene.Ease(l.Reveal.Ease, (r.t-l.Reveal.From)/(l.Reveal.To-l.Reveal.From), energy)
-				if l.Reveal.Out {
-					u = 1 - u
-				}
-				for yy := 0; yy < r.h; yy++ {
-					for xx := 0; xx < r.w; xx++ {
-						p := m.inverse().point(point{float64(xx), float64(yy)})
-						visible := p.x <= max(l.MaxWidth, w)*u
-						if l.Reveal.Wipe == "rtl" {
-							visible = p.x >= max(l.MaxWidth, w)*(1-u)
-						}
-						if !visible {
-							tmp.SetRGBA(xx, yy, color.RGBA{})
-						}
-					}
-				}
-			}
-			r.finish(dst, tmp, l, alpha, localClip)
 		}
 	}
+	limit := dst.limit
+	if localClip != nil && l.Blur == 0 && l.Glow == 0 {
+		limit = limit.Intersect(localClip.Rect)
+		for _, b := range l.Behave {
+			if b.Chroma != nil {
+				limit = dst.limit // Chroma samples neighbors before clipping.
+				break
+			}
+		}
+	}
+	inv := m.inverse()
+	var tmp *image.RGBA
+	switch l.Type {
+	case "text":
+		tmp = r.text(limit, l, m, inv)
+	case "image", "art", "logo", "noise":
+		bounds := transformedBounds(m, inv, 0, 0, w, h, limit)
+		if bounds.Empty() || w <= 0 || h <= 0 {
+			return
+		}
+		tmp = r.scratch.rgba(bounds)
+		if l.Type == "noise" {
+			r.noise(tmp, inv, w, h, seed)
+		} else {
+			r.sample(tmp, l, inv, w, h)
+		}
+	default:
+		cs := r.shape(l, w, h, seed)
+		var fill, outline image.Rectangle
+		var edges []contour
+		if l.Fill != nil {
+			fill = contourBounds(cs, m, limit)
+		}
+		if l.Stroke != nil {
+			edges = stroke(cs, r.n(l.StrokeWidth, 1), l.Join, l.Cap)
+			outline = contourBounds(edges, m, limit)
+		}
+		bounds := fill.Union(outline)
+		if bounds.Empty() {
+			return
+		}
+		tmp = r.scratch.rgba(bounds)
+		if !fill.Empty() {
+			mask := r.mask(cs, m, l.FillRule, fill)
+			r.paint(tmp, mask, fill, l.Fill, inv)
+			r.scratch.release(mask.Pix)
+		}
+		if !outline.Empty() {
+			mask := r.mask(edges, m, "nonzero", outline)
+			r.paint(tmp, mask, outline, l.Stroke, inv)
+			r.scratch.release(mask.Pix)
+		}
+	}
+	if tmp == nil {
+		return
+	}
+	if l.Reveal != nil {
+		u := scene.Ease(l.Reveal.Ease, (r.t-l.Reveal.From)/(l.Reveal.To-l.Reveal.From), energy)
+		if l.Reveal.Out {
+			u = 1 - u
+		}
+		width := max(l.MaxWidth, w)
+		if l.Reveal.Wipe == "rtl" {
+			reveal(tmp, inv, width*(1-u), true)
+		} else {
+			reveal(tmp, inv, width*u, false)
+		}
+	}
+	r.finish(dst, tmp, l, alpha, localClip)
+	r.scratch.release(tmp.Pix)
 }
-func (r *render) mask(cs []contour, m matrix, rule string) *image.Alpha {
-	mask := image.NewAlpha(image.Rect(0, 0, r.w, r.h))
-	if rule == "evenodd" { // four vertical samples, analytic horizontal coverage.
-		for yy := 0; yy < r.h; yy++ {
-			coverage := make([]float64, r.w)
-			for sub := 0; sub < 4; sub++ {
-				scan := float64(yy) + (float64(sub)+.5)/4
-				var xs []float64
-				for _, c := range cs {
-					for j := range c.p {
-						a, b := m.point(c.p[j]), m.point(c.p[(j+1)%len(c.p)])
-						if (a.y <= scan && b.y > scan) || (b.y <= scan && a.y > scan) {
-							xs = append(xs, a.x+(scan-a.y)*(b.x-a.x)/(b.y-a.y))
-						}
-					}
-				}
-				sort.Float64s(xs)
-				for j := 0; j+1 < len(xs); j += 2 {
-					a, b := max(0, xs[j]), min(float64(r.w), xs[j+1])
-					for x := int(a); x < int(math.Ceil(b)); x++ {
-						if x >= 0 && x < r.w {
-							coverage[x] += max(0, min(b, float64(x+1))-max(a, float64(x))) / 4
-						}
-					}
-				}
-			}
-			for x, v := range coverage {
-				mask.Pix[yy*mask.Stride+x] = uint8(min(255, v*255+.5))
-			}
-		}
-		return mask
+
+func (r *render) path(data string) []contour {
+	if cs, ok := r.paths[data]; ok {
+		return cs
 	}
-	z := vector.NewRasterizer(r.w, r.h)
-	for _, c := range cs {
-		if len(c.p) == 0 {
-			continue
-		}
-		p := m.point(c.p[0])
-		z.MoveTo(float32(p.x), float32(p.y))
-		for _, q := range c.p[1:] {
-			p = m.point(q)
-			z.LineTo(float32(p.x), float32(p.y))
-		}
-		z.ClosePath()
-	}
-	z.Draw(mask, mask.Bounds(), image.Opaque, image.Point{})
-	return mask
+	cs, _ := parsePath(data)
+	r.paths[data] = cs
+	return cs
 }
+
+func (r *render) shape(l scene.Layer, w, h float64, seed uint32) []contour {
+	var cs []contour
+	switch l.Type {
+	case "rect", "gradient":
+		cs = []contour{{[]point{{0, 0}, {w, 0}, {w, h}, {0, h}}, true}}
+	case "ellipse", "blob":
+		c := contour{p: make([]point, 0, 96), closed: true}
+		for j := 0; j < 96; j++ {
+			a := float64(j) * 2 * math.Pi / 96
+			k := 1.0
+			if l.Type == "blob" {
+				k += .06*math.Sin(a*7+r.t*2+random(seed, 1)*6.28) + .03*math.Sin(a*11-r.t)
+			}
+			c.p = append(c.p, point{w/2 + math.Cos(a)*w/2*k, h/2 + math.Sin(a)*h/2*k})
+		}
+		cs = []contour{c}
+	case "path":
+		cs = r.path(l.Path)
+	case "particles":
+		cs = make([]contour, 0, l.Count)
+		for j := 0; j < l.Count; j++ {
+			xx := random(seed, j)*w + math.Sin(r.t+float64(j))*15
+			yy := math.Mod(random(seed, j+2050)*h+r.t*(8+random(seed, j+4100)*35), h)
+			rad := 1 + random(seed, j+6200)*4
+			cs = append(cs, contour{[]point{{xx - rad, yy - rad}, {xx + rad, yy - rad}, {xx + rad, yy + rad}, {xx - rad, yy + rad}}, true})
+		}
+	case "grid":
+		cs = make([]contour, 0, 40)
+		for j := 0; j < 24; j++ {
+			xx := float64(j-12) * w / 8
+			cs = append(cs, contour{p: []point{{w/2 + xx*.05, 0}, {w/2 + xx, h}}})
+		}
+		for j := 0; j < 16; j++ {
+			yy := math.Pow(math.Mod(float64(j)/16+r.t*.035, 1), 2) * h
+			cs = append(cs, contour{p: []point{{0, yy}, {w, yy}}})
+		}
+	}
+
+	return cs
+}
+
+func (r *render) noise(dst *image.RGBA, inv matrix, w, h float64, seed uint32) {
+	ew, eh := (r.w+1)&^1, (r.h+1)&^1
+	video := r.scratch.takeDirty(ew * eh * 3 / 2)
+	signal.StaticVideo(video, ew, eh, int64(seed), int64(max(0, r.t)*30))
+	for y := dst.Rect.Min.Y; y < dst.Rect.Max.Y; y++ {
+		for x := dst.Rect.Min.X; x < dst.Rect.Max.X; x++ {
+			p := inv.point(point{float64(x), float64(y)})
+			if p.x >= 0 && p.y >= 0 && p.x < w && p.y < h {
+				sx, sy := min(r.w-1, int(p.x/w*float64(r.w))), min(r.h-1, int(p.y/h*float64(r.h)))
+				dst.SetRGBA(x, y, signal.StaticPixel(video, ew, eh, sx, sy))
+			}
+		}
+	}
+	r.scratch.release(video)
+}
+
 func rgba(s string) color.RGBA {
 	a := 1.0
 	if k := strings.LastIndex(s, "@"); k >= 0 {
@@ -331,9 +363,7 @@ func rgba(s string) color.RGBA {
 	a = max(0, min(1, a))
 	return color.RGBA{uint8(float64(v>>16&255) * a), uint8(float64(v>>8&255) * a), uint8(float64(v&255) * a), uint8(a * 255)}
 }
-func (r *render) paint(dst *image.RGBA, mask *image.Alpha, fill any, m matrix) {
-	base := rgba(r.s(fill))
-	inv := m.inverse()
+func (r *render) paint(dst *image.RGBA, mask *image.Alpha, bounds image.Rectangle, fill any, inv matrix) {
 	g, isg := fill.(map[string]any)
 	var coords []any
 	radial := false
@@ -364,22 +394,31 @@ func (r *render) paint(dst *image.RGBA, mask *image.Alpha, fill any, m matrix) {
 	for i := 0; i < min(4, len(coords)); i++ {
 		cv[i] = r.n(coords[i], 0)
 	}
-	for y := 0; y < r.h; y++ {
-		for x := 0; x < r.w; x++ {
-			a := mask.Pix[y*mask.Stride+x]
+	var base color.RGBA
+	gradient := len(coords) >= 4 && len(stops) > 0
+	if !gradient {
+		base = rgba(r.s(fill))
+	}
+	dx, dy := cv[2]-cv[0], cv[3]-cv[1]
+	linearDenom := max(.001, dx*dx+dy*dy)
+	radialDenom := max(.001, cv[3]-cv[2])
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		maskRow := mask.Pix[mask.PixOffset(bounds.Min.X, y):]
+		row := dst.Pix[dst.PixOffset(bounds.Min.X, y):]
+		for i, a := range maskRow[:bounds.Dx()] {
+			x := bounds.Min.X + i
 			if a == 0 {
 				continue
 			}
 			c := base
-			if len(coords) >= 4 && len(stops) > 0 {
+			if gradient {
 				p := inv.point(point{float64(x) + .5, float64(y) + .5})
 				u := 0.0
 				if radial {
 					dx, dy := p.x-cv[0], p.y-cv[1]
-					u = (math.Hypot(dx, dy) - cv[2]) / max(.001, cv[3]-cv[2])
+					u = (math.Hypot(dx, dy) - cv[2]) / radialDenom
 				} else {
-					dx, dy := cv[2]-cv[0], cv[3]-cv[1]
-					u = ((p.x-cv[0])*dx + (p.y-cv[1])*dy) / max(.001, dx*dx+dy*dy)
+					u = ((p.x-cv[0])*dx + (p.y-cv[1])*dy) / linearDenom
 				}
 				c = stops[len(stops)-1].c
 				if u <= stops[0].at {
@@ -398,7 +437,8 @@ func (r *render) paint(dst *image.RGBA, mask *image.Alpha, fill any, m matrix) {
 			c.G = uint8(uint16(c.G) * uint16(a) / 255)
 			c.B = uint8(uint16(c.B) * uint16(a) / 255)
 			c.A = uint8(uint16(c.A) * uint16(a) / 255)
-			dst.SetRGBA(x, y, c)
+			pixel := row[i*4:][:4]
+			pixel[0], pixel[1], pixel[2], pixel[3] = c.R, c.G, c.B, c.A
 		}
 	}
 }

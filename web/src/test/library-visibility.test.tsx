@@ -125,7 +125,7 @@ describe("Library visibility", () => {
       </MemoryRouter>,
     );
     await settleUi(() => {
-      expect(screen.getByText(/Hide · Country is IN/)).toBeInTheDocument();
+      expect(screen.getByText(/Hide · Country or region of origin is IN/)).toBeInTheDocument();
       expect(fake.state.calls.filter((c) => c.path.includes("preview")).length).toBeGreaterThan(0);
       expect(screen.getByText("Hidden: 800 movies")).toBeInTheDocument();
       expect(screen.getByText(/^visible of /)).toBeInTheDocument();
@@ -285,7 +285,7 @@ describe("Library visibility", () => {
       ];
     });
     await settleUi(() => {
-      expect(screen.getByText(/Hide · Country is IN/)).toBeInTheDocument();
+      expect(screen.getByText(/Hide · Country or region of origin is IN/)).toBeInTheDocument();
     });
     observer.disconnect();
     expect(flashedEmpty).toBe(false);

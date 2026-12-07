@@ -15,9 +15,6 @@ func pageRows(ctx context.Context, s *Service, user *core.User) ([]core.Collecti
 	}
 	var out []core.CollectionRow
 	for _, r := range rows {
-		if !r.enabled {
-			continue
-		}
 		cr, err := s.LayoutRow(ctx, user, core.HubContext{}, r.publicID())
 		if err != nil || cr == nil {
 			continue

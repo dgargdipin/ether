@@ -1,7 +1,7 @@
 {
- "id":"tv.ether.examples.local-folders", "version":"1.3.1", "name":"Local folders", "description":"Match local video files to catalogue titles.", "types":["movie","series"], "idPrefixes":["tmdb"], "resources":["stream"],
+ "id":"tv.ether.examples.local-folders", "version":"1.4.0", "name":"Local folders", "description":"Match local video files to catalogue titles.", "types":["movie","series"], "idPrefixes":["tmdb"], "resources":["stream"],
  "ether":{"protocol":1,"kind":"source","capabilities":["stream_source","ui"],"summary":"$t:summary","icon":"assets/icon.svg", "runtime":{"kind":"hosted","entry":"plugin.ts"}, "permissions":{"folders":"read","catalog":"read"},
  "strings":{"en":"i18n/en.json","fr":"i18n/fr.json"},
  "schedule":[{"every":"1h","call":"/ether/job/scan"}],
- "contributes":{"source":{"class":"direct","abilities":["file"],"fileCoverage":true},"pages":[{"key":"matches","label":"$t:page","route":"/ether/view/matches"}]}}
+ "contributes":{"source":{"class":"direct","abilities":["file"],"fileCoverage":true,"search":{"categories":[2000,5000]}},"pages":[{"key":"matches","label":"$t:page","route":"/ether/view/matches"}]}}
 }

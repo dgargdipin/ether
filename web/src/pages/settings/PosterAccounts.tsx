@@ -1,6 +1,5 @@
 import { IntegrationSetupFooter } from "../../components/IntegrationSetupFooter";
-import { Badge, Button, Input, SettingsSection, toast } from "@braedonsaunders/appkit-ui";
-import { ArrowRight } from "lucide-react";
+import { Badge, Input, SettingsSection, toast } from "@braedonsaunders/appkit-ui";
 import { useEffect, useState, type ReactNode } from "react";
 import { Drawer } from "../../components/Drawer";
 import { MutationError } from "../../components/feedback";
@@ -194,36 +193,33 @@ export function PosterAccounts({
   });
   // A disabled provider has no tab yet: its setup opens the shared drawer form.
   const openSetup = (id: string) => setDraft({ ...accountOf(id), enabled: true });
-  const cards = POSTER_SERVICES.map((s) => (
-    <IntegrationAppCard
-      key={s.id}
-      identity={{ id: s.id, name: s.name }}
-      logo={<IntegrationMark id={s.id} />}
-      description={s.description}
-      enabled={!!config.data?.accounts?.[s.id]?.enabled}
-      disabled={locked || saving || !config.data}
-      status={
-        <Badge variant={config.data?.accounts?.[s.id]?.enabled ? "success" : "secondary"}>
-          {config.data?.accounts?.[s.id]?.enabled ? t("On") : t("Off")}
-        </Badge>
-      }
-      onToggle={(on) => (on ? openSetup(s.id) : void save({ ...accountOf(s.id), enabled: false }))}
-      configureHref={config.data?.accounts?.[s.id]?.enabled ? "/services/" + s.id : undefined}
-      configureLabel={t("Manage {app}", { app: s.name })}
-      action={
-        config.data?.accounts?.[s.id]?.enabled ? undefined : (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={locked || saving || !config.data}
-            onClick={() => openSetup(s.id)}
-          >
-            {t("Set up {app}", { app: s.name })} <ArrowRight size={14} />
-          </Button>
-        )
-      }
-    />
-  ));
+  const cards = POSTER_SERVICES.map((service) => {
+    const stored = config.data?.accounts?.[service.id];
+    const enabled = stored?.enabled === true;
+    const toggle = (next: boolean) => {
+      if (next && !stored) openSetup(service.id);
+      else void save({ ...accountOf(service.id), enabled: next });
+    };
+    return (
+      <IntegrationAppCard
+        key={service.id}
+        identity={{ id: service.id, name: service.name }}
+        logo={<IntegrationMark id={service.id} />}
+        description={service.description}
+        enabled={enabled}
+        busy={saving || !config.data}
+        disabled={locked}
+        configureDisabled={locked}
+        status={
+          <Badge variant={enabled ? "success" : "secondary"}>{enabled ? t("On") : t("Off")}</Badge>
+        }
+        onToggle={toggle}
+        configureHref={enabled ? "/services/" + service.id : undefined}
+        configureLabel={t(enabled ? "Manage {app}" : "Set up {app}", { app: service.name })}
+        onConfigure={() => toggle(true)}
+      />
+    );
+  });
   const savedNote = saved ? (
     <p className="text-sm text-fg-muted" role="status">
       {t("Apps reload posters the next time they open a library; some may need to be restarted.")}

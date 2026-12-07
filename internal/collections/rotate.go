@@ -141,6 +141,9 @@ func (s *Service) RunDue(ctx context.Context) int {
 			indexInvalidated = true
 		}
 		bctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		if forced {
+			bctx = context.WithValue(bctx, freshListContextKey{}, true)
+		}
 		_, err := s.build(bctx, row)
 		cancel()
 		if addonID != "" {
@@ -163,10 +166,10 @@ func (s *Service) RunDue(ctx context.Context) int {
 }
 
 func (s *Service) due(row *specRow) bool {
-	if _, ok := localFacetSpec(row.spec); ok {
+	if _, dynamic := etherSource(row.spec); dynamic {
 		return false
 	}
-	if !row.enabled {
+	if _, ok := localFacetSpec(row.spec); ok {
 		return false
 	}
 	if row.spec.AddonSync != nil && row.spec.AddonSync.Removed {

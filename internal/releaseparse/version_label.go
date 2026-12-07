@@ -31,7 +31,56 @@ func DiscSourceLabel(release core.Release, format string) string {
 }
 
 // VersionQualityLabel is the compact video description used by version menus.
-func VersionQualityLabel(release core.Release) string {
+func VersionQualityLabel(release core.Release, media core.MediaInfo) string {
+	return WithStereoLabel(versionQualityLabel(release), StereoLayout(release, "", media))
+}
+
+// WithStereoLabel includes the detected stereo layout in an existing version label.
+func WithStereoLabel(label, layout string) string {
+	label, auto := strings.CutPrefix(label, "Auto · ")
+	if rest, ok := strings.CutPrefix(label, "3D · "); ok {
+		description, remaining, _ := strings.Cut(rest, " · ")
+		switch description {
+		case "Half Side by Side", "Full Side by Side", "Side by Side",
+			"Half Top/Bottom", "Full Top/Bottom", "Top/Bottom", "Multiview":
+			rest = remaining
+		}
+		label = rest
+	}
+	var stereo string
+	switch layout {
+	case "", "2D":
+	case "HSBS":
+		stereo = "3D · Half Side by Side"
+	case "FSBS":
+		stereo = "3D · Full Side by Side"
+	case "HOU", "TAB-half", "TAB-HALF":
+		stereo = "3D · Half Top/Bottom"
+	case "FOU":
+		stereo = "3D · Full Top/Bottom"
+	case "SBS":
+		stereo = "3D · Side by Side"
+	case "OU", "TAB":
+		stereo = "3D · Top/Bottom"
+	case "MVC":
+		stereo = "3D · Multiview"
+	default:
+		stereo = "3D"
+	}
+	if stereo != "" {
+		if label != "" {
+			label = stereo + " · " + label
+		} else {
+			label = stereo
+		}
+	}
+	if auto {
+		return "Auto · " + label
+	}
+	return label
+}
+
+func versionQualityLabel(release core.Release) string {
 	info := release.Info
 	disc := DiscSourceLabel(release, "")
 	res := "SD"
@@ -73,12 +122,20 @@ func VersionQualityLabel(release core.Release) string {
 	return video
 }
 
-// VersionLabel describes a release from its structured facts.
+// VersionLabel describes a release from its structured facts. The audio
+// languages the name declares are listed after the audio facts
+// ("· ENG/JPN") so a dub can be told apart from the original; a bare
+// MULTI or DUAL names no language and adds nothing.
 func VersionLabel(release core.Release, size int64) string {
-	parts := []string{VersionQualityLabel(release)}
+	return versionLabel(release, core.MediaInfo{}, size, LanguageCodesLabel(release.Info.Languages))
+}
+
+func versionLabel(release core.Release, media core.MediaInfo, size int64, languages string) string {
+	parts := []string{VersionQualityLabel(release, media)}
 	for _, part := range []string{
 		VersionEditionLabel(release.Info.Edition),
 		core.VersionAudioLabel(release.Info),
+		languages,
 		core.VersionSizeLabel(size),
 	} {
 		if part != "" {
@@ -105,5 +162,19 @@ func VersionLabelFromMedia(release core.Release, media core.MediaInfo) string {
 	if size <= 0 {
 		size = release.Size
 	}
-	return VersionLabel(release, size)
+	// A probe knows the real audio tracks; its languages replace what
+	// the name declares. An estimate invents tracks (an untagged copy
+	// is shown in the original language), so it keeps the name's facts.
+	if !media.Estimated {
+		var langs []string
+		for _, stream := range media.Streams {
+			if stream.Type == "audio" && stream.Language != "" {
+				langs = append(langs, stream.Language)
+			}
+		}
+		if label := LanguageCodesLabel(langs); label != "" {
+			return versionLabel(release, media, size, label)
+		}
+	}
+	return versionLabel(release, media, size, LanguageCodesLabel(release.Info.Languages))
 }

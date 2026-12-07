@@ -17,6 +17,7 @@ type segData struct {
 	repairedSpan  bool // verified bytes covering several absent article slots
 	rangeExact    bool // decoded length matches an explicit yEnc part range
 	untrustedMeta bool // accepted bytes with discarded yEnc file metadata
+	crcChecked    bool // this copy passed a trailer CRC that applies to it (core.ArticlePart.CRCChecked)
 	data          []byte
 	begin         int64 // 0-based offset of data[0] in the posted file
 	fileSize      int64 // 0 if unknown

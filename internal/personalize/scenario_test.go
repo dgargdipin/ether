@@ -145,7 +145,7 @@ func TestScenarioDifferentViewersGetDifferentHomes(t *testing.T) {
 	// with most of the ones Vera directed, so her director lens shows on a
 	// Movies page that explicitly includes person rows and does not hold Home titles back.
 	off := false
-	draft := rpage(libPage(1), prow(KindPerson, core.PlacementShow, 0))
+	draft := rpage(libPage(1), prow(KindPerson, core.PlacementAuto, 0))
 	draft.SkipHome = &off
 	mp2, err := previewDraft(h.e, ctx, &alice, wednesdayTV, "library:1", 12, draft)
 	if err != nil {
@@ -201,7 +201,7 @@ func TestScenarioDifferentViewersGetDifferentHomes(t *testing.T) {
 	}
 
 	// Dave: brand new, popular rows only.
-	d := homes["dave"]
+	d := visibleEngineRows(homes["dave"])
 	for _, kind := range []string{KindTop10, KindBecause, KindPerson, KindHiddenGems} {
 		if rowByKind(d, kind) != nil {
 			t.Fatalf("dave (no history) got %s", kind)

@@ -14,6 +14,16 @@ type playbackOwners struct {
 	mu      sync.Mutex
 	entries map[playbackOwnerKey]*playbackOwner
 }
+
+// Static fallback and player delivery can refer to different sources for
+// the same item. Keep their timeline ownership independent.
+func (s *brokerSession) ownerSurface() string {
+	if s.public.StaticRead {
+		return "broker/static"
+	}
+	return "broker"
+}
+
 type playbackOwnerKey struct {
 	user    int64
 	client  string

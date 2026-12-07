@@ -234,7 +234,26 @@ func (a Source) remote(ctx context.Context, path string, width int) ([]byte, str
 }
 func (a Source) readEntry(ctx context.Context, req frontend.ArtworkRequest, entry frontendArtworkEntry, width int) ([]byte, string, error) {
 	switch {
+	case entry.programmeTitle != "":
+		if a.Raster == nil {
+			return nil, "", core.ErrNotAvailable
+		}
+		return a.Raster.ChannelLogo(ctx, entry.image.Path, "", entry.programmeTitle, artwork.RasterOptions{Format: "png", Width: width})
 	case entry.programmePath != "":
+		if key, element, ok := livetv.ParseArtworkRef(entry.programmePath); ok {
+			titleReq := frontend.ArtworkRequest{Viewer: req.Viewer, Device: req.Device, Item: key}
+			images, _, err := a.List(frontend.WithoutArtworkMetadata(ctx), titleReq)
+			if err != nil {
+				return nil, "", err
+			}
+			for _, img := range images {
+				if element == "poster" && img.Kind == frontend.ImagePoster ||
+					element == "art" && (img.Kind == frontend.ImageBackdrop || img.Kind == frontend.ImageStill) {
+					return a.Read(ctx, titleReq, img, frontend.ArtworkTransform{Width: width})
+				}
+			}
+			return nil, "", core.ErrNotFound
+		}
 		if strings.HasPrefix(entry.programmePath, "https://") || strings.HasPrefix(entry.programmePath, "http://") {
 			if a.URLImages == nil {
 				return nil, "", core.ErrNotAvailable

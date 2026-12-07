@@ -372,6 +372,10 @@ export function RulesPanel({
   const visible =
     preview.data?.visible ?? Math.max(0, (preview.data?.total ?? 0) - (preview.data?.hidden ?? 0));
 
+  const kind = pluginLibrary?.kind;
+  const conditionLevel = kind?.library.catalogueField
+    ? (kind.levels.find((level) => level.launchable)?.key ?? kind.levels.at(-1)?.key)
+    : undefined;
   const renderCondition = (
     rule: Rule,
     j: number,
@@ -385,8 +389,9 @@ export function RulesPanel({
         onChange={change}
         onRemove={remove}
         renderChild={renderCondition}
-        kind={pluginLibrary?.kind}
+        kind={kind}
         libraryId={pluginLibrary?.id}
+        level={conditionLevel}
       />
     ) : (
       <RuleRow
@@ -619,10 +624,12 @@ export function RulesPanel({
             role="status"
           >
             <Eye className="shrink-0 text-success" size={24} aria-hidden />
-            {t("{shown} shown · {hidden} hidden", {
-              shown: formatNumber(visible),
-              hidden: formatNumber(preview.data?.hidden ?? 0),
-            })}
+            {preview.data
+              ? t("{shown} shown · {hidden} hidden", {
+                  shown: formatNumber(visible),
+                  hidden: formatNumber(preview.data.hidden),
+                })
+              : null}
           </div>
         </div>
         <aside
@@ -702,9 +709,7 @@ export function RulesPanel({
           // The browser is its own height-bounded scroller (.catalog-scroll);
           // a scrolling drawer body would let it grow to all its pages and
           // make its infinite scroll load the whole library.
-          bodyClassName={
-            browse && !pluginLibrary ? "flex min-h-0 flex-col overflow-hidden" : undefined
-          }
+          bodyClassName={"flex min-h-0 flex-col overflow-hidden"}
         >
           {browse && pluginLibrary ? (
             <PluginBrowse

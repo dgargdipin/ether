@@ -529,14 +529,6 @@ export function UpdatesStatus({
         />
       ) : null}
       <SettingsRow
-        title={t("Maintenance window")}
-        description={`${
-          s.window.open
-            ? t("{start}–{end} local time (open now)", { start: s.window.start, end: s.window.end })
-            : t("{start}–{end} local time", { start: s.window.start, end: s.window.end })
-        } · ${tn(s.activeSessions, "{count} active stream", "{count} active streams")}`}
-      />
-      <SettingsRow
         title={
           s.lastCheck
             ? t("Last checked {time}", { time: formatDateTime(s.lastCheck) })

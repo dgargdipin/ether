@@ -82,23 +82,45 @@ func TestPublicRecordedCorpus(t *testing.T) {
 	}
 }
 
-func TestEmbyUnservedWebAssetsReturnNotFound(t *testing.T) {
-	r := &route.Router{}
-	if err := PublicRoutes(r, PublicInfo{ProductName: "Emby Server", Version: "4.10.2.0"}); err != nil {
+func TestEmbyWebConnectionHelp(t *testing.T) {
+	router := &route.Router{}
+	if err := PublicRoutes(router, PublicInfo{ProductName: "Emby Server", Version: "4.10.2.0"}); err != nil {
 		t.Fatal(err)
 	}
-	h := StripPrefix("/emby", r)
-	for _, path := range []string{"/emby/web/manifest.json", "/emby/web/index.html", "/emby/web/strings/en-US.json", "/web/other.js"} {
+	handler := StripPrefix("/emby", router)
+	request := func(path, lang string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("Accept-Language", lang)
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
-		if w.Code != http.StatusNotFound {
-			t.Errorf("%s: status %d, want 404", path, w.Code)
+		handler.ServeHTTP(w, r)
+		if w.Header().Get("Vary") != "Accept-Language" {
+			t.Fatalf("%s: missing language variation", path)
 		}
+		return w
 	}
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/emby/web", nil))
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Connect to Ether") {
-		t.Fatalf("connection page: %d %q", w.Code, w.Body.String())
+	for lang := range addressLabels {
+		for _, mount := range []string{"", "/EmBy"} {
+			page := request(mount+"/web/", lang)
+			if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `lang="`+lang+`"`) {
+				t.Fatalf("%s (%s): %d %q", mount, lang, page.Code, page.Body.String())
+			}
+			for _, path := range []string{"/web", "/web/index.html", "/WeB/InDeX.HtMl"} {
+				w := request(mount+path, lang)
+				if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/html; charset=utf-8" || w.Body.String() != page.Body.String() {
+					t.Fatalf("%s%s (%s): %d %q", mount, path, lang, w.Code, w.Body.String())
+				}
+			}
+			for _, path := range []string{"/web/manifest.json", "/Web/Strings/en-US.json", "/web/other.js"} {
+				w := request(mount+path, lang)
+				message := strings.TrimSpace(w.Body.String())
+				if w.Code != http.StatusNotFound || w.Header().Get("Content-Type") != "text/plain; charset=utf-8" ||
+					!strings.Contains(message, "Emby Web") || !strings.Contains(message, "Infuse") ||
+					(lang != "en" && message == embyWebMessages["en"]) {
+					t.Fatalf("%s%s (%s): %d %q", mount, path, lang, w.Code, message)
+				}
+			}
+		}
 	}
 }
 

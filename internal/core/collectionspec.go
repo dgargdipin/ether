@@ -30,18 +30,20 @@ type CollectionSpec struct {
 	// Recommendations pages, never here.
 	BrowseInApps   bool   `json:"browseInApps"`
 	PreviewOnFocus bool   `json:"previewOnFocus,omitempty"`
-	Enabled        bool   `json:"enabled"`
 	LocalOnly      bool   `json:"localOnly,omitempty"`     // evaluate rules against the local catalogue only; no remote discovery
 	ReleaseMode    string `json:"releaseMode,omitempty"`   // released (default), upcoming, or mixed
 	LookaheadDays  int    `json:"lookaheadDays,omitempty"` // 1..366 when upcoming is enabled
 	TemplateID     string `json:"templateId,omitempty"`
 	// Server-maintained.
-	UpdatedAt   *time.Time `json:"updatedAt,omitempty"`
-	LastBuiltAt *time.Time `json:"lastBuiltAt,omitempty"`
-	ItemCount   int        `json:"itemCount"`
+	UpdatedAt     *time.Time `json:"updatedAt,omitempty"`
+	LastBuiltAt   *time.Time `json:"lastBuiltAt,omitempty"`
+	ItemCount     int        `json:"itemCount"`
+	Updates       string     `json:"updates,omitempty"` // "viewer" or "live" for generated collections
+	RowPluginID   string     `json:"rowPluginId,omitempty"`
+	RowPluginName string     `json:"rowPluginName,omitempty"`
 
 	// Additive fields beyond the contract (read-only for clients).
-	BuiltIn   bool     `json:"builtIn,omitempty"`   // shipped with Ether; only targets/artwork/rotate/enabled are editable
+	BuiltIn   bool     `json:"builtIn,omitempty"`   // supplied by Ether and protected from deletion
 	RatingKey string   `json:"ratingKey,omitempty"` // the Plex ratingKey of the published collection
 	Warnings  []string `json:"warnings,omitempty"`  // from the last build
 	// OwnerUserID is set for private collections created by a Plex user
@@ -134,15 +136,24 @@ type CollectionTemplate struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	Category    string         `json:"category"`
+	Tags        []string       `json:"tags,omitempty"`
 	Spec        CollectionSpec `json:"spec"`
 }
 
 // CollectionPreview is the result of evaluating an unsaved spec.
 type CollectionPreview struct {
-	Total    int      `json:"total"`
-	Items    []Title  `json:"items"`
-	Warnings []string `json:"warnings"`
-	TookMs   int64    `json:"tookMs"`
+	MatchedTotal    int                        `json:"matchedTotal,omitempty"`
+	Total           int                        `json:"total"`
+	Items           []Title                    `json:"items"`
+	Warnings        []string                   `json:"warnings"`
+	TookMs          int64                      `json:"tookMs"`
+	PopularityRange *CollectionPopularityRange `json:"popularityRange,omitempty"`
+}
+
+// CollectionPopularityRange is the middle 80% of positive scores in the catalogue.
+type CollectionPopularityRange struct {
+	Low  float64 `json:"low"`
+	High float64 `json:"high"`
 }
 
 // LookupResult is one TMDB entity (person, keyword, company, network,

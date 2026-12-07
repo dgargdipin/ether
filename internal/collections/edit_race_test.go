@@ -36,8 +36,8 @@ func TestEditingDuringBuildKeepsNewMembership(t *testing.T) {
 		t.Fatal(err)
 	}
 	sp := spec("Concurrent edit", "movie", []core.CollectionSource{{Kind: "tmdbList", List: "popular"}})
-	sp.Enabled = false
-	created, err := svc.CreateSpec(e.ctx, sp)
+	sp.BrowseInApps = false
+	created, err := svc.CreateSpecDeferred(e.ctx, sp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestEditingDuringBuildKeepsNewMembership(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("build did not enter source")
 	}
-	sp.Enabled = true
+	sp.BrowseInApps = true
 	sp.Sources = []core.CollectionSource{{Kind: "titles", Keys: []string{core.MovieKey(102).String()}}}
 	updated := make(chan error, 1)
 	go func() { _, err := svc.UpdateSpec(context.Background(), created.ID, sp); updated <- err }()
@@ -59,7 +59,7 @@ func TestEditingDuringBuildKeepsNewMembership(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Enabled {
+		if got.Sources[0].Kind == "titles" {
 			break
 		}
 		if time.Now().After(deadline) {

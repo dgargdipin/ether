@@ -334,3 +334,37 @@ func TestProfileFiltersSensitiveAndGenericKeywords(t *testing.T) {
 		t.Fatalf("profile keywords = %v, want %v", got, want)
 	}
 }
+
+func TestPreferredLanguagesBoostOnlySelections(t *testing.T) {
+	in := baseInput(newFakeCatalog(testNow))
+	before := buildTaste(in)
+	in.overrides = []core.TasteOverride{{Kind: preferredLanguageKind, Value: "ko", Weight: 1}}
+	after := buildTaste(in)
+	for _, code := range []string{"ko", "en", ""} {
+		title := &core.Title{Language: code}
+		baseline, _ := before.Fit(title)
+		got, _ := after.Fit(title)
+		if code == "ko" && got <= baseline || code != "ko" && got != baseline {
+			t.Errorf("language %q scored %v, previously %v", code, got, baseline)
+		}
+	}
+	if after.Confidence != before.Confidence || len(after.Overrides) != 0 {
+		t.Fatal("the preference was treated as learned evidence or a taste correction")
+	}
+}
+
+func TestOriginRowsUseStoredCountryAndLanguage(t *testing.T) {
+	cat := newFakeCatalog(testNow)
+	koreanCanadian := cat.addWorldCinema("ko", "Canada", 100, 1)[0]
+	englishKorean := cat.addWorldCinema("en", "South Korea", 200, 1)[0]
+	englishKoreanCode := cat.addWorldCinema("en", "KR", 300, 1)[0]
+	e := Engine{catalog: cat}
+	country := e.originRow(t.Context(), core.RowSource{Kind: KindCountry, Params: map[string]string{"country": "KR"}})
+	language := e.originRow(t.Context(), core.RowSource{Kind: KindWorld, Params: map[string]string{"language": "ko"}})
+	if len(country.items) != 2 || country.items[0].t.Key != englishKorean || country.items[1].t.Key != englishKoreanCode {
+		t.Fatalf("country row = %+v", country.items)
+	}
+	if len(language.items) != 1 || language.items[0].t.Key != koreanCanadian {
+		t.Fatalf("language row = %+v", language.items)
+	}
+}

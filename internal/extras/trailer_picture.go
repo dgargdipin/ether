@@ -12,12 +12,14 @@ import (
 )
 
 const (
-	trailerPictureSuffix  = ".active-picture-v1.json"
+	trailerPictureSuffix  = ".active-picture-v2.json"
+	trailerPictureRetry   = time.Minute
 	maxTrailerPictureJobs = 8
 )
 
 type trailerPicture struct {
-	rect *frontend.ActivePicture
+	rect    *frontend.ActivePicture
+	retryAt time.Time
 }
 
 // TrailerActivePicture returns any known crop and lazily queues a check on a
@@ -25,7 +27,7 @@ type trailerPicture struct {
 func (s *Service) TrailerActivePicture(c CachedTrailer, ffmpeg, ffprobe string) *frontend.ActivePicture {
 	s.cacheFlightsMu.Lock()
 	defer s.cacheFlightsMu.Unlock()
-	if p := s.trailerPictures[c.Path]; p != nil {
+	if p := s.trailerPictures[c.Path]; p != nil && (p.retryAt.IsZero() || s.now().Before(p.retryAt)) {
 		return p.rect
 	}
 	if c.Path == "" || s.themeCtx.Err() != nil || s.pictureJobs >= maxTrailerPictureJobs {
@@ -54,7 +56,7 @@ func (s *Service) loadTrailerPicture(path string, p *trailerPicture, ffmpeg, ffp
 	if known {
 		p.rect = rect
 	} else {
-		delete(s.trailerPictures, path)
+		p.retryAt = s.now().Add(trailerPictureRetry)
 	}
 }
 
@@ -69,8 +71,9 @@ func (s *Service) measureTrailerPicture(path, ffmpeg, ffprobe string) (*frontend
 		return rect, true
 	}
 	if ffmpeg == "" || ffprobe == "" {
-		return nil, true
+		return nil, false
 	}
+	var known bool
 	ctx, cancel := context.WithTimeout(s.themeCtx, 2*time.Minute)
 	defer cancel()
 	for {
@@ -82,10 +85,13 @@ func (s *Service) measureTrailerPicture(path, ffmpeg, ffprobe string) (*frontend
 			finish()
 			return nil, false
 		}
-		rect = detectTrailerPicture(run, ffmpeg, ffprobe, path)
+		rect, known = detectTrailerPicture(run, ffmpeg, ffprobe, path)
 		if finish() {
 			break
 		}
+	}
+	if !known {
+		return nil, false
 	}
 	s.saveTrailerPicture(path, info, rect)
 	return rect, true
@@ -117,6 +123,7 @@ func (s *Service) evictTrailer(path string) error {
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
 	_ = os.Remove(path + trailerPictureSuffix)
+	_ = os.Remove(path + ".active-picture-v1.json")
 	if err := os.Remove(path); err != nil {
 		return err
 	}

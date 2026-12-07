@@ -49,6 +49,18 @@ type BufferedInputSwapper interface {
 	SwapInputBuffered(context.Context, string, MediaInfo, time.Duration) error
 }
 
+type replacementReleaseKey struct{}
+
+// WithReplacementRelease identifies the media release for an input swap or retry.
+func WithReplacementRelease(ctx context.Context, releaseID string) context.Context {
+	return context.WithValue(ctx, replacementReleaseKey{}, releaseID)
+}
+
+func ReplacementRelease(ctx context.Context) string {
+	releaseID, _ := ctx.Value(replacementReleaseKey{}).(string)
+	return releaseID
+}
+
 // ReplacementOutputWaiter waits for the replacement to extend the contiguous
 // published output. A successful return does not claim client delivery or decode.
 type ReplacementOutputWaiter interface {

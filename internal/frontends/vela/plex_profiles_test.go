@@ -240,6 +240,9 @@ func TestVelaHouseholdProfileSelection(t *testing.T) {
 	if _, ok := getCaps()["plexHomeProfiles"]; ok {
 		t.Fatal("plexHomeProfiles advertised while disabled")
 	}
+	if _, ok := getCaps()["plexHomeProfileEnroll"]; ok {
+		t.Fatal("plexHomeProfileEnroll advertised while disabled")
+	}
 	homeEnabled = true
 	if got := getCaps()["plexHomeProfiles"]; got != true {
 		t.Fatalf("plexHomeProfiles = %v, want true", got)
@@ -418,6 +421,28 @@ func TestVelaHouseholdProfileSelection(t *testing.T) {
 	// Signed-in switch: challenge needs auth, completion revokes the old session.
 	if w := post("/vela/v0/auth/plex/profiles/challenge", `{"idempotencyKey":"chal-anon","device":`+deviceJSON+`}`, ""); w.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous challenge: %d %s", w.Code, w.Body.String())
+	}
+	enrollmentChallenge := post("/vela/v0/auth/plex/profiles/challenge", `{"idempotencyKey":"enroll-challenge","device":`+deviceJSON+`}`, "eg1_owner_grant")
+	var enrollSel selection
+	if err := json.Unmarshal(enrollmentChallenge.Body.Bytes(), &enrollSel); err != nil || enrollmentChallenge.Code != http.StatusOK || enrollSel.SelectionToken == "" {
+		t.Fatalf("enrollment challenge: %d %s", enrollmentChallenge.Code, enrollmentChallenge.Body.String())
+	}
+	enroll := func(sel selection, idem, bearer string) *httptest.ResponseRecorder {
+		return post("/vela/v0/auth/plex/profile/enroll", fmt.Sprintf(`{"selectionToken":%q,"profileId":%q,"pin":"0000","idempotencyKey":%q,"device":%s}`, sel.SelectionToken, kidID, idem, deviceJSON), bearer)
+	}
+	if w := enroll(enrollSel, "enroll-wrong-bearer", "eg1_profile_2"); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "selection_session_mismatch") {
+		t.Fatalf("enrollment with another bearer: %d %s", w.Code, w.Body.String())
+	}
+	if w := enroll(startSelection("enroll-unsigned-selection"), "enroll-unsigned-completion", "eg1_owner_grant"); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "selection_session_mismatch") {
+		t.Fatalf("enrollment with sign-in selection: %d %s", w.Code, w.Body.String())
+	}
+	for n := 0; n < plexSelectionMaxPIN; n++ {
+		if w := enroll(enrollSel, fmt.Sprintf("enroll-pin-%d", n), "eg1_owner_grant"); w.Code != http.StatusUnauthorized {
+			t.Fatalf("enrollment PIN try %d: %d %s", n, w.Code, w.Body.String())
+		}
+	}
+	if w := complete(enrollSel, kidID, "1234", "enroll-pin-over"); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("shared switch and enrollment PIN limit: %d %s", w.Code, w.Body.String())
 	}
 	chal := post("/vela/v0/auth/plex/profiles/challenge", `{"idempotencyKey":"chal-1","device":`+deviceJSON+`}`, "eg1_owner_grant")
 	if chal.Code != http.StatusOK {

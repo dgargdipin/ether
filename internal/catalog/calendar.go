@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // ScheduleEntry is one dated title in the owner's release calendar, read
@@ -73,33 +74,48 @@ func (c *Catalog) ScheduledShows(ctx context.Context, shows []core.RatingKey, fr
 	return entries, nil
 }
 
-// seasonSizes reads the highest mirrored episode number of each season
-// the entries belong to.
+// seasonSizes seeks the last mirrored episode of the seasons represented in
+// the calendar. The finale badge needs the full season's highest episode
+// number, including undated and future episodes outside the requested window.
 func (c *Catalog) seasonSizes(ctx context.Context, entries []ScheduleEntry) (map[core.RatingKey]int, error) {
+	var episodes []core.Title
 	var shows []core.RatingKey
+	seen := map[core.RatingKey]bool{}
 	for _, entry := range entries {
-		shows = append(shows, entry.Title.ShowKey)
-	}
-	shows = uniqueRatingKeys(shows)
-	out := map[core.RatingKey]int{}
-	for start := 0; start < len(shows); start += scheduleBatch {
-		batch := shows[start:min(start+scheduleBatch, len(shows))]
-		scope, args, err := c.currentEpisodeScope(ctx, batch)
-		if err != nil {
-			return nil, err
+		t := entry.Title
+		if t.Type == core.TypeEpisode && t.ShowKey != 0 && t.ParentKey.Kind() == core.KindSeason && !seen[t.ParentKey] {
+			seen[t.ParentKey] = true
+			episodes = append(episodes, t)
+			shows = append(shows, t.ShowKey)
 		}
-		rows, err := c.db.QueryContext(ctx, scope+`SELECT season_key,MAX(episode) FROM scoped_episodes WHERE season>0 GROUP BY season_key`, args...)
+	}
+	chosen, err := c.readShowOrders(ctx, shows)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[core.RatingKey]int, len(episodes))
+	// Six parameters per season, under SQLite's parameter limit.
+	for batch := range store.Chunks(episodes, 100) {
+		values := make([]string, len(batch))
+		args := make([]any, 0, 6*len(batch))
+		for i, t := range batch {
+			choice := chosen[t.ShowKey]
+			layout := flagInt(choice.order.Source != "" && providerLayout(&choice.title, choice.order))
+			values[i] = "(CAST(? AS BIGINT),CAST(? AS BIGINT),CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS BIGINT))"
+			args = append(args, t.ShowKey, t.ParentKey, t.ParentKey.Season(), choice.order.Source, choice.order.Kind, layout)
+		}
+		rows, err := c.db.QueryContext(ctx, c.seasonSizesQuery(strings.Join(values, ",")), args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var key core.RatingKey
-			var count int
-			if err := rows.Scan(&key, &count); err != nil {
+			var size int
+			if err := rows.Scan(&key, &size); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			out[key] = count
+			out[key] = size
 		}
 		err = rows.Err()
 		rows.Close()
@@ -108,6 +124,27 @@ func (c *Catalog) seasonSizes(ctx context.Context, entries []ScheduleEntry) (map
 		}
 	}
 	return out, nil
+}
+
+func (c *Catalog) seasonSizesQuery(values string) string {
+	return `WITH target_seasons(show_key,season_key,season,provider,order_kind,uses_layout) AS (VALUES ` + values + `)
+	SELECT x.season_key, COALESCE(CASE WHEN x.uses_layout=0 THEN (
+		SELECT e.episode FROM catalog_titles e` + c.indexedBy("catalog_titles_show") + `
+		WHERE e.show_key=x.show_key AND e.season=x.season AND e.season>0
+		  AND e.type='episode' AND e.key<5000000000000000
+		  AND 3000000000000000+e.show_tmdb*10000+e.season=x.season_key
+		ORDER BY e.episode DESC LIMIT 1
+	) ELSE (
+		SELECT MAX((
+			SELECT e.episode FROM catalog_order_episodes e
+			WHERE e.show_key=s.show_key AND e.provider=s.provider AND e.order_kind=s.order_kind AND e.season=s.season
+			  AND EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=e.episode_key LIMIT 1 OFFSET 0)
+			ORDER BY e.episode DESC LIMIT 1
+		))
+		FROM catalog_order_seasons s
+		WHERE s.season_key=x.season_key AND s.show_key=x.show_key
+		  AND s.provider=x.provider AND s.order_kind=x.order_kind AND s.season>0
+	) END, 0) FROM target_seasons x`
 }
 
 // ScheduledPremieres returns announced seasons of shows premiering in
@@ -126,7 +163,7 @@ func (c *Catalog) ScheduledPremieres(ctx context.Context, shows []core.RatingKey
 		}
 		args = append(args, from.Unix(), until.Unix())
 		got, err := c.scheduleRows(ctx, `SELECT `+titleCols+` FROM catalog_titles s WHERE s.type='season' AND s.season>0 AND s.adult=0 AND s.show_key IN (`+placeholders(len(batch))+`) AND s.released_ts>=? AND s.released_ts<?
-AND NOT EXISTS (SELECT 1 FROM catalog_titles e WHERE e.type='episode' AND e.show_key=s.show_key AND e.season=s.season)`, args...)
+AND NOT EXISTS (SELECT 1 FROM catalog_titles e WHERE e.type='episode' AND e.show_key=s.show_key AND e.season=s.season LIMIT 1 OFFSET 0)`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -163,7 +200,7 @@ func (c *Catalog) PopularScheduledMovies(ctx context.Context, from, until time.T
 	if !until.After(from) || limit <= 0 {
 		return nil, nil
 	}
-	items, err := c.scheduleRows(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE type='movie' AND adult=0 AND released_ts>=? AND released_ts<? AND popularity>0 ORDER BY popularity DESC, key LIMIT ?`, from.Unix(), until.Unix(), limit)
+	items, err := c.scheduleRows(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE type='movie' AND adult=0 AND release_known=1 AND released_ts>=? AND released_ts<? AND popularity>0 ORDER BY popularity DESC, key LIMIT ?`, from.Unix(), until.Unix(), limit)
 	if err != nil {
 		return nil, err
 	}

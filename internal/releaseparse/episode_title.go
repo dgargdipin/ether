@@ -112,45 +112,7 @@ func episodeTitleMatches(name, want string, requireEvidence bool) bool {
 	if loc == nil {
 		return !requireEvidence
 	}
-	tail := strings.Trim(spaced[loc[1]:], " -")
-	var words []string
-	boundary := false
-	tailWords := strings.Fields(tail)
-	for i, w := range tailWords {
-		u := strings.ToUpper(strings.Trim(w, "-"))
-		base := strings.SplitN(u, "-", 2)[0]
-		technical := false
-		for _, kw := range boundaryKeywords {
-			if u == kw || base == kw {
-				technical = true
-				break
-			}
-		}
-		for _, l := range languages {
-			if u == l.token {
-				technical = true
-				break
-			}
-		}
-		if shortLanguageName(u) != "" && reAudioAfterLanguage.MatchString(" "+strings.Join(tailWords[i+1:], " ")) {
-			technical = true
-		}
-		switch u {
-		case "AAC", "AC3", "EAC3", "DDP", "DDP5", "DTS", "TRUEHD", "MP3", "FLAC", "OPUS",
-			"READNFO", "UNCENSORED", "EXTENDED", "WS", "FS", "NTSC", "PAL",
-			// Release tags that can precede the resolution; they are not
-			// episode title words ("Show.S01E01.DV.2160p.WEB").
-			"DV", "DOVI", "HDR10PLUS", "SDR", "HYBRID", "RERIP", "REAL", "10BIT", "DUAL", "DL",
-			"SUBT", "SUBTITULADO", "VOSE", "VOS",
-			"AMZN", "NF", "DSNP", "HMAX", "ATVP", "APTV", "APTV+", "PCOK", "HULU", "UNCUT", "REMASTERED", "IMAX":
-			technical = true
-		}
-		if technical {
-			boundary = true
-			break
-		}
-		words = append(words, w)
-	}
+	words, _, boundary := splitEpisodeTail(strings.Fields(strings.Trim(spaced[loc[1]:], " -")))
 	if len(words) == 0 {
 		return !requireEvidence
 	}
@@ -205,6 +167,64 @@ func episodeTitleMatches(name, want string, requireEvidence bool) bool {
 	}
 	return strings.Contains(" "+got+" ", " "+expected+" ") ||
 		(expectedJoined != "" && strings.Contains(" "+got+" ", " "+expectedJoined+" "))
+}
+
+// splitEpisodeTail divides what follows an episode marker into subtitle words
+// and the release metadata from the first technical word on. boundary reports
+// that such a word was found.
+func splitEpisodeTail(tailWords []string) (words, rest []string, boundary bool) {
+	for i, w := range tailWords {
+		u := strings.ToUpper(strings.Trim(w, "-"))
+		base := strings.SplitN(u, "-", 2)[0]
+		technical := false
+		for _, kw := range boundaryKeywords {
+			if u == kw || base == kw {
+				technical = true
+				break
+			}
+		}
+		for _, l := range languages {
+			if u == l.token {
+				technical = true
+				break
+			}
+		}
+		if shortLanguageName(u) != "" && reAudioAfterLanguage.MatchString(" "+strings.Join(tailWords[i+1:], " ")) {
+			technical = true
+		}
+		switch u {
+		case "AAC", "AC3", "EAC3", "DDP", "DDP5", "DTS", "TRUEHD", "MP3", "FLAC", "OPUS",
+			"READNFO", "UNCENSORED", "EXTENDED", "WS", "FS", "NTSC", "PAL",
+			// Release tags that can precede the resolution; they are not
+			// episode title words ("Show.S01E01.DV.2160p.WEB").
+			"DV", "DOVI", "HDR10PLUS", "SDR", "HYBRID", "RERIP", "REAL", "10BIT", "DUAL", "DL",
+			"SUBT", "SUBTITULADO", "VOSE", "VOS",
+			"AMZN", "NF", "DSNP", "HMAX", "ATVP", "APTV", "APTV+", "PCOK", "HULU", "UNCUT", "REMASTERED", "IMAX":
+			technical = true
+		}
+		if technical {
+			return words, tailWords[i:], true
+		}
+		words = append(words, w)
+	}
+	return words, nil, false
+}
+
+var reChecksumTag = regexp.MustCompile(`[\[(][0-9A-Fa-f]{8}[\])]`)
+
+// EpisodeNameParts divides an "SxxEyy" release name around its episode marker.
+// style is the name without the marker and the episode subtitle, so episodes
+// published alike share it; subtitle is the episode title the name appears to
+// carry, "" when none.
+func EpisodeNameParts(name string) (style, subtitle string, ok bool) {
+	spaced := spacify(reChecksumTag.ReplaceAllString(name, " "))
+	loc := reSE.FindStringIndex(spaced)
+	if loc == nil {
+		return "", "", false
+	}
+	words, rest, _ := splitEpisodeTail(strings.Fields(strings.Trim(spaced[loc[1]:], " -")))
+	style = strings.Join(strings.Fields(spaced[:loc[0]]+" # "+strings.Join(rest, " ")), " ")
+	return strings.ToLower(style), strings.Join(words, " "), true
 }
 
 // multiEpisodeName reports whether the spaced name's episode marker covers

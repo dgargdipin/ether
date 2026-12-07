@@ -406,7 +406,11 @@ func TestLibraryPageFillsWhenPreferredShelfLosesItsTitles(t *testing.T) {
 	alternate.group = preferred.group
 	candidates = append(candidates, preferred, alternate)
 
-	plan := compilePage(DefaultPage(core.PageKey("library:1/recommended")), false, 1, nil)
+	page := rpage(libPage(1))
+	for _, kind := range append(kinds, KindShowcase) {
+		page.Rows = append(page.Rows, prow(kind, core.PlacementAuto, 0))
+	}
+	plan := compilePage(page, true, 1, nil)
 	hc := hubContext(testNow, core.DeviceWeb)
 	hc.SectionID = 1
 	rows := run(emptyModel(candidates...), func(a *assembly) {
@@ -416,5 +420,51 @@ func TestLibraryPageFillsWhenPreferredShelfLosesItsTitles(t *testing.T) {
 	got := order(arrangePage(rows, plan, 1, hc, pageLength))
 	if len(got) != pageLength || !slices.Contains(got, "movie.showcase.horror") {
 		t.Fatalf("want %d shelves including the alternate showcase, got %v", pageLength, got)
+	}
+}
+
+func TestKeepWholeStillClaimsTitlesForLaterRows(t *testing.T) {
+	cat := newFakeCatalog(testNow)
+	shared, extra := movieKey(0, 1), movieKey(0, 2)
+	first := testRow(KindTopRated, "toprated", items(cat, shared))
+	later := testRow(KindTrending, "trending", items(cat, shared, extra))
+	later.minItems = 1
+	fixed := prow(KindTopRated, core.PlacementPinned, 1)
+	fixed.Look.KeepWhole = true
+	page := rpage(core.PageHome, fixed, prow(KindTrending, core.PlacementAuto, 0))
+	rows := run(emptyModel(first, later), func(a *assembly) {
+		a.plan = compilePage(page, true, 1, nil)
+	})
+	row := rowByKind(rows, KindTrending)
+	if row == nil || len(row.Items) != 1 || row.Items[0].Key != extra {
+		t.Fatalf("trending row after keep-whole row: %+v", row)
+	}
+	page.Rows[1].Placement.Mode, page.Rows[1].Placement.Position = core.PlacementPinned, 2
+	later.items = items(cat, shared)
+	rows = run(emptyModel(first, later), func(a *assembly) {
+		a.plan = compilePage(page, true, 1, nil)
+	})
+	if row := rowByKind(rows, KindTrending); row != nil && !row.Hidden {
+		t.Fatalf("pinned generic row repeated a title from the keep-whole row: %+v", row)
+	}
+}
+
+func TestPinnedCollectionsKeepTheirMinimumAfterDeduplication(t *testing.T) {
+	cat := newFakeCatalog(testNow)
+	firstKind, secondKind := KindCollectionPrefix+"first", KindCollectionPrefix+"second"
+	keys := []core.RatingKey{movieKey(0, 1), movieKey(0, 2), movieKey(0, 3)}
+	makeCollection := func(kind string, keys []core.RatingKey) *candRow {
+		row := testRow(kind, kind, items(cat, keys...))
+		row.source, row.keepOrder, row.minItems = core.RowSourceOwner, true, collectionMinItems
+		return row
+	}
+	first, second := makeCollection(firstKind, keys), makeCollection(secondKind, append(slices.Clone(keys), movieKey(0, 4)))
+	page := rpage(core.PageHome, prow(firstKind, core.PlacementPinned, 1), prow(secondKind, core.PlacementPinned, 2))
+	rows := run(emptyModel(first, second), func(a *assembly) {
+		a.plan = compilePage(page, true, 1, nil)
+	})
+	row := rowByKind(rows, secondKind)
+	if row == nil || row.Hidden || len(row.Items) != collectionMinItems || row.KeptRepeats != 2 {
+		t.Fatalf("second collection: %+v", row)
 	}
 }

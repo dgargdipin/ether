@@ -465,10 +465,12 @@ func readTools(d Deps) []tools.Tool {
 					// Every draft failure is a problem with what the model wrote.
 					return tools.Result{}, tools.Userf("that spec could not be used: %v", err)
 				}
+				core.ReportDescribeStage(ctx, "find")
 				preview, err := d.Collections.Preview(ctx, *spec, draftPreviewTitles)
 				if err != nil {
 					return tools.Result{}, err
 				}
+				core.ReportDescribeStage(ctx, "build")
 				core.PublishDescribeProgress(ctx, spec, preview.Items)
 				specJSON, err := json.Marshal(spec)
 				if err != nil {

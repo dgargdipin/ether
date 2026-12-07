@@ -110,13 +110,13 @@ func (c *Catalog) ArtworkTitles(ctx context.Context, keys []core.RatingKey) (map
 		if _, ok := out[key]; ok {
 			continue
 		}
-		// A row CachedGetMany left out is hidden: memory must not bring
-		// it back. Only keys with no row fall through (one key seek each,
-		// for the page's search hits).
-		if _, err := c.loadByKey(ctx, key); !errors.Is(err, core.ErrNotFound) {
+		t, dateUnknown, held := c.heldTitle(key)
+		if !held || !(c.cachedListVisible(&t) || (dateUnknown && !t.Adult)) {
 			continue
 		}
-		if t, dateUnknown, ok := c.heldTitle(key); ok && (c.cachedListVisible(&t) || (dateUnknown && !t.Adult)) {
+		// Only hits held in memory need a second lookup. A stored title
+		// dropped by CachedGetMany must never re-enter through memory.
+		if _, err := c.loadByKey(ctx, key); errors.Is(err, core.ErrNotFound) {
 			out[key] = t
 		}
 	}

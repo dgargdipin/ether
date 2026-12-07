@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontends/mediabrowser"
+	"github.com/braedonsaunders/ether/internal/frontends/silo"
 	"github.com/braedonsaunders/ether/internal/frontends/vela"
 	"github.com/braedonsaunders/ether/internal/personalize"
 )
@@ -32,8 +33,9 @@ func TestNewlyAvailableHomeRowsAcrossProtocols(t *testing.T) {
 	movie := core.Title{Key: core.MovieKey(80702), Type: core.TypeMovie, Title: "Verified movie", Released: released}
 	episode := core.Title{Key: core.EpisodeKey(80701, 1, 1), Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: 1, Title: "Verified episode", Released: released}
 	excluded := core.Title{Key: core.MovieKey(80703), Type: core.TypeMovie, Title: "Excluded verified movie", Released: released}
+	olderMovie := core.Title{Key: core.MovieKey(80705), Type: core.TypeMovie, Title: "Previously verified movie", Released: released}
 	newMovie := core.Title{Key: core.MovieKey(80704), Type: core.TypeMovie, Title: "More recently verified movie", Released: released}
-	for _, title := range []core.Title{{Key: show, Type: core.TypeShow, Title: "Verified show", Released: released}, movie, episode, excluded, newMovie} {
+	for _, title := range []core.Title{{Key: show, Type: core.TypeShow, Title: "Verified show", Released: released}, movie, episode, excluded, newMovie, olderMovie} {
 		if err := a.catalog.UpsertTitle(ctx, title, true); err != nil {
 			t.Fatal(err)
 		}
@@ -55,17 +57,19 @@ func TestNewlyAvailableHomeRowsAcrossProtocols(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for index, title := range []core.Title{movie, episode, excluded} {
-		verify(t, title, now.Add(time.Duration(index-5)*time.Minute).Unix())
-	}
+	verify(t, movie, now.Add(-20*24*time.Hour).Unix())
+	verify(t, episode, now.Add(-35*24*time.Hour).Unix())
+	verify(t, excluded, now.Add(-2*24*time.Hour).Unix())
+	verify(t, olderMovie, now.Add(-35*24*time.Hour).Unix())
 	if _, err := a.notInterested.Set(ctx, viewer, excluded.Key, true); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"Ready to watch on TV", "Ready to watch in Movies"}
-	if _, err := a.personalize.SavePage(ctx, core.RowPage{Key: core.PageHome, Mode: core.PageCurated, Rows: []core.Row{
-		{Name: want[0], Source: core.RowSource{Kind: personalize.KindNewlyAvailEpisodes}, Placement: core.RowPlacement{Mode: core.PlacementShow}},
-		{Name: want[1], Source: core.RowSource{Kind: personalize.KindNewlyAvailMovies}, Placement: core.RowPlacement{Mode: core.PlacementShow}},
-	}}); err != nil {
+	page, err := a.personalize.SavePage(ctx, core.RowPage{Key: core.PageHome, Rows: []core.Row{
+		{Name: want[0], Source: core.RowSource{Kind: personalize.KindNewlyAvailEpisodes}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1}},
+		{Name: want[1], Source: core.RowSource{Kind: personalize.KindNewlyAvailMovies, Params: map[string]string{"window": "1-month"}}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2}},
+	}})
+	if err != nil {
 		t.Fatal(err)
 	}
 	type wireItem struct {
@@ -87,6 +91,7 @@ func TestNewlyAvailableHomeRowsAcrossProtocols(t *testing.T) {
 		r.Header.Set("X-Emby-Token", "fixture")
 		r.Header.Set("X-Emby-Device-Id", "newly-available-fixture")
 		r.Header.Set("X-Vela-Device-Id", "newly-available-fixture")
+		r.Header.Set("X-Silo-Device-Id", "newly-available-fixture")
 		if len(etags) > 0 {
 			r.Header.Set("If-None-Match", etags[0])
 		}
@@ -145,6 +150,20 @@ func TestNewlyAvailableHomeRowsAcrossProtocols(t *testing.T) {
 			}
 		}
 		check(names, items)
+
+		page.Rows[1].Source.Params = map[string]string{"window": "2-months"}
+		draft, err := json.Marshal(core.PagePreviewRequest{Page: &page, Viewer: viewer.ID, Device: "tv"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w = doAdminAPI(t, a, http.MethodPost, "/api/pages/home/preview", string(draft))
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+			t.Fatalf("draft preview: %d %s", w.Code, w.Body.String())
+		}
+		if len(body.Rows) != 2 || len(body.Rows[1].Items) != 2 ||
+			body.Rows[1].Items[0].Title != movie.Title || body.Rows[1].Items[1].Title != olderMovie.Title {
+			t.Fatalf("draft lookback did not include the older movie in order: %+v", body.Rows)
+		}
 	})
 	t.Run("Vela", func(t *testing.T) {
 		handler := mount("vela", vela.Frontend{DB: a.db, ReplayKey: make([]byte, 32)})
@@ -205,6 +224,24 @@ func TestNewlyAvailableHomeRowsAcrossProtocols(t *testing.T) {
 			check(names, browsedItems)
 		})
 	}
+	t.Run("Silo", func(t *testing.T) {
+		handler := mount("silo", silo.Frontend{MachineID: "availability-test"})
+		var body struct {
+			Included []struct {
+				Title string
+				Items []wireItem
+			} `json:"included_sections"`
+		}
+		read(handler, "/api/v2/home/layout?include_items=2", &body)
+		var names, items []string
+		for _, row := range body.Included {
+			names = append(names, row.Title)
+			for _, item := range row.Items {
+				items = append(items, item.Title)
+			}
+		}
+		check(names, items)
+	})
 	t.Run("Plex folder without a prior visit", func(t *testing.T) {
 		var body struct{ MediaContainer struct{ Metadata []wireItem } }
 		read(a.Handler(), "/hubs/items?identifier=availability.episodes&contentDirectoryID=2", &body)
@@ -228,4 +265,34 @@ func TestNewlyAvailableHomeRowsAcrossProtocols(t *testing.T) {
 			check(names, items)
 		})
 	}
+	t.Run("Edited collection changes Plex membership", func(t *testing.T) {
+		id := page.Rows[1].Source.CollectionID
+		if id == "" {
+			t.Fatal("a row with a custom window needs its own collection")
+		}
+		sp, err := a.collections.GetSpec(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp.Sources[0].Params["window"] = "2-months"
+		sp.Sort, sp.SortDesc, sp.Limit = "title", false, 1
+		raw, err := json.Marshal(sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w := doAdminAPI(t, a, http.MethodPut, "/api/collections/"+id, string(raw)); w.Code != http.StatusOK {
+			t.Fatalf("save collection: %d %s", w.Code, w.Body.String())
+		}
+		var body struct{ MediaContainer struct{ Hub []wireRow } }
+		read(a.Handler(), "/hubs/promoted?contentDirectoryID=1,2", &body)
+		for _, row := range body.MediaContainer.Hub {
+			if row.Title == want[1] {
+				if len(row.Metadata) != 1 || row.Metadata[0].Title != olderMovie.Title {
+					t.Fatalf("edited shelf: %+v", row.Metadata)
+				}
+				return
+			}
+		}
+		t.Fatal("edited collection row is missing")
+	})
 }

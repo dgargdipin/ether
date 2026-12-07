@@ -75,7 +75,7 @@ func (a *App) reapplyAddonIndexers() {
 	if a.indexers == nil || a.cfg == nil {
 		return
 	}
-	c := a.withAddonIndexers(admin.RuntimeSourceConfig(a.cfg.Get()))
+	c := a.withAddonIndexers(admin.RuntimeSourceConfig(a.cfg.Read()))
 	a.indexers.ApplyConfig(c)
 	if a.resolver != nil {
 		a.resolver.UpdateConfig(c)

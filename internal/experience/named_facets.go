@@ -157,17 +157,39 @@ func (s *Service) LookupNamedFacet(ctx context.Context, viewer *core.Viewer, vie
 		kind = "genre"
 	}
 	var libs []core.Library
-	if viewID != "" && s.d.PluginLibraries != nil {
-		lib, _, err := s.publishedLibraryByViewID(ctx, v, viewID)
+	facet := core.FacetValue{ID: facetID(kind, name), Key: name, Title: name}
+	if viewID != "" {
+		lib, mt, err := s.browseLibraryScope(ctx, v, viewID)
 		if err != nil {
 			return core.FacetValue{}, err
 		}
-		libs = []core.Library{lib}
 		if lib.Source == core.LibraryPlugin {
-			return s.lookupPluginNamedFacet(ctx, libs, music, kind, name)
+			return s.lookupPluginNamedFacet(ctx, []core.Library{lib}, music, kind, name)
 		}
+		if music || s.d.Browse == nil {
+			return core.FacetValue{}, core.ErrNotFound
+		}
+		f, err := s.indexedLibraryFilter(ctx, v, lib, mt)
+		if err != nil {
+			return core.FacetValue{}, err
+		}
+		switch kind {
+		case "genre":
+			f.Genres = []string{name}
+		case "studio":
+			f.Studio = name
+		default:
+			return core.FacetValue{}, core.ErrNotFound
+		}
+		page, err := s.d.Browse(core.WithCatalogViewer(ctx, v), core.BrowseQuery{Filter: f, Limit: 1, NoTotal: true})
+		if err != nil {
+			return core.FacetValue{}, err
+		}
+		if len(page.Items) == 0 {
+			return core.FacetValue{}, core.ErrNotFound
+		}
+		return facet, nil
 	}
-	facet := core.FacetValue{ID: facetID(kind, name), Key: name, Title: name}
 	if !music && s.d.HasNamedFacet != nil {
 		catalogue, err := s.facetLibraries(v, "")
 		if err != nil {
@@ -180,7 +202,7 @@ func (s *Service) LookupNamedFacet(ctx context.Context, viewer *core.Viewer, vie
 			}
 		}
 	}
-	if viewID != "" || s.d.PluginLibraries == nil {
+	if s.d.PluginLibraries == nil {
 		return core.FacetValue{}, core.ErrNotFound
 	}
 	libs, err = s.d.PluginLibraries.Libraries(ctx)

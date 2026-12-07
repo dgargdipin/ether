@@ -31,7 +31,7 @@ func (f *adaptiveOutputFixture) AdaptiveBitrateLimit() int { return int(f.cap.Lo
 
 func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 	const reportedTitle = "000000000000000100038d7ea4cf6b8a"
-	for _, route := range []string{"fresh", "resume_source", "remembered_choice", "original", "original_auto", "original_stall"} {
+	for _, route := range []string{"fresh", "resume_source", "source_below_4k", "remembered_choice", "original", "original_auto", "original_stall"} {
 		t.Run(route, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -58,6 +58,9 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 						}}}
 					if route == "resume_source" {
 						plan.AutoSelectionReason = frontend.AutoResumeSource
+					}
+					if route == "source_below_4k" {
+						plan.AutoSelectionReason = frontend.AutoSourceBelow4K
 					}
 					return plan, nil
 				},
@@ -106,8 +109,14 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				}}
 			}
 			initial := call(i.playback, payload)
+			if !strings.Contains(initial.Body.String(), `"decisionReasonCode":`) {
+				t.Fatal("playback plan omitted the delivery reason code")
+			}
 			if route == "resume_source" && !strings.Contains(initial.Body.String(), `"code":"resume_source"`) {
 				t.Fatal("admitted Auto reason was omitted without a version menu")
+			}
+			if route == "source_below_4k" && !strings.Contains(initial.Body.String(), `"code":"source_below_4k","message":"Ether selected a source below 4K`) {
+				t.Fatal("localized source fallback was omitted without a version menu")
 			}
 			s := i.sessions["session"]
 			assertPaths := func() []object {

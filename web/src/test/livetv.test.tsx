@@ -1433,6 +1433,7 @@ it("creates a rule-based owner group in a drawer with live preview and inline re
   renderLiveTV("/livetv");
   const nav = await screen.findByRole("navigation", { name: "Channel groups" }, WAIT);
   fireEvent.click(within(nav).getByRole("button", { name: "New" }));
+  fireEvent.click(await screen.findByRole("button", { name: "New group" }));
 
   const dialog = await screen.findByRole("dialog", { name: "New group" }, WAIT);
   fireEvent.change(within(dialog).getByLabelText("Group name"), {

@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
+
+const maxCompactLiveChannels = 2048
 
 func (i *instance) liveETag(r *http.Request, payload any) string {
 	return `"` + hashJSON([]any{
@@ -42,7 +45,9 @@ func liveNotModified(w http.ResponseWriter, r *http.Request, tag string) bool {
 }
 
 func writeLiveCached(w http.ResponseWriter, r *http.Request, tag string, v any) {
+	finishEncode := frontend.MeasureSearch(r.Context(), "encode")
 	b, err := json.Marshal(v)
+	finishEncode()
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -69,7 +74,17 @@ func (i *instance) channels(w http.ResponseWriter, r *http.Request) {
 		fail(w, e, r)
 		return
 	}
-	cursor, e := i.readLiveCursor(r, scope, hashJSON([]any{"channels", limit(r)}))
+	pageLimit := limit(r)
+	q := r.URL.Query()
+	compact := q.Get("compact") == "1"
+	query := []any{"channels", pageLimit}
+	if compact {
+		if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
+			pageLimit = min(n, maxCompactLiveChannels)
+		}
+		query = []any{"channels", pageLimit, "compact"}
+	}
+	cursor, e := i.readLiveCursor(r, scope, hashJSON(query))
 	if e != nil {
 		fail(w, e, r)
 		return
@@ -85,7 +100,7 @@ func (i *instance) channels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := min(cursor.Offset, len(channels))
-	end := start + min(limit(r), len(channels)-start)
+	end := start + min(pageLimit, len(channels)-start)
 	tag := i.liveETag(r, []any{"channels", snapshot, start, end, end < len(channels)})
 	if liveNotModified(w, r, tag) {
 		return
@@ -105,7 +120,7 @@ func (i *instance) channels(w http.ResponseWriter, r *http.Request) {
 		}
 		r = r.WithContext(ctx)
 	}
-	out := []object{}
+	out := make([]object, 0, len(selected))
 	memo := newLiveArtCache()
 	for _, c := range selected {
 		art, err := i.liveArtworkCached(r, token, 0, c.ID, c.Images, memo)
@@ -183,7 +198,9 @@ func (i *instance) guide(w http.ResponseWriter, r *http.Request) {
 		i.unavailable(w, r)
 		return
 	}
+	finishGuide := frontend.MeasureSearch(r.Context(), "guide_reader")
 	programmes, e := pager.GuidePage(i.host.Experience.NoProviderWait(r.Context()), v, frontend.LiveGuidePageQuery{LiveGuideQuery: frontend.LiveGuideQuery{Channels: channels, From: from, Until: until, Limit: limit(r), Device: requestDevice(r)}, Offset: cursor.Offset, Snapshot: cursor.Snapshot})
+	finishGuide()
 	if e != nil {
 		fail(w, e, r)
 		return
@@ -208,7 +225,12 @@ func (i *instance) guide(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []object{}
 	memo := newLiveArtCache()
-	i.liveProgrammeTitleArt(r, token, programmes.Items, memo)
+	memo.guideSigner, _ = i.host.ImageGrants.(frontend.GuideArtworkSigner)
+	memo.viewerID = v.ID
+	finishArtwork := frontend.MeasureSearch(r.Context(), "artwork")
+	if memo.guideSigner == nil {
+		i.liveProgrammeTitleArt(r, token, programmes.Items, memo)
+	}
 	for _, p := range programmes.Items {
 		programme, err := i.liveProgrammeWire(r, token, p, memo)
 		if err != nil {
@@ -218,6 +240,7 @@ func (i *instance) guide(w http.ResponseWriter, r *http.Request) {
 		addArchiveFlags(programme, p.ArchiveDays, p.Start, p.End, now)
 		out = append(out, programme)
 	}
+	finishArtwork()
 	page := object{"items": out, "from": from.UTC().Format(time.RFC3339), "until": until.UTC().Format(time.RFC3339), "continuation": "exhausted"}
 	if programmes.More {
 		next, err := i.nextLiveCursor(cursor, cursor.Offset+len(out), programmes.Snapshot)
@@ -276,10 +299,11 @@ func (i *instance) liveProgrammeTitleArt(r *http.Request, token string, programm
 		return
 	}
 	signed, err := signer.SignPage(r.Context(), frontend.ImagePageRequest{
-		Credential: token,
-		Device:     requestDevice(r),
-		Titles:     titles,
-		Kinds:      kinds,
+		Credential:      token,
+		Device:          requestDevice(r),
+		Titles:          titles,
+		Kinds:           kinds,
+		IncludeVariants: true,
 	})
 	if err != nil {
 		return
@@ -301,6 +325,15 @@ func (i *instance) liveProgrammeWire(r *http.Request, token string, p frontend.L
 		item, channel := p.Item, ""
 		if img.Subject == p.ID {
 			item, channel = 0, p.ChannelID
+		}
+		// Guide rows already carry policy-filtered artwork. Image delivery
+		// checks current policy, including changes since this response.
+		if memo.signGuideImage == nil && memo.guideSigner != nil && (item != 0 || channel != "") {
+			var err error
+			memo.signGuideImage, err = memo.guideSigner.PrepareGuideArtwork(r.Context(), token, memo.viewerID)
+			if err != nil {
+				return nil, err
+			}
 		}
 		images, err := i.liveArtworkCached(r, token, item, channel, []frontend.Image{img}, memo)
 		if err != nil {
@@ -410,12 +443,14 @@ func (i *instance) guideWindow(w http.ResponseWriter, r *http.Request) {
 	if i.host.Experience != nil {
 		ctx = i.host.Experience.NoProviderWait(ctx)
 	}
+	finishGuide := frontend.MeasureSearch(ctx, "guide_reader")
 	window, err := reader.GuideWindowBatch(ctx, v, frontend.LiveGuideWindowQuery{
 		Channels: req.ChannelIDs,
 		From:     from,
 		Until:    until,
 		Device:   requestDevice(r),
 	})
+	finishGuide()
 	if err != nil {
 		var dense *frontend.LiveGuideWindowTooDenseError
 		if errors.As(err, &dense) {
@@ -458,16 +493,18 @@ func (i *instance) guideWindow(w http.ResponseWriter, r *http.Request) {
 
 	channels := make([]object, len(window.Channels))
 	memo := newLiveArtCache()
-	var allProgrammes []frontend.LiveProgramme
-	for _, ch := range window.Channels {
-		for _, p := range ch.Programmes {
-			if p.Item != 0 {
-				allProgrammes = append(allProgrammes, ch.Programmes...)
-				break
+	memo.guideSigner, _ = i.host.ImageGrants.(frontend.GuideArtworkSigner)
+	memo.viewerID = v.ID
+	finishArtwork := frontend.MeasureSearch(r.Context(), "artwork")
+	if memo.guideSigner == nil {
+		var allProgrammes []frontend.LiveProgramme
+		for _, ch := range window.Channels {
+			for _, p := range ch.Programmes {
+				if p.Item != 0 {
+					allProgrammes = append(allProgrammes, p)
+				}
 			}
 		}
-	}
-	if len(allProgrammes) > 0 {
 		i.liveProgrammeTitleArt(r, token, allProgrammes, memo)
 	}
 	for idx, ch := range window.Channels {
@@ -490,6 +527,7 @@ func (i *instance) guideWindow(w http.ResponseWriter, r *http.Request) {
 			channels[idx]["archiveDays"] = ch.ArchiveDays
 		}
 	}
+	finishArtwork()
 	out := object{
 		"from":       from.UTC().Format(time.RFC3339),
 		"until":      until.UTC().Format(time.RFC3339),
@@ -501,7 +539,10 @@ func (i *instance) guideWindow(w http.ResponseWriter, r *http.Request) {
 }
 
 type liveArtCache struct {
-	issued map[string]object
+	viewerID       int64
+	guideSigner    frontend.GuideArtworkSigner
+	issued         map[string]object
+	signGuideImage func(frontend.ImageGrantRequest) (string, error)
 }
 
 func newLiveArtCache() *liveArtCache { return &liveArtCache{issued: map[string]object{}} }
@@ -524,7 +565,14 @@ func (i *instance) liveArtworkCached(r *http.Request, token string, item fronten
 				continue
 			}
 		}
-		secret, err := i.host.ImageGrants.Issue(r.Context(), frontend.ImageGrantRequest{Credential: token, Device: requestDevice(r), Item: item, Channel: channel, Image: img})
+		req := frontend.ImageGrantRequest{Credential: token, Device: requestDevice(r), Item: item, Channel: channel, Image: img}
+		var secret string
+		var err error
+		if memo != nil && memo.signGuideImage != nil {
+			secret, err = memo.signGuideImage(req)
+		} else {
+			secret, err = i.host.ImageGrants.Issue(r.Context(), req)
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -742,7 +742,8 @@ type memConfig struct {
 	cfg config.Config
 }
 
-func (m *memConfig) Get() config.Config { m.mu.Lock(); defer m.mu.Unlock(); return m.cfg }
+func (m *memConfig) Read() config.Config { return m.Get() }
+func (m *memConfig) Get() config.Config  { m.mu.Lock(); defer m.mu.Unlock(); return m.cfg }
 func (m *memConfig) Update(fn func(*config.Config) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -1,6 +1,8 @@
 package app
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -17,7 +19,35 @@ func TestSaveValidatedRunsConfigValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &App{cfg: store}
-	before := len(store.Get().Quality.Profiles)
+	snapshot := store.Get()
+	before := len(snapshot.Quality.Profiles)
+	snapshotBytes, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSnapshot := func(cfg *config.Config) {
+		t.Helper()
+		got, err := json.Marshal(cfg)
+		if err != nil || !bytes.Equal(got, snapshotBytes) {
+			t.Fatalf("configuration snapshot changed outside of a committed write (encode error: %v)", err)
+		}
+	}
+	t.Cleanup(func() { checkSnapshot(snapshot) })
+	rejected := errors.New("reject staged edit")
+	if err := a.saveValidated(func(c *config.Config) error {
+		c.Quality.Profiles[0].Name = "Staged edit"
+		return rejected
+	}); !errors.Is(err, rejected) {
+		t.Fatalf("saveValidated error = %v", err)
+	}
+	rules := &appQualityRulesService{a: a}
+	if _, err := rules.ValidateQuality(t.Context(), func(q *config.Quality) error {
+		q.Profiles[0].Name = "Preview edit"
+		return rejected
+	}); !errors.Is(err, rejected) {
+		t.Fatalf("ValidateQuality error = %v", err)
+	}
+	checkSnapshot(store.Get())
 	err = a.saveValidated(func(c *config.Config) error {
 		c.Resolver.CustomFormats = append(c.Resolver.CustomFormats, core.CustomFormat{ID: "bad", Name: "Bad"})
 		return nil

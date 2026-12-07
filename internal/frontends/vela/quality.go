@@ -111,8 +111,14 @@ func (s *playSession) restartAdaptiveCap(path object) int {
 	return pathBitrate(path)
 }
 
+func (s *playSession) playsLocalVideoCopy() bool {
+	selected := selectedPlaybackPath(s.plan, s.plan["paths"].([]object))
+	unavailable, _ := selected["adaptiveUnavailable"].(object)
+	return unavailable["reason"] == "local_video_copy"
+}
+
 func (i *instance) prepareFallback(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, s *playSession, id string, maxBitrate int) bool {
-	if s.client.Features.AdaptiveHLS && s.channelID == "" && s.media.Video() != nil {
+	if s.client.Features.AdaptiveHLS && s.channelID == "" && s.media.Video() != nil && !s.playsLocalVideoCopy() {
 		return i.prepareAdaptiveFallback(w, r, v, s, id, maxBitrate)
 	}
 	q, ok := i.host.Sessions.(frontend.QualitySessions)

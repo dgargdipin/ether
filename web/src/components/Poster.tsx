@@ -170,12 +170,14 @@ export function Shelf({
 export function PosterGrid({
   items,
   reasons,
+  caption,
   onSelect,
   badge,
   className,
 }: {
   items: TitleCard[];
   reasons?: Record<string, string>;
+  caption?: (item: TitleCard) => string;
   onSelect?: (item: TitleCard) => void;
   /** A corner badge per card (a rank, an age rating). */
   badge?: (item: TitleCard, index: number) => ReactNode;
@@ -198,6 +200,7 @@ export function PosterGrid({
             onClick={onSelect ? () => onSelect(it) : undefined}
             eager={i < 12}
           />
+          {caption && <p className="mt-1 text-xs text-fg-muted">{caption(it)}</p>}
         </div>
       ))}
     </div>

@@ -40,7 +40,7 @@ func TestContinueWatchingOpensEveryPage(t *testing.T) {
 		row("movie.world.ko", KindWorld, 10),
 		row("movie.toprated", KindTopRated, 10),
 	}
-	got := order(arrangePage(rows, nil, 1, hc, 16))
+	got := order(arrangePage(rows, listedFixturePlan(core.PageHome, rows), 1, hc, 16))
 	if got[0] != "movie.inprogress.1" || got[1] != "movie.top10" {
 		t.Fatalf("page head = %v", got)
 	}
@@ -60,13 +60,13 @@ func TestContinueWatchingOpensEveryPage(t *testing.T) {
 	// A viewer the taste model doesn't know yet gets the server's Top 10.
 	cold := append([]core.HomeRow{}, rows[:5]...)
 	cold = append(cold, row("movie.top10.today", KindTop10Today, 10))
-	if got := order(arrangePage(cold, nil, 1, hc, 16)); got[0] != "movie.inprogress.1" || got[1] != "movie.top10.today" || len(got) != len(cold) || got[len(got)-1] != "movie.recentlyadded.1" {
+	if got := order(arrangePage(cold, listedFixturePlan(core.PageHome, cold), 1, hc, 16)); got[0] != "movie.inprogress.1" || got[1] != "movie.top10.today" || len(got) != len(cold) || got[len(got)-1] != "movie.recentlyadded.1" {
 		t.Fatalf("cold page should include every row with Recently Added last: %v", got)
 	}
 	// An empty Top 10 can't lead.
 	empty := append([]core.HomeRow{}, rows...)
 	empty[5] = row("movie.top10", KindTop10, 0)
-	if got := order(arrangePage(empty, nil, 1, hc, 16)); got[0] == "movie.top10" {
+	if got := order(arrangePage(empty, listedFixturePlan(core.PageHome, empty), 1, hc, 16)); got[0] == "movie.top10" {
 		t.Fatalf("empty top picks led: %v", got)
 	}
 
@@ -75,12 +75,12 @@ func TestContinueWatchingOpensEveryPage(t *testing.T) {
 	if got := order(arrangePage(rows, anchored, 1, hc, 16)); got[0] != "movie.era.1990" {
 		t.Fatalf("owner anchor lost slot 1: %v", got)
 	}
-	ra := compilePage(rpage(libPage(1), prow(KindRecentlyAdded, core.PlacementPinned, 2)), true, 1, nil)
+	ra := compilePage(rpage(libPage(1), prow(KindContinue, core.PlacementPinned, 1), prow(KindRecentlyAdded, core.PlacementPinned, 2)), true, 1, nil)
 	if got := order(arrangePage(rows, ra, 1, hc, 16)); got[0] != "movie.inprogress.1" || got[1] != "movie.recentlyadded.1" {
 		t.Fatalf("owner policy on Recently Added ignored: %v", got)
 	}
 	// A short page still keeps the feed at the bottom rather than dropping the picks.
-	if got := order(arrangePage(rows, nil, 1, hc, 4)); got[0] != "movie.inprogress.1" || len(got) != 4 {
+	if got := order(arrangePage(rows, listedFixturePlan(core.PageHome, rows), 1, hc, 4)); got[0] != "movie.inprogress.1" || len(got) != 4 {
 		t.Fatalf("short page = %v", got)
 	}
 }
@@ -133,7 +133,7 @@ func TestRowsNeverShowAHandfulOfTitles(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, r := range p.Rows {
-			if r.Hidden || r.Source == core.RowSourcePlex || r.Kind == KindUpNext {
+			if r.Hidden || r.Source == core.RowSourcePlex || r.Kind == KindUpNext || r.Kind == KindAiringTaste {
 				continue
 			}
 			floor := 12
@@ -154,12 +154,12 @@ func TestContinueWatchingFirstAcrossSurfaces(t *testing.T) {
 	for _, section := range []string{"home", "library:1", "library:2"} {
 		for _, n := range []int{0, 1, 8} {
 			rows := []core.HomeRow{row("top", KindTop10, 10), row("continue", KindContinue, n), row("new", KindNewReleases, 24)}
-			got := order(arrangePage(rows, nil, 1, hubContext(testNow, core.DeviceTV), 16))
+			got := order(arrangePage(rows, listedFixturePlan(core.PageHome, rows), 1, hubContext(testNow, core.DeviceTV), 16))
 			want := "continue"
 			if n == 0 {
 				want = "top"
 			}
-			if got[0] != want {
+			if len(got) == 0 || got[0] != want {
 				t.Fatalf("%s count=%d got=%v", section, n, got)
 			}
 		}

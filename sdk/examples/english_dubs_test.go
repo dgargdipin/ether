@@ -537,7 +537,6 @@ func TestEnglishDubsManagerAndCollectionsEndToEnd(t *testing.T) {
 		Sources:   []core.CollectionSource{{Kind: dubbedKind}},
 		Sort:      "source",
 		Refresh:   "daily",
-		Enabled:   true,
 	}, 20)
 	if err != nil {
 		t.Fatalf("Preview dubbed failed: %v", err)
@@ -560,7 +559,6 @@ func TestEnglishDubsManagerAndCollectionsEndToEnd(t *testing.T) {
 		Sources:   []core.CollectionSource{{Kind: incompleteKind}},
 		Sort:      "source",
 		Refresh:   "daily",
-		Enabled:   true,
 	}, 20)
 	if err != nil {
 		t.Fatalf("Preview incomplete failed: %v", err)
@@ -582,7 +580,6 @@ func TestEnglishDubsManagerAndCollectionsEndToEnd(t *testing.T) {
 		Sources:   []core.CollectionSource{{Kind: dubbedKind}},
 		Sort:      "source",
 		Refresh:   "daily",
-		Enabled:   true,
 	}, 20)
 	if err != nil {
 		t.Fatalf("Preview merged failed: %v", err)
@@ -608,7 +605,6 @@ func TestEnglishDubsManagerAndCollectionsEndToEnd(t *testing.T) {
 		Sources:   []core.CollectionSource{{Kind: dubbedKind}},
 		Sort:      "source",
 		Refresh:   "daily",
-		Enabled:   true,
 	}, 20)
 	if err != nil {
 		t.Fatalf("Preview movies-only failed: %v", err)

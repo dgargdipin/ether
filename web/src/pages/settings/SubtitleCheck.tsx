@@ -1,6 +1,6 @@
 import { Button, SearchSelect } from "@braedonsaunders/appkit-ui";
 import { useEffect, useRef, useState } from "react";
-import { Drawer } from "../../components/Drawer";
+import { IntegrationPanel } from "../../components/IntegrationPanel";
 import { Field } from "../../components/fields";
 import { TitleSearch } from "../../components/pickers";
 import { t } from "../../i18n";
@@ -104,7 +104,13 @@ export function SubtitleCheck({
     }
   };
   return (
-    <Drawer open onClose={onClose} title={t("Check subtitles")} description={provider.name}>
+    <IntegrationPanel
+      open
+      reveal
+      onClose={onClose}
+      title={t("Check subtitles")}
+      description={provider.name}
+    >
       <div className="space-y-5">
         <p className="text-sm text-fg-muted">
           {t(
@@ -211,6 +217,6 @@ export function SubtitleCheck({
           </section>
         ) : null}
       </div>
-    </Drawer>
+    </IntegrationPanel>
   );
 }

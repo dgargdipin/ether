@@ -48,11 +48,12 @@ type Availability struct {
 }
 
 // IndexerCap is one indexer's own limit. DailyLimit 0 means the indexer
-// reports no daily cap ("unlimited"). PageMax is the caps document's page
-// size; 0 means it was not reported.
+// reports no daily cap (AssumedDailyLimit applies unless Unlimited is set).
+// PageMax is the caps document's page size; 0 means it was not reported.
 type IndexerCap struct {
 	ID         string
 	DailyLimit int
+	Unlimited  bool
 	PageMax    int
 }
 
@@ -179,7 +180,8 @@ func (a Availability) IndexerAllowance(dailyLimit int) int {
 
 // Resolved applies Gentle / Normal / Unlimited. Custom and non-default
 // saved numbers are kept. The total feed-and-search allowance is the sum
-// of each indexer's own allowance (IndexerAllowance).
+// of each capped indexer's own allowance (IndexerAllowance); indexers marked
+// unlimited bypass the automatic feed budget.
 func (a Availability) Resolved(indexers []IndexerCap) Availability {
 	if a.CustomBudgets() {
 		if a.Effort == "" {
@@ -203,6 +205,9 @@ func (a Availability) Resolved(indexers []IndexerCap) Availability {
 	a.MaxPages = pages
 	sum := 0
 	for _, ix := range indexers {
+		if ix.Unlimited {
+			continue
+		}
 		sum += a.IndexerAllowance(ix.DailyLimit)
 	}
 	if len(indexers) == 0 {

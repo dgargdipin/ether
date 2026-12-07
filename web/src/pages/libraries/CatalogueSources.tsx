@@ -1,68 +1,32 @@
-import { Film, ListFilter, Tv, Plug, Link2, Layers, ListVideo } from "lucide-react";
+import { Film, ListFilter, Tv, Plug, Layers, ListVideo } from "lucide-react";
 import { textOf } from "../../lib/extend";
 import type { CatalogueSource, Library } from "./api";
-import { useState } from "react";
-import { Link } from "react-router-dom";
 import { AddAddonDrawer } from "../../components/addons/AddAddonDrawer";
-import { Drawer } from "../../components/Drawer";
 import { PluginIcon } from "../../components/PluginIcon";
 import { getLocale, t, tn } from "../../i18n";
 
-export function AddCatalogueSource({
+export function AddStremioCatalogue({
   onClose,
   onAdded,
 }: {
   onClose: () => void;
   onAdded: () => void;
 }) {
-  const [addon, setAddon] = useState(false);
-  if (addon)
-    return (
-      <AddAddonDrawer
-        open
-        role="list_source"
-        title={t("Add a Stremio add-on")}
-        submitLabel={t("Add add-on")}
-        onClose={onClose}
-        onAdded={() => {
-          onAdded();
-          onClose();
-        }}
-      />
-    );
   return (
-    <Drawer open onClose={onClose} title={t("Add catalogue source")}>
-      <div className="flex flex-col gap-3">
-        <button
-          type="button"
-          className="flex items-center gap-4 rounded-xl border border-border p-4 text-left hover:bg-surface-hover"
-          onClick={() => setAddon(true)}
-        >
-          <Link2 size={22} />
-          <span>
-            <span className="block font-medium">{t("Stremio add-on")}</span>
-            <span className="block text-sm text-fg-muted">
-              {t("Paste a manifest link to add its catalogues.")}
-            </span>
-          </span>
-        </button>
-        <Link
-          className="flex items-center gap-4 rounded-xl border border-border p-4 text-left hover:bg-surface-hover"
-          to="/plugins/marketplace"
-          onClick={onClose}
-        >
-          <Plug size={22} />
-          <span>
-            <span className="block font-medium">{t("Plugin")}</span>
-            <span className="block text-sm text-fg-muted">
-              {t("Install from the plugin directory or build one in Studio.")}
-            </span>
-          </span>
-        </Link>
-      </div>
-    </Drawer>
+    <AddAddonDrawer
+      open
+      role="list_source"
+      title={t("Add a Stremio add-on")}
+      submitLabel={t("Add add-on")}
+      onClose={onClose}
+      onAdded={() => {
+        onAdded();
+        onClose();
+      }}
+    />
   );
 }
+
 export function SourceIcon({ source, size = 18 }: { source: CatalogueSource; size?: number }) {
   const Icon =
     source.group === "collection"
@@ -120,7 +84,7 @@ export function sourceName(source: CatalogueSource) {
 }
 export function sourceLabel(source: CatalogueSource) {
   const name = sourceName(source);
-  return source.group === "builtin" || source.group === "arr"
+  return source.group === "builtin" || source.group === "arr" || source.selectable
     ? name
     : source.group === "plugin" && source.owner.toLowerCase().includes(name.toLowerCase())
       ? source.owner

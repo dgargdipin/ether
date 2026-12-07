@@ -86,7 +86,7 @@ func TestReviewUpcomingModesAndDateCorrection(t *testing.T) {
 			if _, err := e.cat.RefreshTitle(e.ctx, title.Key, true); err != nil {
 				t.Fatal(err)
 			}
-			sp.Enabled = false
+			sp.BrowseInApps = false
 			if _, err := e.svc.UpdateSpec(e.ctx, saved.ID, sp); err != nil {
 				t.Fatal(err)
 			}

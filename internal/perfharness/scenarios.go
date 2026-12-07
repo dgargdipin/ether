@@ -772,6 +772,7 @@ func vela() Client {
 			},
 		},
 		Steps: []Step{
+			{Name: "bootstrap", Class: classHome, Path: "/bootstrap"},
 			{Name: "libraries", Class: classHome, Path: "/libraries", Discover: discoverVelaLibraries},
 			{Name: "library movies collections", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100", Discover: discoverVelaCollectionsCursor},
 			{Name: "library movies collections p2", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100&cursor={collectionsCursor}"},

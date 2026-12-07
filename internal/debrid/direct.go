@@ -88,7 +88,11 @@ func (d *directClients) init() {
 // dropHeadersAcrossOrigins keeps the addon's request headers on redirects
 // within its link's origin only; elsewhere only Range and User-Agent go.
 func dropHeadersAcrossOrigins(req *http.Request, via []*http.Request) error {
-	if p, _ := req.Context().Value(directKey{}).(Payload); p.OnDemand && p.Link != "" {
+	p, _ := req.Context().Value(directKey{}).(Payload)
+	if p.MediaLink && invalidMediaLink(req.URL) {
+		return core.ErrSourceUnavailable
+	}
+	if p.OnDemand && p.Link != "" {
 		if link, err := url.Parse(p.Link); err == nil && strings.EqualFold(req.URL.Host, link.Host) && req.URL.Path == link.Path {
 			return http.ErrUseLastResponse
 		}
@@ -113,7 +117,11 @@ func withDirect(ctx context.Context, p Payload) context.Context {
 // prepareDirect applies a direct payload's policy to a media request:
 // the trusted origin and, on the link's own origin, the addon's headers.
 func prepareDirect(req *http.Request, p Payload) *http.Request {
-	req = req.WithContext(safefetch.WithTrustedOriginFor(withDirect(req.Context(), p), p.Origin, req.URL.String()))
+	ctx := safefetch.WithTrustedOriginFor(withDirect(req.Context(), p), p.Origin, req.URL.String())
+	if p.MediaLink {
+		ctx = safefetch.WithMediaURLPolicy(ctx)
+	}
+	req = req.WithContext(ctx)
 	if safefetch.SameOrigin(p.Link, req.URL.String()) {
 		for k, v := range p.Headers {
 			if k != "Range" && k != "Host" {
@@ -129,15 +137,30 @@ func prepareDirect(req *http.Request, p Payload) *http.Request {
 // Stremio play URL can submit a download. Once preparation starts, poll
 // the response's status URL if available and hold this candidate until
 // media is ready, playback is cancelled, or its deadline expires.
-func (s *Service) DirectPayload(ctx context.Context, rel core.Release) (_ []byte, retErr error) {
+func (s *Service) DirectPayload(ctx context.Context, rel core.Release) ([]byte, error) {
+	return s.directPayload(ctx, rel, false)
+}
+
+// MediaLinkPayload uses the same Range engine for owner-managed .strm
+// files, including LAN links to existing media.
+func (s *Service) MediaLinkPayload(ctx context.Context, rel core.Release) ([]byte, error) {
+	return s.directPayload(ctx, rel, true)
+}
+
+func invalidMediaLink(u *url.URL) bool {
+	return u.User != nil || u.Fragment != "" ||
+		strings.Contains("/"+strings.TrimPrefix(path.Clean(u.Path), "/"), "/arr-download/")
+}
+
+func (s *Service) directPayload(ctx context.Context, rel core.Release, mediaLink bool) (_ []byte, retErr error) {
 	link, err := url.Parse(rel.StreamURL)
-	if err != nil || (link.Scheme != "http" && link.Scheme != "https") || link.Host == "" {
+	if err != nil || (link.Scheme != "http" && link.Scheme != "https") || link.Host == "" || mediaLink && invalidMediaLink(link) {
 		return nil, fmt.Errorf("debrid: %q has no HTTP stream link: %w", rel.Name, core.ErrReleaseRejected)
 	}
 	if rel.OpensOnDemand() && !core.OnDemandStreamsAllowed(ctx) && !core.OnDemandWarmGranted(ctx, rel) {
 		return nil, fmt.Errorf("debrid: add-on stream %q opens only for Play: %w", rel.Name, core.ErrForegroundOnly)
 	}
-	base := Payload{Key: payloadKey(rel), ReleaseID: rel.ID, Kind: KindHTTP, Link: rel.StreamURL, URL: rel.StreamURL,
+	base := Payload{Key: payloadKey(rel), ReleaseID: rel.ID, Kind: KindHTTP, MediaLink: mediaLink, Link: rel.StreamURL, URL: rel.StreamURL,
 		PluginStream: rel.PluginStream, StreamProvider: rel.StreamProvider, Headers: rel.StreamHeaders, Origin: rel.StreamOrigin, Release: rel.Name, Target: rel.Target}
 	if err := s.checkMediaPaused("", base.URL); err != nil {
 		return nil, err
@@ -213,7 +236,7 @@ func (s *Service) DirectPayload(ctx context.Context, rel core.Release) (_ []byte
 		}
 		ctype, _, _ = mime.ParseMediaType(resp.Header.Get("Content-Type"))
 		size = contentRangeTotal(resp.Header.Get("Content-Range"))
-		short := size > 0 && (size < minDirectBytes || rel.Size > 0 && size < rel.Size/2)
+		short := !mediaLink && size > 0 && (size < minDirectBytes || rel.Size > 0 && size < rel.Size/2)
 		text := strings.HasPrefix(ctype, "text/") || strings.Contains(ctype, "json") || strings.Contains(ctype, "xml")
 		if rel.OpensOnDemand() && (resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusTooEarly ||
 			short || resp.StatusCode == http.StatusOK && resp.ContentLength > 0 && resp.ContentLength < minDirectBytes &&

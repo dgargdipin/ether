@@ -7,6 +7,27 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+func TestSelectedBelow4KRequiresKnownQualityFallback(t *testing.T) {
+	winner := core.Release{ID: "hd", Info: core.ReleaseInfo{Height: 1080}}
+	trace := Trace{Winner: winner.ID, Candidates: []CandidateTrace{
+		{ReleaseID: winner.ID, Height: 1080},
+		{ReleaseID: "wrong-title", Height: 2160, Rejected: true, Reason: "title mismatch"},
+	}}
+	if selectedBelow4K(&trace, winner, "") {
+		t.Fatal("an unrelated UHD result is not a quality fallback")
+	}
+	if !selectedBelow4K(&trace, winner, (versionSlot{Kind: "tier", Height: 2160}).id()) {
+		t.Fatal("missed the requested UHD slot")
+	}
+	trace.Candidates = append(trace.Candidates, CandidateTrace{ReleaseID: "uhd", Height: 2160, Rejected: true, Reason: "health: unavailable"})
+	if !selectedBelow4K(&trace, winner, "") {
+		t.Fatal("missed the lower automatic choice after a UHD candidate failed")
+	}
+	if selectedBelow4K(&trace, winner, winner.ID) {
+		t.Fatal("reported a fallback for the requested HD release")
+	}
+}
+
 func explainQuality() config.Quality {
 	return config.Quality{
 		Profiles: []core.QualityProfile{

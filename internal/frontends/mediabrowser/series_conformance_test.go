@@ -41,7 +41,7 @@ func TestJellyfinSeriesDetailConformance(t *testing.T) {
 				switch r.Key {
 				case showKey:
 					return frontend.ItemDetail{Title: show, Extras: []frontend.Extra{
-						{Key: core.ExtraKey(496), ParentKey: showKey, Kind: "trailer", Title: "Trailer"},
+						{Key: core.ExtraKey(496), ParentKey: showKey, Kind: "trailer", Title: "Trailer", Source: "YouTube", SourceID: "fixture"},
 						{Key: core.ExtraKey(497), ParentKey: showKey, Kind: "featurette", Title: "Featurette"},
 					}}, nil
 				case episode.Key:
@@ -94,6 +94,8 @@ func TestJellyfinSeriesDetailConformance(t *testing.T) {
 		detail, "/Users/" + userID + detail,
 		"/Shows/" + id + "/Seasons?Fields=" + fields,
 		"/Shows/" + id + "/Episodes?Fields=" + fields + "&SeasonId=" + ids.RatingKeyGUID(specials),
+		// Android TV 0.19.10 makes this unadorned follow-up to a single Next Up episode.
+		"/Items?ParentId=" + ids.RatingKeyGUID(specials) + "&StartIndex=1",
 		"/Shows/NextUp?Fields=" + fields + "&SeriesId=" + id,
 		"/Shows/Upcoming?Fields=" + fields + "&ParentId=" + id,
 		detail + "/Similar?Fields=" + fields + "&Limit=20",
@@ -157,6 +159,10 @@ func checkSeriesKotlinDTO(t *testing.T, path string, body any) {
 			}
 		case strings.HasSuffix(path, ".Chapters[]"):
 			required = map[string]string{"ImageDateModified": "date", "StartPositionTicks": "long"}
+		case strings.HasSuffix(path, ".RemoteTrailers[]"):
+			// The SDK permits nulls for both MediaUrl properties. A trailer
+			// we actually advertise should carry a usable name and URL.
+			required = map[string]string{"Name": "string", "Url": "string"}
 		case strings.HasSuffix(path, ".UserData"):
 			required = map[string]string{"Key": "string", "ItemId": "uuid", "PlayCount": "int", "IsFavorite": "bool", "Played": "bool", "PlaybackPositionTicks": "long"}
 		case strings.HasSuffix(path, "Result"):
@@ -167,6 +173,13 @@ func checkSeriesKotlinDTO(t *testing.T, path string, body any) {
 			// The three result objects are checked when visited below.
 		case path == "$", path == "$[]", strings.HasSuffix(path, ".Items[]"):
 			required = map[string]string{"Id": "uuid", "Type": "string"}
+			if data["Type"] == "Episode" {
+				// CardPresenter in Android TV 0.19.10 dereferences the
+				// SDK's nullable map when it binds an episode thumbnail.
+				if _, ok := data["ImageTags"].(map[string]any); !ok {
+					t.Errorf("%s.ImageTags: episode card needs a non-null map, got %#v", path, data["ImageTags"])
+				}
+			}
 		}
 		if required != nil {
 			(&kotlinModel{required: required}).check(t, path, data)

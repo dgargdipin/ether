@@ -14,6 +14,7 @@ import (
 )
 
 type observationTitleKey struct{}
+type exactVersionCheckKey struct{}
 type speculativeChecksKey struct{}
 type healthAttemptsKey struct{}
 type singleGroupHedgeKey struct{}
@@ -279,7 +280,26 @@ func (s *Service) fetchPlaybackCandidate(ctx context.Context, rel core.Release) 
 	if !core.PlaybackAudioSearch(ctx).Admit() {
 		return nil, errHealthBudget
 	}
-	return s.FetchPlaybackNZB(ctx, rel, s.indexer.FetchNZB)
+	fetch := func(ctx context.Context, r core.Release) ([]byte, error) {
+		if key := vault.KeyOf(r); key != "" && s.vault != nil && r.Protocol != core.ProtocolTorrent {
+			rec, err := s.vault.Get(ctx, key)
+			if err == nil && rec != nil && rec.Kind == vault.KindUsenet && len(rec.XML) > 0 {
+				_ = s.vault.Touch(ctx, key, true)
+				return rec.XML, nil
+			}
+			if s.indexer == nil {
+				if err != nil {
+					return nil, err
+				}
+				return nil, vault.ErrPayloadMissing
+			}
+		}
+		if s.indexer == nil {
+			return nil, core.ErrNotAvailable
+		}
+		return s.indexer.FetchNZB(ctx, r)
+	}
+	return s.FetchPlaybackNZB(ctx, rel, fetch)
 }
 
 func (s *Service) validateOne(ctx context.Context, rel core.Release) validation {
@@ -305,15 +325,29 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) validation 
 	v.nzb, v.err = s.fetchPlaybackCandidate(ctx, rel)
 	finishFetch()
 	v.fetchDuration = time.Since(at)
+	if titleKey, ok := ctx.Value(exactVersionCheckKey{}).(core.RatingKey); ok && rel.Protocol == core.ProtocolTorrent && ctx.Err() == nil {
+		key := versionSourceKey(titleKey, rel.ID)
+		switch {
+		case errors.Is(v.err, core.ErrWrongContent):
+			s.noteFailedGrab(ctx, []string{key}, "torrent cannot serve the selected title or file")
+		case errors.Is(v.err, core.ErrNotCached) && !errors.Is(v.err, core.ErrDownloadLimit):
+			s.noteFailedHealth(key)
+		}
+	}
 	if v.err == nil {
 		if len(v.nzb) > 0 {
 			rel.SourceHash = fmt.Sprintf("%x", sha256.Sum256(v.nzb))
 		}
 		var extraKeys []string
-		rel, extraKeys = s.learnReleaseContent(ctx, rel, v.nzb)
+		title, _ := ctx.Value(observationTitleKey{}).(*core.Title)
+		var key core.RatingKey
+		if title != nil {
+			key = title.Key
+		}
+		rel, extraKeys = s.learnReleaseContent(ctx, key, rel, v.nzb)
 		v.rel = rel
 		v.extraContentKeys = extraKeys
-		if title, ok := ctx.Value(observationTitleKey{}).(*core.Title); ok && title != nil && s.rejectedFor(title.Key, rel) {
+		if title != nil && s.rejectedFor(key, rel) {
 			v.err = core.ErrReleaseRejected
 			return v
 		}

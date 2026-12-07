@@ -113,6 +113,9 @@ func TestIntegrationMatroskaSegmentsCarryThePickedTextTrack(t *testing.T) {
 // on its audio's clock.
 func TestIntegrationBurnedTextSubtitleRenders(t *testing.T) {
 	e := newRealEnv(t, WithoutHWDetection(), WithSegmentTimeout(30*time.Second))
+	if !e.m.feat.hasFilter("subtitles") {
+		t.Skip("installed FFmpeg lacks the libass subtitles filter")
+	}
 	info := genSubtitled(t, e)
 	src := filepath.Join(e.dir, "subtitled.mkv")
 	// libass draws nothing without a font (a host with no fontconfig

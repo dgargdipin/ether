@@ -302,7 +302,7 @@ func scoreSourceRelease(s *Service, scorer *FormatScorer, rel core.Release, prof
 }
 
 func isRejectedSourceRelease(s *Service, rel core.Release, profile core.QualityProfile, rcfg config.Resolver, policyResult releasepolicy.Result, hardSubbed bool) bool {
-	if rcfg.HardSubtitles == "exclude" && hardSubbed {
+	if s.stereoRelease(rel) || rcfg.HardSubtitles == "exclude" && hardSubbed {
 		return true
 	}
 	if rel.Password && rel.Protocol == core.ProtocolTorrent {
@@ -342,7 +342,7 @@ func combineSourceCandidateScore(info core.ReleaseInfo, profile core.QualityProf
 	if rejected {
 		return -1_000_000 + clampCandidatePoints(cf, -40_000, 40_000)
 	}
-	pos := qualityPosition(profile.QualityOrder, info, info.Height)
+	pos := core.QualityPosition(profile.QualityOrder, info, info.Height)
 	rev := 0
 	if preferRevision {
 		rev = revisionRank(info)

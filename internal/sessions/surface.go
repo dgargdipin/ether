@@ -1013,3 +1013,10 @@ func (s surface) ItemTrickplayFrame(ctx context.Context, a frontend.SessionAcces
 	}
 	return nil, core.ErrNotFound
 }
+
+func (s surface) CheckVersionDelivery(req frontend.PlanRequest, variant core.ReleaseVariant) (bool, *core.VersionIneligibleError) {
+	if checker, ok := s.broker.(frontend.VersionDeliveryChecker); ok && req.Protocol == s.protocol {
+		return checker.CheckVersionDelivery(req, variant)
+	}
+	return false, nil
+}

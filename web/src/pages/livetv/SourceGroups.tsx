@@ -2,10 +2,19 @@ import { Badge, Button, Checkbox, Input, Switch, cn } from "@braedonsaunders/app
 import { ArrowDown, ArrowUp, ArrowUpToLine, Search, ShieldCheck } from "lucide-react";
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { DragHandle, SortableList } from "../../components/Sortable";
+import { Drawer } from "../../components/Drawer";
 import { Segmented } from "../../components/fields";
 import { t, tn } from "../../i18n";
 import { formatDateTime, formatNumber, relativeTime } from "../../lib/format";
-import { normGroup, type GroupRules, type SourceAccount, type SourceGroup } from "./model";
+import {
+  MAX_OWNER_GROUPS,
+  normGroup,
+  type GroupRules,
+  type SourceAccount,
+  type SourceGroup,
+  type Source,
+  type GuideTabSelection,
+} from "./model";
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -454,5 +463,201 @@ function OrderButton({
     >
       {children}
     </Button>
+  );
+}
+
+export function GuideTabsDrawer({
+  source,
+  sources,
+  linked,
+  newGroups,
+  onDismiss,
+  ownerGroupCount,
+  busy,
+  onSource,
+  onClose,
+  onAdd,
+}: {
+  source: Source;
+  sources: Source[];
+  linked: ReadonlySet<string>;
+  newGroups: ReadonlySet<string>;
+  onDismiss: (names: ReadonlySet<string>) => void;
+  ownerGroupCount: number;
+  busy: boolean;
+  onSource: (id: string) => void;
+  onClose: () => void;
+  onAdd: (selection: GuideTabSelection) => Promise<boolean>;
+}) {
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [autoAdd, setAutoAdd] = useState(Boolean(source.autoAddGuideTabs));
+  const groups = (source.groups ?? []).filter((g) => g.name.trim());
+  const isNew = (group: SourceGroup) => newGroups.has(normGroup(group.name));
+  const shown = groups
+    .filter((g) => normGroup(g.name).includes(normGroup(query)))
+    .sort((a, b) => Number(isNew(b)) - Number(isNew(a)));
+  const names = groups.filter((g) => selected.has(g.name)).map((g) => g.name);
+  const adding = names.filter((name) => !linked.has(normGroup(name))).length;
+  const remaining = Math.max(0, MAX_OWNER_GROUPS - ownerGroupCount);
+  const overLimit = adding > remaining;
+  const changed = autoAdd !== Boolean(source.autoAddGuideTabs);
+  const submit = async () => {
+    if (await onAdd({ sourceId: source.id, names, autoAdd: changed ? autoAdd : undefined }))
+      onClose();
+  };
+
+  return (
+    <Drawer
+      open
+      size="lg"
+      title={t("Add as guide tabs")}
+      description={t("Each selected provider group becomes a tab in the Plex guide.")}
+      onClose={onClose}
+      footer={
+        <div className="ml-auto flex items-center gap-2">
+          <Button variant="outline" size="sm" onClick={onClose}>
+            {t("Cancel")}
+          </Button>
+          <Button
+            size="sm"
+            disabled={busy || overLimit || (!names.length && !changed)}
+            onClick={() => void submit()}
+          >
+            {names.length ? t("Add as guide tabs") : t("Save")}
+          </Button>
+        </div>
+      }
+    >
+      <div className="space-y-4">
+        <label className="block space-y-1 text-sm font-medium">
+          <span>{t("Playlist source")}</span>
+          <select
+            value={source.id}
+            onChange={(e) => onSource(e.currentTarget.value)}
+            className="block h-9 w-full rounded-lg border border-border bg-surface px-2 text-fg"
+          >
+            {sources.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            type="search"
+            className="min-w-32 flex-1"
+            aria-label={t("Find a group")}
+            placeholder={t("Find a group…")}
+            value={query}
+            onChange={(e) => setQuery(e.currentTarget.value)}
+          />
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!shown.length}
+            onClick={() => setSelected((prev) => new Set([...prev, ...shown.map((g) => g.name)]))}
+          >
+            {t("Select all")}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!names.length}
+            onClick={() => setSelected(new Set())}
+          >
+            {t("Select none")}
+          </Button>
+        </div>
+        <div
+          className="flex items-center justify-between gap-2 text-sm text-fg-muted"
+          aria-live="polite"
+        >
+          <span>{t("{count} selected", { count: formatNumber(names.length) })}</span>
+          <span>
+            {t("{count} of {total} group slots used", {
+              count: formatNumber(ownerGroupCount),
+              total: formatNumber(MAX_OWNER_GROUPS),
+            })}
+          </span>
+        </div>
+        {overLimit ? (
+          <p
+            role="status"
+            className="rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-sm text-fg"
+          >
+            {t(
+              "Space for {count} more within the {total}-group limit. Reduce your selection to continue.",
+              {
+                count: formatNumber(remaining),
+                total: formatNumber(MAX_OWNER_GROUPS),
+              },
+            )}
+          </p>
+        ) : null}
+        {newGroups.size > 0 ? (
+          <div className="flex items-center justify-between gap-2 text-sm text-fg-muted">
+            <span>{t("New provider groups")}</span>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onClick={() => {
+                setSelected(
+                  (prev) => new Set([...prev].filter((name) => !newGroups.has(normGroup(name)))),
+                );
+                onDismiss(newGroups);
+              }}
+            >
+              {t("Don't add these")}
+            </Button>
+          </div>
+        ) : null}
+        <ul
+          aria-label={t("Provider groups")}
+          className="app-scroll max-h-[48vh] divide-y divide-border overflow-y-auto rounded-xl border border-border bg-surface"
+        >
+          {shown.map((g) => (
+            <li key={g.name}>
+              <label className="flex cursor-pointer items-center gap-3 px-3 py-2 text-sm hover:bg-surface-hover">
+                <Checkbox
+                  checked={selected.has(g.name)}
+                  onChange={(e) => {
+                    const checked = e.currentTarget.checked;
+                    setSelected((prev) => {
+                      const next = new Set(prev);
+                      if (checked) next.add(g.name);
+                      else next.delete(g.name);
+                      return next;
+                    });
+                  }}
+                />
+                <span className="min-w-0 flex-1 truncate" title={g.name}>
+                  {g.name}
+                </span>
+                {isNew(g) ? <Badge variant="secondary">{t("New")}</Badge> : null}
+                {linked.has(normGroup(g.name)) ? (
+                  <Badge variant="secondary">{t("Already added")}</Badge>
+                ) : g.excluded ? (
+                  <Badge variant="secondary">{t("Excluded")}</Badge>
+                ) : (
+                  <span className="text-xs text-fg-muted">
+                    {tn(g.channels, "{count} channel", "{count} channels")}
+                  </span>
+                )}
+              </label>
+            </li>
+          ))}
+          {!shown.length ? (
+            <li className="px-4 py-6 text-center text-sm text-fg-muted">{t("No groups match.")}</li>
+          ) : null}
+        </ul>
+        <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-border bg-surface p-3 text-sm">
+          <Checkbox checked={autoAdd} onChange={(e) => setAutoAdd(e.currentTarget.checked)} />
+          {t("Also add groups this playlist adds later")}
+        </label>
+      </div>
+    </Drawer>
   );
 }

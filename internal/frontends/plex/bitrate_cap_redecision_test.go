@@ -3,9 +3,11 @@ package plex
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -20,8 +22,11 @@ type w10Editions struct {
 	rs *resolver.Service
 }
 
-func (e w10Editions) VersionSlots(ctx context.Context, req core.ResolveRequest, max int, allowDiscovery bool) ([]core.ReleaseVariant, error) {
-	return e.rs.VersionSlots(ctx, req, max, allowDiscovery)
+func (e w10Editions) VersionSlots(ctx context.Context, req core.ResolveRequest, max int, _ bool) ([]core.ReleaseVariant, error) {
+	// Exercise logical slots from a cold menu. A labeled menu can bind an
+	// alternate to a concrete release, which Plex intentionally keeps when
+	// changing the delivery bitrate. Warm-up still runs normally.
+	return e.rs.VersionSlots(ctx, req, max, false)
 }
 
 type w10Health struct {
@@ -145,6 +150,7 @@ func newW10Fixture(t *testing.T) *w10Fixture {
 	f.srv.setPlayback(mgr)
 	f.srv.setTranscoder(tr)
 	t.Cleanup(func() {
+		f.broker.Close(context.Background())
 		f.srv.Close()
 		mgr.Close()
 	})
@@ -154,126 +160,134 @@ func newW10Fixture(t *testing.T) *w10Fixture {
 func TestRedecisionWithBitrateCapSwitchesReleaseAndDirectStreams(t *testing.T) {
 	for _, mediaIndex := range []string{"0", "1"} {
 		t.Run("mediaIndex="+mediaIndex, func(t *testing.T) {
-			w := newW10Fixture(t)
-			hdr := []string{
-				"X-Plex-Client-Identifier", "04a814bdf7a4d41c-com-plexapp-android",
-				"X-Plex-Session-Identifier", "play-1",
-				"X-Plex-Product", "Plex for Android (TV)",
-				"X-Plex-Platform", "Android",
-				"X-Plex-Device", "BRAVIA 4K VH2",
-				"Accept", "application/json",
-			}
+			// Give the offline resolver and playback workers a virtual clock so
+			// CI scheduling delays cannot exhaust their startup budgets.
+			synctest.Test(t, func(t *testing.T) {
+				t.Cleanup(func() {
+					// Let the closed broker's idle plan sweeper exit on its next tick.
+					time.Sleep(time.Minute)
+				})
+				w := newW10Fixture(t)
+				hdr := []string{
+					"X-Plex-Client-Identifier", "04a814bdf7a4d41c-com-plexapp-android",
+					"X-Plex-Session-Identifier", "play-1",
+					"X-Plex-Product", "Plex for Android (TV)",
+					"X-Plex-Platform", "Android",
+					"X-Plex-Device", "BRAVIA 4K VH2",
+					"Accept", "application/json",
+				}
 
-			// Detail fetch populates configured version slots for this client.
-			if r := w.f.get(t, "/library/metadata/"+fightClub.Key.String(), hdr...); r.Code != 200 {
-				t.Fatalf("detail %d", r.Code)
-			}
+				// Detail fetch populates configured version slots for this client.
+				if r := w.f.get(t, "/library/metadata/"+fightClub.Key.String(), hdr...); r.Code != 200 {
+					t.Fatalf("detail %d", r.Code)
+				}
 
-			// Initial remote 4K play opens fc68e004 (~30.6 Mbps 2160p).
-			initQ := url.Values{
-				"path":         {"/library/metadata/" + fightClub.Key.String()},
-				"mediaIndex":   {"0"},
-				"partIndex":    {"0"},
-				"protocol":     {"hls"},
-				"hasMDE":       {"1"},
-				"location":     {"wan"},
-				"directPlay":   {"1"},
-				"directStream": {"1"},
-				"session":      {"04a814bdf7a4d41c-com-plexapp-android"},
-			}
-			if r := w.f.get(t, "/video/:/transcode/universal/decision?"+initQ.Encode(), hdr...); r.Code != 200 {
-				t.Fatalf("initial decision %d: %s", r.Code, r.Body.String())
-			}
-			first, ok := w.mgr.SessionFor(ownerUser.ID, "04a814bdf7a4d41c-com-plexapp-android", fightClub.Key)
-			if !ok || first.Resolution == nil || first.Resolution.Release.ID != "fc68e004" {
-				t.Fatalf("initial session = %+v (ok=%t), want fc68e004", first, ok)
-			}
+				// Initial remote 4K play opens fc68e004 (~30.6 Mbps 2160p).
+				initQ := url.Values{
+					"path":         {"/library/metadata/" + fightClub.Key.String()},
+					"mediaIndex":   {"0"},
+					"partIndex":    {"0"},
+					"protocol":     {"hls"},
+					"hasMDE":       {"1"},
+					"location":     {"wan"},
+					"directPlay":   {"1"},
+					"directStream": {"1"},
+					"session":      {"04a814bdf7a4d41c-com-plexapp-android"},
+				}
+				if r := w.f.get(t, "/video/:/transcode/universal/decision?"+initQ.Encode(), hdr...); r.Code != 200 {
+					t.Fatalf("initial decision %d: %s", r.Code, r.Body.String())
+				}
+				first, ok := w.mgr.SessionFor(ownerUser.ID, "04a814bdf7a4d41c-com-plexapp-android", fightClub.Key)
+				if !ok || first.Resolution == nil || first.Resolution.Release.ID != "fc68e004" {
+					t.Fatalf("initial session = %+v (ok=%t), want fc68e004", first, ok)
+				}
 
-			// Viewer lowers quality in the app: directPlay=0&directStream=0&maxVideoBitrate=8000.
-			reQ := url.Values{
-				"path":            {"/library/metadata/" + fightClub.Key.String()},
-				"mediaIndex":      {mediaIndex},
-				"partIndex":       {"0"},
-				"protocol":        {"hls"},
-				"hasMDE":          {"1"},
-				"location":        {"wan"},
-				"directPlay":      {"0"},
-				"directStream":    {"0"},
-				"maxVideoBitrate": {"8000"},
-				"session":         {"04a814bdf7a4d41c-com-plexapp-android"},
-			}
-			decResp := w.f.get(t, "/video/:/transcode/universal/decision?"+reQ.Encode(), hdr...)
-			if decResp.Code != 200 {
-				t.Fatalf("re-decision %d: %s", decResp.Code, decResp.Body.String())
-			}
-			startResp := w.f.get(t, "/video/:/transcode/universal/start.m3u8?"+reQ.Encode(), hdr...)
-			if startResp.Code != 200 {
-				t.Fatalf("start.m3u8 %d: %s", startResp.Code, startResp.Body.String())
-			}
+				// Viewer lowers quality in the app: directPlay=0&directStream=0&maxVideoBitrate=8000.
+				reQ := url.Values{
+					"path":            {"/library/metadata/" + fightClub.Key.String()},
+					"mediaIndex":      {mediaIndex},
+					"partIndex":       {"0"},
+					"protocol":        {"hls"},
+					"hasMDE":          {"1"},
+					"location":        {"wan"},
+					"directPlay":      {"0"},
+					"directStream":    {"0"},
+					"maxVideoBitrate": {"8000"},
+					"session":         {"04a814bdf7a4d41c-com-plexapp-android"},
+				}
+				decResp := w.f.get(t, "/video/:/transcode/universal/decision?"+reQ.Encode(), hdr...)
+				if decResp.Code != 200 {
+					t.Fatalf("re-decision %d: %s", decResp.Code, decResp.Body.String())
+				}
+				startResp := w.f.get(t, "/video/:/transcode/universal/start.m3u8?"+reQ.Encode(), hdr...)
+				if startResp.Code != http.StatusOK {
+					t.Fatalf("start.m3u8 %d: %s", startResp.Code, startResp.Body.String())
+				}
 
-			cur, ok := w.mgr.SessionFor(ownerUser.ID, "04a814bdf7a4d41c-com-plexapp-android", fightClub.Key)
-			if !ok || cur.Resolution == nil || cur.Resolution.Release.ID != "1f963fa5" {
-				t.Fatalf("active session after 8 Mbps re-decision = %+v (ok=%t), want 1f963fa5", cur, ok)
-			}
+				cur, ok := w.mgr.SessionFor(ownerUser.ID, "04a814bdf7a4d41c-com-plexapp-android", fightClub.Key)
+				if !ok || cur.Resolution == nil || cur.Resolution.Release.ID != "1f963fa5" {
+					t.Fatalf("active session after 8 Mbps re-decision = %+v (ok=%t), want 1f963fa5", cur, ok)
+				}
 
-			w.tr.mu.Lock()
-			hls := w.tr.sessions["04a814bdf7a4d41c-com-plexapp-android"]
-			w.tr.mu.Unlock()
-			if hls == nil {
-				t.Fatal("missing started HLS session")
-			}
-			if hls.req.ReleaseID != "1f963fa5" {
-				t.Fatalf("transcode started on %q, want 1f963fa5", hls.req.ReleaseID)
-			}
-			if !hls.req.Decision.VideoCopy {
-				t.Fatalf("5.2 Mbps H.264 source under 8 Mbps cap was video-transcoded instead of direct-streamed: %+v", hls.req.Decision)
-			}
+				w.tr.mu.Lock()
+				hls := w.tr.sessions["04a814bdf7a4d41c-com-plexapp-android"]
+				w.tr.mu.Unlock()
+				if hls == nil {
+					t.Fatal("missing started HLS session")
+				}
+				if hls.req.ReleaseID != "1f963fa5" {
+					t.Fatalf("transcode started on %q, want 1f963fa5", hls.req.ReleaseID)
+				}
+				if !hls.req.Decision.VideoCopy {
+					t.Fatalf("5.2 Mbps H.264 source under 8 Mbps cap was video-transcoded instead of direct-streamed: %+v", hls.req.Decision)
+				}
 
-			var wire struct {
-				MediaContainer struct {
-					Metadata []struct {
-						Media []struct {
-							Part []struct {
-								Stream []struct {
-									StreamType int    `json:"streamType"`
-									Decision   string `json:"decision"`
-								} `json:"Stream"`
-							} `json:"Part"`
-						} `json:"Media"`
-					} `json:"Metadata"`
-				} `json:"MediaContainer"`
-			}
-			if err := json.Unmarshal(decResp.Body.Bytes(), &wire); err != nil {
-				t.Fatal(err)
-			}
-			videoDec := ""
-			for _, m := range wire.MediaContainer.Metadata[0].Media {
-				if len(m.Part) > 0 && len(m.Part[0].Stream) > 0 {
-					for _, st := range m.Part[0].Stream {
-						if st.StreamType == 1 && st.Decision != "" {
-							videoDec = st.Decision
+				var wire struct {
+					MediaContainer struct {
+						Metadata []struct {
+							Media []struct {
+								Part []struct {
+									Stream []struct {
+										StreamType int    `json:"streamType"`
+										Decision   string `json:"decision"`
+									} `json:"Stream"`
+								} `json:"Part"`
+							} `json:"Media"`
+						} `json:"Metadata"`
+					} `json:"MediaContainer"`
+				}
+				if err := json.Unmarshal(decResp.Body.Bytes(), &wire); err != nil {
+					t.Fatal(err)
+				}
+				videoDec := ""
+				for _, m := range wire.MediaContainer.Metadata[0].Media {
+					if len(m.Part) > 0 && len(m.Part[0].Stream) > 0 {
+						for _, st := range m.Part[0].Stream {
+							if st.StreamType == 1 && st.Decision != "" {
+								videoDec = st.Decision
+							}
 						}
 					}
 				}
-			}
-			if videoDec != "copy" {
-				t.Fatalf("decision response video stream decision = %q, want copy", videoDec)
-			}
+				if videoDec != "copy" {
+					t.Fatalf("decision response video stream decision = %q, want copy", videoDec)
+				}
 
-			// Question 2: when mediaIndex=1 timed out on 00326d40, stalePrefers must
-			// prevent re-checking 00326d40 on subsequent decisions in the session.
-			if mediaIndex == "1" {
-				if got := w.health.altChecks.Load(); got != 1 {
-					t.Fatalf("initial mediaIndex=1 health checks on 00326d40 = %d, want 1", got)
+				// Question 2: when mediaIndex=1 timed out on 00326d40, stalePrefers must
+				// prevent re-checking 00326d40 on subsequent decisions in the session.
+				if mediaIndex == "1" {
+					if got := w.health.altChecks.Load(); got != 1 {
+						t.Fatalf("initial mediaIndex=1 health checks on 00326d40 = %d, want 1", got)
+					}
+					again := w.f.get(t, "/video/:/transcode/universal/decision?"+reQ.Encode(), hdr...)
+					if again.Code != 200 {
+						t.Fatalf("repeat decision %d", again.Code)
+					}
+					if got := w.health.altChecks.Load(); got != 1 {
+						t.Fatalf("repeat mediaIndex=1 re-checked unavailable preferred release: checks=%d, want 1", got)
+					}
 				}
-				again := w.f.get(t, "/video/:/transcode/universal/decision?"+reQ.Encode(), hdr...)
-				if again.Code != 200 {
-					t.Fatalf("repeat decision %d", again.Code)
-				}
-				if got := w.health.altChecks.Load(); got != 1 {
-					t.Fatalf("repeat mediaIndex=1 re-checked unavailable preferred release: checks=%d, want 1", got)
-				}
-			}
+			})
 		})
 	}
 }

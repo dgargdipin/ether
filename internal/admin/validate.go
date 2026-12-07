@@ -229,6 +229,7 @@ var configChecks = []struct {
 	{"usenet", (*validator).checkUsenet},
 	{"clientIdentity", (*validator).checkClientIdentity},
 	{"indexers", (*validator).checkIndexers},
+	{"prowlarr", (*validator).checkProwlarr},
 	{"indexerSites", (*validator).checkIndexerSites},
 	{"debrid", (*validator).checkDebrid},
 	{"cache", (*validator).checkCache},
@@ -244,6 +245,7 @@ var configChecks = []struct {
 	{"trakt", (*validator).checkTrakt},
 	{"updates", (*validator).checkUpdates},
 	{"clients", (*validator).checkClients},
+	{"remuxdb", (*validator).checkRemuxDB},
 }
 
 func (v *validator) checkReleaseHealth(cfg config.Config) {
@@ -527,6 +529,9 @@ func (v *validator) checkIndexers(cfg config.Config) {
 		if ix.DailyLimit < 0 {
 			v.add(f+".dailyLimit", "must be >= 0")
 		}
+		if ix.UnlimitedDailyLimit && ix.DailyLimit > 0 {
+			v.add(f+".dailyLimit", "must be 0 when unlimitedDailyLimit is true")
+		}
 		if ix.DailyGrabs < 0 {
 			v.add(f+".dailyGrabs", "must be >= 0")
 		}
@@ -542,6 +547,20 @@ func (v *validator) checkIndexers(cfg config.Config) {
 			}
 			seenIx[ix.ID] = true
 		}
+	}
+}
+
+func (v *validator) checkProwlarr(cfg config.Config) {
+	p := cfg.Prowlarr
+	v.httpURL("prowlarr.url", p.URL, false)
+	if p.DailyLimit < 0 {
+		v.add("prowlarr.dailyLimit", "must be >= 0")
+	}
+	if p.UnlimitedDailyLimit && p.DailyLimit > 0 {
+		v.add("prowlarr.dailyLimit", "must be 0 when unlimitedDailyLimit is true")
+	}
+	if p.DailyGrabs < 0 {
+		v.add("prowlarr.dailyGrabs", "must be >= 0")
 	}
 }
 
@@ -820,6 +839,17 @@ func (v *validator) checkLLM(cfg config.Config) {
 func (v *validator) checkSimkl(cfg config.Config) {
 	if cfg.Simkl.Enabled && strings.TrimSpace(cfg.Simkl.ClientID) == "" {
 		v.add("simkl.clientId", "is required when Simkl is enabled")
+	}
+}
+
+func (v *validator) checkRemuxDB(cfg config.Config) {
+	raw := strings.TrimSpace(cfg.RemuxDB.BaseURL)
+	if raw == "" {
+		return
+	}
+	v.httpURL("remuxdb.baseUrl", raw, false)
+	if u, err := url.Parse(raw); err == nil && u.User != nil {
+		v.add("remuxdb.baseUrl", "must not include credentials")
 	}
 }
 

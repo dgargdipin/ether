@@ -284,7 +284,7 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 		return err
 	}
 	var extraKeys []string
-	r, extraKeys = s.learnReleaseContent(ctx, r, payload)
+	r, extraKeys = s.learnReleaseContent(ctx, t.Key, r, payload)
 	reusedVerdict := false
 	if protocolOf(r) == core.ProtocolUsenet && s.usenetVerdicts != nil {
 		urlKey, nzbHash, contentID := s.usenetVerdictKeys(r, payload)

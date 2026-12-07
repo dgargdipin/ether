@@ -633,10 +633,25 @@ func TestIntegrationToneMap(t *testing.T) {
 			if !d.ToneMap || d.VideoCodec != "h264" {
 				t.Fatalf("decision %+v", d)
 			}
+			accel := e.m.HWAccel()
+			if accel.Name == AccelVideoToolbox && e.m.feat.hasFilter("scale_vt") {
+				// A race-instrumented encoder guardian adds exit overhead to
+				// the probe. Wait for its verdict independently of playback.
+				cache := e.m.feat.decode.(*decodeProbeCache)
+				if !cache.supportsWithin(accel, info.Video(), 20*time.Second) {
+					t.Skip("VideoToolbox cannot decode the HDR fixture")
+				}
+			}
 			hs, err := e.m.StartHLS(ctx, core.HLSRequest{SessionID: "tm-" + name, InputURL: e.url("hdr.mkv"), Info: *info, Decision: d})
 			if err != nil {
+				var graphErr *GraphError
+				_, cpuToneMapAvailable := cpuToneMap(e.m.feat)
+				if !cpuToneMapAvailable && accel.Name == AccelNone && errors.As(err, &graphErr) && graphErr.Message == toneMapUnavailableMessage() {
+					t.Skip("installed FFmpeg lacks a usable HDR-to-SDR filter chain")
+				}
 				t.Fatal(err)
 			}
+			defer hs.Close()
 			seg := fetch(t, hs, 1)
 			ps := e.probeFile(t, e.writeTemp(t, "tm.ts", seg))
 			for _, s := range ps {

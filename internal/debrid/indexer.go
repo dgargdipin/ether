@@ -74,6 +74,13 @@ type sourceInventory interface {
 // MissingSources reports core.ErrNoSources when no indexer is enabled, and
 // core.ErrNoTorrentSources when debrid is the only way to play (no Usenet
 // provider) but no enabled indexer returns torrents.
+func (x *Indexer) ArrFileReleases(ctx context.Context, req core.SearchRequest) []core.Release {
+	if inner, ok := x.inner.(core.ArrFileIndexer); ok {
+		return inner.ArrFileReleases(ctx, req)
+	}
+	return nil
+}
+
 func (x *Indexer) MissingSources() error {
 	inv, ok := x.inner.(sourceInventory)
 	if !ok {
@@ -611,7 +618,7 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 	} else {
 		results, err = rs.SearchRescue(ctx, req)
 	}
-	if err != nil || len(results) == 0 {
+	if len(results) == 0 {
 		return results, err
 	}
 	core.NotePrivate(ctx, results)
@@ -636,7 +643,7 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		out = append(out, r)
 	}
 	if len(torrents) == 0 {
-		return out, nil
+		return out, err
 	}
 	var cached map[string]bool
 	if early != nil {
@@ -660,7 +667,7 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		x.FinishSearch(ctx, req, kept, gather)
 	}
 	x.rankAvailability(kept, cached)
-	return kept, nil
+	return kept, err
 }
 
 // FinishSearch is the search-time cache-hint ask for one completed logical
@@ -708,7 +715,7 @@ func (x *Indexer) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 		return x.svc.DirectPayload(ctx, r)
 	}
 	if r.Protocol != core.ProtocolTorrent {
-		if x.usenetReady != nil && !x.usenetReady() {
+		if r.Protocol == core.ProtocolUsenet && x.usenetReady != nil && !x.usenetReady() {
 			return nil, fmt.Errorf("usenet release %q: %w", r.Name, core.ErrNotAvailable)
 		}
 		data, err := x.inner.FetchNZB(ctx, r)

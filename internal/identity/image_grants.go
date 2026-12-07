@@ -45,6 +45,7 @@ type ImageGrantOptions struct {
 	LibraryLiveThumbs frontend.LibraryLiveThumbAuthorizer
 	// PluginImages authorizes plugin-named image URLs (frontend.PluginImagePrefix).
 	PluginImages frontend.PluginImageAuthorizer
+	ClientResume frontend.ClientResumeArtwork
 }
 
 type ImageGrantService struct {
@@ -113,6 +114,12 @@ func (s *ImageGrantService) authorized(ctx context.Context, viewer *core.Viewer,
 		return rankErr
 	}
 	image = base
+	if image.Kind == frontend.ImageResume {
+		if s.surface != "vela" || s.requestOptions.ClientResume == nil || channel != "" || item == 0 {
+			return core.ErrUnauthorized
+		}
+		return s.requestOptions.ClientResume.AuthorizeResumeArtwork(ctx, viewer, item, image)
+	}
 	if strings.HasPrefix(image.Path, frontend.ViewerAvatarPrefix) {
 		if item != 0 || channel != "" {
 			return core.ErrUnauthorized
@@ -562,7 +569,10 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 		Width: width, Height: height, Format: format, Blur: blur, Quality: quality,
 		Fit: mediaBrowser || s.surface == "vela" || explicitSize,
 	}
-	if s.artwork != nil {
+	if img.Kind == frontend.ImageResume && s.requestOptions.ClientResume != nil {
+		data, err = s.requestOptions.ClientResume.ReadResumeArtwork(ctx, viewer, item, img)
+		contentType = "image/jpeg"
+	} else if s.artwork != nil {
 		data, contentType, err = s.artwork.Read(core.WithLiveApp(ctx, string(s.surface)), grantedArtworkRequest(viewer, device, item, channel, img), img, transform)
 	} else {
 		data, contentType, err = s.images.Get(ctx, img.Path, width)

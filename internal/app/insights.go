@@ -90,13 +90,18 @@ func (a *App) buildInsights() {
 		if err := a.stats.Close(ctx); err != nil {
 			a.log.Warn("stats: play records lost at shutdown", "err", err)
 		}
+		a.stats.WaitForShutdown()
 	})
 	notifyPlayback := a.notifications.ObservePlayback
 	if a.clustered() {
 		// Playback events fire on the stream's own path (start, failover,
 		// stop); queueing a notification in the shared database must not
 		// stall a failover while the database is unreachable.
-		notifyPlayback = func(ev playback.Event) { go a.notifications.ObservePlayback(ev) }
+		notifyPlayback = func(ev playback.Event) {
+			// Accepted notifications keep their existing enqueue deadline and
+			// finish before the store closes.
+			a.background.start(func(context.Context) { a.notifications.ObservePlayback(ev) })
+		}
 	}
 	a.closers = append(a.closers, a.playback.Subscribe(a.stats.ObservePlayback), a.playback.Subscribe(notifyPlayback), a.state.Subscribe(a.stats.ObserveState), a.indexers.Subscribe(a.stats.ObserveIndexer), a.indexers.Subscribe(a.notifications.ObserveIndexer))
 }

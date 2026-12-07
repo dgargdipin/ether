@@ -47,7 +47,7 @@ func (s *Store) copyPolicySnapshot(ctx context.Context) (*PolicySnapshot, bool, 
 		return nil, false, err
 	}
 	s.mu.RLock()
-	cfg, shared, version := clone(s.cfg), s.shared, s.sharedVer
+	cfg, shared, version := s.Clone(), s.shared, s.sharedVer
 	s.mu.RUnlock()
 	s.policyMu.RUnlock()
 	if shared != nil {

@@ -3,9 +3,9 @@ package usenet
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,42 +48,57 @@ func refusal(text string) error {
 	return &ProtocolError{Cmd: "greeting", Code: 502, Msg: text}
 }
 
+// refuseAt supplies the peak from a dial wave without opening sockets.
+func refuseAt(p *pool, err error, peak int) bool {
+	p.mu.Lock()
+	p.limit.dialPeak = peak
+	generation := p.limit.widenGeneration
+	p.mu.Unlock()
+	return p.refused(err, generation)
+}
+
 // A stated limit caps the pool at N minus headroom; later, lower statements
 // lower it further, higher ones never raise it.
 func TestStatedLimitCapsAndRatchetsDown(t *testing.T) {
-	s := nntptest.Start(t, nntptest.Options{MaxConns: 5, RefuseText: "connection limit (5) reached", Latency: 20 * time.Millisecond})
-	for i := 0; i < 16; i++ {
-		addSeg(t, s, fmt.Sprintf("s%d@x", i), []byte("x"))
+	s := nntptest.Start(t, nntptest.Options{MaxConns: 5, RefuseText: "connection limit (5) reached"})
+	addSeg(t, s, "a@x", []byte("x"))
+	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 8)}, Options{
+		KeepAlive: -1,
+		limits:    limitTiming{widen: time.Hour},
+	})
+	p := poolFor(t, f, "p")
+	ctx := t.Context()
+	var held []*Conn
+	for range 5 {
+		c, err := p.get(ctx, core.PriorityLive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
 	}
-	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 8)}, Options{limits: limitTiming{widen: time.Hour, refusalPause: 10 * time.Millisecond}})
-	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			if _, err := f.Body(context.Background(), fmt.Sprintf("s%d@x", i), nil, core.PriorityLive); err != nil {
-				t.Error(err)
-			}
-		}(i)
+	err := tryPoolDial(ctx, p)
+	for _, c := range held {
+		p.put(c, core.PriorityLive)
 	}
-	wg.Wait()
-	st := statsFor(f, "p")
+	if !errors.Is(err, errAtLimit) {
+		t.Fatalf("sixth dial = %v, want a capacity refusal", err)
+	}
+	if got, err := f.Body(ctx, "a@x", nil, core.PriorityLive); err != nil || string(got) != "x" {
+		t.Fatalf("BODY = %q, %v", got, err)
+	}
+	st := p.stats()
 	if st.ServerLimit != 5 || st.MaxConnections != 4 || !st.LimitLearned || st.State != StateOK {
 		t.Fatalf("stated limit not learned as 5-1: %+v", st)
 	}
-	if s.Stats().MaxActive > 5 {
-		t.Fatal("server limit exceeded")
+	if s.Stats().MaxActive != 5 {
+		t.Fatal("expected five concurrent connections on the server")
 	}
 
-	p := poolFor(t, f, "p")
-	p.mu.Lock()
-	p.limit.lastClose = time.Time{} // closing sockets above the cap opened a teardown grace
-	p.mu.Unlock()
-	p.refused(refusal("connection limit (3) reached"), 2)
+	refuseAt(p, refusal("connection limit (3) reached"), 2)
 	if st := statsFor(f, "p"); st.ServerLimit != 3 || st.MaxConnections != 2 {
 		t.Fatalf("lower stated limit not applied: %+v", st)
 	}
-	p.refused(refusal("connection limit (10) reached"), 2)
+	refuseAt(p, refusal("connection limit (10) reached"), 2)
 	if st := statsFor(f, "p"); st.ServerLimit != 3 || st.MaxConnections != 2 {
 		t.Fatalf("ceiling rose: %+v", st)
 	}
@@ -105,7 +120,7 @@ func TestUnknownLimitWidensOnePerInterval(t *testing.T) {
 	s := nntptest.Start(t, nntptest.Options{})
 	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 6)}, Options{limits: limitTiming{widen: time.Hour}})
 	p := poolFor(t, f, "p")
-	if !p.refused(refusal("too many connections"), 2) {
+	if !refuseAt(p, refusal("too many connections"), 2) {
 		t.Fatal("refusal with live connections must be retried, not failed")
 	}
 	if st := statsFor(f, "p"); st.MaxConnections != 2 || !st.LimitLearned || st.ServerLimit != 0 {
@@ -133,57 +148,118 @@ func TestUnknownLimitWidensOnePerInterval(t *testing.T) {
 	}
 }
 
+func TestDelayedLimitRefusalUsesWavePeak(t *testing.T) {
+	s := nntptest.Start(t, nntptest.Options{})
+	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 4)}, Options{limits: limitTiming{widen: time.Hour}})
+	p := poolFor(t, f, "p")
+
+	// Two sockets held concurrently, then one left the established count
+	// while a refusal was already on the wire. The wave still proved two.
+	p.mu.Lock()
+	p.limit.dialPeak = 2
+	generation := p.limit.widenGeneration
+	p.mu.Unlock()
+	tooMany := refusal("too many connections")
+	if !p.refused(tooMany, generation) {
+		t.Fatal("capacity refusal was not handled")
+	}
+	if got := p.stats().MaxConnections; got != 2 {
+		t.Fatalf("cap = %d, want the wave peak of 2", got)
+	}
+	widenTo(t, p)
+	if !p.refused(tooMany, generation) {
+		t.Fatal("delayed capacity refusal was not handled")
+	}
+	if got := p.stats().MaxConnections; got != 3 {
+		t.Fatalf("old refusal lowered a widened cap to %d, want 3", got)
+	}
+}
+
 // A cancelled fetch closes its socket; a server still counting that socket
 // refuses the immediate redial. That refusal is retried after a short pause
 // rather than learned as a limit or counted against the breaker.
 func TestTeardownGraceRetriesRefusal(t *testing.T) {
-	run := func(t *testing.T, grace time.Duration) (ProviderStats, error) {
-		s := nntptest.Start(t, nntptest.Options{MaxConns: 1, TeardownDelay: 100 * time.Millisecond})
+	const grace = time.Second
+	run := func(t *testing.T, closeAge time.Duration) (ProviderStats, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		bodyCtx, cancelBody := context.WithCancel(ctx)
+		defer cancelBody()
+		teardown := make(chan func())
+		finishCommand := make(chan struct{})
+		s := nntptest.Start(t, nntptest.Options{MaxConns: 1, TeardownGate: teardown})
 		addSeg(t, s, "a@x", []byte("alpha"))
-		addSeg(t, s, "slow@x", []byte("slow body line\r\nmore"))
 		s.SetFault(func(cmd, arg string) nntptest.Fault {
-			if cmd == "BODY" && arg == "slow@x" {
-				return nntptest.Fault{BodyDelay: 5 * time.Second}
+			if cmd == "BODY" && arg == "cancel@x" {
+				// Keep the command pending as cancellation reaches the worker.
+				// An earlier server EOF could start a stale-socket replay.
+				cancelBody()
+				select {
+				case <-finishCommand:
+				case <-ctx.Done():
+				}
+				return nntptest.Fault{Drop: true}
 			}
 			return nntptest.Fault{}
 		})
+		var releaseSlot func()
+		var elapsed atomic.Int64
+		start := time.Unix(1, 0)
 		f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 1)}, Options{
 			BackoffMin: time.Minute, BackoffMax: time.Minute,
-			limits: limitTiming{teardownGrace: grace, refusalPause: 120 * time.Millisecond},
+			KeepAlive: -1,
+			limits: limitTiming{
+				teardownGrace: grace,
+				teardownNow:   func() time.Time { return start.Add(time.Duration(elapsed.Load())) },
+				refusalPause:  time.Nanosecond,
+			},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				// Keep the old slot held until the server actually refuses a dial.
+				if releaseSlot != nil && s.Stats().Rejected == 1 {
+					releaseSlot()
+					releaseSlot = nil
+				}
+				var d net.Dialer
+				return d.DialContext(ctx, network, addr)
+			},
 		})
-		if _, err := f.Body(context.Background(), "a@x", nil, core.PriorityLive); err != nil {
+		f.live.policy.off = true
+		if _, err := f.Body(ctx, "a@x", nil, core.PriorityLive); err != nil {
 			t.Fatal(err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		if _, err := f.Body(ctx, "slow@x", nil, core.PriorityLive); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("slow fetch: %v", err)
+		if _, err := f.Body(bodyCtx, "cancel@x", nil, core.PriorityLive); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled fetch: %v", err)
 		}
-		cancel()
-		if grace < time.Millisecond {
-			// Windows' monotonic clock advances in steps of up to ~16ms, so a
-			// redial right after the close can measure zero elapsed time and
-			// land inside even a 1ns grace. Wait out one clock step; the
-			// server's 100ms teardown still refuses the redial.
-			time.Sleep(30 * time.Millisecond)
+		// The waiter can return before the BODY worker discards its socket.
+		poolFor(t, f, "p").bodyWG.Wait()
+		close(finishCommand)
+		select {
+		case releaseSlot = <-teardown:
+		case <-ctx.Done():
+			t.Fatalf("waiting for server to hold the closed slot: %v", ctx.Err())
 		}
-		_, err := f.Body(context.Background(), "a@x", nil, core.PriorityLive)
+		elapsed.Store(int64(closeAge))
+		_, err := f.Body(ctx, "a@x", nil, core.PriorityLive)
+		if got := s.Stats().Rejected; got != 1 {
+			t.Fatalf("server refused %d dials, want 1 (redial error: %v)", got, err)
+		}
 		return statsFor(f, "p"), err
 	}
 	t.Run("grace", func(t *testing.T) {
-		st, err := run(t, 2*time.Second)
+		st, err := run(t, grace/2)
 		if err != nil {
 			t.Fatalf("redial after cancel failed: %v", err)
 		}
-		if st.TeardownRefusals == 0 || st.LimitRefusals != 0 || st.LimitLearned || st.MaxConnections != 1 || st.State != StateOK || st.Errors != 0 {
+		if st.TeardownRefusals != 1 || st.LimitRefusals != 0 || st.LimitLearned || st.MaxConnections != 1 || st.State != StateOK || st.Errors != 0 {
 			t.Fatalf("teardown refusal treated as a limit: %+v", st)
 		}
 	})
 	t.Run("without grace", func(t *testing.T) {
-		st, err := run(t, time.Nanosecond)
+		st, err := run(t, grace*2)
 		if err != nil {
 			t.Fatalf("capacity retry without teardown grace failed: %v", err)
 		}
-		if st.TeardownRefusals != 0 || st.LimitRefusals == 0 || st.Errors != 0 || st.State != StateOK {
+		if st.TeardownRefusals != 0 || st.LimitRefusals != 1 || st.Errors != 0 || st.State != StateOK {
 			t.Fatalf("expected capacity accounting without provider failure: %+v", st)
 		}
 	})
@@ -237,14 +313,14 @@ func TestTeardownGraceIsBoundedByCloses(t *testing.T) {
 	p := poolFor(t, f, "p")
 	p.noteClose(1)
 	for i := 0; i < 2; i++ {
-		if !p.refused(refusal("too many connections"), 3) {
+		if !refuseAt(p, refusal("too many connections"), 3) {
 			t.Fatal("excused refusal not retried")
 		}
 	}
 	if st := statsFor(f, "p"); st.TeardownRefusals != 2 || st.LimitRefusals != 0 || st.LimitLearned {
 		t.Fatalf("first two refusals not excused: %+v", st)
 	}
-	p.refused(refusal("too many connections"), 3)
+	refuseAt(p, refusal("too many connections"), 3)
 	if st := statsFor(f, "p"); st.TeardownRefusals != 2 || st.LimitRefusals != 1 || st.MaxConnections != 3 {
 		t.Fatalf("third refusal should be learned: %+v", st)
 	}
@@ -275,8 +351,8 @@ func TestRefusedWidenBacksOffExponentially(t *testing.T) {
 	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 8)}, Options{limits: limitTiming{widen: 5 * time.Second, widenMax: 40 * time.Second}})
 	p := poolFor(t, f, "p")
 	tooMany := refusal("too many connections")
-	p.refused(tooMany, 4)
-	p.refused(tooMany, 4) // a second dial of the same burst
+	refuseAt(p, tooMany, 4)
+	refuseAt(p, tooMany, 4) // a second dial of the same burst
 	if got := widenStep(p); got != 5*time.Second {
 		t.Fatalf("first refusals: step %v", got)
 	}
@@ -285,7 +361,7 @@ func TestRefusedWidenBacksOffExponentially(t *testing.T) {
 		if got := statsFor(f, "p").MaxConnections; got != 5 {
 			t.Fatalf("widened to %d, want 5", got)
 		}
-		p.refused(tooMany, 4)
+		refuseAt(p, tooMany, 4)
 		if got := widenStep(p); got != want*time.Second {
 			t.Fatalf("after a refused widen: step %v, want %v", got, want*time.Second)
 		}
@@ -305,13 +381,13 @@ func TestHeldLevelResetsWidenBackoff(t *testing.T) {
 		p.mu.Lock()
 		p.limit = connLimit{}
 		p.mu.Unlock()
-		p.refused(tooMany, 4)
+		refuseAt(p, tooMany, 4)
 		widenTo(t, p)
-		p.refused(tooMany, 4)
+		refuseAt(p, tooMany, 4)
 		widenTo(t, p)
-		p.refused(tooMany, 4)
+		refuseAt(p, tooMany, 4)
 		widenTo(t, p)
-		p.refused(tooMany, 4)
+		refuseAt(p, tooMany, 4)
 		if got := widenStep(p); got != 40*time.Second {
 			t.Fatalf("setup: step %v", got)
 		}
@@ -338,7 +414,7 @@ func TestHeldLevelResetsWidenBackoff(t *testing.T) {
 
 	backedOff()
 	widenTo(t, p)
-	p.refused(tooMany, 5)
+	refuseAt(p, tooMany, 5)
 	if got := widenStep(p); got != 5*time.Second {
 		t.Fatalf("refused only at a higher level: step %v", got)
 	}

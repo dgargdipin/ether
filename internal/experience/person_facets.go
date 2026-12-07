@@ -86,15 +86,17 @@ func (s *Service) resolvePersonFacet(ctx context.Context, viewer *core.Viewer, v
 		return core.FacetValue{}, true, err
 	}
 	var types []core.MediaType
-	for _, lib := range s.libraries() {
-		if (viewID != "" && strconv.Itoa(lib.ID) != viewID) || !SectionAllowed(v, lib.ID) {
-			continue
+	if viewID != "" {
+		lib, mt, err := s.browseLibraryScope(ctx, v, viewID)
+		if err != nil || lib.Source == core.LibraryPlugin {
+			return core.FacetValue{}, true, core.ErrNotFound
 		}
-		switch lib.Type {
-		case core.TypeMovie:
-			types = append(types, core.TypeMovie)
-		case core.TypeShow:
-			types = append(types, core.TypeShow, core.TypeSeason, core.TypeEpisode)
+		types = appendPersonFacetTypes(types, mt)
+	} else {
+		for _, lib := range s.libraries() {
+			if SectionAllowed(v, lib.ID) {
+				types = appendPersonFacetTypes(types, lib.Type)
+			}
 		}
 	}
 	if len(types) == 0 {
@@ -110,4 +112,15 @@ func (s *Service) resolvePersonFacet(ctx context.Context, viewer *core.Viewer, v
 		}
 	}
 	return core.FacetValue{}, true, core.ErrNotFound
+}
+
+func appendPersonFacetTypes(types []core.MediaType, mt core.MediaType) []core.MediaType {
+	switch mt {
+	case core.TypeMovie:
+		return append(types, core.TypeMovie)
+	case core.TypeShow:
+		return append(types, core.TypeShow, core.TypeSeason, core.TypeEpisode)
+	default:
+		return types
+	}
 }

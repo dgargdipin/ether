@@ -77,6 +77,19 @@ func (s *Server) preferredSelection(ctx context.Context, u *frontend.Viewer, key
 	return sel
 }
 
+// languageVersionSelection points a per-language version's selected
+// audio at its own language's track (the shared releasepolicy picker,
+// so the badge and the playback plan never disagree). Any other
+// selector leaves the selection unchanged.
+func languageVersionSelection(sel selection, info frontend.MediaInfo, selector string) selection {
+	if lang := frontend.VersionSlotLanguage(selector); lang != "" {
+		if pos := frontend.AudioPositionForLanguage(info, lang); pos >= 0 {
+			sel.audio, sel.audioSet, sel.audioStream = pos, true, &info.Streams[pos]
+		}
+	}
+	return sel
+}
+
 // mediaTrackSelection keeps startup metadata and the play queue on the
 // selection already admitted for the opened add-on file.
 func (s *Server) mediaTrackSelection(ctx context.Context, pr *Request, t *frontend.Title, ps *frontend.PlaySession, info frontend.MediaInfo, stored selection) selection {
@@ -97,6 +110,11 @@ func (s *Server) mediaTrackSelection(ctx context.Context, pr *Request, t *fronte
 		}
 	}
 	sel = s.audioFallbackSelection(ctx, pr, ps, info, sel)
+	// A session opened for a per-language version shows that
+	// language's track selected unless a track was already chosen.
+	if ps != nil && ps.Resolution != nil && !sel.audioSet {
+		sel = languageVersionSelection(sel, info, ps.Resolution.VersionSelector)
+	}
 	return s.preferredSelection(ctx, pr.User, t.Key, info, t.Language, sel)
 }
 

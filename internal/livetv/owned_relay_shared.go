@@ -126,7 +126,7 @@ func (s *Service) openSharedRelay(ctx context.Context, viewer *session, info cor
 	}()
 	p := s.newRelayProducer(input, info, caps, dec, cut)
 	p.shared = true
-	if err := p.start(ctx, info, dec, cut, false); err != nil {
+	if err := p.start(ctx, info, dec, cut, false, true); err != nil {
 		cancel()
 		viewer.mu.Lock()
 		if !viewer.closed && (viewer.ctx == nil || viewer.ctx.Err() == nil) {

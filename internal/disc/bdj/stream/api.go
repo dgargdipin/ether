@@ -86,25 +86,41 @@ const (
 	MediaEventPlaybackEnd
 	// MediaEventExited signals that the sidecar terminated (cleanly or with Error).
 	MediaEventExited
+	MediaEventMenuControls // effective menu availability and user operation masks
+	MediaEventMenuInput    // native result for an atomic menu key press
+)
+
+// MenuInputResult reports the result of dispatch, before any authored transition.
+type MenuInputResult uint8
+
+const (
+	MenuInputDispatched MenuInputResult = iota
+	MenuInputMasked
+	MenuInputUnavailable
+	MenuInputRejected
 )
 
 // MediaEvent carries playlist, timing, and menu-availability updates from the
 // BD-J sidecar (DM6) into DM7.
 type MediaEvent struct {
 	Kind            MediaEventKind
-	Playlist        int       // MPLS playlist number (e.g. 800 for 00800.mpls), -1 if none
-	PlayItem        int       // PlayItem index within Playlist
-	ClipName        string    // optional 5-char clip name (e.g. "00001")
-	Title           int       // 1-based title number (0 if top menu / first play / unknown)
-	Chapters        int       // chapter count when known
-	TitleName       string    // optional display name
-	DurationSeconds float64   // playlist duration in seconds when known
-	PositionSeconds float64   // current playback position in seconds
-	PTS             int64     // 90 kHz PTS, or -1 if unspecified
-	StillSeconds    int       // -1 infinite still, 0 still off, >0 seconds
-	MenuActive      bool      // true while in an interactive menu
-	TopMenu         bool      // true if top menu can be called up during playback
-	PopupAvailable  bool      // true if popup menu can be called up during playback
+	Playlist        int     // MPLS playlist number (e.g. 800 for 00800.mpls), -1 if none
+	PlayItem        int     // PlayItem index within Playlist
+	ClipName        string  // optional 5-char clip name (e.g. "00001")
+	Title           int     // 1-based title number (0 if top menu / first play / unknown)
+	Chapters        int     // chapter count when known
+	TitleName       string  // optional display name
+	DurationSeconds float64 // playlist duration in seconds when known
+	PositionSeconds float64 // current playback position in seconds
+	PTS             int64   // 90 kHz PTS, or -1 if unspecified
+	StillSeconds    int     // -1 infinite still, 0 still off, >0 seconds
+	MenuActive      bool    // true while in an interactive menu
+	TopMenu         bool    // true if top menu can be called up during playback
+	PopupAvailable  bool    // true if popup menu can be called up during playback
+	TopMenuMasked   bool
+	PopupMasked     bool
+	MenuKey         disc.DiscKey
+	MenuResult      MenuInputResult
 	MainFeature     bool      // optional hint that Playlist is the disc's main feature
 	Error           string    // non-empty on fatal sidecar failure (MediaEventExited)
 	OccurredAt      time.Time // optional timestamp when the event occurred
@@ -162,6 +178,17 @@ type InputSink interface {
 	SendKey(ctx context.Context, ev KeyEvent) error
 	SendPointer(ctx context.Context, ev PointerEvent) error
 	NotifyPlayback(ctx context.Context, ev PlaybackEvent) error
+}
+
+// TouchUpdate carries the current authored bounds and an optional tap result.
+type TouchUpdate struct {
+	Strategy disc.DiscTapStrategy
+	Targets  []disc.Rect
+}
+
+// TouchFeed is optional for feeds using the touch-state sidecar protocol.
+type TouchFeed interface {
+	PushTouch(context.Context, TouchUpdate) error
 }
 
 // Feed is the push-side API that DM6's BD-J sidecar supervisor feeds into DM7.

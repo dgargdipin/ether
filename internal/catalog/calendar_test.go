@@ -308,7 +308,7 @@ func TestClientCalendarWindowUsesHomeReleasesAndSeasonPlaceholders(t *testing.T)
 	if _, err := db.ExecContext(ctx, `INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',4,?)`, film, day(14).Unix()); err != nil {
 		t.Fatal(err)
 	}
-	got, err := c.CalendarWindow(ctx, day(11), day(16), 20, false)
+	got, err := c.CalendarWindow(ctx, day(11), day(16), 20, false, nil)
 	if err != nil || len(got) != 3 {
 		t.Fatalf("date window: %+v, %v", got, err)
 	}

@@ -132,7 +132,7 @@ func newFixture(t *testing.T) *fixture {
 		Watchlisted: func(context.Context) (map[int64][]core.RatingKey, error) {
 			return map[int64][]core.RatingKey{2: {showB, core.MovieKey(1)}}, nil
 		},
-		LookAheads: func(context.Context) ([]LookAhead, error) {
+		LookAheads: func(context.Context, time.Time, time.Time, int) ([]LookAhead, error) {
 			return []LookAhead{{Name: "Coming soon", Members: []core.RatingKey{core.MovieKey(2), showA}}}, nil
 		},
 		Watched: func(_ context.Context, id int64, keys []core.RatingKey) (map[core.RatingKey]core.WatchStatus, error) {

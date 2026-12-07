@@ -1,3 +1,4 @@
+import { t } from "../../i18n";
 import type { PluginFailure } from "../../components/PluginFailure";
 import { apiFetch } from "../../lib/api";
 import type { SourceDescriptor } from "../../lib/rules";
@@ -61,6 +62,7 @@ export interface ResolvedPresentations {
 }
 
 export interface AppSwitchPatch {
+  adapters?: Record<string, boolean>;
   adapterOnly?: boolean;
   vela?: boolean;
   plex?: boolean;
@@ -207,7 +209,9 @@ export interface LibraryLiveSession {
 export interface KindLevel {
   key: string;
   label: string;
+  labelPlural?: string;
   role?: MediaRole;
+  launchable?: boolean;
   playable?: boolean;
   container?: boolean;
 }
@@ -225,6 +229,7 @@ export interface MediaKind {
   label: string;
   media?: MediaClass;
   library: {
+    catalogueField?: string;
     name: string;
     icon?: string;
     card?: LibraryCardShape;
@@ -293,6 +298,21 @@ export interface LibrarySyncResponse {
   sync?: LibrarySync;
 }
 
+export interface ContentIntegration {
+  key: string;
+  role: "catalog" | "enrichment";
+  description: string;
+  configured: boolean;
+  local?: boolean;
+  itemCount?: number;
+  lastSync?: string;
+  testRoute?: string;
+  requiredFields?: string[];
+  fields?: Record<string, unknown>[];
+  values?: Record<string, unknown>;
+  locks?: Record<string, string>;
+}
+
 export interface CatalogueSource {
   logo?: string;
   lastError?: string;
@@ -313,6 +333,10 @@ export interface CatalogueSource {
   limit?: number;
   pluginId?: string;
   kindKey?: string;
+  kindLabel?: string;
+  searchCategories?: number[];
+  service?: ContentIntegration;
+  selectable?: boolean;
   libraries: { id: number; name: string }[];
 }
 
@@ -346,6 +370,7 @@ export interface Library {
   present?: Presentations;
   /** Server-resolved per-app presentations separating HOW (plugin/inferred/unavailable) from WHETHER (owner switches). */
   presentations: ResolvedPresentations;
+  adapterApps?: { id: string; label: string; visible: boolean }[];
   hasVideo: boolean;
   logo?: string;
   tabs?: LibraryTab[];
@@ -356,6 +381,7 @@ export interface Library {
   createdAt: string;
   updatedAt: string;
   itemCount?: number;
+  containerCount?: number;
   storedItems?: number;
   pluginItems?: number;
   maxPluginItems?: number;
@@ -456,11 +482,12 @@ export const librariesApi = {
     ),
   catalogueSources: (
     signal?: AbortSignal,
-    options?: { includeDisabled?: boolean; picker?: boolean },
+    options?: { includeDisabled?: boolean; picker?: boolean; librarySources?: boolean },
   ) => {
     const query = new URLSearchParams();
     if (options?.includeDisabled) query.set("includeDisabled", "true");
     if (options?.picker) query.set("picker", "true");
+    if (options?.librarySources) query.set("librarySources", "true");
     return apiFetch<{ sources: CatalogueSource[] }>(
       `/libraries/catalogue-sources${query.size ? `?${query}` : ""}`,
       { signal },
@@ -470,8 +497,17 @@ export const librariesApi = {
     apiFetch<{ libraries: Library[] }>("/libraries/list", { method: "POST", signal }).then(
       (r) => r.libraries,
     ),
-  get: (id: number, signal?: AbortSignal) =>
-    apiFetch<Library>(`/libraries/${id}`, { method: "POST", signal }),
+  childChoices: (rating: string, signal?: AbortSignal) =>
+    apiFetch<Record<number, "fits" | "above" | "unknown">>(
+      `/libraries/child-setup?${new URLSearchParams({ rating })}`,
+      { signal },
+    ),
+  get: (id: number, signal?: AbortSignal, locale?: string) =>
+    apiFetch<Library>(`/libraries/${id}`, {
+      method: "POST",
+      signal,
+      headers: locale ? { "Accept-Language": locale } : undefined,
+    }),
   tabs: (id: number, signal?: AbortSignal) =>
     apiFetch<LibraryTabsResponse>(`/libraries/${id}/tabs`, { signal }),
   putTabs: (id: number, tabs: LibraryTab[]) =>
@@ -540,10 +576,13 @@ export const librariesApi = {
     apiFetch<Library>(`/libraries/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   remove: (id: number) => apiFetch<void>(`/libraries/${id}`, { method: "DELETE" }),
   items: (id: number, params: Record<string, string>, signal?: AbortSignal) =>
-    apiFetch<{ items: KindItem[]; total: number; nextCursor?: string }>(
-      `/libraries/${id}/items?${new URLSearchParams(params)}`,
-      { method: "POST", signal },
-    ),
+    apiFetch<{
+      items: KindItem[];
+      total: number;
+      nextCursor?: string;
+      catalogueLoading?: boolean;
+      catalogueFailed?: boolean;
+    }>(`/libraries/${id}/items?${new URLSearchParams(params)}`, { method: "POST", signal }),
   live: (id: number, params: Record<string, string>, signal?: AbortSignal) =>
     apiFetch<LibraryLivePage>(`/libraries/${id}/live?${new URLSearchParams(params)}`, {
       method: "POST",
@@ -667,21 +706,31 @@ export const librariesApi = {
     ),
 };
 
-/** Protocols a library is published to, for list-card badges. */
+export function appTitle(app: PresentationAppKey): string {
+  switch (app) {
+    case "vela":
+      return "Vela";
+    case "plex":
+      return "Plex";
+    case "mediaBrowser":
+      return t("Jellyfin & Emby");
+    case "stremio":
+      return "Stremio";
+    case "xtream":
+      return "Xtream";
+    case "silo":
+      return "Silo";
+  }
+}
+
+/** Display names of the apps a library is published to. */
 export function publishedTo(lib: Library): string[] {
   if (lib.hidden) return [];
-  if (lib.source === "builtin")
-    return ["vela", "plex", "mediaBrowser", "stremio", "xtream", "silo"];
-  const p = lib.present ?? {};
-  const out: string[] = [];
-  if (p.adapterOnly) out.push("adapter");
-  if (p.vela) out.push("vela");
-  if (p.plex) out.push("plex");
-  if (p.mediaBrowser) out.push("mediaBrowser");
-  if (p.stremio) out.push("stremio");
-  if (p.xtream) out.push("xtream");
-  if (p.silo) out.push("silo");
-  return out;
+  const apps: PresentationAppKey[] = ["vela", "plex", "mediaBrowser", "stremio", "xtream", "silo"];
+  return [
+    ...apps.filter((app) => lib.source === "builtin" || lib.present?.[app]).map(appTitle),
+    ...(lib.adapterApps ?? []).filter((app) => app.visible).map((app) => app.label),
+  ];
 }
 
 export function artUrl(item: KindItem, role = "poster"): string {

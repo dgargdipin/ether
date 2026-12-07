@@ -254,6 +254,8 @@ type SourceQuery struct {
 	// probe still runs. The answer's ProbeSkipped says which happened.
 	// Older hosts ignore the field and probe as usual.
 	SkipProbe bool `json:"skipProbe,omitempty"`
+	// ArchiveFile lists members of this exact outer file in a cached release.
+	ArchiveFile string `json:"archiveFile,omitempty"`
 }
 
 // Per-indexer search outcome status values reported in IndexerSearchStatus.Status.
@@ -529,8 +531,13 @@ func (c SourceCandidate) CandidateRef() string {
 	}
 }
 
-// PluginReleaseRef identifies a source plugin's release: the plugin and the
-// lazy stream id it answered the search with.
+// PluginReleaseRef identifies a source plugin's release: the plugin and
+// the lazy stream id it answered the search with. For a file inside a
+// folder the owner granted that plugin, ID is instead an opaque Ether
+// reference ("ether-file:...") that Ether maps back to the file
+// server-side: hand it back unchanged, never parse it. The path never
+// leaves Ether, and the plugin's grants are rechecked every time the
+// file is listed or opened.
 type PluginReleaseRef struct {
 	Plugin string `json:"plugin"`
 	ID     string `json:"id"`

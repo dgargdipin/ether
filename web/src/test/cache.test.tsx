@@ -117,20 +117,22 @@ describe("Cache management", () => {
   });
   it("finds whole library files beside releases and clears only the selected file", async () => {
     const { fake } = renderApp("/cache/explorer");
-    expect(await screen.findByText("Arcade.iso", {}, WAIT)).toBeInTheDocument();
+    expect(await screen.findByText("Archive-one.iso", {}, WAIT)).toBeInTheDocument();
     expect(screen.getByText("Arrival")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Clear Adventure.iso" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Clear Archive-two.iso" })).toBeDisabled();
     await pickToolbarOption("Filter cached media", "Library files");
     expect(screen.queryByText("Arrival")).not.toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Search cached media"), { target: { value: "Games" } });
-    expect(screen.getByText("Arcade.iso")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Search cached media"), {
+      target: { value: "Recordings" },
+    });
+    expect(screen.getByText("Archive-one.iso")).toBeInTheDocument();
     await pickToolbarOption("Filter cached media", "Reclaimable");
-    expect(screen.queryByText("Adventure.iso")).not.toBeInTheDocument();
+    expect(screen.queryByText("Archive-two.iso")).not.toBeInTheDocument();
     vi.spyOn(window, "confirm").mockReturnValue(true);
-    fireEvent.click(screen.getByRole("button", { name: "Clear Arcade.iso" }));
-    await waitFor(() => expect(screen.queryByText("Arcade.iso")).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Clear Archive-one.iso" }));
+    await waitFor(() => expect(screen.queryByText("Archive-one.iso")).not.toBeInTheDocument());
     expect(calls(fake, "POST", "/cache/clear-file")[0]?.body).toEqual({
-      libraryKey: "pk-demo-games",
+      libraryKey: "pk-demo-recordings",
       ref: "blob:" + "a".repeat(64),
     });
   });
@@ -473,9 +475,9 @@ describe("Cache management", () => {
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     const cards = screen.getAllByRole("listitem");
     expect(cards.length).toBeGreaterThan(0);
-    const disc = screen.getByText("Arcade.iso").closest('[role="listitem"]');
-    expect(disc).toHaveTextContent("Games");
-    expect(screen.getByRole("button", { name: "Clear Adventure.iso" })).toBeDisabled();
+    const disc = screen.getByText("Archive-one.iso").closest('[role="listitem"]');
+    expect(disc).toHaveTextContent("Recordings");
+    expect(screen.getByRole("button", { name: "Clear Archive-two.iso" })).toBeDisabled();
 
     fireEvent.click(screen.getByRole("button", { name: "Pin Interstellar" }));
     await waitFor(() => expect(calls(fake, "POST", "/cache/pin")).toHaveLength(1));

@@ -80,8 +80,6 @@ type AddonCatalogSubscription struct {
 	FollowManifest bool                `json:"followManifest"`
 	Refresh        string              `json:"refresh"`
 	MaxItems       int                 `json:"maxItems"`
-	Enabled        bool                `json:"enabled"`
-	BrowseInApps   bool                `json:"browseInApps"`
 	CatalogCount   int                 `json:"catalogCount"`
 	ManagedCount   int                 `json:"managedCount"`
 	RemovedCount   int                 `json:"removedCount"`
@@ -92,11 +90,11 @@ type AddonCatalogSubscription struct {
 // AddonCatalogAvailable describes an installed Stremio catalog add-on that can
 // be imported or synced from the Collections console.
 type AddonCatalogAvailable struct {
+	Enabled      bool   `json:"enabled"`
 	AddonID      string `json:"addonId"`
 	Name         string `json:"name"`
 	Logo         string `json:"logo,omitempty"`
 	Host         string `json:"host,omitempty"`
-	Enabled      bool   `json:"enabled"`
 	CatalogCount int    `json:"catalogCount"`
 	HasImport    bool   `json:"hasImport,omitempty"`
 }
@@ -148,8 +146,6 @@ type AddonCatalogImportRequest struct {
 	FollowManifest bool                     `json:"followManifest"`
 	Refresh        string                   `json:"refresh,omitempty"`
 	MaxItems       int                      `json:"maxItems,omitempty"`
-	Enabled        bool                     `json:"enabled"`
-	BrowseInApps   bool                     `json:"browseInApps"`
 	Items          []AddonCatalogImportItem `json:"items"`
 }
 

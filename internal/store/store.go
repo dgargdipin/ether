@@ -388,11 +388,12 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 	if path != ":memory:" {
 		finishPreMigrate(path)
 		warnSchemaAhead(ctx, db, log, path+PreMigrateSuffix)
-		sweepPreMigrate(ctx, db, path, time.Now())
+		// Finish the transition from the old numbered snapshot format.
+		// Retiring the current recovery snapshot by age is scheduled upkeep.
+		removeOlderPreMigrate(path + PreMigrateSuffix)
 	}
-	// Analyse tables whose statistics are missing or stale before the first
-	// request, from every row (RefreshStatistics). Best effort: stale
-	// statistics must not stop the server from starting.
+	// Seed missing statistics before requests can use new indexes.
+	// Routine refreshes of existing statistics wait for maintenance.
 	WorkProgress(ctx, "optimizing", 0, 0)
 	if _, err := refreshStatistics(ctx, db, true); err != nil {
 		log.Warn("store: could not refresh planner statistics", "err", err)

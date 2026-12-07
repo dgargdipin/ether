@@ -104,6 +104,10 @@ func (p *previewTap) finish(raw []byte) {
 	t := p.store
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if p.job.tap != p {
+		return
+	}
+	p.job.tap = nil
 	if valid && !t.disabled && !p.job.canceled && t.running[p.source] == p.job {
 		entry := t.entries[p.source]
 		if len(entry.frames[p.at]) == 0 {

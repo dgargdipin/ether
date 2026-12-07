@@ -106,7 +106,7 @@ func TestPrismUpgradeFromDelivered9503(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertInstalledConfig(t, cfg.Get())
+	assertInstalledConfig(t, cfg.Read())
 
 	ctx := context.Background()
 	db, dialect, err := store.OpenWith(ctx, store.Options{DataDir: dir, SnapshotFiles: snaps})
@@ -117,7 +117,7 @@ func TestPrismUpgradeFromDelivered9503(t *testing.T) {
 	if dialect != store.SQLite {
 		t.Fatalf("dialect %s", dialect)
 	}
-	assertInstalledConfig(t, cfg.Get())
+	assertInstalledConfig(t, cfg.Read())
 	if cfg.Get().SetupComplete != true {
 		t.Fatal("upgrade cleared setupComplete")
 	}
@@ -441,7 +441,7 @@ func assertPlexProtocol(t *testing.T, db *sql.DB, cfg *config.Store, users *auth
 		Host: frontend.Host{
 			Sessions:   sessions.NewLocalRuntime(sessions.LocalRuntimeDeps{DB: db, Logger: discardLog()}),
 			Identity:   frontend.BindAuth(users),
-			HostConfig: cfg.Get,
+			HostConfig: cfg.Read,
 			Now:        func() time.Time { return upgradeClock },
 			Log:        discardLog(),
 		},
@@ -646,6 +646,11 @@ func seedDeliveredRows(t *testing.T, db sqlQuery) {
 	exec(`INSERT INTO availability_feed_items(id,source_id,generation,match_title,payload,seen_at) VALUES('fixture-feed','fixture-source','generation','Fixture title','{"name":"preserved feed"}',?)`, created)
 	exec(`INSERT INTO trackprefs_rules(user_id,rules) VALUES(?,?)`, upgradeOwnerID, upgradeRules)
 	exec(`INSERT INTO trackprefs_memory(user_id,show_id,kind,choice,updated_at) VALUES(?,55,'audio','eng',?)`, upgradeOwnerID, upgradeClock.Unix())
+	exec(`INSERT INTO collections_specs(id,slug,spec_json,enabled) VALUES
+		(701,'fixture-draft','{"name":"Fixture draft","enabled":false,"browseInApps":true}',0),
+		(702,'fixture-shown','{"name":"Fixture shown","enabled":true,"browseInApps":true}',1)`)
+	exec(`INSERT INTO collections_members(spec_id,key,pos,shared) VALUES (701,?,0,1),(702,?,0,1)`,
+		upgradeRatingKey, upgradeRatingKey)
 }
 
 func applyDelivered9503(t *testing.T, db sqlQuery, dialect store.Dialect) {

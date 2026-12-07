@@ -563,3 +563,10 @@ func (s scorecardSessionWrapper) ItemTrickplayFrame(ctx context.Context, a front
 	}
 	return nil, core.ErrNotFound
 }
+
+func (s scorecardSessionWrapper) CheckVersionDelivery(req frontend.PlanRequest, variant core.ReleaseVariant) (bool, *core.VersionIneligibleError) {
+	if checker, ok := s.embeddedScorecardSessions.(frontend.VersionDeliveryChecker); ok {
+		return checker.CheckVersionDelivery(req, variant)
+	}
+	return false, nil
+}

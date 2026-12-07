@@ -1,10 +1,13 @@
 package webdav
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -349,5 +352,226 @@ func TestRegisteredRoutesMatchMountedRouter(t *testing.T) {
 	routes := inst.(frontend.RouteSource).Routes()
 	if !slices.Equal(got, routes) || len(routes) != 4 {
 		t.Fatalf("inventory=%v routes=%v", got, routes)
+	}
+}
+
+type recordDeviceLazy struct {
+	devices []string
+}
+
+func (*recordDeviceLazy) Issue(context.Context, string, frontend.PlanRequest) (string, error) {
+	return "", errors.New("unexpected bearer issuance")
+}
+func (*recordDeviceLazy) ServeHTTP(http.ResponseWriter, *http.Request) {
+	panic("unexpected bearer serving")
+}
+func (r *recordDeviceLazy) ServeAuthenticated(w http.ResponseWriter, _ *http.Request, _ string, req frontend.PlanRequest) {
+	r.devices = append(r.devices, req.Device.ID)
+	w.WriteHeader(http.StatusPartialContent)
+	_, _ = w.Write([]byte("ok"))
+}
+
+func TestWebDAVGETUsesMountDeviceID(t *testing.T) {
+	movies := []frontend.Title{
+		{Key: frontend.RatingKey(1000000000000042), Type: "movie", Title: "Alpha", Year: 2024},
+		{Key: frontend.RatingKey(1000000000000099), Type: "movie", Title: "Beta", Year: 2025},
+	}
+	rec := &recordDeviceLazy{}
+	host := frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(_ context.Context, token string) (*frontend.Viewer, error) {
+			if token != "grant" {
+				return nil, errors.New("bad grant")
+			}
+			return &frontend.Viewer{ID: 7}, nil
+		}},
+		Experience: frontendtest.Experience{
+			ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+				return []frontend.View{{ID: "movies", Type: "movie"}}, nil
+			},
+			LibraryItemsFunc: func(context.Context, *frontend.Viewer, frontend.Device, string, frontend.ItemQuery) (frontend.Page, error) {
+				return frontend.Page{Items: movies, Total: len(movies)}, nil
+			},
+		},
+		Sessions:     frontendtest.Sessions{},
+		LazyStreams:  rec,
+		Capabilities: frontendtest.Capabilities{},
+		ClientIP:     func(*http.Request) (netip.Addr, bool) { return netip.MustParseAddr("192.168.1.5"), true },
+	}
+	inst, err := (Frontend{}).Mount(context.Background(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{
+		"/webdav/Movies/Alpha%20%282024%29/Alpha%20%282024%29.mkv",
+		"/webdav/Movies/Alpha%20%282024%29/Alpha%20%282024%29.mkv",
+		"/webdav/Movies/Beta%20%282025%29/Beta%20%282025%29.mkv",
+	} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.SetBasicAuth("7", "grant")
+		req.Header.Set("Range", "bytes=0-1")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusPartialContent {
+			t.Fatalf("path=%s status=%d", p, w.Code)
+		}
+	}
+	if len(rec.devices) != 3 {
+		t.Fatalf("got %d calls, want 3", len(rec.devices))
+	}
+	if rec.devices[0] != rec.devices[1] {
+		t.Fatalf("same file got different device IDs: %q vs %q", rec.devices[0], rec.devices[1])
+	}
+	if rec.devices[0] != rec.devices[2] {
+		t.Fatalf("one mount got different device IDs: %q vs %q", rec.devices[0], rec.devices[2])
+	}
+	if !strings.HasPrefix(rec.devices[0], "webdav-") || !strings.HasPrefix(rec.devices[2], "webdav-") {
+		t.Fatalf("unexpected device ID prefix: %v", rec.devices)
+	}
+}
+
+func TestWebDAVGETLogsWarningWhenClientIPUnavailable(t *testing.T) {
+	proxyWarnings.Lock()
+	clear(proxyWarnings.peers)
+	proxyWarnings.Unlock()
+	movie := frontend.Title{Key: frontend.RatingKey(1000000000000042), Type: "movie", Title: "Film", Year: 2024}
+	var logBuf bytes.Buffer
+	host := frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(_ context.Context, token string) (*frontend.Viewer, error) {
+			if token != "grant" {
+				return nil, errors.New("bad grant")
+			}
+			return &frontend.Viewer{ID: 7}, nil
+		}},
+		Experience: frontendtest.Experience{
+			ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+				return []frontend.View{{ID: "movies", Type: "movie"}}, nil
+			},
+			LibraryItemsFunc: func(context.Context, *frontend.Viewer, frontend.Device, string, frontend.ItemQuery) (frontend.Page, error) {
+				return frontend.Page{Items: []frontend.Title{movie}, Total: 1}, nil
+			},
+		},
+		Sessions:     frontendtest.Sessions{},
+		LazyStreams:  &authenticatedRanges{},
+		Capabilities: frontendtest.Capabilities{},
+		ClientIP:     func(*http.Request) (netip.Addr, bool) { return netip.Addr{}, false },
+		Log:          slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})),
+	}
+	inst, err := (Frontend{}).Mount(context.Background(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, peer := range []string{"192.0.2.11:1010", "192.0.2.11:2020", "192.0.2.12:1010"} {
+		req := httptest.NewRequest(http.MethodGet, "/webdav/Movies/Film%20%282024%29/Film%20%282024%29.mkv?private=query", nil)
+		req.RemoteAddr = peer
+		req.SetBasicAuth("7", "grant")
+		req.Header.Set("Range", "bytes=0-1")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d want=503", w.Code)
+		}
+	}
+	logs := logBuf.String()
+	for _, value := range []string{"server.trustedProxyCIDRs", "ETHER_TRUSTED_PROXIES", "remote_addr=192.0.2.11", "remote_addr=192.0.2.12", "path=/webdav/*"} {
+		want := 2
+		if strings.HasPrefix(value, "remote_addr=") {
+			want = 1
+		}
+		if strings.Count(logs, value) != want {
+			t.Fatalf("unexpected count of %q in %q", value, logs)
+		}
+	}
+	for _, private := range []string{"Film", "private=query", ":1010", ":2020", "grant"} {
+		if strings.Contains(logs, private) {
+			t.Fatalf("warning leaked %q in %q", private, logs)
+		}
+	}
+}
+
+type openFileMetadata struct {
+	authenticatedRanges
+	size int64
+	tag  string
+}
+
+func (f *openFileMetadata) OpenFileMetadata(context.Context, string, frontend.PlanRequest) (int64, string, bool) {
+	return f.size, f.tag, f.size > 0
+}
+
+func TestWebDAVHeadAcceptRangesAndETag(t *testing.T) {
+	movie := frontend.Title{Key: frontend.RatingKey(1000000000000042), Type: "movie", Title: "Film", Year: 2024}
+	files := &openFileMetadata{}
+	host := frontend.Host{
+		LazyStreams: files,
+		Identity: frontendtest.Identity{ResolveFunc: func(_ context.Context, token string) (*frontend.Viewer, error) {
+			if token != "grant" {
+				return nil, errors.New("bad grant")
+			}
+			return &frontend.Viewer{ID: 7}, nil
+		}},
+		Experience: frontendtest.Experience{
+			ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
+				return []frontend.View{{ID: "movies", Type: "movie"}}, nil
+			},
+			LibraryItemsFunc: func(context.Context, *frontend.Viewer, frontend.Device, string, frontend.ItemQuery) (frontend.Page, error) {
+				return frontend.Page{Items: []frontend.Title{movie}, Total: 1}, nil
+			},
+		},
+		Sessions: frontendtest.Sessions{
+			PlanFunc: func(_ context.Context, req frontend.PlanRequest) (frontend.PlayPlan, error) {
+				if !req.Intent.Estimate {
+					t.Fatal("metadata requested a source resolution")
+				}
+				return frontend.PlayPlan{Estimated: true, Media: frontend.MediaInfo{Size: 123456}}, nil
+			},
+		},
+		Capabilities: frontendtest.Capabilities{},
+		ClientIP:     func(*http.Request) (netip.Addr, bool) { return netip.MustParseAddr("192.168.1.5"), true },
+	}
+	inst, err := (Frontend{}).Mount(context.Background(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const target = "/webdav/Movies/Film%20%282024%29/Film%20%282024%29.mkv"
+	for _, tc := range []struct {
+		name     string
+		size     int64
+		wantSize string
+		etag     string
+	}{
+		{name: "estimate only", wantSize: "123456"},
+		{name: "opened release", size: 345678, wantSize: "345678", etag: `"opened-file"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files.size, files.tag = tc.size, tc.etag
+			req := httptest.NewRequest(http.MethodHead, target, nil)
+			req.SetBasicAuth("7", "grant")
+			req.Header.Set("If-None-Match", `"opened-file"`)
+			w := httptest.NewRecorder()
+			inst.Handler().ServeHTTP(w, req)
+			if w.Code != http.StatusOK || w.Header().Get("Accept-Ranges") != "bytes" ||
+				w.Header().Get("ETag") != tc.etag || w.Header().Get("Content-Length") != tc.wantSize {
+				t.Fatalf("HEAD status=%d headers=%v, want size=%q tag=%q", w.Code, w.Header(), tc.wantSize, tc.etag)
+			}
+			preq := httptest.NewRequest("PROPFIND", target, nil)
+			preq.SetBasicAuth("7", "grant")
+			preq.Header.Set("Depth", "0")
+			pw := httptest.NewRecorder()
+			inst.Handler().ServeHTTP(pw, preq)
+			if pw.Code != 207 {
+				t.Fatalf("PROPFIND status=%d want=207", pw.Code)
+			}
+			var ms davMulti
+			if err := xml.Unmarshal(pw.Body.Bytes(), &ms); err != nil {
+				t.Fatalf("unmarshal PROPFIND: %v", err)
+			}
+			if len(ms.Responses) != 1 {
+				t.Fatalf("PROPFIND responses=%v", ms.Responses)
+			}
+			prop := ms.Responses[0].Propstat.Prop
+			if prop.ETag != tc.etag || prop.Size == nil || fmt.Sprint(*prop.Size) != tc.wantSize {
+				t.Fatalf("PROPFIND properties=%+v, want size=%q tag=%q", prop, tc.wantSize, tc.etag)
+			}
+		})
 	}
 }

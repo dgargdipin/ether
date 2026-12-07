@@ -30,6 +30,13 @@ type HLSRung struct {
 	FrameRate           float64
 }
 
+// HLSPlaylistToucher is an HLSSession that records a client's manifest
+// request as playback activity, so an encoder held for a paused but still
+// polling viewer is not reclaimed as abandoned.
+type HLSPlaylistToucher interface {
+	TouchPlaylist()
+}
+
 // HLSLadderSession is an HLSSession that can serve a multi-rung ABR
 // ladder. Encoding begins when a client requests a rendition. A switch
 // retains the previous encoder only until its replacement publishes the

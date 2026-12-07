@@ -140,6 +140,7 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 		LyricsDeclared:    decl.Lyrics && declared && level.Playable && item.Playable && item.Unavailable == nil,
 		RecordingID:       item.Recording,
 		KindLevel:         item.Level,
+		KindLaunchable:    declared && level.Launchable,
 		OrderedList:       declared && level.Members,
 		PrimaryChildLevel: primaryChildLevel,
 		ItemIndex:         effIndex,
@@ -167,6 +168,20 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 		t.Released = time.Unix(item.Released, 0).UTC()
 		if t.Year == 0 {
 			t.Year = t.Released.Year()
+		}
+	}
+
+	if level.Presentation != nil {
+		t.KindPresentation = &core.KindTitlePresentation{
+			CardShape:     level.Presentation.CardShape,
+			ViewerActions: level.Presentation.ViewerActions,
+		}
+		if level.Presentation.CardShape != "" {
+			t.LandscapeCard = level.Presentation.CardShape == core.CardLandscape
+		}
+		if level.Presentation.DetailFacts != nil {
+			facts := resolveDetailFacts(*level.Presentation.DetailFacts, item, t, decl, resolve)
+			t.KindPresentation.DetailFacts = &facts
 		}
 	}
 
@@ -217,6 +232,9 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 		} else if t.PosterPath == "" {
 			t.PosterPath = thumb
 		}
+		if t.PosterPath == "" && t.KindPresentation != nil && t.KindPresentation.CardShape == core.CardLandscape {
+			t.PosterPath = t.BackdropPath
+		}
 	}
 
 	// Extract runtime from any declared "duration" field or well-known duration keys.
@@ -245,7 +263,9 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 	if len(credits) > 0 {
 		t.MediaCredits = credits
 	}
-	t.MediaFacts = extractMediaFacts(item, decl, resolve, reading != nil, seriesField, credits)
+	if t.KindPresentation == nil || t.KindPresentation.DetailFacts == nil {
+		t.MediaFacts = extractMediaFacts(item, decl, resolve, reading != nil, seriesField, credits)
+	}
 
 	return t
 }
@@ -826,6 +846,36 @@ func extractMediaFacts(item core.KindItem, decl plugins.MediaKindMeta, resolve T
 		}
 		label := plugins.ResolveTextValue(fd.Label, fd.Key, resolve)
 		facts = append(facts, core.TitleFact{Label: label, Value: val})
+	}
+	return facts
+}
+
+func resolveDetailFacts(spec []core.KindDetailFactDecl, item core.KindItem, title core.Title, decl plugins.MediaKindMeta, resolve TextResolver) []core.KindDetailFact {
+	facts := make([]core.KindDetailFact, 0, len(spec))
+	for _, fact := range spec {
+		var value string
+		switch fact.Field {
+		case "year":
+			if title.Year > 0 {
+				value = strconv.Itoa(title.Year)
+			}
+		case "released":
+			if !title.Released.IsZero() {
+				value = title.Released.Format("2006-01-02")
+			}
+		default:
+			for _, field := range decl.Fields {
+				if field.Key == fact.Field {
+					value = formatRawField(field, item.Fields[fact.Field])
+					break
+				}
+			}
+		}
+		if value != "" {
+			facts = append(facts, core.KindDetailFact{
+				Field: fact.Field, Label: plugins.ResolveTextValue(fact.Label, fact.Field, resolve), Value: value,
+			})
+		}
 	}
 	return facts
 }

@@ -168,9 +168,7 @@ func (m *Manager) recordIndexerTiming(id string, dur time.Duration, err error) {
 	if m == nil || id == "" {
 		return
 	}
-	// Caller cancellation (for example indexer_search_cancel) and breaker
-	// backoff skips are neither indexer latency samples nor new errors.
-	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, ErrIndexerPaused)) {
+	if omitIndexerTiming(err) {
 		return
 	}
 	ms := max(int64(0), dur.Milliseconds())
@@ -181,6 +179,11 @@ func (m *Manager) recordIndexerTiming(id string, dur time.Duration, err error) {
 	m.searchTimingMu.Lock()
 	m.recordIndexerTimingLocked(id, ms, errCode)
 	m.searchTimingMu.Unlock()
+}
+
+// Cancellation and skips do not supply latency samples or new errors.
+func omitIndexerTiming(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, ErrIndexerPaused) || errors.Is(err, ErrCategoryUnsupported)
 }
 
 func (m *Manager) recordIndexerTimingLocked(id string, ms int64, errCode string) {
@@ -216,6 +219,11 @@ func buildIndexerStatus(ctx context.Context, id, name, configuredName string, re
 		case errors.Is(err, ErrIndexerPaused):
 			st.Status = core.IndexerStatusSkipped
 			st.Reason = core.IndexerSkipReasonPaused
+			st.MS = 0
+		case errors.Is(err, ErrCategoryUnsupported):
+			// A backend that does not answer the category was never asked.
+			st.Status = core.IndexerStatusSkipped
+			st.Error = classifyIndexerError(err)
 			st.MS = 0
 		case errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)):
 			st.Status = core.IndexerStatusTimedOut
@@ -770,6 +778,10 @@ func snapshotSearchSlots(slots []searchSlot, searchStart time.Time, unfinishedSt
 			st.Status = core.IndexerStatusSkipped
 			st.Reason = core.IndexerSkipReasonPaused
 			st.MS = 0
+		case errors.Is(s.err, ErrCategoryUnsupported):
+			st.Status = core.IndexerStatusSkipped
+			st.Error = classifyIndexerError(s.err)
+			st.MS = 0
 		case s.err != nil:
 			hasError = true
 			st.MS = max(int64(0), s.duration.Milliseconds())
@@ -834,7 +846,7 @@ func (m *Manager) recordSlotsAfterWait(ctx context.Context, req core.SearchReque
 		if deadlineHit && errors.Is(err, context.Canceled) {
 			err = context.DeadlineExceeded
 		}
-		if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, ErrIndexerPaused)) {
+		if omitIndexerTiming(err) {
 			continue
 		}
 		errCode := ""

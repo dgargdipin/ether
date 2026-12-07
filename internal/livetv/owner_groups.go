@@ -21,6 +21,7 @@ import (
 )
 
 const (
+	MaxOwnerGroups            = 200
 	maxOwnerGroupRules        = 50
 	maxOwnerGroupRuleValueLen = 4096
 	ownerGroupPreviewLimit    = 50
@@ -889,6 +890,11 @@ func (s *Service) ruleTargetsForGeneration(ctx context.Context, rev int64) ([]ch
 	return targets, nil
 }
 
+// Vela's persisted Home rows rehydrate a bounded channel selection. If a
+// lineup edit invalidates rule membership, the availability worker prepares
+// it before the row can be resumed.
+type homeOwnerGroupsKey struct{}
+
 func (s *Service) loadOwnerGroupIndexWithTargets(ctx context.Context, rev int64, raw string, targets []channelRuleTarget) (*ownerGroupIndex, error) {
 	gs, err := decodeOwnerGroupsRaw(raw)
 	if err != nil {
@@ -898,6 +904,9 @@ func (s *Service) loadOwnerGroupIndexWithTargets(ctx context.Context, rev int64,
 		return compileOwnerGroupIndex(gs), nil
 	}
 	if targets == nil {
+		if bounded, _ := ctx.Value(homeOwnerGroupsKey{}).(bool); bounded {
+			return nil, errVirtualGuidePreparing
+		}
 		targets, err = s.ruleTargetsForGeneration(ctx, rev)
 		if err != nil {
 			return nil, err
@@ -1209,8 +1218,12 @@ func (s *Service) providerGroupChoices(ctx context.Context) ([]OwnerGroupChoice,
 // OwnerGroups returns the owner's saved groups in owner order. When no groups
 // have been saved yet, it returns an empty slice ([]OwnerGroup{}, nil).
 func (s *Service) OwnerGroups(ctx context.Context) ([]OwnerGroup, error) {
+	return readOwnerGroups(s.o.DB.QueryRowContext(ctx, `SELECT data FROM livetv_owner_groups WHERE id=1`))
+}
+
+func readOwnerGroups(row *sql.Row) ([]OwnerGroup, error) {
 	var raw []byte
-	err := s.o.DB.QueryRowContext(ctx, `SELECT data FROM livetv_owner_groups WHERE id=1`).Scan(&raw)
+	err := row.Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return []OwnerGroup{}, nil
 	}
@@ -1228,7 +1241,7 @@ func (s *Service) OwnerGroups(ctx context.Context) ([]OwnerGroup, error) {
 }
 
 func validateAndNormalizeOwnerGroups(gs []OwnerGroup) ([]OwnerGroup, error) {
-	if len(gs) > 200 {
+	if len(gs) > MaxOwnerGroups {
 		return nil, fmt.Errorf("too many groups")
 	}
 	if gs == nil {
@@ -1247,7 +1260,11 @@ func validateAndNormalizeOwnerGroups(gs []OwnerGroup) ([]OwnerGroup, error) {
 		if g.Groups == nil {
 			g.Groups = []OwnerGroupSource{}
 		}
-		if len(g.ID) > 100 || strings.ContainsAny(g.ID, "/\\?# \t\r\n") || seen[g.ID] || names[strings.ToLower(g.Name)] || g.Name == "" || len(g.Name) > 150 || len(g.Groups) > 2000 || len(g.Channels) > 20000 {
+		// Different playlists can have identically named provider groups.
+		providerName := len(g.Groups) > 0 && g.Name != "" && !slices.ContainsFunc(g.Groups, func(member OwnerGroupSource) bool {
+			return member.SourceID != g.Groups[0].SourceID || normGroup(member.Name) != normGroup(g.Name)
+		})
+		if len(g.ID) > 100 || strings.ContainsAny(g.ID, "/\\?# \t\r\n") || seen[g.ID] || g.Name == "" || (!providerName && (names[strings.ToLower(g.Name)] || len(g.Name) > 150)) || len(g.Groups) > 2000 || len(g.Channels) > 20000 {
 			return nil, fmt.Errorf("invalid group")
 		}
 		rules, match, err := validateOwnerGroupRules(g.Rules, g.Match, false)
@@ -1278,7 +1295,9 @@ func validateAndNormalizeOwnerGroups(gs []OwnerGroup) ([]OwnerGroup, error) {
 		g.HiddenApps = nil
 		g.Channels = uniqueIDs(g.Channels)
 		seen[g.ID] = true
-		names[strings.ToLower(g.Name)] = true
+		if !providerName {
+			names[strings.ToLower(g.Name)] = true
+		}
 		slices.SortFunc(g.Groups, func(a, b OwnerGroupSource) int {
 			if n := strings.Compare(a.SourceID, b.SourceID); n != 0 {
 				return n
@@ -1297,26 +1316,12 @@ func (s *Service) SaveOwnerGroups(ctx context.Context, gs []OwnerGroup) error {
 }
 
 func (s *Service) saveOwnerGroupsLocked(ctx context.Context, gs []OwnerGroup) error {
-	normalized, err := validateAndNormalizeOwnerGroups(gs)
-	if err != nil {
-		return err
-	}
-	raw, err := json.Marshal(normalized)
-	if err != nil {
-		return err
-	}
-	tx, err := s.o.DB.BeginTx(ctx, nil)
+	tx, err := s.beginOwnerGroupWrite(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err = s.lockChannelWriter(ctx, tx); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO livetv_owner_groups(id,data) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, raw); err != nil {
-		return err
-	}
-	if err = saveGroupVisibility(ctx, tx, normalized); err != nil {
+	if err = writeOwnerGroups(ctx, tx, gs); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err == nil {

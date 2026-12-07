@@ -483,21 +483,36 @@ func (f *Fetcher) Body(ctx context.Context, messageID string, groups []string, p
 // answer said 430. Providers locked out after an authentication failure
 // cannot answer and are not counted; providers in connection backoff are.
 func (f *Fetcher) BodyPart(ctx context.Context, messageID string, groups []string, prio core.Priority) ([]byte, core.ArticlePart, error) {
-	var ap core.ArticlePart
-	id, err := normalizeMessageID(messageID)
+	part, err := f.fetchPart(ctx, messageID, groups, prio, nil)
 	if err != nil {
-		return nil, ap, err
-	}
-	var part *yenc.Part
-	if clampPriority(prio) == core.PriorityLive && !core.IsBackgroundCheck(ctx) {
-		part, err = f.bodyLive(ctx, id, groups)
-	} else {
-		part, err = f.bodyChain(ctx, id, groups, prio, nil)
-	}
-	if err != nil {
-		return nil, ap, err
+		return nil, core.ArticlePart{}, err
 	}
 	return part.Data, articlePart(part), nil
+}
+
+// BodyPartProgress implements core.ProgressiveArticleFetcher.
+func (f *Fetcher) BodyPartProgress(ctx context.Context, messageID string, groups []string, prio core.Priority, progress *core.ArticleProgress) ([]byte, core.ArticlePart, error) {
+	if progress != nil && progress.Prefix == nil {
+		progress = nil
+	}
+	part, err := f.fetchPart(ctx, messageID, groups, prio, progress)
+	if err != nil {
+		return nil, core.ArticlePart{}, err
+	}
+	ap := articlePart(part)
+	ap.CRCChecked = checkedArticleCRC(part)
+	return part.Data, ap, nil
+}
+
+func (f *Fetcher) fetchPart(ctx context.Context, messageID string, groups []string, prio core.Priority, progress *core.ArticleProgress) (*yenc.Part, error) {
+	id, err := normalizeMessageID(messageID)
+	if err != nil {
+		return nil, err
+	}
+	if clampPriority(prio) == core.PriorityLive && !core.IsBackgroundCheck(ctx) {
+		return f.bodyLive(ctx, id, groups, progress)
+	}
+	return f.bodyChain(ctx, id, groups, prio, nil, nil)
 }
 
 func articlePart(part *yenc.Part) core.ArticlePart {
@@ -507,6 +522,12 @@ func articlePart(part *yenc.Part) core.ArticlePart {
 		ap.Part, ap.Total = 1, max(h.Total, 1)
 	}
 	return ap
+}
+
+// The decoder already verified any CRC that applies. Check whether it had one.
+func checkedArticleCRC(part *yenc.Part) bool {
+	h, t := part.Header, part.Trailer
+	return t.HasPartCRC || t.HasCRC && (!h.Multipart || h.Begin == 1 && h.End == h.Size)
 }
 
 var errArticleSlotMismatch = errors.New("article does not match requested slot")
@@ -522,7 +543,7 @@ func validateArticleSlot(ctx context.Context, part *yenc.Part) error {
 
 // bodyChain fetches one article through the ordinary coalesced provider
 // chain. serving, when set, tracks the provider currently being asked.
-func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, prio core.Priority, serving *atomic.Pointer[pool]) (*yenc.Part, error) {
+func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, prio core.Priority, serving *atomic.Pointer[pool], progress *core.ArticleProgress) (*yenc.Part, error) {
 	var part *yenc.Part
 	rprio := routePriority(ctx, prio)
 	req := routeReq{prio: rprio}
@@ -554,7 +575,7 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 		}
 		start := time.Now()
 		var wire int64
-		part, wire, e = p.body(ctx, id, groups, prio)
+		part, wire, e = p.body(ctx, id, groups, prio, progress)
 		settle(wire)
 		if e == nil {
 			e = validateArticleSlot(ctx, part)
@@ -1252,14 +1273,26 @@ func (f *Fetcher) MaxConnections() int {
 // slots while no live viewer uses them, matching spill.go's quiet spillover
 // rule. Backfill (block) accounts and unreachable/disabled pools contribute 0.
 func (f *Fetcher) ReadAheadConnections() int {
+	conns, _ := f.readAheadCapacity(false)
+	return conns
+}
+
+// ReadAheadSlots is ReadAheadConnections counting each head-tier pool's
+// read-ahead connections twice when a second pipelined BODY pays there (see
+// pool.pipelinePays): a single active reader may then queue that many fetches.
+func (f *Fetcher) ReadAheadSlots() int {
+	_, slots := f.readAheadCapacity(true)
+	return slots
+}
+
+func (f *Fetcher) readAheadCapacity(includePipeline bool) (conns, slots int) {
 	if f == nil {
-		return 0
+		return 0, 0
 	}
 	f.mu.RLock()
 	tiers := f.tiers
 	f.mu.RUnlock()
 	headTier := -1
-	total := 0
 	for rank, tier := range tiers {
 		for _, p := range tier {
 			if p.cfg.Backfill || !p.serves() {
@@ -1274,18 +1307,25 @@ func (f *Fetcher) ReadAheadConnections() int {
 			}
 			if rank == headTier {
 				if ss.Size >= 2 {
-					total += ss.Size - 1
+					n := ss.Size - 1
+					conns += n
+					if includePipeline && f.PipelineDepth() >= 2 && p.pipelinePays() {
+						n *= 2
+					}
+					slots += n
 				} else {
-					total += 1
+					conns++
+					slots++
 				}
 				continue
 			}
 			if ss.Live == 0 && ss.Waiting[core.PriorityLive] == 0 {
-				total += ss.Size / 2
+				conns += ss.Size / 2
+				slots += ss.Size / 2
 			}
 		}
 	}
-	return total
+	return conns, slots
 }
 
 // PrefetchConnections reports how many PriorityPrefetch connections usable
@@ -1326,6 +1366,67 @@ func (f *Fetcher) PrefetchConnections() int {
 		}
 	}
 	return total
+}
+
+// readAheadGateSamples, readAheadGateOpen and readAheadGateClose decide
+// when a second pipelined read-ahead BODY pays on a provider: the command
+// round trip must be a large share of a whole article fetch, or the second
+// reply only waits behind the first transfer.
+// The gate opens above readAheadGateOpen and closes below readAheadGateClose,
+// so a ratio near the middle does not toggle it; links measured so far sit
+// far from both (about 0.09 bandwidth-bound, about 0.6 at 80 ms with fast
+// sockets). Only samples from the last readAheadGateIdle count, and all
+// readAheadGateSamples must be that recent: older ones say nothing about the
+// current path.
+const (
+	readAheadGateSamples = 16
+	readAheadGateOpen    = 0.30
+	readAheadGateClose   = 0.20
+	readAheadGateIdle    = time.Minute
+)
+
+// soloSample is the first reply of one BODY batch.
+type soloSample struct {
+	at         time.Time
+	rtt, fetch time.Duration
+}
+
+// addSoloLocked records the first reply of a BODY batch. latMu must be held.
+func (p *pool) addSoloLocked(rtt, fetch time.Duration) {
+	p.addSoloAtLocked(time.Now(), rtt, fetch)
+}
+
+func (p *pool) addSoloAtLocked(at time.Time, rtt, fetch time.Duration) {
+	p.solo[p.soloNext] = soloSample{at: at, rtt: rtt, fetch: fetch}
+	p.soloNext = (p.soloNext + 1) % len(p.solo)
+}
+
+// pipelinePays reports whether a second pipelined read-ahead BODY pays on
+// this provider: its recent round trip is a large share of an article fetch.
+func (p *pool) pipelinePays() bool {
+	p.latMu.Lock()
+	defer p.latMu.Unlock()
+	since := time.Now().Add(-readAheadGateIdle)
+	var rtt, fetch time.Duration
+	for _, s := range p.solo {
+		if !s.at.After(since) {
+			p.pipeOpen = false
+			return false
+		}
+		rtt += s.rtt
+		fetch += s.fetch
+	}
+	if fetch <= 0 {
+		p.pipeOpen = false
+		return false
+	}
+	ratio := float64(rtt) / float64(fetch)
+	if p.pipeOpen {
+		p.pipeOpen = ratio >= readAheadGateClose
+	} else {
+		p.pipeOpen = ratio > readAheadGateOpen
+	}
+	return p.pipeOpen
 }
 
 // PipelineDepth is the normal read-ahead BODY depth ceiling per connection.

@@ -6,12 +6,17 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 )
 
 const PublishedAddressesEnv = "ETHER_PUBLISHED_ADDRESSES"
+const PlexLANViewerEnv = "ETHER_PLEX_LAN_VIEWER_ID"
 const PlexClaimEnv = "ETHER_PLEX_CLAIM"
+
+// UsenetServeArticlePrefixEnv fixes usenet.serveArticlePrefix (true or false).
+const UsenetServeArticlePrefixEnv = "ETHER_USENET_SERVE_ARTICLE_PREFIX"
 
 var integrationEnvironment = map[string]string{
 	"trakt.clientId":         "ETHER_TRAKT_CLIENT_ID",
@@ -62,6 +67,30 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 			return nil, err
 		}
 	}
+	for path, variable := range map[string]string{
+		"updates.maintenanceStart": "ETHER_MAINTENANCE_START",
+		"updates.maintenanceEnd":   "ETHER_MAINTENANCE_END",
+	} {
+		value := strings.TrimSpace(os.Getenv(variable))
+		if value == "" {
+			continue
+		}
+		if _, err := time.Parse("15:04", value); err != nil || len(value) != 5 {
+			return nil, fmt.Errorf("%s: expected HH:MM", variable)
+		}
+		if err := add(path, variable, value); err != nil {
+			return nil, err
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv(PlexLANViewerEnv)); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id < 0 || id > 9007199254740991 {
+			return nil, fmt.Errorf("%s: expected a viewer ID or 0 to disable", PlexLANViewerEnv)
+		}
+		if err := add("plex.lanViewerId", PlexLANViewerEnv, id); err != nil {
+			return nil, err
+		}
+	}
 	const seekPreviews = "ETHER_SEEK_PREVIEWS"
 	if raw := strings.ToLower(strings.TrimSpace(os.Getenv(seekPreviews))); raw != "" {
 		enabled, err := strconv.ParseBool(raw)
@@ -75,6 +104,21 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 			return nil, fmt.Errorf("%s: expected true or false", seekPreviews)
 		}
 		if err := add("transcode.seekPreviews", seekPreviews, enabled); err != nil {
+			return nil, err
+		}
+	}
+	if raw := strings.ToLower(strings.TrimSpace(os.Getenv(UsenetServeArticlePrefixEnv))); raw != "" {
+		on, err := strconv.ParseBool(raw)
+		switch raw {
+		case "on":
+			on, err = true, nil
+		case "off":
+			on, err = false, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: expected true or false", UsenetServeArticlePrefixEnv)
+		}
+		if err := add("usenet.serveArticlePrefix", UsenetServeArticlePrefixEnv, on); err != nil {
 			return nil, err
 		}
 	}

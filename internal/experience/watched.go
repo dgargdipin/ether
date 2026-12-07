@@ -257,12 +257,16 @@ func DropWatched(ctx context.Context, v *core.User, rows []frontend.Row, watched
 	if err != nil || len(seen) == 0 {
 		return rows
 	}
+	observe := core.ObserveSkippedRowTitles(ctx)
 	out := make([]frontend.Row, 0, len(rows))
 	for _, row := range rows {
 		if row.Layout.HideWatched {
 			kept := make([]frontend.RowEntry, 0, len(row.Entries))
 			for _, entry := range row.Entries {
 				if entry.Kind == frontend.RowEntryTitle && entry.Title != nil && seen[entry.Title.Key] {
+					if observe != nil {
+						observe(row.ID, *entry.Title, "watched", "")
+					}
 					continue
 				}
 				kept = append(kept, entry)

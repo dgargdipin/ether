@@ -3,7 +3,12 @@ import { t, tn } from "../../i18n";
 import { api, ApiError, MAX_BULK_COLLECTIONS, type CollectionBulkAction } from "../../lib/api";
 import type { CollectionSpec } from "../../lib/contract";
 
-export function confirmCollectionDeletion(selected: CollectionSpec[]) {
+export async function confirmCollectionDeletion(selected: CollectionSpec[]) {
+  const uses = await Promise.all(
+    selected.flatMap((c) => (c.id ? [api.collectionUsage(c.id)] : [])),
+  );
+  const pages = [...new Set(uses.flat().map((u) => u.pageName))];
+  const pageList = new Intl.ListFormat(document.documentElement.lang || undefined).format(pages);
   const imported = selected.filter((c) => c.addonSync);
   return confirmDialog({
     title: tn(selected.length, "Delete {count} collection?", "Delete {count} collections?"),
@@ -11,7 +16,18 @@ export function confirmCollectionDeletion(selected: CollectionSpec[]) {
     tone: "danger",
     message: (
       <div className="space-y-3">
-        <p>{t("Deleted collections are removed for everyone.")}</p>
+        <p>
+          {selected.length === 1
+            ? t("Delete “{name}” for everyone? This can’t be undone.", { name: selected[0]!.name })
+            : t("These collections will be deleted for everyone. This can’t be undone.")}
+        </p>
+        {pages.length > 0 && (
+          <p>
+            {selected.length === 1 && uses.flat().length === 1
+              ? t("Also removes its row from {pages}.", { pages: pageList })
+              : t("Also removes their rows from {pages}.", { pages: pageList })}
+          </p>
+        )}
         {imported.length > 0 && (
           <div>
             <p>{t("Collections imported from an add-on may return on the next add-on sync.")}</p>
@@ -35,7 +51,7 @@ function failureReason(reason: string, action: CollectionBulkAction) {
       return t("Collection not found.");
     case "conflict":
       return action === "delete"
-        ? t("Built-in collections can be disabled but not deleted.")
+        ? t("Built-in collections can’t be deleted.")
         : t("The collection changed. Try again.");
     case "validation":
       return t("The collection is invalid. Open it to review its settings.");
@@ -70,8 +86,6 @@ export async function runCollectionBulkAction(
   const count = selected.length - failures.size;
   const title = {
     delete: t("{count} deleted", { count }),
-    publish: t("{count} published", { count }),
-    unpublish: t("{count} unpublished", { count }),
     rebuild: t("{count} queued for rebuild", { count }),
   }[action];
   if (failures.size === 0) {

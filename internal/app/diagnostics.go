@@ -24,7 +24,7 @@ func (a *App) diagnosticsHandler() http.Handler {
 	m := &route.Mux{}
 	m.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		st := a.registrar.Status()
-		cfg := a.cfg.Get()
+		cfg := a.cfg.Read()
 		steps := []diagnostic{}
 		add := func(name string, good bool, detail, action string) {
 			state := "attention"

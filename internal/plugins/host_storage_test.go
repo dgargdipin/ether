@@ -88,7 +88,9 @@ func TestAdapterUploadStorageContract(t *testing.T) {
 	defer cache.Close()
 	put, _, _ := cache.HostBackends(nil)
 	env.m.SetKindBackends(KindBackends{CacheOpenForStat: cache.OpenPluginBlobForStat})
-	cacheData := bytes.Repeat([]byte("different cached example"), 21000)
+	// The digest cache is process-wide and keyed by bytes. Each invocation
+	// needs a fresh content address for the cold-path assertion.
+	cacheData := append(bytes.Repeat([]byte("different cached example"), 21000), storageDir...)
 	library := core.PluginLibraryKey(rec.ID, "recording")
 	cached, err := put(ctx, rec.ID, library, "cache.bin", bytes.NewReader(cacheData))
 	if err != nil {

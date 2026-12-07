@@ -63,6 +63,10 @@ func (s *Service) LibraryBrowseFilter(ctx context.Context, viewer *core.Viewer, 
 	if stored.Source != core.LibraryBuiltin && stored.Source != core.LibraryCatalog && stored.Source != core.LibraryCollection {
 		return req, false, nil
 	}
+	if stored.Source == core.LibraryCollection && stored.CollectionID <= 0 {
+		req.IncludeKeys = []core.RatingKey{}
+		return req, true, nil
+	}
 	var v *core.User
 	if viewer != nil {
 		v, err = s.viewer(ctx, viewer)
@@ -150,4 +154,56 @@ func (s *Service) collectionLibraryScan(ctx context.Context, v *core.User, libra
 		end = min(start+q.Limit, total)
 	}
 	return core.Page{Items: kept[start:end], Total: total, TotalExact: true}, nil
+}
+
+// browseLibraryScope resolves the source of a named view. Collection
+// libraries can be browsed before their protocol presentation is configured.
+func (s *Service) browseLibraryScope(ctx context.Context, v *core.User, viewID string) (core.Library, core.MediaType, error) {
+	if s.d.PluginLibraries != nil {
+		id, err := strconv.Atoi(viewID)
+		if err != nil || id <= 0 {
+			return core.Library{}, "", core.ErrNotFound
+		}
+		lib, err := s.d.PluginLibraries.Library(ctx, core.LibraryID(id))
+		if err != nil || !v.AllowsLibrary(lib.ID) || lib.Hidden {
+			return core.Library{}, "", core.ErrNotFound
+		}
+		if lib.Source == core.LibraryCollection {
+			return lib, filterMediaType(lib), nil
+		}
+		mt, _, ok := s.publishedLibrary(ctx, lib)
+		if !ok {
+			return core.Library{}, "", core.ErrNotFound
+		}
+		return lib, mt, nil
+	}
+	libs, err := s.facetLibraries(v, viewID)
+	if err != nil || len(libs) != 1 {
+		return core.Library{}, "", core.ErrNotFound
+	}
+	return core.Library{ID: core.LibraryID(libs[0].ID), Source: core.LibraryBuiltin, MediaType: libs[0].Type}, libs[0].Type, nil
+}
+
+// indexedLibraryFilter composes a library's membership and viewer policy for
+// requests that cannot fall back to walking the library.
+func (s *Service) indexedLibraryFilter(ctx context.Context, v *core.User, lib core.Library, mt core.MediaType) (core.Filter, error) {
+	var ex LibraryPageExclusions
+	if s.d.PageExclusions != nil {
+		ex = s.d.PageExclusions(ctx, v, mt)
+		if ex.Err != nil {
+			return core.Filter{}, ex.Err
+		}
+		if !ex.AvailabilityInSQL {
+			return core.Filter{}, core.ErrNotAvailable
+		}
+	}
+	base := s.libraryBrowseFilter(ctx, v, lib, core.Filter{Type: mt, LocalOnly: true})
+	f, fits, none := viewerBrowseFilter(base, v, ex, mt)
+	if !fits {
+		return core.Filter{}, core.ErrNotAvailable
+	}
+	if none || lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
+		f.IncludeKeys = []core.RatingKey{}
+	}
+	return f, nil
 }

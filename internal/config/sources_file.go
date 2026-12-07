@@ -13,7 +13,11 @@ import (
 	"strings"
 )
 
-const SourcesFileEnv = "ETHER_SOURCES_FILE"
+const (
+	SourcesFileEnv     = "ETHER_SOURCES_FILE"
+	UsenetProvidersEnv = "ETHER_USENET_PROVIDERS"
+	DebridProvidersEnv = "ETHER_DEBRID_PROVIDERS"
+)
 
 // Defined types preserve the console fields without inheriting their JSON
 // methods, which would consume the secret-file fields embedded beside them.
@@ -25,47 +29,57 @@ type arrSourceEntry struct {
 	APIKeyFile *string `json:"apiKeyFile"`
 }
 
+type usenetSourceEntry struct {
+	sourceFileUsenetProvider
+	Enabled      *bool   `json:"enabled"`
+	PasswordFile *string `json:"passwordFile"`
+}
+
+type debridSourceEntry struct {
+	sourceFileDebridProvider
+	Enabled    *bool   `json:"enabled"`
+	APIKeyFile *string `json:"apiKeyFile"`
+}
+
 type sourcesFile struct {
 	ArrIntegrations []arrSourceEntry `json:"arrIntegrations"`
 	Usenet          struct {
-		Providers []struct {
-			sourceFileUsenetProvider
-			Enabled      *bool   `json:"enabled"`
-			PasswordFile *string `json:"passwordFile"`
-		} `json:"providers"`
+		Providers []usenetSourceEntry `json:"providers"`
 	} `json:"usenet"`
 	Debrid struct {
-		Providers []struct {
-			sourceFileDebridProvider
-			Enabled    *bool   `json:"enabled"`
-			APIKeyFile *string `json:"apiKeyFile"`
-		} `json:"providers"`
+		Providers []debridSourceEntry `json:"providers"`
 	} `json:"debrid"`
 	Indexers []struct {
-		ID              string  `json:"id"`
-		Name            string  `json:"name"`
-		URL             string  `json:"url"`
-		APIKey          string  `json:"apiKey"`
-		APIKeyFile      *string `json:"apiKeyFile"`
-		DailyLimit      int     `json:"dailyLimit"`
-		DailyGrabs      int     `json:"dailyGrabs"`
-		Priority        int     `json:"priority"`
-		Enabled         *bool   `json:"enabled"`
-		MovieCategories []int   `json:"movieCategories"`
-		TVCategories    []int   `json:"tvCategories"`
-		Protocol        string  `json:"protocol"`
-		Kind            string  `json:"kind"`
-		Language        string  `json:"language"`
-		TimeoutSeconds  int     `json:"timeoutSeconds"`
+		ID                  string           `json:"id"`
+		Name                string           `json:"name"`
+		URL                 string           `json:"url"`
+		APIKey              string           `json:"apiKey"`
+		APIKeyFile          *string          `json:"apiKeyFile"`
+		DailyLimit          int              `json:"dailyLimit"`
+		UnlimitedDailyLimit bool             `json:"unlimitedDailyLimit,omitempty"`
+		DailyGrabs          int              `json:"dailyGrabs"`
+		Priority            int              `json:"priority"`
+		Enabled             *bool            `json:"enabled"`
+		MovieCategories     []int            `json:"movieCategories"`
+		TVCategories        []int            `json:"tvCategories"`
+		KindCategories      map[string][]int `json:"kindCategories"`
+		Protocol            string           `json:"protocol"`
+		Kind                string           `json:"kind"`
+		Language            string           `json:"language"`
+		TimeoutSeconds      int              `json:"timeoutSeconds"`
 	} `json:"indexers"`
 }
 
-// SourceFileLocks identifies effective rows by ID, independently of list order.
+// SourceFileLocks identifies declared rows by ID, independently of list order.
+// The environment subsets identify which provider rows override the file.
 type SourceFileLocks struct {
-	ArrIntegrations []string `json:"arrIntegrations,omitempty"`
-	Usenet          []string `json:"usenet,omitempty"`
-	Debrid          []string `json:"debrid,omitempty"`
-	Indexers        []string `json:"indexers,omitempty"`
+	ArrIntegrations   []string `json:"arrIntegrations,omitempty"`
+	ArrEnvironment    []string `json:"arrEnvironment,omitempty"`
+	Usenet            []string `json:"usenet,omitempty"`
+	Debrid            []string `json:"debrid,omitempty"`
+	Indexers          []string `json:"indexers,omitempty"`
+	UsenetEnvironment []string `json:"usenetEnvironment,omitempty"`
+	DebridEnvironment []string `json:"debridEnvironment,omitempty"`
 }
 
 var secretEnvPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -116,17 +130,11 @@ func loadSourcesFile(locks []settingLock) (Config, error) {
 			return Config{}, fmt.Errorf("%s: %w", SourcesFileEnv, err)
 		}
 	}
-	if raw := strings.TrimSpace(os.Getenv(ArrIntegrationsEnv)); raw != "" {
-		var entries []arrSourceEntry
-		dec := json.NewDecoder(strings.NewReader(raw))
-		dec.DisallowUnknownFields()
-		if dec.Decode(&entries) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || entries == nil {
-			return Config{}, fmt.Errorf("%s: expected a JSON array of connections", ArrIntegrationsEnv)
-		}
-		rows, err := readArrSourceEntries(entries, "")
-		if err != nil {
-			return Config{}, fmt.Errorf("%s: %w", ArrIntegrationsEnv, err)
-		}
+	rows, err := environmentSourceRows(ArrIntegrationsEnv, readArrSourceEntries)
+	if err != nil {
+		return Config{}, err
+	}
+	if len(rows) > 0 {
 		if cfg.sourceFileLocks == nil {
 			cfg.sourceFileLocks = &SourceFileLocks{}
 		}
@@ -136,12 +144,16 @@ func loadSourcesFile(locks []settingLock) (Config, error) {
 		}
 		for _, row := range rows {
 			cfg.sourceFileLocks.ArrIntegrations = append(cfg.sourceFileLocks.ArrIntegrations, row.ID)
+			cfg.sourceFileLocks.ArrEnvironment = append(cfg.sourceFileLocks.ArrEnvironment, row.ID)
 		}
+	}
+	if err := loadEnvironmentProviders(&cfg); err != nil {
+		return Config{}, err
 	}
 	for _, lock := range locks {
 		if (lock.path == "usenet.providers" && len(cfg.Usenet.Providers) > 0) ||
 			(lock.path == "debrid.providers" && len(cfg.Debrid.Providers) > 0) {
-			return Config{}, fmt.Errorf("%s: %s conflicts with an operator policy lock on the whole list", SourcesFileEnv, lock.path)
+			return Config{}, fmt.Errorf("%s conflicts with an operator policy lock on the whole list", lock.path)
 		}
 	}
 	return cfg, nil
@@ -164,28 +176,26 @@ func readSourcesFile(path string) (Config, error) {
 	}
 	var cfg Config
 	dir := filepath.Dir(path)
-	enabled := func(value *bool) bool { return value == nil || *value }
-	for i, entry := range file.Usenet.Providers {
-		p := UsenetProvider(entry.sourceFileUsenetProvider)
-		p.Enabled = enabled(entry.Enabled)
-		p.Password, err = sourceSecret(p.Password, entry.PasswordFile, dir)
-		if err != nil {
-			return Config{}, fmt.Errorf("usenet.providers[%d].password: %w", i, err)
-		}
-		cfg.Usenet.Providers = append(cfg.Usenet.Providers, p)
+	cfg.Usenet.Providers, err = readUsenetSourceEntries(file.Usenet.Providers, dir)
+	if err != nil {
+		return Config{}, err
 	}
-	for i, entry := range file.Debrid.Providers {
-		p := DebridProvider(entry.sourceFileDebridProvider)
-		p.Enabled = enabled(entry.Enabled)
-		p.APIKey, err = sourceSecret(p.APIKey, entry.APIKeyFile, dir)
-		if err != nil {
-			return Config{}, fmt.Errorf("debrid.providers[%d].apiKey: %w", i, err)
-		}
-		cfg.Debrid.Providers = append(cfg.Debrid.Providers, p)
+	cfg.Debrid.Providers, err = readDebridSourceEntries(file.Debrid.Providers, dir)
+	if err != nil {
+		return Config{}, err
 	}
 	for i, p := range file.Indexers {
 		if p.Kind != "" && p.Kind != IndexerKindNewznab {
 			return Config{}, fmt.Errorf("indexers[%d].kind: must be newznab", i)
+		}
+		if p.DailyLimit < 0 {
+			return Config{}, fmt.Errorf("indexers[%d].dailyLimit: must be >= 0", i)
+		}
+		if p.UnlimitedDailyLimit && p.DailyLimit > 0 {
+			return Config{}, fmt.Errorf("indexers[%d].dailyLimit: must be 0 when unlimitedDailyLimit is true", i)
+		}
+		if p.DailyGrabs < 0 {
+			return Config{}, fmt.Errorf("indexers[%d].dailyGrabs: must be >= 0", i)
 		}
 		if problem := IndexerTimeoutProblem(p.TimeoutSeconds); problem != "" {
 			return Config{}, fmt.Errorf("indexers[%d].timeoutSeconds: %s", i, problem)
@@ -196,8 +206,8 @@ func readSourcesFile(path string) (Config, error) {
 		}
 		cfg.Indexers = append(cfg.Indexers, Indexer{
 			ID: p.ID, Name: p.Name, URL: p.URL, APIKey: key, Kind: p.Kind, Protocol: p.Protocol,
-			Priority: p.Priority, Enabled: enabled(p.Enabled), MovieCategories: p.MovieCategories,
-			TVCategories: p.TVCategories, DailyLimit: p.DailyLimit, DailyGrabs: p.DailyGrabs, Language: p.Language,
+			Priority: p.Priority, Enabled: sourceEnabled(p.Enabled), MovieCategories: p.MovieCategories,
+			TVCategories: p.TVCategories, KindCategories: p.KindCategories, DailyLimit: p.DailyLimit, UnlimitedDailyLimit: p.UnlimitedDailyLimit, DailyGrabs: p.DailyGrabs, Language: p.Language,
 			TimeoutSeconds: p.TimeoutSeconds,
 		})
 	}
@@ -209,35 +219,109 @@ func readSourcesFile(path string) (Config, error) {
 	for _, row := range cfg.ArrIntegrations {
 		cfg.sourceFileLocks.ArrIntegrations = append(cfg.sourceFileLocks.ArrIntegrations, row.ID)
 	}
-	for _, p := range cfg.Usenet.Providers {
-		cfg.sourceFileLocks.Usenet = append(cfg.sourceFileLocks.Usenet, p.ID)
-	}
-	for _, p := range cfg.Debrid.Providers {
-		cfg.sourceFileLocks.Debrid = append(cfg.sourceFileLocks.Debrid, p.ID)
-	}
-	for _, p := range cfg.Indexers {
-		cfg.sourceFileLocks.Indexers = append(cfg.sourceFileLocks.Indexers, p.ID)
-	}
-	for _, list := range []struct {
-		section string
-		ids     []string
-	}{
-		{"usenet.providers", cfg.sourceFileLocks.Usenet},
-		{"debrid.providers", cfg.sourceFileLocks.Debrid},
-		{"indexers", cfg.sourceFileLocks.Indexers},
-	} {
-		seen := make(map[string]bool, len(list.ids))
-		for i, id := range list.ids {
-			if problem := SourceIDProblem(id, list.section == "indexers"); problem != "" {
-				return Config{}, fmt.Errorf("%s[%d].id: %s", list.section, i, problem)
-			}
-			if seen[id] {
-				return Config{}, fmt.Errorf("%s[%d].id: must be unique", list.section, i)
-			}
-			seen[id] = true
-		}
+	cfg.sourceFileLocks.Usenet = sourceIDs(cfg.Usenet.Providers, usenetSourceID)
+	cfg.sourceFileLocks.Debrid = sourceIDs(cfg.Debrid.Providers, debridSourceID)
+	cfg.sourceFileLocks.Indexers = sourceIDs(cfg.Indexers, indexerSourceID)
+	if err := validateSourceIDs("indexers", cfg.sourceFileLocks.Indexers); err != nil {
+		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func validateSourceIDs(section string, ids []string) error {
+	seen := make(map[string]bool, len(ids))
+	for i, id := range ids {
+		if problem := SourceIDProblem(id, section == "indexers"); problem != "" {
+			return fmt.Errorf("%s[%d].id: %s", section, i, problem)
+		}
+		if seen[id] {
+			return fmt.Errorf("%s[%d].id: must be unique", section, i)
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
+func sourceIDs[T any](rows []T, id func(T) string) []string {
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, id(row))
+	}
+	return ids
+}
+
+func sourceEnabled(value *bool) bool { return value == nil || *value }
+
+func readUsenetSourceEntries(entries []usenetSourceEntry, dir string) ([]UsenetProvider, error) {
+	var rows []UsenetProvider
+	for i, entry := range entries {
+		row := UsenetProvider(entry.sourceFileUsenetProvider)
+		row.Enabled = sourceEnabled(entry.Enabled)
+		password, err := sourceSecret(row.Password, entry.PasswordFile, dir)
+		if err != nil {
+			return nil, fmt.Errorf("usenet.providers[%d].password: %w", i, err)
+		}
+		row.Password = password
+		rows = append(rows, row)
+	}
+	return rows, validateSourceIDs("usenet.providers", sourceIDs(rows, usenetSourceID))
+}
+
+func readDebridSourceEntries(entries []debridSourceEntry, dir string) ([]DebridProvider, error) {
+	var rows []DebridProvider
+	for i, entry := range entries {
+		row := DebridProvider(entry.sourceFileDebridProvider)
+		row.Enabled = sourceEnabled(entry.Enabled)
+		key, err := sourceSecret(row.APIKey, entry.APIKeyFile, dir)
+		if err != nil {
+			return nil, fmt.Errorf("debrid.providers[%d].apiKey: %w", i, err)
+		}
+		row.APIKey = key
+		rows = append(rows, row)
+	}
+	return rows, validateSourceIDs("debrid.providers", sourceIDs(rows, debridSourceID))
+}
+
+func environmentSourceRows[E, T any](variable string, read func([]E, string) ([]T, error)) ([]T, error) {
+	raw := strings.TrimSpace(os.Getenv(variable))
+	if raw == "" {
+		return nil, nil
+	}
+	var entries []E
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&entries) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || entries == nil {
+		return nil, fmt.Errorf("%s: expected a JSON array of source entries", variable)
+	}
+	rows, err := read(entries, "")
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", variable, err)
+	}
+	return rows, nil
+}
+
+func loadEnvironmentProviders(cfg *Config) error {
+	usenet, err := environmentSourceRows(UsenetProvidersEnv, readUsenetSourceEntries)
+	if err != nil {
+		return err
+	}
+	debrid, err := environmentSourceRows(DebridProvidersEnv, readDebridSourceEntries)
+	if err != nil {
+		return err
+	}
+	if len(usenet)+len(debrid) == 0 {
+		return nil
+	}
+	if cfg.sourceFileLocks == nil {
+		cfg.sourceFileLocks = &SourceFileLocks{}
+	}
+	cfg.Usenet.Providers = overlaySourceRows(cfg.Usenet.Providers, usenet, usenetSourceID)
+	cfg.Debrid.Providers = overlaySourceRows(cfg.Debrid.Providers, debrid, debridSourceID)
+	cfg.sourceFileLocks.Usenet = sourceIDs(cfg.Usenet.Providers, usenetSourceID)
+	cfg.sourceFileLocks.Debrid = sourceIDs(cfg.Debrid.Providers, debridSourceID)
+	cfg.sourceFileLocks.UsenetEnvironment = sourceIDs(usenet, usenetSourceID)
+	cfg.sourceFileLocks.DebridEnvironment = sourceIDs(debrid, debridSourceID)
+	return nil
 }
 
 // SourceIDProblem checks new owner and file entries. Existing saved entries
@@ -279,13 +363,19 @@ func overlaySourceRows[T any](raw, declared []T, id func(T) string) []T {
 	return append(out, declared...)
 }
 
-type SourceFileLockError struct{ Section string }
+type SourceFileLockError struct {
+	Section     string
+	Environment string
+}
 
 func (e *SourceFileLockError) Error() string {
+	if e.Environment != "" {
+		return e.Section + " contains an entry set by " + e.Environment
+	}
 	return e.Section + " contains an entry set by the sources file"
 }
 
-func restoreSourceRows[T any](next, raw, declared []T, id func(T) string, section string) ([]T, error) {
+func restoreSourceRows[T any](next, raw, declared []T, id func(T) string, lockError func(string) error) ([]T, error) {
 	if len(declared) == 0 {
 		return next, nil
 	}
@@ -299,15 +389,17 @@ func restoreSourceRows[T any](next, raw, declared []T, id func(T) string, sectio
 		key := id(row)
 		if want, ok := locked[key]; ok {
 			if seen[key] || !reflect.DeepEqual(row, want) {
-				return nil, &SourceFileLockError{section}
+				return nil, lockError(key)
 			}
 			seen[key] = true
 		} else {
 			out = append(out, row)
 		}
 	}
-	if len(seen) != len(locked) {
-		return nil, &SourceFileLockError{section}
+	for _, row := range declared {
+		if key := id(row); !seen[key] {
+			return nil, lockError(key)
+		}
 	}
 	for i, row := range raw {
 		if _, ok := locked[id(row)]; ok {
@@ -337,21 +429,35 @@ func readArrSourceEntries(entries []arrSourceEntry, dir string) ([]ArrIntegratio
 
 func arrSourceID(a ArrIntegration) string { return a.ID }
 
+func sourceLockError(section, variable string, envIDs []string) func(string) error {
+	return func(id string) error {
+		err := &SourceFileLockError{Section: section}
+		if slices.Contains(envIDs, id) {
+			err.Environment = variable
+		}
+		return err
+	}
+}
+
 func (s *Store) restoreSources(next *Config, raw Config) error {
+	locks := s.sources.SourceFileLocks()
+	for i := range next.ArrIntegrations {
+		next.ArrIntegrations[i].normalizeTagIDs()
+	}
 	var err error
-	next.ArrIntegrations, err = restoreSourceRows(next.ArrIntegrations, raw.ArrIntegrations, s.sources.ArrIntegrations, arrSourceID, "arrIntegrations")
+	next.ArrIntegrations, err = restoreSourceRows(next.ArrIntegrations, raw.ArrIntegrations, s.sources.ArrIntegrations, arrSourceID, sourceLockError("arrIntegrations", "", nil))
 	if err != nil {
 		return err
 	}
-	next.Usenet.Providers, err = restoreSourceRows(next.Usenet.Providers, raw.Usenet.Providers, s.sources.Usenet.Providers, usenetSourceID, "usenet.providers")
+	next.Usenet.Providers, err = restoreSourceRows(next.Usenet.Providers, raw.Usenet.Providers, s.sources.Usenet.Providers, usenetSourceID, sourceLockError("usenet.providers", UsenetProvidersEnv, locks.UsenetEnvironment))
 	if err != nil {
 		return err
 	}
-	next.Debrid.Providers, err = restoreSourceRows(next.Debrid.Providers, raw.Debrid.Providers, s.sources.Debrid.Providers, debridSourceID, "debrid.providers")
+	next.Debrid.Providers, err = restoreSourceRows(next.Debrid.Providers, raw.Debrid.Providers, s.sources.Debrid.Providers, debridSourceID, sourceLockError("debrid.providers", DebridProvidersEnv, locks.DebridEnvironment))
 	if err != nil {
 		return err
 	}
-	next.Indexers, err = restoreSourceRows(next.Indexers, raw.Indexers, s.sources.Indexers, indexerSourceID, "indexers")
+	next.Indexers, err = restoreSourceRows(next.Indexers, raw.Indexers, s.sources.Indexers, indexerSourceID, sourceLockError("indexers", "", nil))
 	next.sourceFileLocks = nil
 	return err
 }

@@ -451,7 +451,7 @@ SDK) inside a hosted handler returns the **effective** `deadline` and
 `unitBudget` for the current call after route and owner clamps, alongside
 `memoryBytes`, `readBytes`, `poolSize`, `fetchBytes`, `maxItems` and archive limits. If a viewer-path
 call spends its whole budget, the error names the route and limit (for example
-`used the whole 12 s budget for /ether/v1/kinds/games/resolve (120010/120000 units)`).
+`used the whole 12 s budget for /ether/v1/kinds/recordings/resolve (120010/120000 units)`).
 
 Plugins request higher memory, time, instance pool (`poolSize`, default 2, default owner ceiling 4, raisable up to 16),
 download or archive limits in `ether.runtime.limits` in `manifest.json`. With
@@ -531,6 +531,22 @@ To serve Music or Books searches too, declare
 the host the opened URL lives on in `permissions.network`. See
 "Source plugins that answer category searches" in docs/plugin-kinds.md.
 
+If the file is already on disk in a folder the owner granted you, skip the
+lazy round trip: with `folders:read`, answer the same searches with
+`ether: {file: "<path inside a granted folder>", releaseName, size?,
+languages?}`. Ether checks the grant and containment (links included)
+before the file becomes a candidate and again on list and open, lists the
+one file itself, and opens it like a Radarr/Sonarr file already on disk —
+no `releaseFiles` / `openStream` handlers needed. A file outside your
+grants or in a folder that is temporarily unmounted is skipped or
+unavailable and the caller's other sources take over; nothing is
+remembered against it. The candidate other plugins receive carries only
+an opaque Ether reference (`pluginRelease.id` starting `ether-file:`) that
+Ether maps back to the file server-side — the path itself never leaves
+Ether towards other plugins, apps or events, and callers hand the
+reference back unchanged. See the `sourceSearch` route in
+`sdk/examples/local-folders`.
+
 If your upstream answers a whole season in one request, set
 `contributes.source.season: true`: "Pin a release for every episode" then
 asks the season lookup (`/stream/series/{id}:{season}:1.json` with the
@@ -570,7 +586,7 @@ and a handler for that path. The first run happens right after install (within o
 scheduler tick once enabled); later runs keep their cadence across server restarts,
 including failed attempts. Scheduled calls run off the scheduler pass, never overlap
 for the same entry, and may return `{job:"/ether/job/import"}` to hand multi-step
-work (for example importing platform game catalogues) to a lowered-priority
+work (for example importing large catalogues) to a lowered-priority
 continuation job with progress and cancel. Store a cursor/etag in KV (`ether.kv.usage()`
 reports `{bytes, keys, quotaBytes, quotaKeys}` including the 256-byte charge per key)
 and process a bounded batch per run. Do not create timers in plugin code. Cache
@@ -976,7 +992,11 @@ helpful. Supported codes are `auth` (upstream rejected credentials or access),
 `rate_limited`, `upstream_unavailable`, `not_found` and `invalid_settings`.
 Report upstream 401/403 as `auth` even if your route sends a 502. Send an optional
 positive integer `retryAfterSeconds` or an HTTP `Retry-After` header for a
-temporary failure. Use 501 for an unimplemented optional catalogue changes feed.
+temporary failure. HTTP 429, HTTP 503, either upstream code, or
+`"retryable":true` in the error body marks a temporary upstream failure.
+Ether shows the message in plugin health and applies up to five minutes of
+backoff without counting the response toward auto-disable. Use 501 for an
+unimplemented optional catalogue changes feed.
 
 In TypeScript, throw `new PluginHttpError(429, "rate_limited", message, 300)`.
 In Python, raise `PluginHttpError(429, "rate_limited", message, retry_after_seconds=300)`.

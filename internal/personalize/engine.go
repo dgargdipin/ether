@@ -42,6 +42,7 @@ import (
 	"log/slog"
 	"net/url"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -97,9 +98,10 @@ type Options struct {
 	// Surfaces lists the plugin Home-row surfaces that can be placed as rows
 	// (published for at least one app); the apps gate each viewer and app.
 	Surfaces func(ctx context.Context) []core.SurfaceInfo
-	// HomePageRows reads the same assembled Home used by native app visits.
-	// The bool reports whether the runtime is available for this preview.
-	HomePageRows func(context.Context, *core.User, core.HubContext, int) ([]core.HomeRow, bool, error)
+	// TVDiscoveryRows reads configured availability and Watchlist rows for a TV library.
+	TVDiscoveryRows func(context.Context, *core.User, core.HubContext, int, []core.Row) []core.Hub
+	// AppPageRows reads the same assembled page used by native app visits.
+	AppPageRows func(context.Context, *core.User, core.PageKey, core.HubContext, int) ([]core.HomeRow, bool, error)
 	// PageCandidates returns a plugin library's candidate shelves (before
 	// arrangement) for previews of its pages.
 	PageCandidates func(ctx context.Context, viewer *core.User, id core.LibraryID, tab string) []core.HomeRow
@@ -147,6 +149,8 @@ type Options struct {
 	// Busy reports whether anyone is streaming right now (nil = never).
 	// Background work that can wait, like retraining the ranker, waits.
 	Busy func() bool
+	// ScheduleMaintenanceExternally leaves retention and training to the host.
+	ScheduleMaintenanceExternally bool
 	// IntentEnabled reports whether live session intent (#32) is on
 	// (nil = on); consulted per signal so owner edits apply live.
 	IntentEnabled func() bool
@@ -267,6 +271,7 @@ type Engine struct {
 	closed       bool
 	coldDeadline time.Time // non-zero after the first cold-model wait starts
 	models       map[int64]*userModel
+	velaModels   map[int64]velaPageModel
 	users        map[int64]core.User
 	lastCtx      map[int64]core.HubContext
 	flights      map[int64]*flight
@@ -671,7 +676,8 @@ func (e *Engine) enrichRelated(ctx context.Context, user *core.User, key core.Ra
 func (e *Engine) HomeHubsFor(ctx context.Context, user *core.User, hc core.HubContext, limit int) ([]core.Hub, error) {
 	ctx = core.WithCatalogViewer(ctx, user)
 	p := e.home(ctx, user, hc, "", limit, false)
-	p.Rows = arrangePage(p.Rows, e.planFor(ctx, userID(user), surfHome), userID(user), hc, e.opts.MaxHomeRows)
+	pl := e.planFor(ctx, userID(user), surfHome)
+	p.Rows = arrangePage(e.applyEtherCollections(ctx, pl, user, hc, slices.Clone(p.Rows)), pl, userID(user), hc, e.opts.MaxHomeRows)
 	return toHubs(p.Rows), nil
 }
 
@@ -688,7 +694,9 @@ func (e *Engine) SectionHubsFor(ctx context.Context, user *core.User, t core.Med
 	if hc.HomeScoped {
 		def = e.opts.MaxHomeRows
 	}
-	p.Rows = arrangePage(p.Rows, e.planFor(ctx, userID(user), e.sectionFor(t, hc)), userID(user), hc, def)
+	pl := e.planFor(ctx, userID(user), e.sectionFor(t, hc))
+	p.Rows = append(p.Rows, rowsFromHubs(e.tvDiscoveryHubs(ctx, user, t, p.Context, limit))...)
+	p.Rows = arrangePage(e.applyEtherCollections(ctx, pl, user, hc, slices.Clone(p.Rows)), pl, userID(user), hc, def)
 	return toHubs(p.Rows), nil
 }
 
@@ -729,7 +737,7 @@ func (e *Engine) home(ctx context.Context, user *core.User, hc core.HubContext, 
 func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.HubContext, section core.MediaType, limit int, wait bool, allow func(context.Context, *core.User, *core.Title) bool) core.HomePreview {
 	ctx = core.WithCatalogViewer(ctx, user)
 	if limit <= 0 {
-		limit = 12
+		limit = libraryCardWindow
 	}
 	if hc.Now.IsZero() {
 		hc.Now = e.now().In(e.loc)
@@ -747,7 +755,13 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		e.log.Warn("personalize: recommendation exclusions unavailable", "user", u.ID, "err", exclusionErr)
 		return p
 	}
-	m := e.modelFor(ctx, &u, wait)
+	var m *userModel
+	if strings.EqualFold(hc.Product, "Vela") && u.ID > 0 {
+		m = e.velaModelForPage(ctx, &u, hc, exclusionSig)
+		wait = false
+	} else {
+		m = e.modelFor(ctx, &u, wait)
+	}
 	if m == nil {
 		return p
 	}
@@ -786,13 +800,20 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		}
 		m = &model
 	}
+	layoutVer := e.layoutVersion()
 	pl := e.planFor(ctx, u.ID, e.sectionFor(section, hc))
-	owner, ownerVer := e.ownerRows(ctx, &u, hc, section, pl, wait)
+	observe := core.ObserveSkippedRowTitles(ctx)
+	var variants map[string]string
+	if preview, ok := previewKey(ctx); ok && preview == pl.key {
+		variants, _ = ctx.Value(previewVariantsKey{}).(map[string]string)
+	} else {
+		observe = nil
+	}
+	owner, ownerVer := e.ownerRows(ctx, &u, hc, section, pl, wait, m)
 	// Rows the page builds for itself (another window, chosen libraries,
 	// one row per library) join the owner rows: the same gates, dedupe and
 	// ranking apply to them.
 	owner = append(owner, e.pageRows(ctx, pl, m, owner, &u, section)...)
-	layoutVer := e.layoutVersion()
 	day := dayOf(hc.Now, e.loc)
 	intent, intentVer := e.intentFor(u.ID, hc.Now)
 	tune := resolveTuning(pl)
@@ -801,9 +822,9 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	// viewer's Home, so they never dedupe against Home.
 	var lead *homeLead
 	if section != "" && !hc.HomeScoped && pl.skipHome() {
-		lead = e.homeLeadFor(ctx, &u, hc, limit, wait, allow)
+		lead = e.homeLeadFor(ctx, &u, hc, libraryCardWindow, wait, allow)
 	}
-	key := memoKey{user: u.ID, section: section, homeScoped: hc.HomeScoped, bucket: hc.Bucket(), day: day, hour: hc.Now.Hour(), limit: limit, model: m.version,
+	key := memoKey{user: u.ID, page: pl.key, section: section, homeScoped: hc.HomeScoped, bucket: hc.Bucket(), day: day, hour: hc.Now.Hour(), limit: limit, model: m.version,
 		layout: layoutVer, stats: stats.at.UnixNano(), owner: ownerVer, cw: progressSig(inprog), nextUp: nextUp.String(),
 		limits: u.MaxContentRating + "|" + fmt.Sprint(u.AllowedLibraries, u.IsOwner), intent: intentVer, tuning: tune.key(), exclusions: exclusionSig}
 	// A section is one library: same-type libraries never share an assembly.
@@ -813,7 +834,15 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	if lead != nil {
 		key.lead = lead.sig
 	}
-	_, draft := ctx.Value(draftPagesKey{}).(core.RowPage)
+	libraryPage := section != "" && !hc.HomeScoped
+	requestedLimit := limit
+	if libraryPage {
+		limit = max(limit, libraryCardWindow)
+		key.limit = limit
+		key.rowDefinitions = rowDefinitions(section, m.rows, owner)
+	}
+	draftPage, hasDraft := ctx.Value(draftPagesKey{}).(core.RowPage)
+	draft := hasDraft && draftPage.Key == pl.key
 	var policyContinue []candItem
 	if allow != nil && section == "" {
 		policyContinue = e.continueFrom(ctx, inprog)
@@ -913,18 +942,33 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 			key.limits += "|" + kind
 		}
 	}
-	if ent, ok := e.memoGet(key); ok && !draft {
+	assemblyKinds := assembly{plan: pl, section: section}
+	etherSpecs := e.etherCandidateFilters(ctx, &assemblyKinds, m.rows, owner)
+	if ent, ok := e.memoGet(key); ok && !draft && observe == nil && len(etherSpecs) == 0 {
 		e.touchPresentation(key, m.generic)
 		p.Rows, p.HomeDeduped = ent.rows, ent.deduped
+		if libraryPage {
+			p.Rows = limitLibraryCards(p.Rows, requestedLimit, limit)
+		}
 		return p
 	}
 	a := &assembly{
 		minRow: max(e.opts.MinRowItems, 0), metadataRows: metadataRows,
-		hidden: hidden, excluded: excluded,
+		hidden: hidden, excluded: excluded, observe: observe,
 		plan:  pl,
 		model: m, user: u, hc: hc, section: section, limit: limit, owner: owner,
 		global: stats.global, arms: stats.users[u.ID], allowed: e.allowedFor(&u), explore: e.opts.Exploration, day: day,
 		intent: intent, tune: &tune, lead: lead,
+	}
+	if len(etherSpecs) > 0 {
+		a.etherSpecs = etherSpecs
+		a.etherFilter = func(sp *core.CollectionSpec, items []candItem) []candItem {
+			return e.filterEtherCandidates(ctx, sp, &u, hc, items)
+		}
+	}
+	if libraryPage {
+		a.outputLimit = limit
+		a.limit = libraryCardWindow
 	}
 	a.explore = clamp(a.explore*tune.exploreScale(), 0, 1)
 	if section == "" {
@@ -939,23 +983,50 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	} else {
 		a.pageLen = pl.maxRows(hc.Device, e.opts.MaxSectionRows)
 	}
-	if pl.curated {
-		a.pageLen = 0 // a Curated page has no length: every row it lists is kept
-	}
 	// Every row is assembled (the preview explains the ones the page cuts),
 	// but only the rows that survive the page length claim titles (fill).
 	a.maxRows = 100
-	a.rk = e.newRankPass(u, hc, section, draft) // learned ranker (ranker.go)
-	p.Rows = e.assemblePage(a, key, draft)
+	a.rk = e.newRankPass(u, hc, section, draft || observe != nil) // learned ranker (ranker.go)
+	p.Rows = e.assemblePage(a, key, draft || len(etherSpecs) > 0)
 	p.HomeDeduped = a.homeDeduped
 	a.rk.publishRows(p.Rows) // feature snapshots for the serve log (ranker.go)
 	for _, r := range p.Rows {
 		e.registerHub(r.HubID, r.Kind)
+		if variants != nil && (r.Kind == KindShowcase || r.Kind == KindBecause) {
+			variants[r.HubID] = r.Title
+		}
 	}
-	if !draft {
+	if !draft && observe == nil && len(etherSpecs) == 0 {
 		e.memoPut(key, memoEntry{rows: p.Rows, deduped: p.HomeDeduped})
 	}
+	if libraryPage {
+		p.Rows = limitLibraryCards(p.Rows, requestedLimit, limit)
+	}
 	return p
+}
+
+// A short response uses the same draft and memo as the normal card window.
+func limitLibraryCards(rows []core.HomeRow, requested, assembled int) []core.HomeRow {
+	if requested >= assembled {
+		return rows
+	}
+	out := slices.Clone(rows)
+	for i := range out {
+		r := &out[i]
+		if len(r.Items) > requested {
+			r.Items = r.Items[:requested]
+			r.Hub.Items = r.Items
+			r.Hub.More = true
+			reasons := make(map[core.RatingKey]string, len(r.Items))
+			for _, item := range r.Items {
+				if reason, ok := r.ItemReasons[item.Key]; ok {
+					reasons[item.Key] = reason
+				}
+			}
+			r.ItemReasons = reasons
+		}
+	}
+	return out
 }
 
 // ---- assembled-rows memo ------------------------------------------------------
@@ -964,26 +1035,28 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 // new model, layout, statistics snapshot, owner rows or Continue Watching
 // change produces a new key, so entries never need invalidating.
 type memoKey struct {
-	user       int64
-	section    core.MediaType
-	homeScoped bool
-	library    core.LibraryID // the section's library; 0 = Home or unknown
-	libraryRev int64          // that library's membership/rules revision
-	bucket     string
-	day        int
-	hour       int // layout schedules have hour windows
-	limit      int
-	model      uint64
-	layout     uint64
-	stats      int64
-	owner      int64
-	cw         string
-	nextUp     string
-	limits     string
-	intent     uint64 // live session-intent version (#32); 0 = none
-	tuning     string // the page's resolved dials
-	lead       uint64 // what the Home leads with (library Home-dedupe); 0 = none
-	exclusions string // current explicit recommendation exclusions
+	page           core.PageKey
+	user           int64
+	section        core.MediaType
+	homeScoped     bool
+	library        core.LibraryID // the section's library; 0 = Home or unknown
+	libraryRev     int64          // that library's membership/rules revision
+	bucket         string
+	day            int
+	hour           int // layout schedules have hour windows
+	limit          int
+	rowDefinitions uint64 // identity of the library page candidate definitions
+	model          uint64
+	layout         uint64
+	stats          int64
+	owner          int64
+	cw             string
+	nextUp         string
+	limits         string
+	intent         uint64 // live session-intent version (#32); 0 = none
+	tuning         string // the page's resolved dials
+	lead           uint64 // what the Home leads with (library Home-dedupe); 0 = none
+	exclusions     string // current explicit recommendation exclusions
 }
 
 type memoEntry struct {
@@ -1005,6 +1078,13 @@ const memoMaxEntries = 1024
 const memoMaxBytes = 32 << 20
 
 func (e *Engine) pruneMemos(now time.Time) {
+	e.mu.Lock()
+	for viewer, selected := range e.velaModels {
+		if selected.minute < now.Unix()/60-1 {
+			delete(e.velaModels, viewer)
+		}
+	}
+	e.mu.Unlock()
 	e.memoMu.Lock()
 	for k, ent := range e.memo {
 		if now.Sub(ent.at) >= memoTTL {
@@ -1089,7 +1169,13 @@ func progressSig(sts []core.WatchStatus) string {
 	for _, ws := range sts {
 		b.WriteString(ws.Key.String())
 		b.WriteByte(':')
-		b.WriteString(strconv.FormatInt(ws.LastViewedAt.Unix(), 36))
+		b.WriteString(strconv.FormatInt(ws.LastViewedAt.UnixNano(), 36))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(int64(ws.ViewOffset), 36))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(int64(ws.Duration), 36))
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(ws.ViewCount))
 		b.WriteByte(',')
 	}
 	return b.String()

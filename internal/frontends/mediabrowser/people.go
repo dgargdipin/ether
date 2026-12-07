@@ -334,6 +334,16 @@ func personTypesOnly(q frontend.ItemQuery) (only bool, excluded bool) {
 	return true, personExcluded(q)
 }
 
+func (i *instance) peopleQuery(r *http.Request, v *frontend.Viewer, term string, limit int) frontend.PeopleQuery {
+	q := frontend.PeopleQuery{ViewID: facetView(r), Query: term, Limit: limit}
+	if shelf, personal := i.personalFacetShelf(r, v); personal {
+		// A personal view names an authorized row, so query its keys.
+		q.ViewID = ""
+		q.ItemKeys = personalShelfKeys(shelf)
+	}
+	return q
+}
+
 func (i *instance) personSearchHints(r *http.Request, v *frontend.Viewer, term string, offset, limit int) ([]any, int, error) {
 	reader, ok := i.host.Experience.(frontend.PeopleReader)
 	if !ok {
@@ -347,7 +357,7 @@ func (i *instance) personSearchHints(r *http.Request, v *frontend.Viewer, term s
 	if limit <= 0 {
 		limit = 50
 	}
-	people, err := reader.People(r.Context(), v, device(r), frontend.PeopleQuery{Query: term, Limit: min(offset+limit, 100)})
+	people, err := reader.People(r.Context(), v, device(r), i.peopleQuery(r, v, term, min(offset+limit, 100)))
 	if err != nil {
 		return nil, 0, err
 	}

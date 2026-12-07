@@ -105,7 +105,7 @@ func (m *Manager) ReplaceLostOriginal(ctx context.Context, id, revision string, 
 		next.Info, next.Source, next.Resolution = g.infoSnapshot(), g.src, res
 		next.Origin = sourceOrigin(g.src, res.Release)
 		next.SourceIndexer = res.Release.Indexer
-		next.SegmentStart = segmentStart(s.title, res.Release, next.Info.Duration)
+		next.SegmentStart = segmentStart(s.title, res.Release, g.src, next.Info.Duration)
 		next.RequiresRemux = false
 		oldDuration, duration := before.Info.Duration, next.Info.Duration
 		if next.Info.Estimated || oldDuration <= 0 || duration <= 0 ||
@@ -146,6 +146,7 @@ func (m *Manager) ReplaceLostOriginal(ctx context.Context, id, revision string, 
 	}
 	g := winner
 	winner = nil
+	g.historyReason, g.historyFailover = "Provider lost "+releaseLabel(old.res.Release), true
 	s.cur = g
 	s.originalRevision = newRevision
 	s.requiresRemux = false

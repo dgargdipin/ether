@@ -162,15 +162,7 @@ func (s *Service) Started(ctx context.Context, play core.PrerollPlay) {
 		s.mu.Unlock()
 		return
 	}
-	s.mu.Lock()
-	due := now.Sub(s.lastPrune) > time.Hour
-	if due {
-		s.lastPrune = now
-	}
-	s.mu.Unlock()
-	if due {
-		_ = s.Prune(ctx)
-	}
+
 }
 
 func clip(s string, n int) string {

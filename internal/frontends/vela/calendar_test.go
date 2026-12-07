@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,8 +20,19 @@ type velaCalendarMirror struct {
 	entries []catalog.ScheduleEntry
 }
 
-func (m velaCalendarMirror) CalendarWindow(context.Context, time.Time, time.Time, int, bool) ([]catalog.ScheduleEntry, error) {
-	return m.entries, nil
+func (m velaCalendarMirror) CalendarWindow(_ context.Context, _, _ time.Time, _ int, _ bool, selectTitles func([]frontend.Title) ([]frontend.Title, error)) ([]catalog.ScheduleEntry, error) {
+	titles := make([]frontend.Title, 0, len(m.entries))
+	byKey := map[frontend.RatingKey]catalog.ScheduleEntry{}
+	for _, e := range m.entries {
+		titles = append(titles, e.Title)
+		byKey[e.Title.Key] = e
+	}
+	selected, err := selectTitles(titles)
+	var entries []catalog.ScheduleEntry
+	for _, title := range selected {
+		entries = append(entries, byKey[title.Key])
+	}
+	return entries, err
 }
 
 func (velaCalendarMirror) CalendarTrendingKeys(context.Context) []frontend.RatingKey {
@@ -102,6 +114,11 @@ func TestVelaCalendar(t *testing.T) {
 	w := reasons(path, "watching", "pick", "favorite")
 	if w.Header().Get("Cache-Control") != "private, max-age=0, must-revalidate" || w.Header().Get("ETag") == "" {
 		t.Fatalf("calendar cache headers: %v", w.Header())
+	}
+	for _, phase := range []string{"db", "viewer", "query", "candidates", "interest", "hydrate", "visibility", "events", "cards", "encode", "total"} {
+		if !strings.Contains(w.Result().Header.Get("Server-Timing"), phase+";dur=") {
+			t.Fatalf("missing %s timing: %v", phase, w.Result().Header)
+		}
 	}
 	r := httptest.NewRequest(http.MethodGet, path, nil)
 	r.Header.Set("Authorization", "Bearer tok-1")

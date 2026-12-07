@@ -245,9 +245,7 @@ func (a *App) storeProgress(p store.Progress) {
 }
 
 // checkRestoredIntegrity checks a database restored at this start before
-// anything uses it, for the restore report. Other starts check later, off
-// the startup path (checkIntegrityLater): a full read of a large database
-// takes seconds.
+// anything uses it, for the restore report. Routine checks run during scheduled maintenance.
 func (a *App) checkRestoredIntegrity(ctx context.Context) error {
 	if !a.restoreApplied() || store.DialectOf(a.db) == store.Postgres {
 		return nil
@@ -322,33 +320,6 @@ func (a *App) revokeRestoredOwnerAPI(ctx context.Context) error {
 		a.log.Info("restore: owner API tokens revoked; create new ones in the console", "tokens", n)
 	}
 	return nil
-}
-
-// integrityDelay is how long after start the routine check waits, so it
-// does not compete with startup work.
-const integrityDelay = 2 * time.Minute
-
-// checkIntegrityLater runs the start's integrity check once the server has
-// settled (SQLite only; a restored database was checked already).
-func (a *App) checkIntegrityLater(ctx context.Context) {
-	if store.DialectOf(a.db) == store.Postgres || a.integrity.Load() != nil {
-		return
-	}
-	t := time.NewTimer(integrityDelay)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return
-	case <-t.C:
-	}
-	res, err := store.QuickCheck(ctx, a.db)
-	if err != nil {
-		if ctx.Err() == nil {
-			a.log.Warn("database integrity check could not run", "err", err)
-		}
-		return
-	}
-	a.recordIntegrity(res)
 }
 
 // recordIntegrity keeps a check's result for the console and logs damage

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -237,6 +239,11 @@ func enabledIDs(store *config.Store) []string {
 // or disappearing from Prowlarr, disables that indexer so it is not used.
 // A manual indexer and a later re-tag are picked up without deleting rows.
 func TestProwlarrTagSyncStopsUntaggedAndRemoved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sources.json")
+	if err := os.WriteFile(path, []byte(`{"indexers":[{"id":"mounted","url":"https://indexer.example.com","protocol":"torrent","timeoutSeconds":75}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(config.SourcesFileEnv, path)
 	body := `[{"id":4,"name":"News","enable":true,"protocol":"usenet","tags":[1]},{"id":5,"name":"Other","enable":true,"protocol":"usenet","tags":[2]}]`
 	status := http.StatusOK
 	a, store, url := prowlarrTestApp(t, &body, &status, "")
@@ -252,7 +259,7 @@ func TestProwlarrTagSyncStopsUntaggedAndRemoved(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("import code=%d body=%s", w.Code, w.Body.String())
 	}
-	if got := enabledIDs(store); !slices.Equal(got, []string{"manual-1", prefix + "4"}) {
+	if got := enabledIDs(store); !slices.Equal(got, []string{"manual-1", prefix + "4", "mounted"}) {
 		t.Fatalf("enabled=%v", got)
 	}
 	if saved := store.Get().Prowlarr.Tags; !slices.Equal(saved, []int{1}) || store.Get().Prowlarr.APIKey != "k" {
@@ -273,7 +280,7 @@ func TestProwlarrTagSyncStopsUntaggedAndRemoved(t *testing.T) {
 	if out.Stopped != 1 {
 		t.Fatalf("stopped=%d body=%s", out.Stopped, w.Body.String())
 	}
-	if got := enabledIDs(store); !slices.Equal(got, []string{"manual-1", prefix + "9"}) {
+	if got := enabledIDs(store); !slices.Equal(got, []string{"manual-1", prefix + "9", "mounted"}) {
 		t.Fatalf("after removal enabled=%v all=%v", got, storedIDs(store))
 	}
 	disabled := false
@@ -291,8 +298,13 @@ func TestProwlarrTagSyncStopsUntaggedAndRemoved(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("retag code=%d body=%s", w.Code, w.Body.String())
 	}
-	if got := enabledIDs(store); !slices.Equal(got, []string{"manual-1", prefix + "4", prefix + "9"}) {
+	if got := enabledIDs(store); !slices.Equal(got, []string{"manual-1", prefix + "4", prefix + "9", "mounted"}) {
 		t.Fatalf("after retag enabled=%v", got)
+	}
+	for _, ix := range store.Get().Indexers {
+		if ix.ID == "mounted" && (ix.ProwlarrImport != nil || ix.TimeoutSeconds != 75) {
+			t.Fatal("Prowlarr changed the mounted indexer")
+		}
 	}
 }
 
@@ -524,7 +536,7 @@ func TestProwlarrEnvironmentKeyIsLinkedWithoutSavingIt(t *testing.T) {
 		t.Fatalf("import returned %d", w.Code)
 	}
 
-	cfg := store.Get()
+	cfg := store.Read()
 	if len(cfg.Indexers) != 1 || cfg.Indexers[0].APIKey != "" {
 		t.Fatal("import copied the connection secret into an indexer setting")
 	}
@@ -536,5 +548,60 @@ func TestProwlarrEnvironmentKeyIsLinkedWithoutSavingIt(t *testing.T) {
 	moved.URL = "https://different.example.com/4"
 	if cfg.IndexerWithProwlarrKey(moved).APIKey != "" {
 		t.Fatal("the connection credential followed an unrelated URL")
+	}
+}
+
+func TestProwlarrUnlimitedDailyLimitPropagatesAndKeepsOwnerOverrides(t *testing.T) {
+	body := `[{"id":4,"name":"Slug","enable":true,"protocol":"usenet"},{"id":5,"name":"Geek","enable":true,"protocol":"usenet"}]`
+	status := http.StatusOK
+	a, store, url := prowlarrTestApp(t, &body, &status, "")
+	cfg := config.Prowlarr{URL: url, APIKey: "k", UnlimitedDailyLimit: true}
+	if w := postProwlarrConfig(t, a, cfg, true); w.Code != http.StatusOK {
+		t.Fatalf("import code=%d body=%s", w.Code, w.Body.String())
+	}
+	prefix := newznab.ProwlarrIDPrefix(cfg)
+	for _, ix := range store.Get().Indexers {
+		if !ix.UnlimitedDailyLimit || ix.ProwlarrImport == nil || !ix.ProwlarrImport.UnlimitedDailyLimit {
+			t.Fatalf("expected synced unlimited indexer, got %+v (import=%+v)", ix, ix.ProwlarrImport)
+		}
+	}
+	// Switch Prowlarr connection back to unknown, but override Slug to stay unlimited.
+	cfg.UnlimitedDailyLimit = false
+	if w := postProwlarrConfig(t, a, cfg, true); w.Code != http.StatusOK {
+		t.Fatalf("resync to unknown code=%d body=%s", w.Code, w.Body.String())
+	}
+	if err := store.Update(func(c *config.Config) error {
+		for i := range c.Indexers {
+			if c.Indexers[i].ID == prefix+"4" {
+				c.Indexers[i].UnlimitedDailyLimit = true
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := postProwlarrConfig(t, a, cfg, true); w.Code != http.StatusOK {
+		t.Fatalf("resync after override code=%d body=%s", w.Code, w.Body.String())
+	}
+	got := map[string]config.Indexer{}
+	for _, ix := range store.Get().Indexers {
+		got[ix.ID] = ix
+	}
+	if !got[prefix+"4"].UnlimitedDailyLimit || got[prefix+"4"].ProwlarrImport.UnlimitedDailyLimit {
+		t.Fatalf("owner unlimited override lost or provenance wrong: %+v (import=%+v)", got[prefix+"4"], got[prefix+"4"].ProwlarrImport)
+	}
+	if got[prefix+"5"].UnlimitedDailyLimit {
+		t.Fatalf("untouched indexer kept unlimited after connection cleared it: %+v", got[prefix+"5"])
+	}
+
+	// Conflicting UnlimitedDailyLimit + DailyLimit > 0 is rejected.
+	bad := config.Prowlarr{URL: url, APIKey: "k", DailyLimit: 50, UnlimitedDailyLimit: true}
+	if w := postProwlarrConfig(t, a, bad, true); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad prowlarr config code=%d, want 400", w.Code)
+	}
+	badCfg := store.Read()
+	badCfg.Prowlarr = bad
+	if errs := admin.ValidateConfigSections(badCfg, []string{"prowlarr"}); len(errs) == 0 {
+		t.Fatal("ValidateConfigSections accepted conflicting prowlarr dailyLimit + unlimitedDailyLimit")
 	}
 }

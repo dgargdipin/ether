@@ -136,7 +136,6 @@ function planTurn(prompt: string): PlannedTurn {
               id: "draft",
               name: "Family Movie Night",
               number: "14",
-              enabled: true,
               timezone: "America/Toronto",
               kind: "virtual",
               favorite: false,
@@ -312,10 +311,23 @@ function streamChunks(messageId: string, plan: PlannedTurn): string[] {
 /** "Describe a collection": the drafts a model would try for these asks. */
 function describeSpec(prompts: string[], mediaType: string): CollectionSpec {
   const ask = prompts.join(" ").toLowerCase();
+  const childAudience = /\b(family|kids|children|grandkids|grandchildren)\b/.test(ask);
   const genres = GENRES.filter(
     (g) => ask.includes(g.toLowerCase()) || (g === "Science Fiction" && /sci-?fi/.test(ask)),
   );
-  const rules: Rule[] = genres.length ? [{ field: "genre", op: "in", value: genres }] : [];
+  const selectedGenres = childAudience ? ["Animation", "Family"] : genres;
+  const rules: Rule[] = selectedGenres.length
+    ? [{ field: "genre", op: "in", value: selectedGenres }]
+    : [];
+  if (childAudience) {
+    rules.push({
+      field: "contentRating",
+      op: "in",
+      value: /\b(?:ages? |children )?[0-6][- ]years?[- ]old|\bages? [0-6]\b/.test(ask)
+        ? ["G"]
+        : ["G", "PG"],
+    });
+  }
   const years = /(\d{4})\s*(?:to|-|–|and|through)\s*(\d{4})/.exec(ask);
   const decade = /(19|20)(\d)0s/.exec(ask) ?? /\b(\d)0s\b/.exec(ask);
   if (years)
@@ -342,10 +354,12 @@ function describeSpec(prompts: string[], mediaType: string): CollectionSpec {
           ? "show"
           : "movie",
     rules,
+    exclude: childAudience
+      ? [{ field: "genre", op: "in", value: ["Reality", "Talk", "News", "Soap"] }]
+      : [],
     sort: ranked ? "rating" : "popularity",
     sortDesc: true,
     limit: top ? Number(top[1]) : 50,
-    enabled: true,
   });
 }
 

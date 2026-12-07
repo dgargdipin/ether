@@ -196,36 +196,53 @@ func TestIntegrationMatroskaTailResumeAudioOutlastsVideo(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := core.Decision{Kind: core.DecisionRemux, Container: ContainerMatroska, VideoCopy: true, AudioCopy: true, AudioStream: 1}
-	hs, err := e.m.StartHLS(t.Context(), core.HLSRequest{
-		SessionID: "tail-audio",
-		InputURL:  e.url("tail-audio.mkv"),
-		Info:      *info,
-		Decision:  d,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fetch(t, hs, 0)
-	if err := hs.SwapInput(t.Context(), e.url("tail-audio.mkv"), *info, 8*time.Second); err != nil {
-		t.Fatal(err)
-	}
-	// Resume near the end of the video stream (segment 2, 8s) and walk through
-	// the trailing audio-only segments (segments 4 and 5, 16..24s) to the end.
-	joined := fetch(t, hs, InitSegment)
-	for n := 2; n < 6; n++ {
-		b := fetch(t, hs, n)
-		if len(b) < 4 || string(b[:4]) != "\x1f\x43\xb6\x75" {
-			t.Fatalf("segment %d is not a Matroska Cluster", n)
-		}
-		joined = append(joined, b...)
-	}
-	path := e.writeTemp(t, "tail-resume.mkv", joined)
-	streams := e.probeFile(t, path)
-	if got := startTime(t, streams, "video"); math.Abs(got-18) > 1.1 {
-		t.Fatalf("tail resume video starts %.3f, want 18.000", got)
-	}
-	if got := startTime(t, streams, "audio"); math.Abs(got-18) > 1.1 {
-		t.Fatalf("tail resume audio starts %.3f, want 18.000", got)
+	for _, tc := range []struct {
+		name string
+		lazy bool
+	}{{"before-measurement", true}, {"after-opening", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			hs, err := e.m.StartHLS(t.Context(), core.HLSRequest{
+				SessionID: "tail-audio-" + tc.name,
+				LazyStart: tc.lazy,
+				InputURL:  e.url("tail-audio.mkv"),
+				Info:      *info,
+				Decision:  d,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hs.Close()
+			if !tc.lazy {
+				fetch(t, hs, 0)
+			}
+			if err := hs.SwapInput(t.Context(), e.url("tail-audio.mkv"), *info, 8*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			// Resume near the end of the video stream (segment 2, 8s).
+			// The final measured segment carries the trailing audio.
+			// Fetch before asking for init so its wait cannot give the collector
+			// a head start. A lazy session has no measured cuts before the swap.
+			first := fetch(t, hs, 2)
+			joined := fetch(t, hs, InitSegment)
+			for _, b := range [][]byte{first, fetch(t, hs, 3)} {
+				if len(b) < 4 || string(b[:4]) != "\x1f\x43\xb6\x75" {
+					t.Fatal("expected a Matroska Cluster")
+				}
+				joined = append(joined, b...)
+			}
+			path := e.writeTemp(t, "tail-resume-"+tc.name+".mkv", joined)
+			audioFrames := e.frameTimes(t, path, "a:0")
+			if len(audioFrames) == 0 || audioFrames[len(audioFrames)-1] < 33.95 {
+				t.Fatal("the final measured segment dropped the audio tail")
+			}
+			streams := e.probeFile(t, path)
+			if got := startTime(t, streams, "video"); math.Abs(got-18) > 1.1 {
+				t.Fatalf("tail resume video starts %.3f, want 18.000", got)
+			}
+			if got := startTime(t, streams, "audio"); math.Abs(got-18) > 1.1 {
+				t.Fatalf("tail resume audio starts %.3f, want 18.000", got)
+			}
+		})
 	}
 }
 

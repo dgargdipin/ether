@@ -20,6 +20,7 @@ var (
 func (a *App) initStreamSources(inner core.Indexer) *adapters.StreamSources {
 	ss := adapters.NewStreamSources(inner)
 	ss.SetManualSource(a.catalog.ManualSource)
+	ss.SetArrFiles(a.arrLocalReleases, a.prepareArrFile, a.openArrFile)
 	a.closers = append(a.closers, a.manualFileBrowser.close)
 	ss.SetClientIdentity(func() config.ClientIdentity {
 		if a.cfg == nil {
@@ -64,7 +65,7 @@ func (a *App) invalidatePluginSourceCaches() {
 	if a.resolver == nil || a.cfg == nil {
 		return
 	}
-	cfg := a.withAddonIndexers(admin.RuntimeSourceConfig(a.cfg.Get()))
+	cfg := a.withAddonIndexers(admin.RuntimeSourceConfig(a.cfg.Read()))
 	bump := cfg
 	bump.Debrid.CachedOnly = !cfg.Debrid.CachedOnly
 	a.resolver.UpdateConfig(bump)

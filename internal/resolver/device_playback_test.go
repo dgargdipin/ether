@@ -202,7 +202,7 @@ func TestDevicePlaybackPreferenceSeparatesDeviceLimitsFromQualityRules(t *testin
 		{rel: releases[0], videoPenalty: penalties[0]},
 		{rel: releases[1], videoPenalty: penalties[1]},
 		{rel: releases[2], videoPenalty: penalties[2]},
-	}, "prefer", "", false, nil)
+	}, "prefer", "", false, nil, false)
 	if got := []string{ordered[0].rel.ID, ordered[1].rel.ID, ordered[2].rel.ID}; got[0] != "1080p" || got[1] != "720p" || got[2] != "4k" {
 		t.Fatalf("device-ranked releases = %v; want [1080p 720p 4k]", got)
 	}

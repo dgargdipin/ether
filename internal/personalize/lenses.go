@@ -704,7 +704,7 @@ func (b *builder) genOccasions() []*candRow {
 	for _, e := range liked {
 		if m := minutes(&e.Title); m > 0 {
 			known++
-			if m <= shortMovieMinutes {
+			if m < shortMovieMinutes {
 				short++
 			}
 		}
@@ -722,7 +722,7 @@ func (b *builder) genOccasions() []*candRow {
 		occasion(occasionShort, "Under 100 Minutes", reason, src,
 			func(t *core.Title) bool {
 				m := minutes(t)
-				return m > 0 && m <= shortMovieMinutes && weightedRating(t) >= 6.3
+				return m > 0 && m < shortMovieMinutes && weightedRating(t) >= 6.3
 			},
 			func(t *core.Title) string { return runtimePhrase(t) })
 	}

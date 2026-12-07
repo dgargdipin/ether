@@ -204,6 +204,9 @@ func (s *Service) pagedSeason(ctx context.Context, v *core.User, key core.Rating
 		return core.Page{Items: []core.Title{}}, true, nil
 	}
 	aired, ok, err := s.d.SeasonEpisodes(ctx, v, key, *q.Season, q.Offset, q.Limit)
+	if errors.Is(err, core.ErrNotAvailable) {
+		return core.Page{}, true, err
+	}
 	if err != nil {
 		// A failed season page stays empty. Falling through would list the
 		// show and can paint another season under this one.

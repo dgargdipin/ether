@@ -130,7 +130,7 @@ func TestAndroidLiftRequiresDeviceCondition(t *testing.T) {
 	qViewer := base
 	qViewer.Rules = []config.QualityRule{{ID: "r_v7", Viewers: []int64{7}, Profile: "4K"}}
 	dViewer := decideProfile(qViewer, androidPhone(false), &core.User{ID: 7}, playTarget{media: core.MediaMovie, titled: true})
-	if dViewer.profile.Name != "4K" || dViewer.profile.MaxHeight != 2160 || dViewer.caps.MaxHeight != 1080 || dViewer.effect.lifted != 0 {
+	if dViewer.profile.Name != "4K" || dViewer.profile.ConfiguredMaxHeight != 2160 || dViewer.profile.MaxHeight != 1080 || dViewer.caps.MaxHeight != 1080 || dViewer.effect.lifted != 0 {
 		t.Fatalf("viewer rule should not lift Android ceiling: profile=%+v lifted=%d", dViewer.profile, dViewer.effect.lifted)
 	}
 

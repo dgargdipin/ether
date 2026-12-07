@@ -46,7 +46,7 @@ func (a *App) adoptMountedCache(cfg config.Config) config.Config {
 		a.log.Warn("cache: could not adopt the /cache volume", "err", err)
 		return cfg
 	}
-	next := a.cfg.Get()
+	next := a.cfg.Read()
 	next.Cache = next.EffectiveCache()
 	return next
 }

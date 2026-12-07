@@ -118,6 +118,14 @@ protocol code.
 | Host to Ether | 85, 86, 87 | Error text, block request (LBA and count u32), peak native RSS bytes (u64) at shutdown |
 | Host to Ether | 88–8b | Virtual file open (relative path), read (handle u32, offset u64, count u32), close (handle u32), directory listing (relative path) |
 
+The NAV stream also carries host events for menu controls (event `0xfffe`)
+and menu input results (event `0xfffd`). Menu control flags include Top Menu
+present (bit 0), Popup Menu dispatch available (bit 1), Top Menu masked (bit 3),
+and Popup Menu masked (bit 4). The menu input result parameter packs the
+libbluray key in the upper bits and the result in the low byte (0 dispatched,
+1 masked, 2 unavailable, 3 rejected). Authored navigation events and overlay
+updates confirm whether the input opened a menu.
+
 Virtual open returns a handle u32 and file size u64. Directory listing returns
 a success byte followed by NUL-terminated names. Failed lookups return an
 empty payload. Overlay draw operations are accumulated until a flush. The

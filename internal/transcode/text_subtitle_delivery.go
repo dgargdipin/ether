@@ -34,6 +34,12 @@ func (s *Session) ServeTextSubtitlePlaylist(w http.ResponseWriter, r *http.Reque
 		http.NotFound(w, r)
 		return
 	}
+	if s.measuredMKV {
+		if err := s.awaitLiveTarget(r.Context(), 0); err != nil {
+			http.Error(w, "subtitle timeline unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
 	s.mu.Lock()
 	lines := strings.Split(string(s.renderPlaylistLocked(0)), "\n")
 	s.mu.Unlock()

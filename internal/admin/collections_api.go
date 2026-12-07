@@ -73,7 +73,9 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 	api("GET /api/collections/{id}", h.handleGetCollection)
 	api("PUT /api/collections/{id}", h.handleUpdateCollection)
 	api("DELETE /api/collections/{id}", h.handleDeleteCollection)
+	api("POST /api/collections/{id}/reset", h.handleResetEtherCollection)
 	api("POST /api/collections/{id}/rebuild", h.handleRebuildCollection)
+	api("GET /api/collections/{id}/rebuild", h.handleCollectionRebuildStatus)
 	mux.HandleFunc("GET /api/collections/{id}/artwork", h.handleCollectionArtwork)
 
 	api("POST /api/catalog/visibility/preview", h.handleVisibilityPreview)
@@ -108,7 +110,15 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 // collectionView is a spec plus browser-loadable artwork.
 type collectionView struct {
 	core.CollectionSpec
-	ArtworkURL string `json:"artworkUrl,omitempty"`
+	ArtworkURL   string                  `json:"artworkUrl,omitempty"`
+	VisibleCount *collectionVisibleCount `json:"visibleCount,omitempty"`
+}
+
+type collectionVisibleCount struct {
+	Viewer  int64          `json:"viewer"`
+	Name    string         `json:"name"`
+	Library core.LibraryID `json:"library"`
+	Count   int            `json:"count"`
 }
 
 func viewOf(s core.CollectionSpec) collectionView {
@@ -167,7 +177,7 @@ func encodableRules(rules []core.CollectionRule, warnings []string) ([]core.Coll
 // decodeSpec reads a CollectionSpec, tolerating fields the server owns
 // (id, itemCount, artworkUrl…) that the UI sends back unchanged.
 func decodeSpec(r *http.Request) (core.CollectionSpec, error) {
-	var s core.CollectionSpec
+	s := core.CollectionSpec{BrowseInApps: true}
 	if r.Body == nil {
 		return s, errBadJSON
 	}
@@ -211,7 +221,42 @@ func (h *Handler) handleGetCollection(w http.ResponseWriter, r *http.Request) {
 		h.writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, viewOf(*s))
+	view := viewOf(*s)
+	if raw := r.URL.Query().Get("viewer"); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			writeValidationError(w, []FieldError{{Field: "viewer", Message: "Choose a viewer"}})
+			return
+		}
+		viewer, ok := h.previewViewer(w, r, id)
+		if !ok {
+			return
+		}
+		library := core.CanonicalLibraryForTitle(core.MediaType(s.MediaType))
+		if raw := r.URL.Query().Get("library"); raw != "" {
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || id <= 0 {
+				writeValidationError(w, []FieldError{{Field: "library", Message: "Choose a library"}})
+				return
+			}
+			library = core.LibraryID(id)
+		}
+		if h.deps.CollectionViewerCount == nil || library == 0 {
+			h.writeServiceError(w, core.ErrNotAvailable)
+			return
+		}
+		count, err := h.deps.CollectionViewerCount(r.Context(), viewer, library, *s)
+		if err != nil {
+			h.writeServiceError(w, err)
+			return
+		}
+		name := viewer.Title
+		if name == "" {
+			name = viewer.Username
+		}
+		view.VisibleCount = &collectionVisibleCount{Viewer: viewer.ID, Name: name, Library: library, Count: count}
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (h *Handler) invalidateOwnerRows() {
@@ -251,6 +296,23 @@ func (h *Handler) handleUpdateCollection(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, viewOf(*s))
 }
 
+func (h *Handler) handleResetEtherCollection(w http.ResponseWriter, r *http.Request) {
+	resetter, ok := h.deps.Collections.(interface {
+		ResetEtherRow(context.Context, string) (*core.CollectionSpec, error)
+	})
+	if !ok {
+		h.writeServiceError(w, core.ErrNotFound)
+		return
+	}
+	spec, err := resetter.ResetEtherRow(r.Context(), r.PathValue("id"))
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	h.invalidateOwnerRows()
+	writeJSON(w, http.StatusOK, viewOf(*spec))
+}
+
 func (h *Handler) handleDeleteCollection(w http.ResponseWriter, r *http.Request) {
 	if err := h.deps.Collections.DeleteSpec(r.Context(), r.PathValue("id")); err != nil {
 		h.writeServiceError(w, err)
@@ -279,7 +341,7 @@ func (h *Handler) handleBulkCollections(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	switch req.Action {
-	case "delete", "publish", "unpublish", "rebuild":
+	case "delete", "rebuild":
 	default:
 		writeError(w, http.StatusBadRequest, "invalid_action", "unknown collection action")
 		return
@@ -331,10 +393,12 @@ func (h *Handler) bulkCollectionReason(err error) string {
 
 // previewResponse is the contract shape: TitleCards, not titles.
 type previewResponse struct {
-	Total    int         `json:"total"`
-	Items    []TitleCard `json:"items"`
-	Warnings []string    `json:"warnings"`
-	TookMs   int64       `json:"tookMs"`
+	Total           int                             `json:"total"`
+	MatchedTotal    int                             `json:"matchedTotal,omitempty"`
+	PopularityRange *core.CollectionPopularityRange `json:"popularityRange,omitempty"`
+	Items           []TitleCard                     `json:"items"`
+	Warnings        []string                        `json:"warnings"`
+	TookMs          int64                           `json:"tookMs"`
 }
 
 func (h *Handler) handlePreviewCollection(w http.ResponseWriter, r *http.Request) {
@@ -363,17 +427,7 @@ func (h *Handler) handlePreviewCollection(w http.ResponseWriter, r *http.Request
 	if took == 0 {
 		took = time.Since(started).Milliseconds()
 	}
-	writeJSON(w, http.StatusOK, previewResponse{Total: p.Total, Items: cardsFor(p.Items), Warnings: warnings, TookMs: took})
-}
-
-func (h *Handler) handleRebuildCollection(w http.ResponseWriter, r *http.Request) {
-	s, err := h.deps.Collections.Rebuild(r.Context(), r.PathValue("id"))
-	if err != nil {
-		h.writeServiceError(w, err)
-		return
-	}
-	h.invalidateOwnerRows()
-	writeJSON(w, http.StatusOK, map[string]any{"itemCount": s.ItemCount, "lastBuiltAt": s.LastBuiltAt, "warnings": s.Warnings})
+	writeJSON(w, http.StatusOK, previewResponse{Total: p.Total, MatchedTotal: p.MatchedTotal, PopularityRange: p.PopularityRange, Items: cardsFor(p.Items), Warnings: warnings, TookMs: took})
 }
 
 func (h *Handler) handleCollectionTemplates(w http.ResponseWriter, r *http.Request) {

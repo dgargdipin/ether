@@ -21,14 +21,15 @@ type Taste struct {
 	BuiltAt    time.Time
 	Confidence float64 // 0..1
 
-	Genre     map[string]float64 // -1..1
-	Keyword   map[string]float64
-	Person    map[int64]float64
-	People    map[int64]personInfo
-	Decade    map[int]float64
-	Language  map[string]float64
-	Franchise map[int64]float64
-	Studio    map[string]float64
+	Genre              map[string]float64 // -1..1
+	Keyword            map[string]float64
+	Person             map[int64]float64
+	People             map[int64]personInfo
+	Decade             map[int]float64
+	Language           map[string]float64
+	preferredLanguages map[string]bool
+	Franchise          map[int64]float64
+	Studio             map[string]float64
 
 	// Evidence is the per-title evidence the model was built from, by
 	// descending |weight|.
@@ -437,6 +438,7 @@ func buildTaste(in tasteInput) *Taste {
 	ts.Habits = habitsFrom(views, in, ts.Evidence)
 	ts.learnContext(views, in.titles)
 	ts.learnDeviceContext(in.plays, in.titles)
+	ts.preferredLanguages = preferredLanguageSet(in.overrides)
 	ts.applyOverrides(in.overrides)
 	return ts
 }
@@ -533,8 +535,12 @@ func normalize[K comparable](m map[K]float64, floor float64) {
 
 // applyOverrides sets owner corrections on top of the learned weights.
 func (ts *Taste) applyOverrides(os []core.TasteOverride) {
-	ts.Overrides = append([]core.TasteOverride{}, os...)
+	ts.Overrides = []core.TasteOverride{}
 	for _, o := range os {
+		if o.Kind == preferredLanguageKind {
+			continue
+		}
+		ts.Overrides = append(ts.Overrides, o)
 		w := clamp(o.Weight, -1, 1)
 		switch o.Kind {
 		case "genre":
@@ -612,7 +618,7 @@ type fitPart struct {
 // explains the strongest positive reason.
 //
 //	fit = 0.40·genre + 0.15·keywords + 0.25·people + 0.08·decade
-//	    + language (±0.07, see languageFit) + 0.05·franchise
+//	    + learned and preferred language (see languageFit) + 0.05·franchise
 //
 // A genre weighted -0.6 or below (usually an owner override) vetoes the
 // title: its fit is capped at 0 and pushed down by 0.4×that weight.
@@ -726,6 +732,9 @@ func (ts *Taste) Fit(t *core.Title) (float64, string) {
 	}
 	if t.Language != "" {
 		parts = append(parts, fitPart{ts.languageFit(t.Language), ""})
+		if ts.preferredLanguages[strings.ToLower(t.Language)] {
+			parts = append(parts, fitPart{0.16, ""})
+		}
 	}
 	if t.CollectionID != 0 {
 		w := ts.Franchise[t.CollectionID]

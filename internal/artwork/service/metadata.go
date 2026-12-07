@@ -394,13 +394,13 @@ func (q *MetadataQueue) Get(ctx context.Context, req frontend.ArtworkRequest, im
 	}
 	key := artworkMetadataKey(req, img)
 	stored, have := q.stored(ctx, req, key)
-	if have && stored.thumbhash != "" {
-		return applyArtworkMetadata(img, stored)
-	}
-	q.enqueue(req, img, key)
 	if have {
 		img = applyArtworkMetadata(img, stored)
 	}
+	if stored.thumbhash != "" || frontend.StoredArtwork(ctx) {
+		return img
+	}
+	q.enqueue(req, img, key)
 	wait, ok := synchronousArtworkWait(ctx)
 	if !ok {
 		return img

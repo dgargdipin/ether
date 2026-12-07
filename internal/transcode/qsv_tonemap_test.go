@@ -16,6 +16,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func newQSVToneMapCache(r Runner, ffmpeg, ffprobe, dir string, encoders map[string]bool) *qsvToneMapCache {
+	return &qsvToneMapCache{newDecodeProbeCache(r, ffmpeg, ffprobe, dir, encoders)}
+}
+
 type staticQSVToneMapper struct {
 	m qsvToneMapMethod
 }
@@ -70,6 +74,17 @@ func TestQSVHardwareToneMapArgsVPPAndOpenCL(t *testing.T) {
 		mustNotContain(t, args, "-init_hw_device", "tonemap_opencl=", "tonemapx=", "zscale=", "hwdownload")
 	})
 
+	t.Run("cold calibration honors CPU admission", func(t *testing.T) {
+		s := baseSpec(info, dec)
+		s.Accel = hw
+		s.Features = qsvHDRTestFeatures(staticQSVToneMapper{m: qsvToneMapVPP})
+		choice := (vaapiSpeedResult{}).choose(720, false, 0, 0)
+		s.vaapiToneDecision = &choice
+		args := buildArgs(s)
+		mustContain(t, args, "tonemapx=", "-c:v h264_qsv")
+		mustNotContain(t, args, "vpp_qsv=", "tonemap_opencl=")
+	})
+
 	t.Run("vaapi_opencl_qsv_interop", func(t *testing.T) {
 		s := baseSpec(info, dec)
 		s.Accel = hw
@@ -113,8 +128,8 @@ func TestQSVHardwareToneMapDolbyVisionProfile5KeepsCPURPU(t *testing.T) {
 }
 
 func TestQSVToneMapLazyValidationFallbackAndPersistence(t *testing.T) {
-	const sdrProbeJSON = `{"streams":[{"codec_name":"h264","pix_fmt":"yuv420p","bits_per_raw_sample":"8","color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709"}]}`
-	const untouchedPQJSON = `{"streams":[{"codec_name":"h264","pix_fmt":"yuv420p","bits_per_raw_sample":"8","color_space":"bt2020nc","color_transfer":"smpte2084","color_primaries":"bt2020"}]}`
+	const sdrProbeJSON = `{"streams":[{"codec_name":"h264","pix_fmt":"yuv420p","bits_per_raw_sample":"8","color_range":"tv","color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709"}]}`
+	const untouchedPQJSON = `{"streams":[{"codec_name":"h264","pix_fmt":"yuv420p","bits_per_raw_sample":"8","color_range":"tv","color_space":"bt2020nc","color_transfer":"smpte2084","color_primaries":"bt2020"}]}`
 
 	t.Run("no_eager_probe_on_new_and_persists_vpp", func(t *testing.T) {
 		db := store.OpenTest(t)
@@ -324,4 +339,34 @@ func TestQSVHDRPreservingDownscaleAndHEVCProbe(t *testing.T) {
 		"-profile:v main10",
 	)
 	mustNotContain(t, args, "tonemap", "zscale=", "format=nv12")
+}
+
+func TestWindowsIntelOpenCLToneMapUsesHDR10BaseLayer(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		profile  int
+		compatID int
+		wantGPU  bool
+	}{
+		{name: "HDR10", wantGPU: true},
+		{name: "Dolby Vision 5", profile: 5},
+		{name: "Dolby Vision 8 with HDR10 base", profile: 8, compatID: 1, wantGPU: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			info := mustParse(t, "mkv_hevc_hdr10.json")
+			v := info.Video()
+			v.DolbyVision, v.DolbyVisionProfile, v.DolbyVisionCompatibilityID = tt.profile != 0, tt.profile, tt.compatID
+			s := baseSpec(info, Decide(info, plexWeb, allow(), Policy{}))
+			s.Accel = core.HWAccel{Name: AccelQSV, Encoders: []string{"h264_qsv"}}
+			s.Features = qsvHDRTestFeatures(staticQSVToneMapper{m: qsvToneMapOpenCLUpload})
+			s.SoftwareDecode = true
+			args := buildArgs(s)
+			if tt.wantGPU {
+				mustContain(t, args, "-init_hw_device opencl=ocl:,device_type=gpu,device_vendor=Intel", "hwupload,tonemap_opencl=", "-c:v h264_qsv")
+			} else {
+				mustContain(t, args, "apply_dovi=1")
+				mustNotContain(t, args, "tonemap_opencl=")
+			}
+		})
+	}
 }

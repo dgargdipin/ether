@@ -1,15 +1,18 @@
 package livetv
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +32,19 @@ func (r liveResumeRunner) StartEncoder(context.Context, transcode.EncoderRequest
 	return r.encoder, nil
 }
 
+type frameNotifyingDecoder struct {
+	transcode.Decoder
+	onFrame func()
+}
+
+func (d frameNotifyingDecoder) Next(ctx context.Context) (transcode.RawFrame, error) {
+	frame, err := d.Decoder.Next(ctx)
+	if err == nil {
+		d.onFrame()
+	}
+	return frame, err
+}
+
 // A provider may keep serving its last eight segments throughout an outage.
 // Reopening that playlist must not replay old source PTS. The screen remains
 // until the same live playlist publishes genuinely new media.
@@ -44,11 +60,19 @@ func TestBroadcastStaleLivePlaylistDoesNotReplay(t *testing.T) {
 	if e != nil {
 		t.Skip(e)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	dir := t.TempDir()
 	if out, e := mediaproc.CommandContext(ctx, 2*time.Minute, ff, "-v", "error", "-y", "-f", "lavfi", "-i", "color=red:size=64x36:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "40", "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-g", "120", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_segment_filename", filepath.Join(dir, "seg-%03d.ts"), filepath.Join(dir, "full.m3u8")).CombinedOutput(); e != nil {
 		t.Fatalf("fixture:%v %s", e, out)
+	}
+	segments := make(map[string][]byte)
+	for n := range 10 {
+		name := fmt.Sprintf("seg-%03d.ts", n)
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		segments["/"+name] = data
 	}
 	var advancing atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,7 +88,12 @@ func TestBroadcastStaleLivePlaylistDoesNotReplay(t *testing.T) {
 			}
 			return
 		}
-		http.ServeFile(w, r, filepath.Join(dir, filepath.Base(r.URL.Path)))
+		data, ok := segments[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeContent(w, r, r.URL.Path, time.Time{}, bytes.NewReader(data))
 	}))
 	defer server.Close()
 	manager, e := transcode.New(config.Transcode{FFmpegPath: ff, FFprobePath: fp, TempDir: filepath.Join(dir, "out")}, slog.New(slog.NewTextHandler(io.Discard, nil)), transcode.WithoutHWDetection())
@@ -72,17 +101,22 @@ func TestBroadcastStaleLivePlaylistDoesNotReplay(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer manager.Close()
-	encoder := &broadcastFakeEncoder{}
+	encoder := &broadcastFakeEncoder{updated: make(chan struct{}, 1)}
 	runner := liveResumeRunner{manager, encoder}
 	s := testService(t, Options{})
 	watermark := &providerBroadcastPlanner{}
 	format := smallBroadcastFormat()
 	var attempts atomic.Int64
+	staleDecoded := make(chan struct{})
+	noteStaleFrame := sync.OnceFunc(func() { close(staleDecoded) })
 	plan := broadcastPlan{id: "live-provider", open: func(ctx context.Context) (transcode.Decoder, func(), error) {
-		attempts.Add(1)
+		attempt := attempts.Add(1)
 		d, e := runner.StartDecoder(ctx, transcode.DecoderRequest{InputURL: server.URL + "/index.m3u8", Format: format, Live: true})
 		if e != nil {
 			return nil, nil, e
+		}
+		if attempt > 1 {
+			d = frameNotifyingDecoder{Decoder: d, onFrame: noteStaleFrame}
 		}
 		return &providerBroadcastDecoder{Decoder: d, planner: watermark, sourceID: "provider", ready: func() {}}, nil, nil
 	}}
@@ -94,48 +128,37 @@ func TestBroadcastStaleLivePlaylistDoesNotReplay(t *testing.T) {
 	if _, e = b.addRendition(ctx, "main", core.Decision{}); e != nil {
 		t.Fatal(e)
 	}
-	start := time.Now()
-	b.origin = start
 	b.start()
-	select {
-	case <-time.After(24 * time.Second):
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	frames := encoder.snapshot()
 	last := time.Duration(-1)
 	screen := 0
-	for i, frame := range frames {
+	err := encoder.waitForFrames(ctx, 0, func(frame transcode.RawFrame) bool {
 		if frame.SourcePTSValid {
 			if frame.SourcePTS < last {
-				t.Fatalf("replayed source PTS at tick%d: %s after%s", i, frame.SourcePTS, last)
+				return true
 			}
 			last = frame.SourcePTS
-		} else if i >= 600 {
+			screen = 0
+		} else if last >= time.Second {
 			screen++
 		}
+		return screen >= 60 && attempts.Load() >= 2
+	})
+	if err != nil {
+		t.Fatalf("stale playlist did not hold screen: last=%s screenTicks=%d attempts=%d: %v", last, screen, attempts.Load(), err)
 	}
-	if last < time.Second || screen < 60 || attempts.Load() < 2 {
-		t.Fatalf("stale playlist did not hold screen: last=%s screenTicks=%d attempts=%d", last, screen, attempts.Load())
+	if screen < 60 || attempts.Load() < 2 {
+		t.Fatal("replayed source PTS before the playlist advanced")
+	}
+	select {
+	case <-staleDecoded:
+	case <-ctx.Done():
+		t.Fatalf("replacement never decoded the stale playlist: %v", ctx.Err())
 	}
 	advancing.Store(true)
-	for {
-		frames = encoder.snapshot()
-		newMedia := false
-		for _, frame := range frames {
-			if frame.SourcePTSValid && frame.SourcePTS > last+time.Second {
-				newMedia = true
-				break
-			}
-		}
-		if newMedia {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("new media never resumed:%v", ctx.Err())
-		case <-time.After(100 * time.Millisecond):
-		}
+	if err := encoder.waitForFrames(ctx, 0, func(frame transcode.RawFrame) bool {
+		return frame.SourcePTSValid && frame.SourcePTS > last+time.Second
+	}); err != nil {
+		t.Fatalf("new media never resumed: %v", err)
 	}
 	b.close()
 	last = -1
@@ -147,5 +170,5 @@ func TestBroadcastStaleLivePlaylistDoesNotReplay(t *testing.T) {
 			last = frame.SourcePTS
 		}
 	}
-	t.Logf("continuous live output resumed only on new PTS, attempts=%d elapsed=%s finalPTS=%s", attempts.Load(), time.Since(start), last)
+	t.Logf("continuous live output resumed only on new PTS, attempts=%d finalPTS=%s", attempts.Load(), last)
 }

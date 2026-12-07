@@ -10,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
@@ -33,7 +34,7 @@ func rankedCandidates(hubs []core.Hub, err error) ([]experience.RankedCandidate,
 	}
 	out := make([]experience.RankedCandidate, len(hubs))
 	for i, h := range hubs {
-		out[i] = experience.RankedCandidate{ID: h.ID, PreviewOnFocus: h.PreviewOnFocus, RankedTop10: h.RankedTop10, Purpose: experience.CandidatePurpose(h), Title: h.Title, Type: h.Type, Style: h.Style, Promoted: h.Promoted, Items: h.Items, Collections: h.Collections, More: h.More, Key: h.Key, ItemCount: h.ItemCount, ItemBadges: h.ItemBadges}
+		out[i] = experience.RankedCandidate{ID: h.ID, CollectionEdited: h.CollectionEdited, PreviewOnFocus: h.PreviewOnFocus, RankedTop10: h.RankedTop10, Purpose: experience.CandidatePurpose(h), Title: h.Title, Type: h.Type, Style: h.Style, Promoted: h.Promoted, Items: h.Items, Collections: h.Collections, More: h.More, Key: h.Key, ItemCount: h.ItemCount, ItemBadges: h.ItemBadges}
 	}
 	return out, nil
 }
@@ -50,10 +51,19 @@ func (r appCandidateRanker) Library(ctx context.Context, viewer *core.User, kind
 	if allow == nil {
 		allow = r.fallback
 	}
+	hc := candidateHubContext(sit)
+	var hubs []core.Hub
+	var err error
 	if allow != nil {
-		return rankedCandidates(r.app.personalize.SectionCandidatesWithPolicy(ctx, viewer, kind, candidateHubContext(sit), limit, allow))
+		hubs, err = r.app.personalize.SectionCandidatesWithPolicy(ctx, viewer, kind, hc, limit, allow)
+	} else {
+		hubs, err = r.app.personalize.SectionCandidatesFor(ctx, viewer, kind, hc, limit)
 	}
-	return rankedCandidates(r.app.personalize.SectionCandidatesFor(ctx, viewer, kind, candidateHubContext(sit), limit))
+	if err != nil {
+		return nil, err
+	}
+	utility := r.app.personalize.LibraryUtilityHubs(ctx, viewer, kind, hc, limit, allow)
+	return rankedCandidates(append(utility, hubs...), nil)
 }
 
 type appResumeCandidates struct {
@@ -282,8 +292,20 @@ func (s hubDiscoverySource) Rows(ctx context.Context, viewer *core.User, limit i
 	return rankedCandidates(s.load(ctx, viewer, limit))
 }
 
+type velaHomeLive struct {
+	*livetv.Service
+	liveRowArtwork
+}
+
+func (l velaHomeLive) OnNowN(ctx context.Context, viewer *core.User, now, until time.Time, limit int) ([]livetv.Channel, []livetv.Programme, error) {
+	return l.HomeOnNow(ctx, viewer, now, until, limit)
+}
+
 func (a *App) experienceAdditionalRows(ctx context.Context, req frontend.RowRequest, playlists core.Playlists, visibility experience.Visibility) ([]frontend.Row, error) {
 	composer := experience.AdditionalRows{Visibility: visibility, Restricted: a.safety.Restricted, Now: time.Now}
+	if sit, ok := ctx.Value(experienceSituationKey{}).(core.HomeSituation); ok {
+		composer.Now = func() time.Time { return sit.Now }
+	}
 	if a.availability != nil {
 		composer.Availability = hubDiscoverySource{a.newlyAvailableHomeHubs}
 	}
@@ -307,6 +329,12 @@ func (a *App) experienceAdditionalRows(ctx context.Context, req frontend.RowRequ
 	}
 	if a.livetv != nil {
 		composer.Live = a.livetv
+		if core.LiveApp(ctx) == "vela" {
+			composer.Live = velaHomeLive{Service: a.livetv}
+			if !a.cfg.Read().LiveTV.AppsOffered() {
+				composer.Live = nil
+			}
+		}
 	}
 	return composer.Rows(ctx, req)
 }

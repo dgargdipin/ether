@@ -622,7 +622,7 @@ func (f *fakeCollections) LayoutRow(_ context.Context, _ *core.User, _ core.HubC
 
 // harness wires an engine to a real in-memory state store.
 type harness struct {
-	t     *testing.T
+	t     testing.TB
 	db    *sql.DB
 	clock *clock
 	cat   *fakeCatalog
@@ -633,7 +633,7 @@ type harness struct {
 
 func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-func newHarness(t *testing.T, mutate func(*Options)) *harness {
+func newHarness(t testing.TB, mutate func(*Options)) *harness {
 	t.Helper()
 	db, err := store.OpenMemory(context.Background())
 	if err != nil {

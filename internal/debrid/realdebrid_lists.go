@@ -32,9 +32,10 @@ type rdLists struct {
 }
 
 type rdList struct {
-	at        time.Time
-	byHash    map[string]string
-	mutations int
+	at         time.Time
+	byHash     map[string]string
+	downloaded map[string]bool // by torrent id
+	mutations  int
 	// second names, for a hash with more than one row, the row byHash
 	// would name without its own; rest holds the hash of every row
 	// neither names, by id.
@@ -99,12 +100,15 @@ func (c *rdLists) known(now time.Time, hash string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.recent.fresh(now) {
-		if id, ok := c.recent.byHash[hash]; ok || !c.recent.more {
+		if id := c.recent.byHash[hash]; c.recent.downloaded[id] || !c.recent.more {
 			return id, nil
 		}
 	}
 	if c.full.fresh(now) {
 		return c.full.byHash[hash], nil
+	}
+	if c.recent.fresh(now) && c.recent.byHash[hash] != "" {
+		return c.recent.byHash[hash], nil
 	}
 	return "", errRDListUnknown
 }
@@ -119,7 +123,7 @@ func (c *rdLists) find(ctx context.Context, clock func() time.Time, hash string,
 		c.mu.Lock()
 		l, load := &c.recent, recent
 		if l.fresh(now) {
-			if id, ok := l.byHash[hash]; ok || !l.more {
+			if id := l.byHash[hash]; l.downloaded[id] || !l.more {
 				c.mu.Unlock()
 				return id, nil
 			}
@@ -192,7 +196,7 @@ func (c *rdLists) findOther(ctx context.Context, clock func() time.Time, hash, s
 		l, load := &c.recent, recent
 		if l.fresh(now) && !l.at.Before(now) {
 			id, listed = l.other(hash, stale)
-			if id != "" || !l.more {
+			if l.downloaded[id] || !l.more {
 				c.mu.Unlock()
 				return id, listed, nil
 			}
@@ -273,7 +277,7 @@ func (c *rdLists) read(ctx context.Context, clock func() time.Time, now time.Tim
 			f.dropped = true
 		case err == nil:
 			for hash, id := range f.added {
-				got.byHash[hash] = id
+				got.rememberDownloaded(hash, id)
 			}
 			got.at = now
 			got.mutations = len(f.added)
@@ -310,7 +314,12 @@ const (
 	rdListMutationBytes = 256
 )
 
-// remember records a torrent this server just added.
+func (l *rdList) rememberDownloaded(hash, id string) {
+	l.byHash[hash] = id
+	l.downloaded[id] = true
+}
+
+// remember records a torrent this server verified as downloaded.
 func (c *rdLists) remember(hash, id string) {
 	hash = strings.ToLower(hash)
 	c.mu.Lock()
@@ -321,7 +330,7 @@ func (c *rdLists) remember(hash, id string) {
 			if oversized || l.mutations == rdListMaxMutations {
 				*l = rdList{flight: l.flight}
 			} else {
-				l.byHash[hash] = id
+				l.rememberDownloaded(hash, id)
 				l.mutations++
 			}
 		}

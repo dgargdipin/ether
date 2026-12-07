@@ -948,9 +948,9 @@ func (p *Partial) Discard() error {
 // into the readable blob cache under key, removes the partial metadata, sweeps
 // if over quota, and returns its blob reference and digests.
 func (p *Partial) Commit(ctx context.Context, key string) (CommitResult, error) {
-	return p.commit(ctx, key, "", nil)
+	return p.commit(ctx, key, "", nil, false)
 }
-func (p *Partial) commit(ctx context.Context, key, mime string, streamed *Stat) (CommitResult, error) {
+func (p *Partial) commit(ctx context.Context, key, mime string, streamed *Stat, retained bool) (CommitResult, error) {
 	if err := ctx.Err(); err != nil {
 		return CommitResult{}, err
 	}
@@ -1098,6 +1098,7 @@ func (p *Partial) commit(ctx context.Context, key, mime string, streamed *Stat) 
 	if mime != "" {
 		e.MIME = mime
 	}
+	e.Retained = e.Retained || retained
 	p.n.dirty = true
 	overNamespace := p.n.used+p.n.partialUsed+p.n.partialReserved > p.n.quota.EffectiveMaxBytes()
 	p.n.mu.Unlock()

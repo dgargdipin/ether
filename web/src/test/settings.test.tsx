@@ -276,7 +276,7 @@ describe("Settings", () => {
       "href",
       "/services/tmdb",
     );
-    const artwork = screen.getByRole("region", { name: "Artwork and ratings" });
+    const artwork = screen.getByRole("region", { name: "Metadata" });
     const posters = await within(artwork).findByRole("listitem", { name: "PostersPlus" }, WAIT);
     const ratings = within(artwork).getByRole("listitem", { name: "OMDb and MDBList" });
     expect(posters.parentElement).toBe(ratings.parentElement);
@@ -284,21 +284,13 @@ describe("Settings", () => {
       expect(screen.queryByRole("listitem", { name })).toBeNull();
     for (const name of [/Catalog settings/, /Sources › Debrid/, /Sources › Indexers/])
       expect(screen.queryByRole("link", { name })).toBeNull();
-    for (const [name, href] of [
-      [/Set up Trakt/, "/services/trakt"],
-      [/Manage Language model/, "/services/llm"],
-      [/Set up OpenSubtitles/, "/services/opensubtitles"],
-    ] as const)
-      expect(screen.getByRole("link", { name })).toHaveAttribute("href", href);
-    // Ratings and TheIntroDB only hold keys here; they are turned on where they're used.
-    for (const [card, href] of [
-      ["OMDb and MDBList", "/services/ratings"],
-      ["TheIntroDB", "/services/introdb"],
-    ] as const) {
+    expect(screen.getByRole("link", { name: "Manage Language model" })).toHaveAttribute(
+      "href",
+      "/services/llm",
+    );
+    for (const card of ["Trakt", "OpenSubtitles", "OMDb and MDBList"]) {
       const item = screen.getByRole("listitem", { name: card });
-      expect(
-        within(item).getByRole("link", { name: new RegExp(`^(Manage|Set up) ${card}$`) }),
-      ).toHaveAttribute("href", href);
+      expect(within(item).getByRole("button", { name: `Set up ${card}` })).toBeInTheDocument();
       expect(within(item).getByRole("switch")).toBeInTheDocument();
     }
     expect(within(posters).getByRole("switch")).toBeInTheDocument();
@@ -439,14 +431,14 @@ describe("Settings", () => {
     expect(calls(fake, "PUT", "/config/trakt")).toHaveLength(1);
   });
 
-  it("sends a disabled integration link back to the overview", async () => {
+  it("shows Overview when a disabled integration link is opened", async () => {
     renderApp("/services/trakt");
-    expect(await screen.findByRole("tab", { name: "Overview" }, WAIT)).toHaveAttribute(
+    expect(await screen.findByRole("button", { name: "Set up Trakt" }, WAIT)).toBeVisible();
+    expect(await screen.findByRole("tab", { name: "Overview" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
-    expect(screen.queryByRole("tab", { name: "Trakt" })).toBeNull();
-    expect(await screen.findByRole("dialog", { name: "Set up Trakt" }, WAIT)).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("turns a service off without sending its stored secrets", async () => {
@@ -697,11 +689,8 @@ describe("Settings", () => {
     expect(live().personalize.postPlay).toBe(!upNext);
   });
 
-  it("keeps personal touches on Recommendations › Tuning for everyone, not for one viewer", async () => {
-    renderApp("/recommendations");
-    fireEvent.click(await screen.findByRole("button", { name: "Page" }, WAIT));
-    fireEvent.click(screen.getByRole("menuitemradio", { name: "Mode and tuning" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "Tuning" }, WAIT));
+  it("keeps personal touches on Viewers › Watchlists for everyone, not for one viewer", async () => {
+    renderApp("/viewers/watchlists");
     expect(
       await screen.findByLabelText("Match and finish time on details", {}, WAIT),
     ).toBeVisible();
@@ -870,7 +859,7 @@ describe("Settings", () => {
 
   it("does not keep the old Connectivity URL", async () => {
     renderApp("/remote-access/secure");
-    expect(await screen.findByRole("link", { name: "Recommendations" }, WAIT)).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "Home screens" }, WAIT)).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Apps" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Connectivity" })).not.toBeInTheDocument();
   });
@@ -905,14 +894,18 @@ describe("Settings", () => {
     await waitFor(() => expect(simklSwitch()).toBeEnabled(), WAIT);
     expect(screen.queryByRole("tab", { name: "Simkl" })).toBeNull();
     fireEvent.click(simklSwitch());
-    fireEvent.click(await screen.findByRole("button", { name: "Save and enable" }));
     await waitFor(() => expect(calls(fake, "PUT", "/config/simkl")).toHaveLength(2), WAIT);
-    expect(calls(fake, "PUT", "/config/simkl")[1]!.body).toMatchObject({
-      enabled: true,
-      clientId: "draft-client",
-    });
+    expect(calls(fake, "PUT", "/config/simkl")[1]!.body).toEqual({ enabled: true });
     await waitFor(() => expect(simklSwitch()).toBeChecked(), WAIT);
-    expect(await screen.findByRole("tab", { name: "Simkl" }, WAIT)).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("tab", { name: "Simkl" }, WAIT));
+    expect(await screen.findByLabelText("Client ID")).toHaveValue("draft-client");
+    fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+    await waitFor(() =>
+      expect(calls(fake, "PUT", "/config/simkl")[2]?.body).toMatchObject({
+        enabled: true,
+        clientId: "draft-client",
+      }),
+    );
   });
 
   it("reflects Simkl enabled after setup and keeps the ratings key on its own tab", async () => {
@@ -932,7 +925,18 @@ describe("Settings", () => {
     expect(await screen.findByRole("tab", { name: "Simkl" }, WAIT)).toBeInTheDocument();
 
     expect(screen.getByRole("switch", { name: "OMDb and MDBList enabled" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: "Ratings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Set up OMDb and MDBList" }));
+    const ratingsSetup = await screen.findByRole("dialog", { name: "Set up OMDb and MDBList" });
+    fireEvent.change(within(ratingsSetup).getByLabelText("API key"), {
+      target: { value: "first-key" },
+    });
+    fireEvent.click(within(ratingsSetup).getByRole("button", { name: "Save and enable" }));
+    // The setup drawer renders the same settings; let it close first.
+    await waitFor(
+      () => expect(screen.queryByRole("dialog", { name: "Set up OMDb and MDBList" })).toBeNull(),
+      WAIT,
+    );
+    fireEvent.click(await screen.findByRole("link", { name: "Manage OMDb and MDBList" }));
     fireEvent.change(await screen.findByLabelText("API key", {}, WAIT), {
       target: { value: "omdb-key" },
     });
@@ -945,10 +949,10 @@ describe("Settings", () => {
     expect(screen.queryByRole("link", { name: /Metadata › Ratings/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
     await waitFor(
-      () => expect(calls(fake, "PUT", "/discovery/ratings/settings")).toHaveLength(1),
+      () => expect(calls(fake, "PUT", "/discovery/ratings/settings")).toHaveLength(2),
       WAIT,
     );
-    expect(calls(fake, "PUT", "/discovery/ratings/settings")[0]!.body).toMatchObject({
+    expect(calls(fake, "PUT", "/discovery/ratings/settings")[1]!.body).toMatchObject({
       apiKey: "omdb-key",
     });
     expect(screen.getByText("Connected")).toBeInTheDocument();

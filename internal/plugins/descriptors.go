@@ -339,7 +339,7 @@ func PermissionSheet(man Manifest) (lines []string, needsViewers, needsFolders b
 		needsViewers = needsViewers || normLevel(p.Viewers.Identity) == "granted_viewers"
 	}
 	if normLevel(p.Viewers.WatchHistory) != "none" {
-		lines = append(lines, "Reads watch history")
+		lines = append(lines, watchHistoryDescription(p.Viewers.WatchHistory))
 		needsViewers = needsViewers || normLevel(p.Viewers.WatchHistory) == "granted_viewers"
 	}
 	if normLevel(p.Viewers.WriteWatchState) != "none" {
@@ -474,8 +474,9 @@ func (m *Manager) permissionDiff(cur, next Manifest) []string {
 	if raised(a.Viewers.Identity, b.Viewers.Identity) {
 		added = append(added, "Sees who is watching (viewers you choose)")
 	}
-	if raised(a.Viewers.WatchHistory, b.Viewers.WatchHistory) {
-		added = append(added, "Reads watch history")
+	historyLevel := map[string]int{"own_items": 1, "granted_viewers": 2, "all": 3}
+	if historyLevel[normLevel(b.Viewers.WatchHistory)] > historyLevel[normLevel(a.Viewers.WatchHistory)] {
+		added = append(added, watchHistoryDescription(b.Viewers.WatchHistory))
 	}
 	if raised(a.Viewers.WriteWatchState, b.Viewers.WriteWatchState) {
 		added = append(added, "Marks titles watched")
@@ -713,4 +714,11 @@ func runtimeLimitDiff(cur, next *RuntimeLimits) []string {
 		}
 	}
 	return added
+}
+
+func watchHistoryDescription(level string) string {
+	if normLevel(level) == "own_items" {
+		return "See what each viewer recently played from this plugin"
+	}
+	return "Reads watch history"
 }

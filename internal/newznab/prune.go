@@ -33,6 +33,12 @@ func (m *Manager) Prune(ctx context.Context) (int64, error) {
 	}
 	n, _ := res.RowsAffected()
 	total += n
+	res, err = m.db.ExecContext(ctx, `DELETE FROM newznab_identity_usage WHERE day<?`, cutoff)
+	if err != nil {
+		return total, err
+	}
+	n, _ = res.RowsAffected()
+	total += n
 	res, err = m.db.ExecContext(ctx, `DELETE FROM newznab_request_usage WHERE at<=?`, t.Add(-24*time.Hour).Unix())
 	if err != nil {
 		return total, err

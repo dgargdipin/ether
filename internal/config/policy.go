@@ -31,9 +31,9 @@ func samePolicy(a, b Config) bool {
 func (s *Store) policyUpdate(update func() error) error {
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
-	before := s.Get()
+	before := s.Read()
 	err := update()
-	if !samePolicy(before, s.Get()) && s.policyBump != nil {
+	if !samePolicy(before, s.Read()) && s.policyBump != nil {
 		s.policyErr = s.policyBump()
 		if s.policyErr != nil {
 			return s.policyErr

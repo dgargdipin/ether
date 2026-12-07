@@ -11,7 +11,13 @@ func WithEvents(bus *events.Bus) Option {
 }
 
 func (s *Session) emitTranscodeFallback(fromHWAccel, toEncoder, reason string) {
-	if s == nil || s.m == nil || s.m.opts.events == nil {
+	if s != nil {
+		s.m.emitTranscodeFallback(s.id, fromHWAccel, toEncoder, reason)
+	}
+}
+
+func (m *Manager) emitTranscodeFallback(sessionID, fromHWAccel, toEncoder, reason string) {
+	if m == nil || m.opts.events == nil {
 		return
 	}
 	if toEncoder == "" {
@@ -20,19 +26,19 @@ func (s *Session) emitTranscodeFallback(fromHWAccel, toEncoder, reason string) {
 	if fromHWAccel == "" {
 		fromHWAccel = "hardware"
 	}
-	active := int(s.m.activeTranscodes.Load())
+	active := int(m.activeTranscodes.Load())
 	if active < 0 {
 		active = 0
 	}
-	_ = s.m.opts.events.PublishTyped(
+	_ = m.opts.events.PublishTyped(
 		events.EventPlaybackTranscodeFallback,
 		events.PlaybackTranscodeFallbackPayload{
-			SessionID:        s.id,
+			SessionID:        sessionID,
 			FromHWAccel:      fromHWAccel,
 			ToEncoder:        toEncoder,
 			Reason:           reason,
 			ActiveTranscodes: active,
 		},
-		events.WithCorrelation(events.Correlation{SessionID: s.id}),
+		events.WithCorrelation(events.Correlation{SessionID: sessionID}),
 	)
 }

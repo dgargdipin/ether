@@ -70,6 +70,7 @@ type DataRequest struct {
 	// Images signs image references for the client; nil drops every image,
 	// so no upstream URL can ever reach a client.
 	Images ImageSigner
+	at     time.Time
 	ClientInfo
 }
 
@@ -295,6 +296,9 @@ func (s *Service) Data(ctx context.Context, viewer *core.User, req DataRequest) 
 		return DataResponse{}, err
 	}
 	loc := time.UTC
+	if !req.at.IsZero() {
+		loc = req.at.Location()
+	}
 	if req.TZ != "" {
 		if l, err := time.LoadLocation(req.TZ); err == nil && req.TZ != "Local" {
 			loc = l
@@ -325,7 +329,11 @@ func (s *Service) Data(ctx context.Context, viewer *core.User, req DataRequest) 
 	if err != nil {
 		return DataResponse{}, err
 	}
-	rc := &readCtx{ctx: ctx, s: s, viewer: viewer, t: t, b: b, loc: loc, now: s.now(), favs: favs, images: req.Images, clientLocale: req.Locale,
+	now := req.at
+	if now.IsZero() {
+		now = s.now()
+	}
+	rc := &readCtx{ctx: ctx, s: s, viewer: viewer, t: t, b: b, loc: loc, now: now, favs: favs, images: req.Images, clientLocale: req.Locale,
 		records: map[string]any{}, events: map[string]*eventFetch{}}
 	out := DataResponse{Sources: map[string]any{}, Records: map[string]RecordEntry{}}
 	type result struct {

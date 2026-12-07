@@ -50,13 +50,7 @@ func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest
 		if e.Health == vault.HealthDead {
 			continue
 		}
-		r := vault.ReleaseFor(e)
-		if e.OwnerMatch && e.TMDB != 0 && int64(e.TMDB) == search.IDs.TMDB {
-			r.TitleIDs = core.IDs{TMDB: int64(e.TMDB)}
-		}
-		r.Private = e.Private
-		r.PubDate = time.Time{}
-		releases = append(releases, r)
+		releases = append(releases, vaultSearchRelease(e, search))
 		fingerprints[e.Key] = e.ProfileFP
 	}
 	core.NotePrivate(ctx, releases) // the library's private copies count after a restart
@@ -150,6 +144,50 @@ func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest
 	return nil, s.resolution(req.Title.Key, qualifying, 0, payload, tr), false, nil
 }
 
+func vaultSearchRelease(e vault.Entry, search core.SearchRequest) core.Release {
+	r := vault.ReleaseFor(e)
+	if e.OwnerMatch {
+		r.OwnerMatch = true
+		if search.IDs != (core.IDs{}) {
+			r.TitleIDs = search.IDs
+		} else if e.TMDB != 0 {
+			r.TitleIDs = core.IDs{TMDB: int64(e.TMDB)}
+		}
+	}
+	r.Private = e.Private
+	r.PubDate = time.Time{}
+	return r
+}
+
+// withVaultVersionSources reads stored descriptors' metadata only. Torrent
+// vault entries need provider cache evidence before they can fill this gap.
+func (s *Service) withVaultVersionSources(ctx context.Context, title *core.Title, results []core.Release) []core.Release {
+	if s.vault == nil {
+		return results
+	}
+	search := s.cachedSearchRequest(title)
+	entries, err := s.vault.Search(ctx, search)
+	if err != nil {
+		return results
+	}
+	var stored []core.Release
+	for _, e := range entries {
+		if e.Kind == vault.KindUsenet && e.Health == vault.HealthOK {
+			stored = append(stored, vaultSearchRelease(e, search))
+		}
+	}
+	if len(stored) == 0 {
+		return results
+	}
+	results = slices.Clone(results)
+	for _, r := range s.normalizeSearchResults(search, stored) {
+		if !s.VersionSourceUnavailable(title.Key, r) {
+			results = withRelease(results, r)
+		}
+	}
+	return results
+}
+
 func (s *Service) verifyVault(ctx context.Context, key vault.Key) error {
 	e, err := s.vault.Entry(ctx, key)
 	if err != nil {
@@ -236,7 +274,7 @@ func (s *Service) markKept(ctx context.Context, page []HistoryRecord) {
 	}
 	releases := make([]core.Release, 0, len(page))
 	for _, h := range page {
-		if h.ReleaseID == "" {
+		if !h.Played || h.ReleaseID == "" {
 			continue
 		}
 		r := core.Release{ID: h.ReleaseID, IndexerID: h.indexerID}
@@ -245,11 +283,14 @@ func (s *Service) markKept(ctx context.Context, page []HistoryRecord) {
 		}
 		releases = append(releases, r)
 	}
+	if len(releases) == 0 {
+		return
+	}
 	kept, err := membership.Kept(ctx, releases)
 	if err != nil {
 		return
 	}
 	for i := range page {
-		page[i].Kept = kept[page[i].ReleaseID]
+		page[i].Kept = page[i].Played && kept[page[i].ReleaseID]
 	}
 }

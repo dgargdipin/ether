@@ -695,3 +695,36 @@ func TestDiscCreateFromOtherDevicesKeepsViewerCap(t *testing.T) {
 		t.Fatalf("another device's create closed the TV session: %v", err)
 	}
 }
+
+func TestDiscShutdownPublishesTerminalReason(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, cancel := context.WithCancel(t.Context())
+		s := NewService(parent, ServiceOptions{Factories: map[DiscFormat]Factory{
+			DVD: func() Engine { return &featureTestEngine{available: true} },
+		}})
+		t.Cleanup(s.Close)
+		owner := Owner{Viewer: 1, Grant: "test"}
+		req := DiscSessionRequest{TitleID: "dvd", Start: "topMenu", Viewport: Viewport{Width: 720, Height: 480}}
+		created, err := s.Create(t.Context(), owner, req, func(context.Context, context.Context) (Binding, error) {
+			return Binding{Format: DVD}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ready, err := s.Poll(t.Context(), owner, created.ID, &created.Revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiting := make(chan DiscSession, 1)
+		go func() {
+			state, _ := s.Poll(t.Context(), owner, created.ID, &ready.Revision)
+			waiting <- state
+		}()
+		synctest.Wait()
+		cancel()
+		got := <-waiting
+		if got.State.Mode != Ended || got.State.Reason != "server_shutdown" || got.State.Message == "" {
+			t.Fatalf("shutdown subscriber received %+v", got.State)
+		}
+	})
+}

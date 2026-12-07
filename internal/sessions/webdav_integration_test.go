@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -42,11 +43,19 @@ func (g *webdavGrant) ValidateGrantReference(_ context.Context, surface, referen
 
 type rangedPlayback struct{ *fakePlayback }
 
+const webdavTestTag = `"opened-release"`
+
+func (p *rangedPlayback) WebDAVFileMetadata(id string) (int64, string, bool) {
+	_, ok := p.Session(id)
+	return 3, webdavTestTag, ok
+}
+
 func (p *rangedPlayback) ServeRange(w http.ResponseWriter, r *http.Request, _ string) {
 	if r.Header.Get("Range") != "bytes=0-2" {
 		http.Error(w, "missing range", 400)
 		return
 	}
+	w.Header().Set("ETag", webdavTestTag)
 	w.Header().Set("Content-Range", "bytes 0-2/3")
 	w.WriteHeader(http.StatusPartialContent)
 	_, _ = io.WriteString(w, "abc")
@@ -94,7 +103,7 @@ func TestWebDAVAuthenticatedRangesUseBrokerAndRevoke(t *testing.T) {
 	}
 	server := httptest.NewServer(inst.Handler())
 	defer server.Close()
-	call := func(method string) (int, string) {
+	call := func(method string) (int, string, http.Header) {
 		r, err := http.NewRequest(method, server.URL+"/webdav/Movies/Film%20%282024%29/Film%20%282024%29.mkv", nil)
 		if err != nil {
 			t.Fatal(err)
@@ -113,18 +122,24 @@ func TestWebDAVAuthenticatedRangesUseBrokerAndRevoke(t *testing.T) {
 		if err != nil && !errors.Is(err, io.EOF) {
 			t.Fatal(err)
 		}
-		return res.StatusCode, string(body)
+		return res.StatusCode, string(body), res.Header
 	}
-	if code, _ := call("PROPFIND"); code != 207 {
+	if code, body, _ := call("PROPFIND"); code != 207 || strings.Contains(body, "getetag") {
 		t.Fatalf("PROPFIND %d", code)
 	}
-	if code, _ := call(http.MethodHead); code != 200 || pb.prepares != 0 {
+	if code, _, header := call(http.MethodHead); code != 200 || header.Get("ETag") != "" || pb.prepares != 0 {
 		t.Fatalf("HEAD %d opened %d", code, pb.prepares)
 	}
 	for n := 0; n < 2; n++ {
-		if code, body := call(http.MethodGet); code != 206 || body != "abc" {
+		if code, body, header := call(http.MethodGet); code != 206 || body != "abc" || header.Get("ETag") != webdavTestTag {
 			t.Fatalf("range %d %q", code, body)
 		}
+	}
+	if code, _, header := call(http.MethodHead); code != 200 || header.Get("ETag") != webdavTestTag || header.Get("Content-Length") != "3" {
+		t.Fatalf("warm HEAD %d headers=%v", code, header)
+	}
+	if code, body, _ := call("PROPFIND"); code != 207 || !strings.Contains(body, "<getetag>&#34;opened-release&#34;</getetag>") {
+		t.Fatalf("warm PROPFIND %d %s", code, body)
 	}
 	if pb.prepares != 1 || len(pb.Sessions()) != 1 {
 		t.Fatalf("range reuse: prepares=%d sessions=%d", pb.prepares, len(pb.Sessions()))
@@ -132,7 +147,7 @@ func TestWebDAVAuthenticatedRangesUseBrokerAndRevoke(t *testing.T) {
 	grants.mu.Lock()
 	grants.revoked = true
 	grants.mu.Unlock()
-	if code, _ := call(http.MethodGet); code != 401 {
+	if code, _, _ := call(http.MethodGet); code != 401 {
 		t.Fatalf("revoked grant %d", code)
 	}
 }

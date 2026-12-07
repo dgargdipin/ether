@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/core"
 	"os"
+	"sort"
 	"strings"
 	"time"
 )
@@ -155,6 +156,12 @@ func (s *Session) swapInput(ctx context.Context, inputURL string, info core.Medi
 		}
 	}
 	seg := s.segForOffsetLocked(at)
+	if s.measuredMKV && seg < len(s.measuredMKVCuts) && at > s.segStart(seg) &&
+		s.completedDeliveries[0][seg] && s.measuredMKVCuts[seg].end < info.Duration {
+		// The client already holds the whole GOP containing this position.
+		// Continue from its end under the retained Matroska header.
+		seg++
+	}
 	if !s.liveInput && s.segFailures[seg] >= maxSegmentFailures {
 		s.inputFailed = true
 		return errSegmentExhausted
@@ -205,6 +212,7 @@ func (s *Session) swapInput(ctx context.Context, inputURL string, info core.Medi
 		s.sourceLimitKbps, s.sourceLimitPicture = 0, nil
 		s.textSubtitleStreams = nil // The durable source identity belongs to the original input.
 		s.textSubtitleSource = ""
+		s.releaseID = core.ReplacementRelease(ctx)
 		s.healTimestamps = false // clock evidence belongs to the sampled input
 		s.adaptiveCopyAligned = false
 		s.adaptiveCopyDecodeLead = 0
@@ -376,6 +384,11 @@ func sourceLimitedDecision(d core.Decision, info core.MediaInfo, picture *videoC
 }
 
 func (s *Session) segForOffsetLocked(at time.Duration) int {
+	if s.measuredMKV {
+		return sort.Search(len(s.measuredMKVCuts), func(i int) bool {
+			return s.measuredMKVCuts[i].end > at
+		})
+	}
 	seg := 0
 	if at > s.base {
 		if s.plan != nil {
@@ -414,9 +427,9 @@ func (s *Session) SkipDamagedSegment(ctx context.Context, inputURL string, info 
 		s.mu.Unlock()
 		return errSessionStopped
 	}
-	if s.liveInput || s.isDASH() {
+	if s.measuredMKV || s.liveInput || s.isDASH() {
 		s.mu.Unlock()
-		return errors.New("transcode: damaged segment skip unsupported for live/DASH")
+		return errors.New("transcode: damaged segment skip requires a fixed VOD timeline")
 	}
 	if !looksLikeCorruptInput(s.lastFailStderr, s.failErr) {
 		s.mu.Unlock()
@@ -544,6 +557,7 @@ func (s *Session) SkipDamagedSegment(ctx context.Context, inputURL string, info 
 				}
 			}
 			s.replayKey, s.replaySegments = [32]byte{}, nil
+			s.releaseID = core.ReplacementRelease(ctx)
 			s.input = inputURL
 			s.info = info
 			s.decision = nextDecision

@@ -263,6 +263,60 @@ func TestVelaLiveGuideWindowContractFixture(t *testing.T) {
 	}
 }
 
+type preparedWindowGrants struct {
+	frontendtest.ImageGrants
+	prepare func(string, int64) (func(frontend.ImageGrantRequest) (string, error), error)
+}
+
+func (g preparedWindowGrants) PrepareGuideArtwork(_ context.Context, token string, viewer int64) (func(frontend.ImageGrantRequest) (string, error), error) {
+	return g.prepare(token, viewer)
+}
+
+func TestVelaLiveGuideWindowPreparesProgrammeArtworkOnce(t *testing.T) {
+	from := time.Date(2026, 11, 18, 18, 0, 0, 0, time.UTC)
+	source := &liveWindowFake{available: true}
+	source.response = frontend.LiveGuideWindow{
+		Revision: "fixture", ValidUntil: from,
+		Channels: []frontend.LiveGuideWindowChannel{{ChannelID: "ch", State: frontend.LiveGuideWindowReady}},
+	}
+	for j := range 2 {
+		id := fmt.Sprintf("ch-%d", from.Add(time.Duration(j)*time.Hour).UnixMilli())
+		source.response.Channels[0].Programmes = append(source.response.Channels[0].Programmes, frontend.LiveProgramme{
+			ID: id, ChannelID: "ch", Start: from.Add(time.Duration(j) * time.Hour), End: from.Add(time.Duration(j+1) * time.Hour),
+			Images: []frontend.Image{{Kind: frontend.ImageStill, Path: id, Subject: id}},
+		})
+	}
+	var prepared, sealed int
+	grants := preparedWindowGrants{
+		ImageGrants: frontendtest.ImageGrants{IssueFunc: func(context.Context, frontend.ImageGrantRequest) (string, error) {
+			t.Fatal("programme artwork re-entered per-image authorization")
+			return "", nil
+		}},
+		prepare: func(token string, viewer int64) (func(frontend.ImageGrantRequest) (string, error), error) {
+			prepared++
+			if token != "token" || viewer <= 0 {
+				t.Fatal("guide signer must be bound to the authenticated viewer")
+			}
+			return func(req frontend.ImageGrantRequest) (string, error) {
+				sealed++
+				if req.Channel != "ch" || req.Item != 0 || req.Image.Subject != req.Image.Path {
+					t.Fatalf("unexpected programme artwork identity: %+v", req)
+				}
+				return fmt.Sprintf("grant-%d", sealed), nil
+			}, nil
+		},
+	}
+	inst, _ := newVelaWindowInstance(t, source, grants)
+	r := httptest.NewRequest(http.MethodPost, "/vela/v0/live/guide/window", strings.NewReader(`{"channelIds":["ch"],"from":"2026-11-18T18:00:00Z","until":"2026-11-18T21:00:00Z"}`))
+	r.Header.Set("Authorization", "Bearer token")
+	r.Header.Set("X-Vela-Device-Id", "tv-1")
+	w := httptest.NewRecorder()
+	inst.serve(w, r)
+	if w.Code != http.StatusOK || prepared != 1 || sealed != 2 || !strings.Contains(w.Body.String(), "grant-2") {
+		t.Fatalf("status=%d prepare calls=%d sealed=%d body=%s", w.Code, prepared, sealed, w.Body)
+	}
+}
+
 func TestVelaLiveGuideWindowCapabilityAndCaching(t *testing.T) {
 	now := time.Date(2026, 11, 18, 18, 0, 0, 0, time.UTC)
 	source := &liveWindowFake{
@@ -344,6 +398,14 @@ func TestVelaLiveGuideWindowCapabilityAndCaching(t *testing.T) {
 	notModified := post(`{"channelIds":["ch1"],"from":"2026-11-18T18:00:00Z","until":"2026-11-18T20:00:00Z"}`, etag)
 	if notModified.Code != http.StatusNotModified {
 		t.Fatalf("expected 304 with matching If-None-Match, got %d", notModified.Code)
+	}
+	for _, response := range []*httptest.ResponseRecorder{legacyRec, first, notModified} {
+		timing := response.Result().Header.Get("Server-Timing")
+		for _, metric := range []string{"db", "epg", "encode", "total"} {
+			if !strings.Contains(timing, metric+";dur=") {
+				t.Fatalf("HTTP %d Server-Timing = %q, missing %s", response.Code, timing, metric)
+			}
+		}
 	}
 
 	source.response.Revision = "rev-b"

@@ -17,7 +17,7 @@ func (h *Handler) presentConnectURLs(r *http.Request, info FrontendInfo) Fronten
 	if h.deps.Config == nil {
 		return info
 	}
-	cfg := h.deps.Config.Get()
+	cfg := h.deps.Config.Read()
 	id := string(info.Descriptor.ID)
 	info.Status.ConnectURLs = consoleConnectURLs(r, id, info.Status.ConnectURLs, cfg, h.proxyPrefixes())
 	if len(info.Status.PublishedAddresses) == 0 {

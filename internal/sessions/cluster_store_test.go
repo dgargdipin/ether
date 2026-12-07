@@ -310,3 +310,69 @@ func TestClusterQueuedPromotionKeepsRemoteOutgoingRow(t *testing.T) {
 		t.Fatalf("outgoing row state=%d updated=%d err=%v", state, updated, err)
 	}
 }
+
+func TestClusterWebDAVKeepsIndependentFilesCurrent(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	firstNode := clusterStore{db: db, node: "first", policy: testSessionPolicy}
+	secondNode := clusterStore{db: db, node: "second", policy: testSessionPolicy}
+	viewer := core.Viewer{ID: 1}
+	now := time.Now()
+	first := frontend.Session{ID: "file-a", Protocol: "webdav", ViewerID: viewer.ID, Item: core.MovieKey(1), Device: core.Device{ID: "mount"}, StartedAt: now}
+	second := first
+	second.ID, second.Item = "file-b", core.MovieKey(2)
+	if err := firstNode.put(ctx, first, "first-source", viewer, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := secondNode.put(ctx, second, "second-source", viewer, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, session := range []frontend.Session{first, second} {
+		if current, err := firstNode.current(ctx, session.ID); err != nil || !current {
+			t.Fatalf("file %d no longer current: %t, %v", session.Item, current, err)
+		}
+	}
+}
+
+func TestClusterMediaBrowserStaticReadsCoexistUntilPlayerHandoff(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	firstNode := clusterStore{db: db, node: "first", policy: testSessionPolicy}
+	secondNode := clusterStore{db: db, node: "second", policy: testSessionPolicy}
+	viewer := core.Viewer{ID: 1}
+	now := time.Now()
+	base := frontend.Session{Protocol: "jellyfin", ViewerID: viewer.ID, Device: core.Device{ID: "device"}, StartedAt: now}
+	put := func(node clusterStore, id string, item core.RatingKey, raw bool) {
+		t.Helper()
+		session := base
+		session.ID, session.Item, session.StaticRead = id, item, raw
+		if err := node.put(ctx, session, id+"-source", viewer, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	current := func(id string, want bool) {
+		t.Helper()
+		if got, err := firstNode.current(ctx, id); err != nil || got != want {
+			t.Fatalf("%s current = %t, want %t (%v)", id, got, want, err)
+		}
+	}
+	put(firstNode, "player", 1, false)
+	put(firstNode, "raw-a", 2, true)
+	put(secondNode, "raw-b", 3, true)
+	current("player", true)
+	current("raw-a", true)
+	current("raw-b", true)
+	remote, err := firstNode.list(ctx, now, nil)
+	if err != nil || len(remote) != 1 || !remote[0].session.StaticRead || remote[0].session.Device.ID != base.Device.ID {
+		t.Fatalf("remote raw read lost its mode or device: %+v (%v)", remote, err)
+	}
+	if err := secondNode.retireOtherItems(ctx, viewer.ID, base.Protocol, base.Device.ID, 3); err != nil {
+		t.Fatal(err)
+	}
+	current("player", false)
+	current("raw-a", false)
+	current("raw-b", true)
+	put(firstNode, "next-player", 4, false)
+	current("raw-b", false)
+	current("next-player", true)
+}

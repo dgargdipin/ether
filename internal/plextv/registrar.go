@@ -21,7 +21,7 @@ import (
 
 // ConfigStore is the part of *config.Store the registrar uses.
 type ConfigStore interface {
-	Get() config.Config
+	Read() config.Config
 	Update(fn func(*config.Config) error) error
 }
 
@@ -256,7 +256,7 @@ func NewRegistrar(o RegistrarOptions) (*Registrar, error) {
 	client := o.Client
 	if client == nil {
 		var err error
-		client, err = New(Options{BaseURL: o.BaseURL, Identity: ServerIdentity(o.Config.Get(), o.Version), Logger: o.Logger})
+		client, err = New(Options{BaseURL: o.BaseURL, Identity: ServerIdentity(o.Config.Read(), o.Version), Logger: o.Logger})
 		if err != nil {
 			return nil, err
 		}
@@ -280,10 +280,10 @@ func NewRegistrar(o RegistrarOptions) (*Registrar, error) {
 		wake:               make(chan struct{}, 1),
 		mapWake:            make(chan struct{}, 1),
 		presenceWake:       make(chan struct{}, 1),
-		publicationEnabled: plexAppsEnabled(o.Config.Get()),
+		publicationEnabled: plexAppsEnabled(o.Config.Read()),
 		next:               map[string]time.Time{},
 	}
-	if c := o.Config.Get(); c.Plex.Claimed {
+	if c := o.Config.Read(); c.Plex.Claimed {
 		r.claimedToken = c.Plex.Token
 	}
 	if sub, ok := o.Config.(interface{ Subscribe(func(config.Config)) }); ok {
@@ -292,14 +292,14 @@ func NewRegistrar(o RegistrarOptions) (*Registrar, error) {
 	r.presence = NewPresence(PresenceOptions{
 		Client: client,
 		Credentials: func() (int64, string, string, bool) {
-			c := r.o.Config.Get()
+			c := r.o.Config.Read()
 			return c.Plex.OwnerPlexID, c.Server.MachineIdentifier, c.Plex.Token,
 				c.Plex.Token != "" && c.Plex.OwnerPlexID != 0 && c.Server.MachineIdentifier != ""
 		},
 		OnMessage: r.onPubsub,
 		OnChange:  r.notifyChange,
 	})
-	r.refreshConfigStatus(o.Config.Get())
+	r.refreshConfigStatus(o.Config.Read())
 	return r, nil
 }
 
@@ -309,7 +309,7 @@ func (r *Registrar) Client() *Client { return r.client }
 // SignInClient returns a client with the setup wizard's identity for PIN
 // sign-in (CreatePIN, AuthURL, WaitPIN).
 func (r *Registrar) SignInClient() *Client {
-	return r.client.WithIdentity(AppIdentity(r.o.Config.Get(), ""))
+	return r.client.WithIdentity(AppIdentity(r.o.Config.Read(), ""))
 }
 
 // Start runs the background loop until ctx ends or Stop is called.
@@ -348,12 +348,12 @@ func (r *Registrar) runPresence(ctx context.Context) {
 	}
 	defer stop()
 	for {
-		if plexAppsEnabled(r.o.Config.Get()) && cancel == nil {
+		if plexAppsEnabled(r.o.Config.Read()) && cancel == nil {
 			child, c := context.WithCancel(ctx)
 			cancel = c
 			done = make(chan struct{})
 			go func() { defer close(done); r.presence.Run(child) }()
-		} else if !plexAppsEnabled(r.o.Config.Get()) {
+		} else if !plexAppsEnabled(r.o.Config.Read()) {
 			stop()
 		}
 		select {
@@ -399,7 +399,7 @@ func (r *Registrar) RunPortMapping(ctx context.Context) {
 	for {
 		if r.due(taskMapping, r.o.MappingInterval) {
 			prev := r.o.Mapper.Status()
-			r.ensureMapping(ctx, r.o.Config.Get())
+			r.ensureMapping(ctx, r.o.Config.Read())
 			if cur := r.o.Mapper.Status(); cur.Active != prev.Active || cur.ExternalPort != prev.ExternalPort || cur.ExternalIP != prev.ExternalIP {
 				// The WAN URI this node heartbeats may have changed:
 				// refresh addresses on the next NodeURIs.
@@ -513,7 +513,7 @@ func (r *Registrar) Status() Status {
 		if live, ok := r.o.Config.(interface{ Read() config.Config }); ok {
 			cfg = live.Read()
 		} else {
-			cfg = r.o.Config.Get()
+			cfg = r.o.Config.Read()
 		}
 		st.Claimed = cfg.Plex.Claimed && cfg.Plex.Token != ""
 		st.OwnerUsername = cfg.Plex.OwnerUsername
@@ -698,7 +698,7 @@ func (r *Registrar) schedule(task string, at time.Time) {
 }
 
 func (r *Registrar) runDue(ctx context.Context) {
-	cfg := r.o.Config.Get()
+	cfg := r.o.Config.Read()
 	r.refreshConfigStatus(cfg)
 	if !r.o.NodeMapping && r.due(taskMapping, r.o.MappingInterval) {
 		r.ensureMapping(ctx, cfg)
@@ -727,7 +727,7 @@ func (r *Registrar) runDue(ctx context.Context) {
 	generation := r.pubGeneration
 	r.mu.Unlock()
 	if force || r.due(taskPublish, r.o.PublishInterval) {
-		if err := r.PublishNow(ctx); err != nil && ctx.Err() == nil && plexAppsEnabled(r.o.Config.Get()) {
+		if err := r.PublishNow(ctx); err != nil && ctx.Err() == nil && plexAppsEnabled(r.o.Config.Read()) {
 			r.mu.Lock()
 			r.pubFail++
 			backoff := time.Minute << min(r.pubFail-1, 5) // 1m .. 32m
@@ -1037,7 +1037,7 @@ func (r *Registrar) publishSet(cfg config.Config) ([]remote.Connection, []string
 // (the loop keeps them fresh while it runs). A clustered node heartbeats
 // these so the leader can publish the union.
 func (r *Registrar) NodeURIs(ctx context.Context) []string {
-	cfg := r.o.Config.Get()
+	cfg := r.o.Config.Read()
 	r.addrMu.Lock()
 	stale := r.addrRefresh.IsZero() || r.o.Now().Sub(r.addrRefresh) >= r.o.AddressInterval
 	r.addrMu.Unlock()
@@ -1109,7 +1109,7 @@ func (r *Registrar) PublishNow(ctx context.Context) error {
 	generation := r.pubGeneration
 	libraries := slices.Clone(r.libraries)
 	r.mu.Unlock()
-	cfg := r.o.Config.Get()
+	cfg := r.o.Config.Read()
 	if cfg.Plex.Token == "" {
 		return errors.New("plextv: not claimed")
 	}
@@ -1251,7 +1251,7 @@ func (r *Registrar) PublishNow(ctx context.Context) error {
 
 // SyncFriendsNow refreshes friends and their access tokens.
 func (r *Registrar) SyncFriendsNow(ctx context.Context) error {
-	cfg := r.o.Config.Get()
+	cfg := r.o.Config.Read()
 	if cfg.Plex.Token == "" {
 		return errors.New("plextv: not claimed")
 	}
@@ -1269,7 +1269,7 @@ func (r *Registrar) SyncFriendsNow(ctx context.Context) error {
 		// be triggered by clients and admin actions. Keep a separate repair
 		// cooldown even when the claim exchange returns a different token.
 		r.claimMu.Lock()
-		current := r.o.Config.Get()
+		current := r.o.Config.Read()
 		// A fresh exchange has already tried to mint a server credential.
 		// Repeating it on every 1080 can keep rewriting the Plex device.
 		if current.Plex.Token == cfg.Plex.Token && current.Plex.Claimed && cfg.Plex.Token != r.exchangedToken && !r.o.Now().Before(r.nextTokenRepair) {
@@ -1284,7 +1284,7 @@ func (r *Registrar) SyncFriendsNow(ctx context.Context) error {
 			if repairErr != nil {
 				r.log.Warn("server token repair failed", "err", repairErr)
 			} else {
-				cfg = r.o.Config.Get()
+				cfg = r.o.Config.Read()
 				friends, err = r.client.Friends(ctx, cfg.Plex.Token)
 				if serverTokenRequired(err) {
 					r.diagnoseServerToken(ctx, cfg, "")
@@ -1360,7 +1360,7 @@ func (r *Registrar) SyncFriendsNow(ctx context.Context) error {
 // SyncFriendsOnUnknownToken re-reads friends and access tokens when an
 // unrecognised token arrives, rate-limited by UnknownTokenSyncMinSpacing.
 func (r *Registrar) SyncFriendsOnUnknownToken(ctx context.Context) error {
-	if !plexAppsEnabled(r.o.Config.Get()) {
+	if !plexAppsEnabled(r.o.Config.Read()) {
 		return nil
 	}
 	now := r.o.Now()
@@ -1376,7 +1376,7 @@ func (r *Registrar) SyncFriendsOnUnknownToken(ctx context.Context) error {
 
 // CheckReachability probes the WAN connections and records the result.
 func (r *Registrar) CheckReachability(ctx context.Context) remote.Reachability {
-	cfg := r.o.Config.Get()
+	cfg := r.o.Config.Read()
 	uris := r.reachURIs(cfg)
 	res := r.o.Reach.Check(ctx, uris, cfg.Server.MachineIdentifier)
 	r.mu.Lock()
@@ -1436,7 +1436,7 @@ func (r *Registrar) RenewCertificate(ctx context.Context, force bool) error {
 	if r.o.Certs == nil {
 		return errors.New("plextv: certificate management disabled")
 	}
-	cfg := r.o.Config.Get()
+	cfg := r.o.Config.Read()
 	if cfg.Plex.SkipPlexDirectCert() {
 		// The proxy in front of the https public URL provides TLS, so
 		// no plex.direct certificate is requested.
@@ -1491,7 +1491,7 @@ func (r *Registrar) refreshCertTrust(ctx context.Context) {
 	if !info.Present || info.SelfSigned || r.certTrustFresh(info) {
 		return
 	}
-	cfg := r.o.Config.Get()
+	cfg := r.o.Config.Read()
 	identity := cfg.Plex.CertHash
 	if identity == "" {
 		identity = info.Hash
@@ -1608,7 +1608,7 @@ func (r *Registrar) ClaimWithCode(ctx context.Context, code string, fromEnvironm
 	if !strings.HasPrefix(code, "claim-") || len(code) <= len("claim-") {
 		return errors.New("enter a Plex claim code from plex.tv/claim")
 	}
-	if !claimEligible(r.o.Config.Get().Plex) {
+	if !claimEligible(r.o.Config.Read().Plex) {
 		return errors.New("a Plex owner is already configured")
 	}
 	_, err := r.completeClaim(ctx, true, "", fromEnvironment, func() (*ClaimResult, error) {
@@ -1702,7 +1702,7 @@ func (r *Registrar) completeClaim(ctx context.Context, explicit bool, userToken 
 		}
 		r.mu.Unlock()
 	}
-	r.refreshConfigStatus(r.o.Config.Get())
+	r.refreshConfigStatus(r.o.Config.Read())
 	r.log.Info("server claimed", "owner", res.Owner.Username, "automaticRepair", !explicit,
 		"exchangeReturnedInputCredential", res.ServerToken == userToken)
 	r.Trigger()
@@ -1721,7 +1721,7 @@ func (r *Registrar) Unclaim(ctx context.Context) error {
 			return fmt.Errorf("plextv: prepare certificate for unclaim: %w", err)
 		}
 	}
-	token := r.o.Config.Get().Plex.Token
+	token := r.o.Config.Read().Plex.Token
 	r.mu.Lock()
 	r.claimedToken = "" // released here, not again by onConfig
 	r.mu.Unlock()
@@ -1776,7 +1776,7 @@ func (r *Registrar) onConfig(c config.Config) {
 			r.claimMu.Lock()
 			defer r.claimMu.Unlock()
 			// A newer claim supersedes this queued release.
-			if r.o.Config.Get().Plex.Claimed {
+			if r.o.Config.Read().Plex.Claimed {
 				return
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1829,14 +1829,14 @@ func (r *Registrar) releaseClaim(ctx context.Context, token string) {
 	r.diagnosticOwnerToken = ""
 	r.st.TokenRejected = false
 	r.mu.Unlock()
-	r.refreshConfigStatus(r.o.Config.Get())
+	r.refreshConfigStatus(r.o.Config.Read())
 	r.notifyChange()
 }
 
 // RefreshOwner re-reads the owner's account (Plex Pass state) and passes it
 // to UserSync; call at startup.
 func (r *Registrar) RefreshOwner(ctx context.Context) error {
-	cfg := r.o.Config.Get()
+	cfg := r.o.Config.Read()
 	if cfg.Plex.Token == "" {
 		return errors.New("plextv: not claimed")
 	}

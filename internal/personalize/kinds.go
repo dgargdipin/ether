@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
 )
 
 // Row kinds. A kind is the stable, owner-facing identity of a row family:
@@ -43,8 +44,9 @@ const (
 
 	// Movies → Recommended lenses (lenses.go): type-native rows that
 	// explore the viewer's film taste from one angle each.
-	KindTasteCluster  = "taste-cluster"      // "Heist Thrillers", "Sci-Fi Thrillers"
-	KindEra           = "era-favourites"     // "Best of the '90s for You"
+	KindTasteCluster  = "taste-cluster"  // "Heist Thrillers", "Sci-Fi Thrillers"
+	KindEra           = "era-favourites" // "Best of the '90s for You"
+	KindCountry       = "made-in-a-country"
 	KindWorld         = "world-cinema"       // "Korean Cinema for You"
 	KindOccasion      = "occasion"           // "Date Night", "Family Night", "Under 100 Minutes"
 	KindAcclaimed     = "acclaimed-unseen"   // acclaimed titles by fit
@@ -114,14 +116,14 @@ var kinds = []kindInfo{
 	{kind: KindContinue, title: "Continue Watching", description: "Titles the viewer is part-way through. Pin, schedule or hide this row with Home policies.",
 		prior: 0.30, slug: "continue", context: "continue", source: core.RowSourcePlex, surfaces: onHome, group: groupPlex},
 	{kind: KindUpNext, title: "Up Next", description: "The next episode of shows the viewer recently finished an episode of.",
-		prior: 0.22, slug: "ondeck", context: "ondeck", surfaces: onHome, fits: fitsShows, group: groupPicks},
-	{kind: KindTop10, title: "Top 10 for You", description: "The ten titles the taste model rates highest right now.",
+		prior: 0.22, slug: "ondeck", context: "ondeck", surfaces: map[string]float64{surfHome: 1, surfShows: 1}, fits: fitsShows, group: groupPicks},
+	{kind: KindTop10, title: "Top 10 for You", description: extend.T("Ten titles that best match what the viewer likes right now.").Source,
 		prior: 0.11, slug: "top10", context: "toppicks", surfaces: everywhere, group: groupPicks},
-	{kind: KindTop10Today, title: "Top 10 Today", description: "The server's Top 10 today: trending now, catalogue popularity and what viewers here watch, with trustworthy ratings. Leads new viewers' Homes.",
+	{kind: KindTop10Today, title: "Top 10 Today", description: extend.T("Ten titles based on current trends, ratings and what viewers on this server watch.").Source,
 		prior: 0.09, slug: "top10.today", context: "top10.today", surfaces: everywhere, group: groupHousehold, lean: leanFresh},
-	{kind: KindShowcase, title: "Acclaimed <Genre>", description: "Acclaimed, popular titles of one broad genre. New viewers get three from different genre families, rotating daily, to learn their taste.",
+	{kind: KindShowcase, title: "Acclaimed <Genre>", description: extend.T("Well-rated, popular titles grouped by genre, with a fresh selection each day.").Source,
 		prior: 0.07, slug: "showcase", context: "showcase", cap: 3, dynamic: true, surfaces: map[string]float64{surfHome: 1, surfMovies: 0.9, surfShows: 0.9}, group: groupExplore, lean: leanExplore},
-	{kind: KindBecause, title: "Because You Watched…", description: "Titles similar to something the viewer recently finished. One row per recent favourite, rotating daily; at most two on Home.",
+	{kind: KindBecause, title: "Because You Watched…", description: extend.T("Titles similar to recent favourites, with a fresh selection each day.").Source,
 		prior: 0.09, slug: "because", context: "because", cap: 2, sectionCap: 2, dynamic: true, surfaces: map[string]float64{surfHome: 1, surfMovies: 0.7, surfShows: 0.7}, group: groupPicks, lean: leanFamiliar},
 	{kind: KindPerson, title: "More from…", description: "More work from a director, writer or actor the viewer keeps coming back to.",
 		prior: 0.07, slug: "person", context: "person", cap: 2, sectionCap: 3, dynamic: true, surfaces: onSections, group: groupExplore, lean: leanFamiliar},
@@ -133,19 +135,19 @@ var kinds = []kindInfo{
 		prior: 0.07, slug: "newthisweek", context: "newthisweek", surfaces: onHome, group: groupPicks, lean: leanFresh},
 	{kind: KindComfort, title: "Comfort Rewatches", description: "Favourites the viewer has finished, rewatched or rated highly and not seen in a while.",
 		prior: 0.05, slug: "comfort", context: "comfort", surfaces: onHome, group: groupPicks, lean: leanFamiliar | leanEvergreen},
-	{kind: KindDifferent, title: "Something Different", description: "Exploration: acclaimed titles outside the viewer's usual genres.",
+	{kind: KindDifferent, title: "Something Different", description: extend.T("Well-rated titles outside the viewer’s usual genres.").Source,
 		prior: 0.04, slug: "different", context: "different", surfaces: map[string]float64{surfMovies: 0.8, surfShows: 0.8}, group: groupExplore, lean: leanExplore},
 	{kind: KindShortOnTime, title: "Short on Time", description: "Shorter films and episodes, fitted to how long the viewer usually watches in this context.",
 		prior: 0.06, slug: "shortontime", context: "shortontime", surfaces: onHome, group: groupPicks},
-	{kind: KindFranchise, title: "Finish the Franchise", description: "The remaining films of a franchise the viewer has started. Off by default: it is usually one or two titles. Add it to a page to use it.",
+	{kind: KindFranchise, title: "Finish the Franchise", description: extend.T("Films the viewer still has to watch in a series they’ve started.").Source,
 		prior: 0.09, slug: "franchise", context: "franchise", cap: 2, dynamic: true, surfaces: map[string]float64{}, fits: fitsMovies, group: groupExplore, lean: leanFamiliar}, // off unless the owner places it: usually one or two titles
-	{kind: KindLLM, title: "Themed Rows (AI)", description: "Natural-language themed rows from the owner's LLM, seeded by recent favourites. Off by default; add it to a page to use it.",
+	{kind: KindLLM, title: extend.T("AI Picks by Theme").Source, description: extend.T("AI groups titles around themes inspired by the viewer’s recent favourites.").Source,
 		prior: 0.06, slug: "llm", context: "llm", cap: 2, dynamic: true, surfaces: map[string]float64{}, group: groupPicks},
-	{kind: KindCrowd, title: "Fans of What You Watch Also Loved", description: "What people who loved the viewer's favourites also loved: TMDB's crowd recommendations aggregated over up to 20 recent favourites, strongest where several favourites agree, plus what similar viewers here watched. Films and series separately on the Movies and TV pages.",
+	{kind: KindCrowd, title: "Fans of What You Watch Also Loved", description: extend.T("Titles popular with people who enjoyed the same films and shows as this viewer.").Source,
 		prior: 0.09, slug: "crowd", context: "crowd", surfaces: map[string]float64{surfHome: 1, surfMovies: 0.9, surfShows: 0.9}, group: groupPicks},
-	{kind: KindCrowdTrending, title: "Trending With Fans of What You Watch", description: "Titles trending right now (TMDB, and Trakt when it is set up) that fans of the viewer's favourites love: trendy, but personal.",
+	{kind: KindCrowdTrending, title: "Trending With Fans of What You Watch", description: extend.T("Trending titles popular with people who share the viewer’s favourites.").Source,
 		prior: 0.08, slug: "crowd.trending", context: "crowd.trending", surfaces: everywhere, group: groupPicks, lean: leanFresh},
-	{kind: KindTrending, title: "Trending Now", description: "What is trending on TMDB this week.",
+	{kind: KindTrending, title: "Trending Now", description: extend.T("Titles trending on TMDB in the time you choose.").Source,
 		prior: 0.06, slug: "trending", context: "trending", surfaces: everywhere, group: groupExplore, lean: leanFresh},
 	{kind: KindPopularServer, title: "Popular on This Server", description: "What other viewers on this server watched most in the last 30 days.",
 		prior: 0.07, slug: "popular.server", context: "popular.server", surfaces: map[string]float64{surfHome: 1, surfMovies: 0.8, surfShows: 0.8}, group: groupHousehold},
@@ -167,19 +169,21 @@ var kinds = []kindInfo{
 		prior: 0.03, slug: "playlists", context: "playlists", source: core.RowSourcePlex, surfaces: onHome, fits: []string{surfHome}, group: groupPlex},
 
 	// ---- Movies → Recommended ----
-	{kind: KindTasteCluster, title: "Your Taste Clusters", description: "Named rows built from the viewer's strongest genre and theme combinations (\"Heist Thrillers\", \"Sci-Fi Thrillers\"). Several distinct rows, films and series separately.",
+	{kind: KindTasteCluster, title: "Your Taste Clusters", description: extend.T("Titles grouped by combinations the viewer enjoys, such as sci-fi thrillers.").Source,
 		prior: 0.08, slug: "cluster", context: "cluster", cap: 1, sectionCap: 3, dynamic: true, surfaces: onSections, group: groupExplore},
 	{kind: KindEra, title: "Best of the <Decade> for You", description: "Unseen films from the decade the viewer watches most, ranked by taste.",
 		prior: 0.06, slug: "era", context: "era", dynamic: true, surfaces: onMovies, fits: fitsMovies, group: groupExplore, lean: leanEvergreen},
 	{kind: KindWorld, title: "<Language> Cinema for You", description: "Films in a language the viewer's history shows they watch (or world cinema across several), ranked by taste.",
 		prior: 0.06, slug: "world", context: "world", dynamic: true, surfaces: onMovies, fits: fitsMovies, group: groupExplore, lean: leanExplore},
-	{kind: KindOccasion, title: "Occasions", description: "Date Night and Family Night when the viewer's history supports them, and Under 100 Minutes; each favoured at the times it suits.",
+	{kind: KindCountry, title: extend.T("Made in a Country").Source, description: extend.T("Movies and shows from the country or region you choose.").Source,
+		prior: 0.06, slug: "country", context: "country", group: groupExplore},
+	{kind: KindOccasion, title: extend.T("Movie Night Picks").Source, description: extend.T("Date night, family night and shorter films chosen for the viewer and the time of day.").Source,
 		prior: 0.06, slug: "occasion", context: "occasion", cap: 1, sectionCap: 2, dynamic: true, surfaces: onMovies, fits: fitsMovies, group: groupExplore},
 	{kind: KindAcclaimed, title: "Acclaimed & Unseen", description: "Films with a trustworthy high rating the viewer hasn't seen, ranked by how well they fit.",
 		prior: 0.06, slug: "acclaimed", context: "acclaimed", surfaces: onMovies, fits: fitsMovies, group: groupExplore, lean: leanEvergreen},
 	{kind: KindTopGenre, title: "Top-Rated <Genre>", description: "The best-rated titles in each of the viewer's favourite genres, films and series separately.",
 		prior: 0.05, slug: "toprated.genre", context: "toprated.genre", cap: 1, sectionCap: 2, dynamic: true, surfaces: onSections, group: groupExplore, lean: leanEvergreen},
-	{kind: KindBridge, title: "Where <A> Meets <B>", description: "Multi-seed bridge rows connecting two distinct favourites in the viewer's history.",
+	{kind: KindBridge, title: "Where <A> Meets <B>", description: extend.T("Titles that share something with two different viewer favourites.").Source,
 		prior: 0.085, slug: "bridge", context: "bridge", cap: 1, sectionCap: 2, dynamic: true, surfaces: onSections, group: groupExplore, lean: leanExplore},
 	{kind: KindStudio, title: "More from <Studio>", description: "More films from a studio or boutique label (A24, Neon, Studio Ghibli...) the viewer keeps watching.",
 		prior: 0.065, slug: "studio", context: "studio", cap: 1, sectionCap: 2, dynamic: true, surfaces: onMovies, fits: fitsMovies, group: groupExplore, lean: leanFamiliar},
@@ -201,7 +205,7 @@ var kinds = []kindInfo{
 		prior: 0.07, slug: "airing.taste", context: "airing.taste", surfaces: onShows, fits: fitsShows, group: groupShows, lean: leanFresh},
 	{kind: KindNetwork, title: "More from <Network>", description: "More series from a network or studio the viewer keeps watching.",
 		prior: 0.06, slug: "network", context: "network", cap: 1, sectionCap: 2, dynamic: true, surfaces: onShows, fits: fitsShows, group: groupShows, lean: leanFamiliar},
-	{kind: KindStandalone, title: "Standalone & Anthology Episodes", description: "Acclaimed standalone and anthology episodes that can be watched in one sitting with zero multi-season commitment.",
+	{kind: KindStandalone, title: "Standalone & Anthology Episodes", description: extend.T("Well-rated standalone episodes you can watch in one sitting.").Source,
 		prior: 0.065, slug: "standalone", context: "standalone", surfaces: onShows, fits: fitsShows, group: groupShows},
 	{kind: KindFavorites, title: "Favorites", description: "Titles this viewer marked as favorites.", prior: 0.20, slug: "favorites", context: "favorites", surfaces: map[string]float64{}, group: groupPicks},
 }

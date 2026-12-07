@@ -23,26 +23,7 @@ func (a *App) clusterVault(ctx context.Context, local vault.Store, shared bool) 
 	if !ok || a.cluster == nil {
 		return local
 	}
-	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		a.cluster.RunAsLeader(ctx, "vault compaction", func(ctx context.Context) {
-			tick := time.NewTicker(24 * time.Hour)
-			defer tick.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-tick.C:
-					if err := r.Compact(ctx); err != nil && ctx.Err() == nil {
-						a.log.Warn("vault compaction failed", "err", err)
-					}
-				}
-			}
-		})
-	}()
-	a.closers = append(a.closers, func() { cancel(); <-done })
+	a.vaultCompact = r.Compact
 	node := a.clusterNode()
 	if node == nil {
 		return local

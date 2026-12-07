@@ -146,9 +146,10 @@ func (s *Service) logPlayDecision(ctx context.Context, tr *Trace) {
 		return
 	}
 	type readiness struct {
-		ID     string `json:"id"`
-		State  string `json:"readiness"`
-		Reason string `json:"reason,omitempty"`
+		ID     string  `json:"id"`
+		State  string  `json:"readiness"`
+		Reason string  `json:"reason,omitempty"`
+		Score  float64 `json:"score"`
 	}
 	candidates := make([]readiness, 0, len(tr.Candidates))
 	why := ""
@@ -173,7 +174,7 @@ func (s *Service) logPlayDecision(ctx context.Context, tr *Trace) {
 		if c.Reason != "" {
 			reason = rejectionBucket(c)
 		}
-		candidates = append(candidates, readiness{logredact.Fingerprint(c.ReleaseID), state, reason})
+		candidates = append(candidates, readiness{logredact.Fingerprint(c.ReleaseID), state, reason, c.Score})
 		videoEncodeRejected = videoEncodeRejected || (c.Rejected && c.Reason == ReasonNeedsVideoTranscode)
 		if c.ReleaseID == tr.Winner {
 			devicePreference = c.DevicePreference
@@ -196,13 +197,15 @@ func (s *Service) logPlayDecision(ctx context.Context, tr *Trace) {
 	if tr.Winner != "" {
 		chosen = logredact.Fingerprint(tr.Winner)
 	}
-	s.logger().DebugContext(ctx, "resolver: play decision", "key", tr.TitleKey, "considered", len(candidates), "candidates", candidates, "chosen_ref", chosen, "why", why, "device_preference", devicePreference, "time_to_decision", tr.TotalDuration, "search_time", tr.SearchDuration, "source_preparation_time", tr.SourcePreparationDuration, "failover", tr.Failover)
+	s.logger().DebugContext(ctx, "resolver: play decision", "key", tr.TitleKey, "considered", len(candidates), "candidates", candidates, "chosen_ref", chosen, "why", why, "device_preference", devicePreference, "pin_status", logredact.String(tr.PinStatus), "time_to_decision", tr.TotalDuration, "search_time", tr.SearchDuration, "source_preparation_time", tr.SourcePreparationDuration, "failover", tr.Failover)
 }
 
 // sourceSelectionDetail is scoped to the result of this request, including
 // concurrent plays by different viewers or devices.
 func sourceSelectionDetail(tr *Trace, req core.ResolveRequest, res *core.Resolution, choice string) string {
 	switch {
+	case strings.HasPrefix(tr.PinStatus, "fell back:") || strings.HasPrefix(tr.PinStatus, "skipped: preferred release"):
+		return "Preferred pin " + logredact.String(tr.PinStatus)
 	case choice != "":
 		return choice
 	case tr.Pinned != "" && tr.Pinned == res.Release.ID:
@@ -215,6 +218,8 @@ func sourceSelectionDetail(tr *Trace, req core.ResolveRequest, res *core.Resolut
 		return "source delivery favored this release"
 	case res.ValidationFallback || tr.Unverified:
 		return "the preferred releases could not be verified in time"
+	case res.SelectionDetail != "":
+		return res.SelectionDetail
 	}
 	if tr.Limits != nil && !tr.Limits.AllowHDR && !tr.Limits.AllowDolbyVision {
 		return "the active quality profile uses SDR"
@@ -349,6 +354,19 @@ func (s *Service) logResolveEnd(ctx context.Context, tr *Trace, resolved *core.R
 	}
 	if len(summary) > 0 {
 		attrs = append(attrs, "rejection_summary", summary)
+	}
+	if tr.PinStatus != "" {
+		attrs = append(attrs, "pin_status", logredact.String(tr.PinStatus))
+	}
+	var bestReady *CandidateTrace
+	for i := range tr.Candidates {
+		c := &tr.Candidates[i]
+		if c.Healthy && !c.Rejected && (bestReady == nil || c.Score > bestReady.Score) {
+			bestReady = c
+		}
+	}
+	if bestReady != nil {
+		attrs = append(attrs, "best_ready_ref", logredact.Fingerprint(bestReady.ReleaseID), "best_ready_score", bestReady.Score)
 	}
 	if resolved != nil {
 		attrs = append(attrs, "chosen_ref", logredact.Fingerprint(resolved.Release.ID))

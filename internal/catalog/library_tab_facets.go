@@ -91,8 +91,10 @@ func (c *Catalog) LibraryFacetCollections(ctx context.Context, q core.CatalogFac
 		return core.CatalogFacetCollectionsPage{Items: []core.CatalogFacetCollection{}}, nil
 	}
 
-	if err := c.hydrateLibraryFacetNewest(ctx, q.Filter, storageFacet, pageBuckets, where, args); err != nil {
-		return core.CatalogFacetCollectionsPage{}, err
+	if !q.NamesOnly {
+		if err := c.hydrateLibraryFacetNewest(ctx, q.Filter, storageFacet, pageBuckets, where, args); err != nil {
+			return core.CatalogFacetCollectionsPage{}, err
+		}
 	}
 	return core.CatalogFacetCollectionsPage{Items: pageBuckets, More: more}, nil
 }

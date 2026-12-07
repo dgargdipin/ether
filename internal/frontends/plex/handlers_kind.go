@@ -619,7 +619,8 @@ func kindTypeForBase(base, projected string, t *frontend.Title) string {
 		}
 		return plexBaseArtist
 	case plexBasePhoto:
-		if t != nil && t.MediaClass == frontend.MediaClassVideo {
+		if t != nil && t.MediaClass == frontend.MediaClassVideo && !t.KindLaunchable &&
+			t.Type != frontend.TypeShow && t.Type != frontend.TypeSeason {
 			return "clip"
 		}
 		return plexBasePhoto

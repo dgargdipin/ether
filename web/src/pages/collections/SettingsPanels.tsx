@@ -1,22 +1,20 @@
-import { Button, Input, Switch, cn, toast } from "@braedonsaunders/appkit-ui";
+import { Input, Switch, cn, toast } from "@braedonsaunders/appkit-ui";
 import {
   Check,
   Clapperboard,
   Grid2x2,
   Image as ImageIcon,
   Link2,
-  RefreshCw,
   Sparkles,
   Wand2,
 } from "lucide-react";
 import { useMemo, type ReactNode } from "react";
 import { Artwork } from "../../components/Artwork";
-import { Field, NumberInput, Segmented } from "../../components/fields";
+import { Field, NumberInput } from "../../components/fields";
 import { TitleSearch } from "../../components/pickers";
 import type { ArtworkMode, CollectionSpec, CollectionUse, TitleCard } from "../../lib/contract";
 import type { AsyncState } from "../../lib/hooks";
 import { localized, t } from "../../i18n";
-import { formatDateTime, relativeTime } from "../../lib/format";
 import { REFRESH_OPTIONS } from "../../lib/rules";
 import type { SpecUpdate } from "./BuildPanel";
 import { artworkPreviewURL, artworkSource } from "./artwork";
@@ -24,110 +22,68 @@ import { UsedOn } from "./UsedOn";
 
 // ---- Refresh ----------------------------------------------------------------------
 
-export function SchedulePanel({
-  spec,
-  update,
-  onRebuild,
-  rebuilding,
-}: {
-  spec: CollectionSpec;
-  update: SpecUpdate;
-  onRebuild?: () => void;
-  rebuilding?: boolean;
-}) {
-  const rotate = spec.rotate ?? null;
+export function SchedulePanel({ spec, update }: { spec: CollectionSpec; update: SpecUpdate }) {
+  const rotate = spec.rotate;
   return (
-    <div className="space-y-7">
-      <Field
-        label={t("Refresh")}
-        hint={REFRESH_OPTIONS.find((r) => r.value === spec.refresh)?.hint}
-      >
-        <Segmented
-          ariaLabel={t("Refresh")}
+    <div className="space-y-3 border-t border-border pt-4 text-sm">
+      <label className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-medium">{t("Updates")}</span>
+        <select
+          className="rounded-md border border-border bg-surface px-2 py-1"
           value={spec.refresh}
-          onChange={(v) => update({ refresh: v })}
-          options={REFRESH_OPTIONS.map((r) => ({ value: r.value, label: r.label }))}
-        />
-      </Field>
-
-      <div className="space-y-3">
-        <ToggleRow
-          title={t("Rotate members")}
-          description={t("Show a fresh subset each period so the row never goes stale.")}
+          onChange={(e) => update({ refresh: e.currentTarget.value as CollectionSpec["refresh"] })}
+        >
+          {REFRESH_OPTIONS.map((r) => (
+            <option key={r.value} value={r.value}>
+              {r.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="flex items-center justify-between gap-2">
+        <span className="font-medium">{t("Show a fresh set")}</span>
+        <Switch
           checked={Boolean(rotate)}
-          onChange={(on) =>
-            update({ rotate: on ? { size: Math.min(20, spec.limit || 20), every: "daily" } : null })
+          aria-label={t("Show a fresh set")}
+          onChange={(e) =>
+            update({
+              rotate: e.currentTarget.checked
+                ? { size: Math.min(20, spec.limit || 20), every: "daily" }
+                : null,
+            })
           }
         />
-        {rotate ? (
-          <div className="flex flex-wrap items-end gap-3 rounded-lg border border-border-subtle bg-bg-subtle p-3">
-            <Field label={t("Titles shown")}>
-              <NumberInput
-                aria-label={t("Titles shown per rotation")}
-                value={rotate.size}
-                min={1}
-                className="w-24"
-                onChange={(n) =>
-                  update({ rotate: { ...rotate, size: Math.max(1, Math.round(n)) } }, "rotate-size")
-                }
-              />
-            </Field>
-            <Field label={t("Rotate")}>
-              <Segmented
-                ariaLabel={t("Rotation period")}
-                value={rotate.every}
-                onChange={(v) => update({ rotate: { ...rotate, every: v } })}
-                options={[
-                  { value: "daily", label: t("Daily") },
-                  { value: "weekly", label: t("Weekly") },
-                ]}
-              />
-            </Field>
-          </div>
-        ) : null}
-      </div>
-
-      <div className="rounded-lg border border-border bg-surface p-4">
-        <p className="text-sm font-medium text-fg">{t("Build status")}</p>
-        {spec.id ? (
-          <>
-            <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
-              <dt className="text-fg-muted">{t("Titles")}</dt>
-              <dd className="tabular-nums text-fg">{spec.itemCount ?? "—"}</dd>
-              <dt className="text-fg-muted">{t("Last built")}</dt>
-              <dd className="text-fg" title={formatDateTime(spec.lastBuiltAt)}>
-                {relativeTime(spec.lastBuiltAt)}
-              </dd>
-              <dt className="text-fg-muted">{t("Saved")}</dt>
-              <dd className="text-fg" title={formatDateTime(spec.updatedAt)}>
-                {relativeTime(spec.updatedAt)}
-              </dd>
-            </dl>
-            {onRebuild ? (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="mt-3"
-                onClick={onRebuild}
-                disabled={rebuilding}
-              >
-                <RefreshCw size={14} className={rebuilding ? "animate-spin" : ""} />{" "}
-                {rebuilding ? t("Rebuilding…") : t("Rebuild now")}
-              </Button>
-            ) : null}
-          </>
-        ) : (
-          <p className="mt-1 text-sm text-fg-muted">
-            {t("Save the collection to build it for the first time.")}
-          </p>
-        )}
-      </div>
+      </label>
+      {rotate ? (
+        <div className="flex items-center justify-between gap-3">
+          <label className="flex items-center gap-2">
+            {t("Titles shown")}
+            <NumberInput
+              value={rotate.size}
+              min={1}
+              className="w-20"
+              onChange={(n) =>
+                update({ rotate: { ...rotate, size: Math.max(1, Math.round(n)) } }, "rotate-size")
+              }
+            />
+          </label>
+          <select
+            aria-label={t("How often")}
+            className="rounded-md border border-border bg-surface px-2 py-1"
+            value={rotate.every}
+            onChange={(e) =>
+              update({ rotate: { ...rotate, every: e.currentTarget.value as "daily" | "weekly" } })
+            }
+          >
+            <option value="daily">{t("Daily")}</option>
+            <option value="weekly">{t("Weekly")}</option>
+          </select>
+        </div>
+      ) : null}
     </div>
   );
 }
 
-/** A labelled switch on its own card row. */
 export function ToggleRow({
   title,
   description,
@@ -458,11 +414,13 @@ export function ArtworkPreview({
   items,
   className,
   size = "md",
+  showTitle = true,
 }: {
   spec: CollectionSpec;
   items: TitleCard[];
   className?: string;
   size?: "sm" | "md";
+  showTitle?: boolean;
 }) {
   const posters = items.filter((i) => i.poster);
   const mode =
@@ -519,7 +477,7 @@ export function ArtworkPreview({
           eager
         />
       )}
-      {mode !== "tmdb" && mode !== "custom" ? (
+      {(showTitle || !items.length) && mode !== "tmdb" && mode !== "custom" ? (
         <div
           className={cn(
             "scrim-bottom absolute inset-x-0 bottom-0",
@@ -563,32 +521,28 @@ export function UsedOnPanel({
   spec,
   update,
   usage,
+  action,
 }: {
   spec: CollectionSpec;
   update: SpecUpdate;
   usage: AsyncState<CollectionUse[]>;
+  action?: React.ReactNode;
 }) {
   return (
-    <div className="space-y-7">
+    <div className="space-y-6">
+      <ToggleRow
+        title={t("Show in the Collections tab for everyone")}
+        description={t("Everyone who can see these titles will also find it under Collections.")}
+        checked={spec.browseInApps}
+        onChange={(browseInApps) => update({ browseInApps })}
+      />
       <section className="space-y-2" aria-labelledby="used-on-h">
         <h3 id="used-on-h" className="text-sm font-semibold text-fg">
-          {t("Used on")}
+          {t("Pages")}
         </h3>
-        <p className="text-sm text-fg-muted">
-          {t("Rows that show this collection. Open one to change where, when and for whom.")}
-        </p>
-        <UsedOn collectionId={spec.id} usage={usage} />
-      </section>
-      <section className="space-y-2" aria-labelledby="browse-h">
-        <h3 id="browse-h" className="text-sm font-semibold text-fg">
-          {t("Browse")}
-        </h3>
-        <ToggleRow
-          title={t("Browse in apps")}
-          description={t("Show it as a collection in its library's Collections view.")}
-          checked={spec.browseInApps}
-          onChange={(browseInApps) => update({ browseInApps })}
-        />
+        {action ?? (
+          <UsedOn collectionId={spec.id} collectionName={spec.name} spec={spec} usage={usage} />
+        )}
       </section>
     </div>
   );

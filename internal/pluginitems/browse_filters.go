@@ -61,10 +61,20 @@ func buildSQLiteFTSMatch(tokens []string) string {
 // buildPostgresTSQuery formats tokenized query terms into a PostgreSQL
 // to_tsquery('simple', ...) expression matching searchPostgres's exact rules.
 func buildPostgresTSQuery(tokens []string) string {
+	return postgresSearchTerms(tokens, "")
+}
+
+func buildPostgresTitleTSQuery(tokens []string) string {
+	return postgresSearchTerms(tokens, "A")
+}
+
+func postgresSearchTerms(tokens []string, weight string) string {
 	parts := make([]string, 0, len(tokens))
 	for i, tok := range tokens {
 		if searchTokenPrefix(tok, i, len(tokens)) {
-			tok += ":*"
+			tok += ":*" + weight
+		} else if weight != "" {
+			tok += ":" + weight
 		}
 		parts = append(parts, tok)
 	}

@@ -22,7 +22,7 @@ func (s *State) ProgressWithReceipt(ctx context.Context, user int64, key core.Ra
 		position = 0
 	}
 	ctx = context.WithValue(ctx, progressReceiptKey{}, receipt)
-	return s.progressAt(ctx, user, key, progressWrite{offset: position, duration: duration, state: status, origin: originFrom(ctx)})
+	return s.progressAt(ctx, user, key, progressWrite{offset: position, duration: duration, state: status, origin: originFrom(ctx), discAuthored: core.DiscNavigation(ctx)})
 }
 
 // AcceptProgress commits a timeline before returning and hands notification

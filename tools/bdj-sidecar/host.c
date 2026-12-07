@@ -62,8 +62,8 @@ static void wait_input(void) { pthread_cond_wait(&changed, &input); }
 #include <sys/syscall.h>
 #endif
 
-enum { START=1, KEY, POINTER, STOP, PING, BLOCK_REPLY, CLOCK, RATE,
-       READY=0x81, PONG, NAV, OVERLAY, ERROR_FRAME, BLOCK, STATS, VFS_OPEN, VFS_READ, VFS_CLOSE, VFS_DIR };
+enum { START=1, KEY, POINTER, STOP, PING, BLOCK_REPLY, CLOCK, RATE, TOUCH_ENABLE,
+       READY=0x81, PONG, NAV, OVERLAY, ERROR_FRAME, BLOCK, STATS, VFS_OPEN, VFS_READ, VFS_CLOSE, VFS_DIR, TOUCH_STATE };
 enum { SECTOR=2048, MAX_BLOCKS=256, COMMAND_CAPACITY=32, MAX_WIDTH=1920, MAX_HEIGHT=1080 };
 
 static FILE *wire;
@@ -143,6 +143,16 @@ static void send_frame(unsigned type, const void *buf, size_t len)
     begin(type, len);
     if (len) write_wire(buf, len);
     finish();
+}
+
+static void touch_state(unsigned strategy, const int *bounds, unsigned count)
+{
+    if (count > 16) return;
+    uint8_t data[1 + 16*8];
+    data[0] = strategy;
+    for (unsigned i = 0; i < count*4; i++)
+        put16(data + 1 + i*2, bounds[i]);
+    send_frame(TOUCH_STATE, data, 1 + count*8);
 }
 
 static void fail(const char *message)
@@ -563,6 +573,27 @@ static void restrict_syscalls(void)
 }
 #endif
 
+/* Synthetic NAV events alongside the libbluray events on the existing wire. */
+#define NAV_CLOCK 0xffff
+#define NAV_MENU_CONTROLS 0xfffe
+#define NAV_MENU_INPUT 0xfffd
+
+enum menu_input_result {
+    MENU_DISPATCHED, MENU_MASKED, MENU_UNAVAILABLE, MENU_REJECTED
+};
+
+static void send_navigation(uint32_t event, uint32_t title, uint32_t playlist,
+                            uint32_t param, uint64_t pts, uint64_t duration,
+                            uint32_t chapters, unsigned flags)
+{
+    uint8_t nav[40];
+    put32(nav, event); put32(nav+4, title);
+    put32(nav+8, playlist); put32(nav+12, param);
+    put64(nav+16, pts); put64(nav+24, duration);
+    put32(nav+32, chapters); put32(nav+36, flags);
+    send_frame(NAV, nav, sizeof(nav));
+}
+
 static struct command next_command(int wait)
 {
     struct command cmd = {0};
@@ -657,6 +688,7 @@ int main(int argc, char **argv)
         bd_set_player_setting_str(bd, BLURAY_PLAYER_SETTING_AUDIO_LANG, lang);
     }
     bd_register_argb_overlay_proc(bd, NULL, overlay, NULL);
+    bd_register_touch_proc(bd, touch_state);
     if (!bd_play_from(bd, get32(initial.data))) fail("could not start Blu-ray title");
     send_frame(READY, NULL, 0);
 
@@ -665,10 +697,16 @@ int main(int argc, char **argv)
     uint64_t duration = 0, last_clock_event = 0, still_until = 0;
     uint32_t chapters = 0;
     unsigned flags = info->top_menu_supported ? 1 : 0;
-    int running = 1, paused = 0;
+    unsigned last_menu_controls = UINT32_MAX;
+    int running = 1, paused = 0, touch_enabled = 0;
+    uint64_t next_touch_snapshot = 0;
     uint8_t ts[6144 * 16];
     while (running) {
         clock = base + (paused ? 0 : monotonic90k()-anchor);
+        if (touch_enabled && monotonic90k() >= next_touch_snapshot) {
+            next_touch_snapshot = monotonic90k() + 45000;
+            bd_touch(bd, (int64_t)clock, -1, 0);
+        }
         const struct command cmd = next_command(0);
         switch (cmd.type) {
         case 0: break;
@@ -676,16 +714,49 @@ int main(int argc, char **argv)
             if (cmd.len != 4 || !bd_play_title(bd, get32(cmd.data)))
                 fail("could not change Blu-ray title");
             break;
-        case KEY:
+        case KEY: {
             if (cmd.len != 4) fail("invalid key command");
-            bd_user_input(bd, (int64_t)clock, get32(cmd.data));
+            const uint32_t key = get32(cmd.data);
+            if (key == BD_VK_ROOT_MENU || key == BD_VK_POPUP) {
+                const unsigned uo = bd_menu_uo_state(bd);
+                const int top = key == BD_VK_ROOT_MENU;
+                const int masked = uo & (top ? BD_MENU_UO_TOP_MASKED : BD_MENU_UO_POPUP_MASKED);
+                const int bdj_popup = !top && (uo & BD_MENU_UO_BDJ);
+                const int available = top ? (flags & 1u) : ((flags & 2u) || bdj_popup);
+                unsigned status;
+                if (masked) {
+                    status = MENU_MASKED;
+                } else if (!available) {
+                    status = MENU_UNAVAILABLE;
+                } else {
+                    int result = bd_user_input(bd, (int64_t)clock, key);
+                    int accepted = bdj_popup ? result == 0 : result > 0;
+                    status = accepted ? MENU_DISPATCHED : MENU_REJECTED;
+                }
+                send_navigation(NAV_MENU_INPUT, title, playlist, (key << 8) | status,
+                                clock, duration, chapters, flags);
+            } else {
+                bd_user_input(bd, (int64_t)clock, key);
+            }
             break;
-        case POINTER:
+        }
+        case TOUCH_ENABLE:
+            if (cmd.len != 0) fail("invalid touch enable command");
+            touch_enabled = 1;
+            break;
+        case POINTER: {
             if (cmd.len != 5) fail("invalid pointer command");
-            bd_mouse_select(bd, (int64_t)clock, cmd.data[0] | cmd.data[1]<<8,
-                            cmd.data[2] | cmd.data[3]<<8);
-            if (cmd.data[4]) bd_user_input(bd, (int64_t)clock, BD_VK_MOUSE_ACTIVATE);
+            int x = cmd.data[0] | cmd.data[1]<<8, y = cmd.data[2] | cmd.data[3]<<8;
+            if (x >= MAX_WIDTH || y >= MAX_HEIGHT) fail("invalid pointer bounds");
+            if (cmd.data[4] && touch_enabled) {
+                if (bd_touch(bd, (int64_t)clock, x, y) != 0)
+                    touch_state(3, NULL, 0);
+            } else {
+                bd_mouse_select(bd, (int64_t)clock, x, y);
+                if (cmd.data[4]) bd_user_input(bd, (int64_t)clock, BD_VK_MOUSE_ACTIVATE);
+            }
             break;
+        }
         case CLOCK: {
             if (cmd.len != 8) fail("invalid clock command");
             uint64_t tick = get64(cmd.data);
@@ -720,14 +791,13 @@ int main(int argc, char **argv)
         }
         bd_set_scr(bd, (int64_t)clock);
         BD_EVENT ev = {0};
-        int read_error = 0;
-        /* libbluray needs the TS to drive authored clip transitions. DM7 reads
-         * the actual media itself. Keep the navigation read near the clock. */
-        if (!paused && !still_until && (playlist == UINT32_MAX || bd_tell_time(bd) <= clock + 9000)) {
-            read_error = bd_read_ext(bd, ts, sizeof(ts), &ev) < 0;
-        }
+        /* Keep TS reads near the clock. Poll authored commands even with
+         * media paused or ahead of that clock (an HDMV Top Menu runs a VM). */
+        int read_ts = !paused && !still_until &&
+                      (playlist == UINT32_MAX || bd_tell_time(bd) <= clock + 9000);
+        int read_error = bd_read_ext(bd, ts, read_ts ? sizeof(ts) : 0, &ev) < 0;
         if (!ev.event && playlist != UINT32_MAX && monotonic90k()-last_clock_event >= 90000) {
-            ev.event = 0xffff;
+            ev.event = NAV_CLOCK;
             last_clock_event = monotonic90k();
         }
         do {
@@ -760,21 +830,25 @@ int main(int argc, char **argv)
                 ev.event == BD_EVENT_PLAYLIST_STOP || ev.event == BD_EVENT_END_OF_TITLE ||
                 ev.event == BD_EVENT_SEEK || ev.event == BD_EVENT_STILL_TIME ||
                 ev.event == BD_EVENT_STILL || ev.event == BD_EVENT_PLAYITEM ||
-                ev.event == BD_EVENT_MENU || ev.event == BD_EVENT_POPUP || ev.event == 0xffff) {
+                ev.event == BD_EVENT_MENU || ev.event == BD_EVENT_POPUP || ev.event == NAV_CLOCK) {
                 if (ev.event == BD_EVENT_PLAYLIST || ev.event == BD_EVENT_SEEK) {
                     base = ev.event == BD_EVENT_PLAYLIST ? bd_tell_time(bd) : (uint64_t)ev.param*2;
                     anchor = monotonic90k();
                 }
-                uint8_t nav[40];
-                put32(nav, ev.event); put32(nav+4, title);
-                put32(nav+8, playlist); put32(nav+12, ev.param);
-                put64(nav+16, ev.event == 0xffff ? clock : bd_tell_time(bd));
-                put64(nav+24, duration);
-                put32(nav+32, chapters);
-                put32(nav+36, flags);
-                send_frame(NAV, nav, sizeof(nav));
+                send_navigation(ev.event, title, playlist, ev.param,
+                                ev.event == NAV_CLOCK ? clock : bd_tell_time(bd),
+                                duration, chapters, flags);
             }
         } while (bd_get_event(bd, &ev));
+        unsigned uo = bd_menu_uo_state(bd);
+        unsigned controls = (flags & 3u) | ((uo & BD_MENU_UO_BDJ) ? 2u : 0);
+        if (uo & BD_MENU_UO_TOP_MASKED) controls |= 8u;
+        if (uo & BD_MENU_UO_POPUP_MASKED) controls |= 16u;
+        if (controls != last_menu_controls) {
+            last_menu_controls = controls;
+            send_navigation(NAV_MENU_CONTROLS, title, playlist, 0, clock,
+                            duration, chapters, controls);
+        }
         if (read_error) fail("libbluray read failed");
 #ifdef _WIN32
         Sleep(10);

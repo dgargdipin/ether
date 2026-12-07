@@ -544,6 +544,19 @@ func TestPickedTierSlotFailsOverWithinTierAndStepsDownNeverUp(t *testing.T) {
 		}
 	})
 
+	t.Run("Vela gets a localization code after stepping down from 4K", func(t *testing.T) {
+		svc := New(&fakeIndexer{releases: rels}, fakeHealth{unhealthy: map[string]bool{"uhd1": true}}, nil, newCfg(), Options{})
+		defer svc.Close()
+
+		caps := appleTVCaps()
+		caps.Protocol = "vela"
+		slot4K := versionSlot{Kind: "tier", Height: 2160}.id()
+		res, err := svc.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: caps, Prefer: slot4K})
+		if err != nil || res == nil || res.Release.Info.Height != 1080 || res.AutoSelectionReason != core.AutoSourceBelow4K {
+			t.Fatalf("Resolve(Vela 4K step-down) = %+v, %v", res, err)
+		}
+	})
+
 	t.Run("exhausted tier with no lower tier never climbs up to 4K", func(t *testing.T) {
 		noLower := []core.Release{
 			rel("uhd1", "The.Signal.1999.2160p.WEB-DL.DV.DDP5.1.HEVC-UHD", 20000),

@@ -197,6 +197,13 @@ func OrderMovieCandidates(cands []MovieCandidate, titles []string, originalLang 
 	if len(cands) <= 1 {
 		return idx
 	}
+	stereo := make([]bool, len(cands))
+	for i, c := range cands {
+		stereo[i] = IsStereo(StereoName(c.Path))
+	}
+	defer func() {
+		sort.SliceStable(idx, func(a, b int) bool { return !stereo[idx[a]] && stereo[idx[b]] })
+	}()
 	var maxSize int64
 	for _, c := range cands {
 		if c.Size > maxSize {

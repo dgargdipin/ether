@@ -572,15 +572,17 @@ func OverrideApplies(o core.ClientCapabilityOverride, recordIDs []string, id Ide
 	}
 	// Device and platform selectors intentionally support partial names: the
 	// device editor accepts model fragments and an optional app-name filter.
-	// Device matches either the device model/header (e.g. X-Plex-Device) or
-	// the user-visible device name (e.g. X-Plex-Device-Name, Jellyfin Device).
+	// Device matches the hardware model, device header, or friendly name.
 	if o.Platform != "" && !strings.Contains(strings.ToLower(id.Platform), strings.ToLower(o.Platform)) {
 		return false
 	}
 	if o.Device != "" {
 		want := strings.ToLower(o.Device)
 		if !strings.Contains(strings.ToLower(id.Device), want) &&
-			!strings.Contains(strings.ToLower(id.DeviceName), want) {
+			!strings.Contains(strings.ToLower(id.DeviceName), want) &&
+			!strings.Contains(strings.ToLower(id.Model), want) &&
+			!strings.Contains(strings.ToLower(ModelName(CanonicalModel(id))), want) &&
+			!strings.Contains(strings.ToLower(ModelName(id.Device)), want) {
 			return false
 		}
 	}
@@ -624,7 +626,7 @@ func applyOverrides(base Result, ids []string, id Identity, overrides []core.Cli
 			base.Video = slices.Clone(o.VideoCodecs)
 		}
 		if o.AudioCodecs != nil {
-			base.Audio = slices.Clone(o.AudioCodecs)
+			base.Audio = core.AddAudioCodecs(base.Audio, o.AudioCodecs)
 		}
 		if o.Containers != nil {
 			base.Containers = slices.Clone(o.Containers)

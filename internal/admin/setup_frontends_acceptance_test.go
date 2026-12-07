@@ -82,7 +82,7 @@ func TestSetupFrontendsAcceptanceFreshInstall(t *testing.T) {
 	putJSON(t, h, http.MethodPut, "/ether/api/frontends/missing/enabled", `{"enabled":true}`, "", http.StatusBadRequest)
 
 	cfg = openConfig(t, dir)
-	assertSelectedFrontends(t, cfg.Get())
+	assertSelectedFrontends(t, cfg.Read())
 	h = newSetupHandler(cfg, users, local, grants, limiter, newConfigFrontends(t, cfg))
 	reloadedSettings := putJSON(t, h, http.MethodGet, "/ether/api/frontends/jellyfin/settings", "", "", http.StatusOK)
 	var jellyfin map[string]any
@@ -107,7 +107,7 @@ func TestSetupFrontendsAcceptanceFreshInstall(t *testing.T) {
 	if cfg.Get().SetupComplete || cfg.Get().Server.FriendlyName != "Ether House" {
 		t.Fatal("config write marked setup complete or dropped the server name")
 	}
-	assertSelectedFrontends(t, cfg.Get())
+	assertSelectedFrontends(t, cfg.Read())
 
 	putJSON(t, h, http.MethodPut, "/ether/api/config/catalog", `{"tmdbDisabled":true}`, "", http.StatusOK)
 	if err := cfg.Update(func(c *config.Config) error {
@@ -216,7 +216,7 @@ func TestSetupFrontendsAcceptanceFreshInstall(t *testing.T) {
 	putJSON(t, h, http.MethodPut, "/ether/api/frontends/jellyfin/settings", `{"port":8096,"serverName":"Renamed","discovery":true}`, signedIn, http.StatusOK)
 	putJSON(t, h, http.MethodPost, "/ether/api/setup/reopen", `{}`, signedIn, http.StatusOK)
 	putJSON(t, h, http.MethodGet, "/ether/api/setup/status", "", "", http.StatusUnauthorized)
-	kept := openConfig(t, dir).Get()
+	kept := openConfig(t, dir).Read()
 	if !kept.SetupComplete || kept.Server.FriendlyName != "Ether House Again" || kept.Plex.Claimed || kept.Plex.Token != "" {
 		t.Fatal("reloaded config lost setup state or gained a Plex claim")
 	}

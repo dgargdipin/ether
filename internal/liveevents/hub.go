@@ -246,6 +246,7 @@ type Hub struct {
 	mu                  sync.Mutex
 	closed              bool
 	leading             bool
+	clusterBusReady     bool
 	feedsLoaded         bool
 	feeds               map[string]FeedInfo // "pluginID:feedID" -> info
 	events              map[string]*cachedEvent
@@ -374,6 +375,14 @@ func (h *Hub) Start(ctx context.Context) {
 		<-ctx.Done()
 		h.Close()
 		return
+	}
+
+	h.mu.Lock()
+	h.clusterBusReady = true
+	hasLocal := h.hasLocalFeedInterestLocked()
+	h.mu.Unlock()
+	if hasLocal {
+		h.publishLocalInterest(ctx)
 	}
 
 	h.cluster.RunAsLeader(ctx, "live events hub", func(leadCtx context.Context) {
@@ -2306,7 +2315,7 @@ func (h *Hub) ingestEvents(pluginID, feedID string, events []core.LiveEvent, bro
 	}
 
 	if broadcastCluster {
-		h.broadcastClusterUpdates(pluginID, feedID, changed)
+		h.publishClusterUpdates(pluginID, feedID, changed, "")
 	}
 	for _, fn := range batchHooks {
 		batch := make([]core.LiveEvent, len(changed))

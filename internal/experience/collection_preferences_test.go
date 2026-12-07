@@ -56,6 +56,12 @@ func TestCollectionsFilterBeforePaginationAndCount(t *testing.T) {
 	if err != nil || len(page.Items) != 1 || page.Items[0].Key != c {
 		t.Fatalf("second page %+v %v", page, err)
 	}
+	visible, err := s.CollectionViewerCount(ctx, viewer, 1, core.CollectionSpec{
+		RatingKey: b.String(), MediaType: string(core.TypeMovie), ItemCount: 2, BrowseInApps: true,
+	})
+	if err != nil || visible != 1 {
+		t.Fatalf("studio visible count = %d, want 1: %v", visible, err)
+	}
 	src.err = errors.New("incomplete")
 	s.d.Collections = src
 	if _, err = s.Collections(ctx, viewer, core.Device{}, frontend.CollectionQuery{}); err == nil {

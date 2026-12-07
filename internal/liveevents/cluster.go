@@ -35,6 +35,7 @@ type clusterUpdateMsg struct {
 	PluginID string           `json:"pluginId"`
 	FeedID   string           `json:"feedId"`
 	Events   []core.LiveEvent `json:"events"`
+	Target   string           `json:"target,omitempty"`
 }
 
 type clusterAlertMsg struct {
@@ -89,6 +90,9 @@ func (h *Hub) onClusterUpdate(raw []byte) {
 	if msg.PluginID == "" || msg.FeedID == "" || len(msg.Events) == 0 {
 		return
 	}
+	if msg.Target != "" && msg.Target != h.origin {
+		return
+	}
 	// Merge into local cache and fan out to local subscribers without re-broadcasting.
 	h.ingestEvents(msg.PluginID, msg.FeedID, msg.Events, false)
 }
@@ -104,8 +108,8 @@ func (h *Hub) onClusterInterest(raw []byte) {
 	}
 	now := h.clock.Now()
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return
 	}
 	if len(msg.Feeds) == 0 && len(msg.EventIDs) == 0 {
@@ -115,11 +119,13 @@ func (h *Hub) onClusterInterest(raw []byte) {
 			h.remotePruneCancel = nil
 		}
 		h.reconcilePollersLocked()
+		h.mu.Unlock()
 		return
 	}
 	if _, exists := h.remoteInterests[origin]; !exists && len(h.remoteInterests) >= maxRemotePeers {
 		h.pruneExpiredRemoteLocked(now)
 		if len(h.remoteInterests) >= maxRemotePeers {
+			h.mu.Unlock()
 			return
 		}
 	}
@@ -144,9 +150,61 @@ func (h *Hub) onClusterInterest(raw []byte) {
 			entry.eventIDs[id] = struct{}{}
 		}
 	}
+	var snapshot map[FeedRef][]core.LiveEvent
+	if h.leading {
+		snapshot = h.snapshotForNewInterestLocked(h.remoteInterests[origin], entry, now)
+	}
 	h.remoteInterests[origin] = entry
 	h.ensureRemotePrunerLocked()
 	h.reconcilePollersLocked()
+	h.mu.Unlock()
+
+	for ref, events := range snapshot {
+		h.publishClusterUpdates(ref.PluginID, ref.FeedID, events, origin)
+	}
+}
+
+// A newly interested peer may have missed earlier broadcasts. Capture the
+// matching cache entries while reconciling interest so unchanged scores can
+// reach that peer even if the next poll produces no delta.
+func (h *Hub) snapshotForNewInterestLocked(previous, next remotePeerInterest, now time.Time) map[FeedRef][]core.LiveEvent {
+	if !now.Before(previous.expires) {
+		previous = remotePeerInterest{}
+	}
+	newFeeds := make(map[string]struct{})
+	for feed := range next.feeds {
+		if _, covered := previous.feeds[feed]; !covered {
+			newFeeds[feed] = struct{}{}
+		}
+	}
+	var snapshot map[FeedRef][]core.LiveEvent
+	add := func(ce *cachedEvent) {
+		if snapshot == nil {
+			snapshot = make(map[FeedRef][]core.LiveEvent)
+		}
+		ref := FeedRef{PluginID: ce.pluginID, FeedID: ce.feedID}
+		snapshot[ref] = append(snapshot[ref], ce.event)
+	}
+	if len(newFeeds) > 0 {
+		for _, ce := range h.events {
+			if _, covered := newFeeds[ce.feedKey]; covered {
+				add(ce)
+			}
+		}
+	}
+	for id := range next.eventIDs {
+		if _, covered := previous.eventIDs[id]; covered {
+			continue
+		}
+		if ce := h.events[id]; ce != nil {
+			_, previouslyCovered := previous.feeds[ce.feedKey]
+			_, alreadyIncluded := newFeeds[ce.feedKey]
+			if !previouslyCovered && !alreadyIncluded {
+				add(ce)
+			}
+		}
+	}
+	return snapshot
 }
 
 func (h *Hub) onClusterAlert(raw []byte) {
@@ -209,9 +267,9 @@ func (h *Hub) publishClusterAlert(ctx context.Context, viewerID int64, alert cor
 	_ = h.cbus.Publish(pubCtx, topicAlert, tagged)
 }
 
-// broadcastClusterUpdates chunks changed events so every clusterbus message
+// publishClusterUpdates chunks events so every clusterbus message
 // fits comfortably under clusterbus.MaxPayload.
-func (h *Hub) broadcastClusterUpdates(pluginID, feedID string, events []core.LiveEvent) {
+func (h *Hub) publishClusterUpdates(pluginID, feedID string, events []core.LiveEvent, target string) {
 	if h.cbus == nil || len(events) == 0 {
 		return
 	}
@@ -221,11 +279,14 @@ func (h *Hub) broadcastClusterUpdates(pluginID, feedID string, events []core.Liv
 		return
 	}
 	batch := make([]core.LiveEvent, 0, len(events))
+	marshal := func(events []core.LiveEvent) ([]byte, error) {
+		return json.Marshal(clusterUpdateMsg{PluginID: pluginID, FeedID: feedID, Events: events, Target: target})
+	}
 	flush := func() {
 		if len(batch) == 0 {
 			return
 		}
-		raw, err := json.Marshal(clusterUpdateMsg{PluginID: pluginID, FeedID: feedID, Events: batch})
+		raw, err := marshal(batch)
 		if err == nil && len(raw) <= maxBody {
 			ctx, cancel := context.WithTimeout(h.runCtx, clusterbus.PublishTimeout)
 			_ = h.cbus.Publish(ctx, topicUpdate, clusterbus.Tag(h.origin, raw))
@@ -236,7 +297,7 @@ func (h *Hub) broadcastClusterUpdates(pluginID, feedID string, events []core.Liv
 
 	for _, ev := range events {
 		candidate := append(batch, ev)
-		raw, err := json.Marshal(clusterUpdateMsg{PluginID: pluginID, FeedID: feedID, Events: candidate})
+		raw, err := marshal(candidate)
 		if err != nil {
 			continue
 		}
@@ -247,7 +308,7 @@ func (h *Hub) broadcastClusterUpdates(pluginID, feedID string, events []core.Liv
 		if len(batch) > 0 {
 			flush()
 			// Retry single event on its own.
-			single, err := json.Marshal(clusterUpdateMsg{PluginID: pluginID, FeedID: feedID, Events: []core.LiveEvent{ev}})
+			single, err := marshal([]core.LiveEvent{ev})
 			if err == nil && len(single) <= maxBody {
 				batch = append(batch, ev)
 			}
@@ -306,7 +367,9 @@ func (h *Hub) publishLocalInterest(ctx context.Context) {
 		return
 	}
 	h.mu.Lock()
-	if h.closed || h.leading {
+	// Announcing before the update listener is installed can trigger the
+	// leader's first poll before this hub can receive its result.
+	if h.closed || h.leading || !h.clusterBusReady {
 		h.mu.Unlock()
 		return
 	}

@@ -1,12 +1,10 @@
 package plex
 
 import (
-	"bufio"
 	"compress/gzip"
 	"context"
 	"errors"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -17,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/faillog"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
@@ -111,60 +110,6 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 	})
 }
 
-// statusRecorder captures the status code for logging.
-type statusRecorder struct {
-	http.ResponseWriter
-	status    int
-	written   int64
-	sample    []byte
-	sampling  bool
-	truncated bool
-}
-
-func (sr *statusRecorder) WriteHeader(code int) {
-	if sr.status == 0 {
-		sr.status = code
-	}
-	sr.ResponseWriter.WriteHeader(code)
-}
-
-func (sr *statusRecorder) Write(b []byte) (int, error) {
-	if sr.status == 0 {
-		sr.status = http.StatusOK
-	}
-	n, err := sr.ResponseWriter.Write(b)
-	sr.written += int64(n)
-	if sr.sampling {
-		const maxSample = 1 << 20
-		remaining := maxSample - len(sr.sample)
-		if remaining < n {
-			sr.truncated = true
-		}
-		if remaining > 0 {
-			if n < remaining {
-				remaining = n
-			}
-			sr.sample = append(sr.sample, b[:remaining]...)
-		}
-	}
-	return n, err
-}
-
-func (sr *statusRecorder) Flush() {
-	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func (sr *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := sr.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
-	}
-	return nil, nil, errors.New("hijack not supported")
-}
-
-func (sr *statusRecorder) Unwrap() http.ResponseWriter { return sr.ResponseWriter }
-
 // requestLog logs requests at debug level and summarizes noisy 401 failures.
 func (s *Server) requestLog(next http.Handler) http.Handler {
 	log := s.log
@@ -179,11 +124,11 @@ func (s *Server) requestLog(next http.Handler) http.Handler {
 		if sample {
 			defer s.svc().support.EndSample()
 		}
-		sr := &statusRecorder{ResponseWriter: w, sampling: sample}
+		sr := &requestlog.Recorder{ResponseWriter: w, Sampling: sample}
 		next.ServeHTTP(sr, r)
 		s.observeRequest(r, sr, time.Since(start))
-		s.notifyRequestLog(r, sr.status)
-		if sr.status == http.StatusUnauthorized {
+		s.notifyRequestLog(r, sr.Status)
+		if sr.Status == http.StatusUnauthorized {
 			failures.Fail(errors.New("unauthorized"))
 			if traceTranscodePath(r.URL.Path) {
 				// Native players drop credentials on refetches; the path,
@@ -195,17 +140,17 @@ func (s *Server) requestLog(next http.Handler) http.Handler {
 		}
 		pr := FromContext(r.Context())
 		if s.tracePlaybackEnabled() && traceTranscodePath(r.URL.Path) {
-			status := sr.status
+			status := sr.Status
 			if status == 0 {
 				status = http.StatusOK
 			}
 			s.log.Info("hls request", "method", r.Method, "path", r.URL.Path, "query", redactTraceQuery(r.URL.Query()),
-				"range", r.Header.Get("Range"), "status", status, "bytes", sr.written, "duration", time.Since(start))
+				"range", r.Header.Get("Range"), "status", status, "bytes", sr.Bytes, "duration", time.Since(start))
 		}
-		s.log.Debug("request", "method", r.Method, "path", r.URL.Path, "status", sr.status,
+		s.log.Debug("request", "method", r.Method, "path", r.URL.Path, "status", sr.Status,
 			"dur", time.Since(start).Round(time.Millisecond), "product", pr.Product, "client", pr.ClientID,
 			"range", r.Header.Get("Range"), "contentRange", sr.Header().Get("Content-Range"),
-			"bytes", sr.written, "contentLength", sr.Header().Get("Content-Length"),
+			"bytes", sr.Bytes, "contentLength", sr.Header().Get("Content-Length"),
 			"pageStart", pr.Start, "pageSize", pr.Size, "paged", pr.HasPage, "format", pr.Format, "includeChildren", r.URL.Query().Get("includeChildren"),
 			"model", pr.Model, "device", pr.Device, "version", pr.Version, "platformVersion", pr.PlatformVersion, "peer", pr.RemoteIP.String())
 	})
@@ -344,18 +289,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 					next.ServeHTTP(w, withAuthenticatedViewer(r, pr))
 					return
 				}
-				if s.svc().clientSeen != nil {
-					s.svc().clientSeen(pr.ClientID)
-				}
-				if s.svc().liveTV != nil {
-					s.svc().liveTV.NoteClientActivity()
-				}
-				if pr.Remote && s.svc().remoteClientSeen != nil {
-					s.svc().remoteClientSeen(pr.RemoteIP.String())
-				}
-				s.dashboard().SeeDevice(pr.ClientID, pr.DeviceName, pr.Platform)
-				s.recentClients.recordRequest(r, pr, s.now())
-				s.observePlaybackRequestStart(r, pr)
+				s.noteAuthenticatedClient(r, pr)
 				next.ServeHTTP(w, withAuthenticatedViewer(r, pr))
 				return
 			case err == nil, errors.Is(err, frontend.ErrUnauthorized), errors.Is(err, frontend.ErrNotFound):
@@ -396,8 +330,33 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 		if s.forwardMissingPlexGrant(w, r, pr) {
 			return
 		}
+		if u := s.lanSignIn(r, pr); u != nil {
+			pr.User = u
+			w.Header().Set("Cache-Control", "private, no-store")
+			r = r.WithContext(frontend.WithLocalPlayback(r.Context()))
+			if !strings.HasPrefix(r.URL.Path, "/player/") {
+				s.noteAuthenticatedClient(r, pr)
+			}
+			next.ServeHTTP(w, withAuthenticatedViewer(r, pr))
+			return
+		}
 		writeHTTPError(w, http.StatusUnauthorized)
 	})
+}
+
+func (s *Server) noteAuthenticatedClient(r *http.Request, pr *Request) {
+	if s.svc().clientSeen != nil {
+		s.svc().clientSeen(pr.ClientID)
+	}
+	if s.svc().liveTV != nil {
+		s.svc().liveTV.NoteClientActivity()
+	}
+	if pr.Remote && s.svc().remoteClientSeen != nil {
+		s.svc().remoteClientSeen(pr.RemoteIP.String())
+	}
+	s.dashboard().SeeDevice(pr.ClientID, pr.DeviceName, pr.Platform)
+	s.recentClients.recordRequest(r, pr, s.now())
+	s.observePlaybackRequestStart(r, pr)
 }
 
 // withAuthenticatedViewer attaches the authenticated user as the catalogue

@@ -508,7 +508,7 @@ func TestIntegrationCopyWithoutKeyframeIndex(t *testing.T) {
 	if len(info.Keyframes) != 0 {
 		t.Fatal("probe produced a keyframe index; this test needs none")
 	}
-	for _, container := range []string{ContainerMPEGTS, ContainerFMP4, ContainerMatroska} {
+	for _, container := range []string{ContainerMPEGTS, ContainerFMP4} {
 		t.Run(container, func(t *testing.T) {
 			d := core.Decision{Kind: core.DecisionRemux, Container: container, VideoCopy: true, AudioCopy: true, AudioStream: 1}
 			hs, err := e.m.StartHLS(context.Background(), core.HLSRequest{SessionID: "noindex-" + container, InputURL: e.url("noindex-10s.mkv"), Info: *info, Decision: d})
@@ -837,4 +837,90 @@ func TestIntegrationFMP4CopyVideoEncodedEAC3MidTitleRestart(t *testing.T) {
 	assertCompleteEAC3Init(t, initOff, "offset")
 	e.checkSegmentsWith(t, hsOff, ContainerFMP4, initOff, startsOff, 0, len(startsOff)-1, "eac3-offset")
 	assertAudioDecodes(t, initOff, fetch(t, hsOff, 0), "eac3-offset-seg0")
+}
+
+func TestIntegrationMatroskaCopyWithoutKeyframeIndex(t *testing.T) {
+	e := newRealEnv(t, WithoutHWDetection(), WithBuffering(4*time.Second, 0, 0), withCopySample(100))
+	e.m.UpdateConfig(config.Transcode{FastStart: true})
+	const fixture = "mkv-varying-gops.mkv"
+	e.gen(t, fixture, 50, "-c:v", "libx264", "-preset", "ultrafast", "-bf", "3", "-g", "1000",
+		"-sc_threshold", "0", "-force_key_frames", "0,8,13,22,30,39,48", "-c:a", "eac3", "-ac", "6", "-live", "1")
+	info, err := e.m.Probe(t.Context(), e.url(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Keyframes) != 0 {
+		t.Fatal("fixture must reach StartHLS without an index")
+	}
+	// The live Matroska muxer omits both Cues and duration. Supply the
+	// duration as a library probe could, while leaving the file uncued.
+	info.Duration = 50 * time.Second
+	d := core.Decision{Kind: core.DecisionTranscode, Container: ContainerMatroska,
+		VideoCopy: true, AudioCodec: "ac3", AudioChannels: 6, AudioStream: 1, AndroidMatroskaHLS: true}
+	hs, err := e.m.StartHLS(t.Context(), core.HLSRequest{SessionID: "measured-mkv", InputURL: e.url(fixture), Info: *info, Decision: d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hs.Close()
+	s := hs.(*Session)
+	rec := httptest.NewRecorder()
+	hs.ServePlaylist(rec, httptest.NewRequest(http.MethodGet, "/index.m3u8", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "#EXT-X-PLAYLIST-TYPE:EVENT") ||
+		!strings.Contains(rec.Body.String(), "#EXT-X-ALLOW-CACHE:NO") || strings.Count(rec.Body.String(), "#EXT-X-MAP") != 1 {
+		t.Fatalf("measured Android playlist: %d\n%s", rec.Code, rec.Body.String())
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	s.mu.Lock()
+	for s.endSeg < 0 && s.failErr == nil {
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		s.mu.Lock()
+	}
+	runErr := s.failErr
+	s.mu.Unlock()
+	if runErr != nil {
+		t.Fatal(runErr)
+	}
+	starts := planStarts(t, hs, 0)
+	want := []float64{0, 8, 13, 22, 30, 39, 48, 50}
+	if len(starts) != len(want) {
+		t.Fatalf("playlist boundaries %v, want %v", starts, want)
+	}
+	complete := httptest.NewRecorder()
+	hs.ServePlaylist(complete, httptest.NewRequest(http.MethodGet, "/index.m3u8", nil))
+	if !strings.HasPrefix(complete.Body.String(), strings.TrimSuffix(rec.Body.String(), "#EXT-X-ENDLIST\n")) ||
+		!strings.HasSuffix(complete.Body.String(), "#EXT-X-ENDLIST\n") {
+		t.Fatalf("published playlist changed or never ended:\n%s\n%s", rec.Body.String(), complete.Body.String())
+	}
+	init := fetch(t, hs, InitSegment)
+	probed := e.probeFile(t, e.writeTemp(t, "measured-audio.mkv", append(bytes.Clone(init), fetch(t, hs, 0)...)))
+	if len(probed) != 2 || probed[0].CodecName != "h264" || probed[1].CodecName != "ac3" || probed[1].Channels != 6 {
+		t.Fatalf("unexpected output streams: %+v", probed)
+	}
+	for n := range len(want) - 1 {
+		seg := fetch(t, hs, n)
+		first, end, key := e.videoSpanKey(t, ContainerMatroska, init, seg, fmt.Sprintf("measured-%d", n))
+		t.Logf("segment %d EXTINF %.3f video %.3f–%.3f bytes %d", n, starts[n+1]-starts[n], first, end, len(seg))
+		if !key || math.Abs(first-starts[n]) > .005 || math.Abs(end-starts[n+1]) > .005 || math.Abs(starts[n]-want[n]) > .005 {
+			t.Errorf("segment %d video %.3f–%.3f key=%v, playlist %.3f–%.3f", n, first, end, key, starts[n], starts[n+1])
+		}
+	}
+	// Force a cache miss on an advertised boundary and require the same
+	// keyframe after the encoder seeks there.
+	const n = 4
+	s.mu.Lock()
+	delete(s.done[0], n)
+	s.mu.Unlock()
+	seg := fetch(t, hs, n)
+	first, end, key := e.videoSpanKey(t, ContainerMatroska, init, seg, "measured-seek")
+	t.Logf("seek segment %d video %.3f–%.3f bytes %d", n, first, end, len(seg))
+	if !key || math.Abs(first-starts[n]) > .005 || math.Abs(end-starts[n+1]) > .005 {
+		t.Fatalf("seek returned video %.3f–%.3f key=%v, want %.3f–%.3f", first, end, key, starts[n], starts[n+1])
+	}
 }

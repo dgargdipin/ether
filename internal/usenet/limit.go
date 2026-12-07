@@ -20,10 +20,10 @@ import (
 //     connections"), the pool never runs above N minus one connection,
 //     leaving room for sockets the server is still tearing
 //     down. That ceiling only ever goes down for the life of the pool.
-//   - When no limit is stated, the pool is capped at what the server
-//     was carrying when it refused, and widens by one connection per widen
-//     step while requests succeed, until the next refusal or the configured
-//     count (or ceiling) is reached.
+//   - When no limit is stated, the pool caps at the peak established
+//     count across overlapping dials. It widens by one connection per step
+//     while requests succeed, until another refusal or the configured count
+//     (or ceiling) is reached.
 //   - A widened level the server refuses again backs the step off: 5s,
 //     10s, 20s, ... up to 5 minutes, so a pool held at its real limit by
 //     sustained demand does not spend a refused handshake every few seconds
@@ -55,6 +55,8 @@ type limitTiming struct {
 	refusalPause  time.Duration // dial pause after a refusal
 	backoffMin    time.Duration // dial pause after a first failed handshake, doubling
 	backoffMax    time.Duration
+
+	teardownNow func() time.Time // optional clock for recent close accounting
 }
 
 const (
@@ -87,18 +89,27 @@ func (t *limitTiming) withDefaults() {
 	}
 }
 
+func (t *limitTiming) teardownTime(now time.Time) time.Time {
+	if t.teardownNow != nil {
+		return t.teardownNow()
+	}
+	return now
+}
+
 // connLimit is a pool's learned limit and dial pacing (guarded by pool.mu).
 type connLimit struct {
-	stated    int       // limit the server stated in a refusal; 0 = never stated
-	ceiling   int       // stated minus headroom, only ever lowered; 0 = none
-	cap       int       // throttle at what the server carried; 0 = none
-	widenAt   time.Time // next one-connection step of cap
-	widenStep time.Duration
-	refusedAt int       // connections the server carried at the last refusal
-	probed    bool      // cap widened since the last refusal
-	dialing   int       // handshakes in flight (counted in pool.live)
-	dialFails int       // consecutive failed handshakes (not refusals)
-	dialAfter time.Time // no new handshake starts before this
+	stated          int       // limit the server stated in a refusal; 0 = never stated
+	ceiling         int       // stated minus headroom, only ever lowered; 0 = none
+	cap             int       // throttle at what the server carried; 0 = none
+	widenAt         time.Time // next one-connection step of cap
+	widenStep       time.Duration
+	refusedAt       int       // connections the server carried at the last refusal
+	probed          bool      // cap widened since the last refusal
+	dialing         int       // unfinished dial attempts (counted in pool.live)
+	dialPeak        int       // peak established sockets across the overlapping attempts
+	widenGeneration uint64    // advances whenever a success widens the cap
+	dialFails       int       // consecutive failed handshakes (not refusals)
+	dialAfter       time.Time // no new handshake starts before this
 
 	// Teardown grace: sockets Ether closed within teardownGrace, each
 	// excusing at most two refusals (the redial and its retry), so constant
@@ -239,7 +250,7 @@ func (p *pool) pruneClosesLocked(now time.Time) {
 // were closed within teardownGrace and may still count against the server's
 // connection limit. p.mu must be held.
 func (p *pool) closingLocked(now time.Time) int {
-	p.pruneClosesLocked(now)
+	p.pruneClosesLocked(p.o.limits.teardownTime(now))
 	return p.limit.closing + len(p.limit.recentCloses)
 }
 
@@ -285,7 +296,7 @@ func (p *pool) noteCloseLocked(n int) {
 	if n <= 0 {
 		return
 	}
-	now := time.Now()
+	now := p.o.limits.teardownTime(time.Now())
 	p.pruneClosesLocked(now)
 	l := &p.limit
 	l.lastClose = now
@@ -331,10 +342,9 @@ func (p *pool) hedgeRefused() {
 }
 
 // refused handles a dial the server turned away as over its connection
-// limit. live is what the server is carrying for this pool (the refused
-// dial excluded). It reports whether the caller should wait for a slot and
-// retry rather than count the provider as failing.
-func (p *pool) refused(err error, live int) bool {
+// limit. It reports whether the caller should wait for a slot and retry
+// rather than count the provider as failing.
+func (p *pool) refused(err error, widenGeneration uint64) bool {
 	if isIPLimitErr(err) {
 		return false
 	}
@@ -343,12 +353,9 @@ func (p *pool) refused(err error, live int) bool {
 	stated := statedConnLimit(err)
 	p.mu.Lock()
 	// An explicit ceiling remains authoritative during local socket teardown.
-	teardown := stated == 0 && p.teardownLocked(now)
-	if teardown {
+	if stated == 0 && p.teardownLocked(t.teardownTime(now)) {
 		p.limit.dialAfter = later(p.limit.dialAfter, now.Add(limitJitter(t.refusalPause, t.refusalPause*2)))
-	}
-	p.mu.Unlock()
-	if teardown {
+		p.mu.Unlock()
 		p.teardownRefusals.Add(1)
 		if debuggate.Enabled(context.Background(), p.log) {
 			p.log.Debug("usenet: connection refused while the server tears down a closed one; retrying", "outcome", logredact.ErrorKind(err))
@@ -356,7 +363,8 @@ func (p *pool) refused(err error, live int) bool {
 		return true
 	}
 	p.limitRefusals.Add(1)
-	p.mu.Lock()
+	l := &p.limit
+	live := l.dialPeak
 	if stated > 0 {
 		c := limitCeiling(stated)
 		if p.limit.ceiling == 0 || c < p.limit.ceiling {
@@ -366,8 +374,9 @@ func (p *pool) refused(err error, live int) bool {
 		// A stated limit is authoritative even while other handshakes are
 		// in flight. Drop any cap learned from an earlier unknown refusal.
 		p.limit.cap = 0
-	} else if live > 0 || errors.Is(err, ErrConnectionLimit) {
-		l := &p.limit
+	} else if widenGeneration == l.widenGeneration && (live > 0 || errors.Is(err, ErrConnectionLimit)) {
+		// Replies from before a widen do not report on the new level.
+		// Within a dial wave the peak cannot drop when a socket closes.
 		switch {
 		case l.refusedAt == 0 || live > l.refusedAt || l.widenStep == 0:
 			// First refusal, or more connections than last time held.
@@ -406,6 +415,7 @@ func (p *pool) widenLocked(now time.Time) bool {
 		p.limit.widenStep = p.o.limits.widen
 	}
 	p.limit.cap++
+	p.limit.widenGeneration++
 	p.limit.probed = true
 	p.limit.widenAt = now.Add(limitJitter(p.limit.widenStep, p.o.limits.widenMax))
 	top := p.targetLocked()
@@ -452,15 +462,17 @@ func (p *pool) paceDial(ctx context.Context) error {
 	}
 }
 
-// dialSucceeded clears handshake backoff and raises an unknown-limit cap if
-// more established connections than cap are now open simultaneously.
+// dialSucceeded records an established socket, clears handshake backoff,
+// and raises an unknown-limit cap if more sockets are now open simultaneously.
 func (p *pool) dialSucceeded() {
 	resized := false
 	p.mu.Lock()
+	p.limit.dialing--
 	p.limit.dialFails = 0
 	p.limit.dialAfter = time.Time{}
+	est := p.live - p.limit.dialing
+	p.limit.dialPeak = max(p.limit.dialPeak, est)
 	if p.limit.cap > 0 {
-		est := p.live - p.limit.dialing
 		if est > p.limit.cap {
 			top := p.targetLocked()
 			if c := p.limit.ceiling; c > 0 {

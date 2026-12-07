@@ -90,13 +90,19 @@ CREATE UNIQUE INDEX state_history_imported ON state_history(user_id, rating_key,
 // WatchedThreshold and StartedThreshold are the fractions of duration at
 // which an item counts as watched / meaningfully started.
 const (
-	WatchedThreshold = 0.90
+	WatchedThreshold = core.WatchedThreshold
 	StartedThreshold = 0.05
 )
 
 // ReachedWatchedThreshold reports whether a playhead completed the item.
 func ReachedWatchedThreshold(offset, duration time.Duration) bool {
 	return duration > 0 && float64(offset) >= WatchedThreshold*float64(duration)
+}
+
+// ContinueFinished also catches imported or legacy resume positions that
+// reached the watched threshold without clearing their saved offset.
+func ContinueFinished(ws core.WatchStatus) bool {
+	return IsWatched(ws) || ReachedWatchedThreshold(ws.ViewOffset, ws.Duration)
 }
 
 // NotStarted reports whether a play position is too early to keep as a resume
@@ -359,8 +365,13 @@ type progressWrite struct {
 	before           *progressWrite
 	origin           Origin
 	skipResume       bool
+	discAuthored     bool
 	offline          *frontend.OfflineProgress
 	offlineResult    *frontend.TimelinePersistenceResult
+}
+
+func (w progressWrite) keepsEarlyResume(offset, duration, resumeAfter time.Duration) bool {
+	return w.discAuthored && (offset == 0 || notStartedWith(offset, duration, resumeAfter))
 }
 
 func (w progressWrite) completes() bool {
@@ -900,7 +911,7 @@ func (s *State) Progress(ctx context.Context, userID int64, key core.RatingKey, 
 	if offset < 0 {
 		offset = 0
 	}
-	w := progressWrite{offset: offset, duration: duration, state: state, origin: originFrom(ctx), skipResume: s.shouldSkipResume(ctx, key)}
+	w := progressWrite{offset: offset, duration: duration, state: state, origin: originFrom(ctx), skipResume: s.shouldSkipResume(ctx, key), discAuthored: core.DiscNavigation(ctx)}
 	w.timelineState = frontend.TimelineStatus(ctx)
 	if s.pending != nil {
 		w.at = s.now().UTC()
@@ -983,6 +994,9 @@ func (s *State) progressAt(ctx context.Context, userID int64, key core.RatingKey
 			cur.ws.ViewOffset = 0
 		case w.offline != nil && cur.ws.ViewCount > 0:
 			// A delayed partial viewing cannot undo a completed viewing.
+		case !skipResume && w.keepsEarlyResume(offset, cur.ws.Duration, s.ResumeAfter()):
+			// Disc navigation can move the playhead into an early chapter
+			// without the viewer choosing to restart their library playback.
 		case s.notStarted(offset, cur.ws.Duration):
 			// Not really started (or rewound to the beginning): no resume
 			// point. `counted` is left alone so scrubbing back and forth

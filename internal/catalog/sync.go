@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -141,18 +142,15 @@ func (c *Catalog) Run(ctx context.Context) {
 	if err := c.rankRatings(ctx); err != nil && ctx.Err() == nil {
 		c.log.Error("catalog: re-rank content ratings", "err", err)
 	}
-	go func() {
-		if err := c.backfillChildRatings(ctx); err != nil && ctx.Err() == nil {
-			c.log.Warn("catalog: season and episode ratings", "err", err)
-		}
+	workerCtx, stopWorkers := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() {
+		stopWorkers()
+		workers.Wait()
 	}()
-	go c.refreshRatingsLoop(ctx)
-	go c.refreshShowAddedLoop(ctx)
-	go c.foldLibraryTalliesLoop(ctx)
-	go c.correctMovieYears(ctx)
-	go c.fillLoop(ctx)
-	go c.runTierMigration(ctx)
-	go c.rankLoop(ctx)
+	c.startFeatureWorkers(workerCtx, &workers)
+	workers.Go(func() { c.refreshRatingsLoop(workerCtx) })
+	workers.Go(func() { c.rankLoop(workerCtx) })
 	full := schedule.New(c.now(), c.untilDue(ctx))
 	// Preserve the existing resume behavior while the gate is off. If the
 	// owner enables it during the wait, start background backfill promptly.
@@ -226,6 +224,56 @@ func (c *Catalog) Run(ctx context.Context) {
 	}
 }
 
+// RunFeatureWorkers keeps incremental catalogue work and compatibility
+// migrations on their own cadence. Full provider sweeps and popularity
+// ranking are invoked by scheduled maintenance.
+func (c *Catalog) RunFeatureWorkers(ctx context.Context) {
+	ctx = tmdb.Background(ctx)
+	if err := c.rankRatings(ctx); err != nil && ctx.Err() == nil {
+		c.log.Error("catalog: re-rank content ratings", "err", err)
+	}
+	var workers sync.WaitGroup
+	c.startFeatureWorkers(ctx, &workers)
+	workers.Wait()
+}
+
+func (c *Catalog) startFeatureWorkers(ctx context.Context, workers *sync.WaitGroup) {
+	workers.Go(func() {
+		if err := c.backfillChildRatings(ctx); err != nil && ctx.Err() == nil {
+			c.log.Warn("catalog: season and episode ratings", "err", err)
+		}
+	})
+	workers.Go(func() { c.refreshShowAddedLoop(ctx) })
+	workers.Go(func() { c.foldLibraryTalliesLoop(ctx) })
+	workers.Go(func() { c.correctMovieYears(ctx) })
+	workers.Go(func() { c.fillLoop(ctx) })
+	workers.Go(func() { c.runTierMigration(ctx) })
+}
+
+// MaintenanceInterval is the configured interval for a full catalogue sweep.
+func (c *Catalog) MaintenanceInterval() time.Duration { return c.refreshInterval() }
+
+// Maintain refreshes the bulk provider catalogue and its popularity ranking.
+func (c *Catalog) Maintain(ctx context.Context) error {
+	ctx = tmdb.Background(ctx)
+	var errs []error
+	if err := c.Sync(ctx); err != nil && !errors.Is(err, tmdb.ErrNoKey) {
+		errs = append(errs, err)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if c.ratingsPending(ctx) {
+		_, err := c.RefreshRatings(ctx, ratingSweepPerTick)
+		errs = append(errs, err)
+	}
+	if c.rankDue(ctx) {
+		_, err := c.RebuildRank(ctx)
+		errs = append(errs, err)
+	}
+	return errors.Join(append(errs, c.swapTitleIndexes(ctx))...)
+}
+
 func (c *Catalog) refreshInterval() time.Duration {
 	if d := c.config().RefreshInterval.D(); d > 0 {
 		return d
@@ -265,11 +313,16 @@ func (c *Catalog) Sync(ctx context.Context) error {
 // StartFullSync reserves the same job as scheduled and Flows syncs and
 // starts a fresh pass under the server's lifetime context.
 func (c *Catalog) StartFullSync(ctx, lifetime context.Context) error {
+	if !c.beginBackground() {
+		return sql.ErrConnDone
+	}
 	finish, err := c.reserveSync(ctx)
 	if err != nil {
+		c.background.Done()
 		return err
 	}
 	go func() {
+		defer c.background.Done()
 		defer finish()
 		if err := c.runSync(lifetime, true); err != nil && lifetime.Err() == nil {
 			c.log.Warn("catalog: owner sync failed", "err", err)

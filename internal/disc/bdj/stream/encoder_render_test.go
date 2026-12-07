@@ -341,3 +341,100 @@ func abs(n int) int {
 	}
 	return n
 }
+
+func TestWarmSamePlaylistPopupRendersPausedFeature(t *testing.T) {
+	ffmpeg, _ := requireFFmpeg(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	// The first second is black. The cursor is on white, followed by black
+	// again, so decoding two seconds distinguishes a seek and a held frame.
+	clip, err := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "color=black:s=320x180:r=24:d=5,drawbox=color=white:t=fill:enable='between(t,1,2)'",
+		"-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-mpegts_copyts", "1",
+		"-mpegts_m2ts_mode", "1", "-f", "mpegts", "pipe:1").Output()
+	if err != nil {
+		t.Fatalf("generate clip: %v", err)
+	}
+	source := &memSource{files: map[string][]byte{
+		"BDMV/PLAYLIST/00000.mpls": buildTestMPLS([]struct {
+			clip string
+			secs float64
+		}{{"00001", 4}}),
+		"BDMV/STREAM/00001.m2ts": clip,
+	}}
+	fake := &warmMenuFake{popupDraws: true}
+	s, err := NewSession(disc.Disc{
+		Format: disc.BDJ, Context: ctx, Source: source,
+		Playback: func(context.Context, disc.PlaybackTarget) (disc.PlaybackPlan, error) {
+			return disc.PlaybackPlan{"sessionId": "feature"}, nil
+		},
+	}, fake, WithEncoderDisabled(true), WithPlaySwitchDebounce(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	fake.popupFeed = s
+	s.encoder = newEncoderPipeline(ctx, encoderConfig{
+		FFmpegPath: ffmpeg, HWAccel: "none", OutWidth: 320, OutHeight: 180,
+		FPS: 24, PartDuration: 250 * time.Millisecond, BitrateKbps: 500,
+	}, s.canvas, s.hls, s.metrics)
+
+	for _, ev := range []MediaEvent{
+		{Kind: MediaEventPlaylist, Playlist: -1},
+		{Kind: MediaEventPlaylist, Playlist: 0, MainFeature: true, PopupAvailable: true},
+	} {
+		if err := s.PushMediaEvent(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if state, err := s.Advance(ctx); err != nil || state.Mode != disc.Play {
+		t.Fatalf("handoff state = %s, error = %v", state.Mode, err)
+	}
+	if err := s.PushMediaEvent(ctx, MediaEvent{Kind: MediaEventTime, Playlist: 0, PositionSeconds: 0.5}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.HandleInput(ctx, disc.DiscInput{Action: "key", Key: "back"})
+	if err != nil || state.Mode != disc.Stream || !s.canvas.Visible() {
+		t.Fatalf("popup state = %s, visible = %t, error = %v", state.Mode, s.canvas.Visible(), err)
+	}
+	s.encoder.mu.Lock()
+	video := s.encoder.video
+	s.encoder.mu.Unlock()
+	if video.URL == "" || !video.Still || video.StillPTS != 1.5 {
+		t.Fatalf("popup compositor source = %+v", video)
+	}
+
+	// Read four completed half-second segments from the real compositor.
+	s.hls.mu.Lock()
+	for len(s.hls.segments) < 4 {
+		published := s.hls.notifyCh
+		s.hls.mu.Unlock()
+		select {
+		case <-published:
+		case <-ctx.Done():
+			t.Fatalf("popup compositor did not publish four segments: %v", s.encoder.LastError())
+		}
+		s.hls.mu.Lock()
+	}
+	media := bytes.Clone(s.hls.inits[s.hls.segments[0].InitVersion])
+	for _, seg := range s.hls.segments[:4] {
+		media = append(media, seg.Data...)
+	}
+	s.hls.mu.Unlock()
+	decode := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error",
+		"-i", "pipe:0", "-vf", "crop=1:1:160:40:exact=1", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
+	decode.Stdin = bytes.NewReader(media)
+	luma, err := decode.Output()
+	if err != nil {
+		t.Fatalf("decode popup: %v", err)
+	}
+	if len(luma) < 36 {
+		t.Fatalf("decoded %d frames, want at least 36", len(luma))
+	}
+	for i, y := range luma {
+		if y < 220 {
+			t.Fatalf("frame %d: luma %d, want feature frame held at the cursor", i, y)
+		}
+	}
+}

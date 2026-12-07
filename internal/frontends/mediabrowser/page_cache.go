@@ -104,7 +104,7 @@ func cacheableBrowse(r *http.Request) bool {
 }
 
 func personalParent(r *http.Request) bool {
-	for _, parent := range route.Query(r.URL.Query(), "ParentId") {
+	for _, parent := range libraryParents(r) {
 		if n, err := ids.ParseGUID(ids.View, parent); err == nil && ids.PersonalView(n) {
 			return true
 		}

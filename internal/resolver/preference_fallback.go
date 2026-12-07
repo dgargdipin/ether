@@ -74,6 +74,6 @@ func (s *Service) PreferredVersionRecovered(title *core.Title, prefer, played st
 		v.Ordinal = n
 		slots = append(slots, v)
 	}
-	picks := slotChoices(slots, ranked, auto)
+	picks := s.slotChoices(slots, ranked, auto)
 	return picks[len(picks)-1].ID != ""
 }

@@ -60,12 +60,6 @@ const (
 	DefaultWindowEnd       = "06:00"
 	// DefaultMaxDrain bounds a clustered node's drain before an install.
 	DefaultMaxDrain = 30 * time.Minute
-	// DefaultMissedWindows: an automatic install that found no quiet
-	// moment in this many maintenance windows (a server busy every night)
-	// may install at the next long quiet moment outside the window.
-	DefaultMissedWindows = 3
-	// DefaultCatchUpQuiet is that long quiet moment.
-	DefaultCatchUpQuiet = 30 * time.Minute
 	// DefaultRecheckBefore: an automatic install first re-reads the feed
 	// when the last good check is older than this, so a release pulled
 	// meanwhile is never installed.
@@ -183,8 +177,6 @@ type ManagerOptions struct {
 	QuietPeriod     time.Duration
 	HealthPeriod    time.Duration
 	Tick            time.Duration
-	MissedWindows   int
-	CatchUpQuiet    time.Duration
 	RecheckBefore   time.Duration
 	// Rand returns a uniform value in [0,1) for poll jitter (default
 	// math/rand/v2).
@@ -220,8 +212,7 @@ type Manager struct {
 	lastCheck      time.Time
 	lastOK         time.Time // last check that read the feed
 	nextCheck      time.Time
-	autoSince      time.Time // automatic installs on since (this process)
-	bucket         float64   // staged-rollout position in [0,1)
+	bucket         float64 // staged-rollout position in [0,1)
 	installed      *InstalledUpdate
 	announceDone   *InstalledUpdate // still to report through OnInstalled
 	announceFailed *FailedUpdate    // still to report through OnRolledBack
@@ -277,16 +268,12 @@ func NewManager(opts ManagerOptions) *Manager {
 	def(&opts.QuietPeriod, DefaultQuietPeriod)
 	def(&opts.HealthPeriod, DefaultHealthPeriod)
 	def(&opts.Tick, DefaultTick)
-	def(&opts.CatchUpQuiet, DefaultCatchUpQuiet)
 	def(&opts.RecheckBefore, DefaultRecheckBefore)
 	switch {
 	case opts.PollJitter == 0:
 		opts.PollJitter = DefaultPollJitter
 	case opts.PollJitter < 0:
 		opts.PollJitter = 0
-	}
-	if opts.MissedWindows <= 0 {
-		opts.MissedWindows = DefaultMissedWindows
 	}
 	if opts.Rand == nil {
 		opts.Rand = rand.Float64
@@ -484,12 +471,6 @@ func (m *Manager) step(ctx context.Context) {
 	}
 	m.mu.Lock()
 	m.lastActive = active
-	switch {
-	case !cfg.AutoUpdate:
-		m.autoSince = time.Time{}
-	case m.autoSince.IsZero():
-		m.autoSince = now
-	}
 	if active > 0 {
 		m.idleSince = time.Time{}
 	} else if m.idleSince.IsZero() {
@@ -825,10 +806,8 @@ func (m *Manager) advance(ctx context.Context, now time.Time) {
 type installPlan struct {
 	// open: inside the maintenance window, or the owner asked.
 	open bool
-	// early: outside the window, but a critical release or one that has
-	// waited through MissedWindows windows may install once quiet.
-	early   bool
-	catchUp bool
+	// early: a critical release may install outside the window once quiet.
+	early bool
 	// quiet is how long the server must have been idle.
 	quiet time.Duration
 }
@@ -840,8 +819,6 @@ func (m *Manager) planLocked(now time.Time, cfg config.Updates, upd *Update) ins
 	case p.open:
 	case upd.Manifest.Critical:
 		p.early = true
-	case m.missedWindowsLocked(now, cfg, upd) >= m.opts.MissedWindows:
-		p.early, p.catchUp, p.quiet = true, true, m.opts.CatchUpQuiet
 	}
 	return p
 }
@@ -849,17 +826,6 @@ func (m *Manager) planLocked(now time.Time, cfg config.Updates, upd *Update) ins
 // quietForLocked reports whether nothing has played for d.
 func (m *Manager) quietForLocked(now time.Time, d time.Duration) bool {
 	return m.lastActive == 0 && !m.idleSince.IsZero() && now.Sub(m.idleSince) >= d
-}
-
-// missedWindowsLocked counts the maintenance windows that ended while the
-// update was due to install automatically: after it cleared the rollout,
-// with automatic installs on in this process.
-func (m *Manager) missedWindowsLocked(now time.Time, cfg config.Updates, upd *Update) int {
-	from := m.installAfter(upd)
-	if m.autoSince.After(from) {
-		from = m.autoSince
-	}
-	return windowEndsBetween(from, now, cfg, m.opts.Location)
 }
 
 // needsRecheckLocked holds an automatic install until the feed has been
@@ -1032,8 +998,8 @@ func (m *Manager) advanceCoordinated(ctx context.Context, now time.Time, cfg con
 	m.mu.Lock()
 	pl := m.planLocked(now, cfg, upd)
 	inWin := pl.open
-	// Outside the window (a critical release, or one that missed its
-	// windows) a node installs only once it has been quiet: it never
+	// Outside the window a critical release installs only once the
+	// node has been quiet. It never
 	// drains or interrupts anyone in the daytime.
 	early := !inWin && pl.early
 	quiet := m.quietForLocked(now, pl.quiet)
@@ -1234,9 +1200,6 @@ type AvailableUpdate struct {
 	// InstallAfter is when the staged rollout lets this server install it
 	// on its own (set while that is still ahead).
 	InstallAfter *time.Time `json:"installAfter,omitempty"`
-	// CatchUp: it found no quiet moment in several maintenance windows and
-	// installs the next time nobody has watched for CatchUpQuietSeconds.
-	CatchUp bool `json:"catchUp,omitempty"`
 	// DownloadURL / DownloadName: what a notify-only install downloads (the
 	// macOS DMG, the .deb/.rpm package, the platform installer).
 	DownloadURL  string `json:"downloadUrl,omitempty"`
@@ -1272,8 +1235,6 @@ type ManagerStatus struct {
 	// constants), so the console can show the exact steps.
 	NotifyKind string `json:"notifyKind,omitempty"`
 	Arch       string `json:"arch"`
-	// CatchUpQuietSeconds is the quiet time a catch-up install waits for.
-	CatchUpQuietSeconds int `json:"catchUpQuietSeconds"`
 	// Installed is the last update that installed and confirmed healthy,
 	// until the owner dismisses it (or a week passes).
 	Installed *InstalledUpdate `json:"installed,omitempty"`
@@ -1323,8 +1284,6 @@ func (m *Manager) Status() ManagerStatus {
 		Note:               m.opts.Boot.Note,
 		Channel:            cfg.Channel,
 		Arch:               m.opts.GOARCH,
-
-		CatchUpQuietSeconds: int(m.opts.CatchUpQuiet / time.Second),
 	}
 	if st.Channel == "" {
 		st.Channel = ChannelStable
@@ -1364,8 +1323,6 @@ func (m *Manager) Status() ManagerStatus {
 		st.Available.Critical = mf.Critical
 		if at := m.installAfter(m.available); now.Before(at) {
 			st.Available.InstallAfter = &at
-		} else if cfg.AutoUpdate && !m.requested {
-			st.Available.CatchUp = m.planLocked(now, cfg, m.available).catchUp
 		}
 	}
 	switch ok, why := m.selfApplicableLocked(m.available); {
@@ -1453,6 +1410,11 @@ func windowBounds(cfg config.Updates) (start, end string) {
 // inWindow reports whether local time t falls inside [start, end). The
 // window wraps midnight when end <= start; start == end means always open.
 func inWindow(t time.Time, cfg config.Updates) bool {
+	return InMaintenanceWindow(t, cfg)
+}
+
+// InMaintenanceWindow reports whether the shared maintenance window is open.
+func InMaintenanceWindow(t time.Time, cfg config.Updates) bool {
 	s, e := windowBounds(cfg)
 	start, _ := parseClock(s)
 	end, _ := parseClock(e)
@@ -1563,4 +1525,9 @@ func DirWritable(dir string) bool {
 	f.Close()
 	_ = os.Remove(name)
 	return true
+}
+
+// MaintenanceWindowEnds counts closed windows since a task became due.
+func MaintenanceWindowEnds(from, now time.Time, cfg config.Updates) int {
+	return windowEndsBetween(from, now, cfg, now.Location())
 }

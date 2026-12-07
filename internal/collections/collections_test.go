@@ -287,8 +287,8 @@ func TestDamagedStoredRuleSkipsAndWarnsWithoutBreakingHomeRows(t *testing.T) {
 		Rules: []core.CollectionRule{
 			{Field: "genre", Op: "in", Value: json.RawMessage(`["Science Fiction"]`)},
 		},
-		Refresh:      "live",
-		Enabled:      true,
+		Refresh: "live",
+
 		BrowseInApps: true,
 	})
 	if err != nil {

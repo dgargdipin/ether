@@ -179,7 +179,8 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                   source: "Server-wide limit",
                 },
                 help: {
-                  source: "0 derives the limit from your Usenet connections.",
+                  source:
+                    "With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up.",
                 },
                 kind: "number",
                 min: 0,
@@ -685,6 +686,17 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 help: {
                   source:
                     "Keep one WEB-DL, Blu-ray and Remux choice at each resolution in Play Version when available. Auto still follows your profile.",
+                },
+                kind: "bool",
+              },
+              {
+                key: "languageVersions",
+                label: {
+                  source: "Offer a version in each audio language",
+                },
+                help: {
+                  source:
+                    "After Auto, the version menu adds the best copy it can find in each of the viewer's other audio languages, up to three. Auto does not change.",
                 },
                 kind: "bool",
               },
@@ -2059,7 +2071,8 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                   source: "Server-wide limit",
                 },
                 help: {
-                  source: "0 derives the limit from your Usenet connections.",
+                  source:
+                    "With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up.",
                 },
                 kind: "number",
                 min: 0,

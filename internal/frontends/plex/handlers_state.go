@@ -167,7 +167,9 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	// replacement source or overwrite its progress. Unknown/omitted IDs keep
 	// the historical behavior for clients with different request identities.
 	if s.playbackOwners.Stale(pr.User.ID, pr.ClientID, key, pr.SessionID) {
-		s.cleanSupersededEncoders(ctx, pr.User.ID, pr.ClientID, key, pr.SessionID)
+		if ownerLocked {
+			s.cleanSupersededEncoders(ctx, pr.User.ID, pr.ClientID, key, pr.SessionID)
+		}
 		s.sessions.remove(trackID(pr.User.ID, pr.ClientID, pr.SessionID))
 		s.writeEmpty(w, r)
 		return
@@ -302,7 +304,11 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	for _, id := range tids {
 		if e, ok := s.transcodes.get(id); ok {
 			if s.playbackOwners.Stale(user.ID, pr.ClientID, key, e.playbackID) {
-				s.cleanSupersededEncoders(ctx, user.ID, pr.ClientID, key, e.playbackID)
+				if ownerLocked {
+					s.cleanSupersededEncoders(ctx, user.ID, pr.ClientID, key, e.playbackID)
+				}
+				// Unowned progress must not wait for an encoder transition.
+				// Stop or the expiry sweep will retire this stale binding.
 				continue
 			}
 			// An HLS encoder can be restarted under the same binding. Retain

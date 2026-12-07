@@ -20,6 +20,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/plugins"
@@ -141,6 +142,8 @@ func TestPluginPeopleSearchAndThumbsAcrossApps(t *testing.T) {
 			"protocol": 1,
 			"kind": "content",
 			"summary": "Studio archive items",
+			"settings": {"fields": [{"key": "globalSearch", "kind": "bool", "label": "Include in global search", "default": true}]},
+			"search": {"globalSetting": "globalSearch"},
 			"runtime": {"kind": "hosted", "entry": "dist/plugin.js"},
 			"capabilities": ["catalog_provider", "kind_resolver"],
 			"contributes": {
@@ -486,6 +489,21 @@ func TestPluginPeopleSearchAndThumbsAcrossApps(t *testing.T) {
 			t.Fatalf("Jellyfin /Items?PersonIds=%s expected 2 titles: %d %s", personID, code, data)
 		}
 
+		pluginParent, err := ids.GUID(ids.View, int64(libID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, data = doReq(http.MethodGet, "/jellyfin/Persons?SearchTerm=Elena+Vance&ParentId="+pluginParent, "", jfHdr)
+		if code != 200 || json.Unmarshal(data, &personsRes) != nil || len(personsRes.Items) != 1 || personsRes.Items[0].ID != personID {
+			t.Fatalf("Jellyfin scoped plugin person facet: %d %s", code, data)
+		}
+		code, data = doReq(http.MethodGet, "/jellyfin/Items?Recursive=true&ParentId="+pluginParent+"&PersonIds="+url.QueryEscape(personsRes.Items[0].ID), "", jfHdr)
+		if code != 200 || json.Unmarshal(data, &itemsRes) != nil || len(itemsRes.Items) != 2 ||
+			(itemsRes.Items[0].Name != "Northern Drift" && itemsRes.Items[1].Name != "Northern Drift") ||
+			(itemsRes.Items[0].Name != "Southern Tide" && itemsRes.Items[1].Name != "Southern Tide") {
+			t.Fatalf("Jellyfin scoped plugin credit matches: %d %s", code, data)
+		}
+
 		code, imgBytes := doReq(http.MethodGet, fmt.Sprintf("/jellyfin/Items/%s/Images/Primary?tag=%s", personID, url.QueryEscape(tag)), "", jfHdr)
 		if code != 200 {
 			t.Fatalf("Jellyfin full portrait: %d", code)
@@ -726,6 +744,57 @@ func TestPluginPeopleSearchAndThumbsAcrossApps(t *testing.T) {
 		}
 		if w, h := decodeImageSize(t, smallBytes); w != 60 || h != 60 {
 			t.Fatalf("Plex transcoded actor thumb = %dx%d, want 60x60", w, h)
+		}
+	})
+	t.Run("GlobalSearchParticipation", func(t *testing.T) {
+		velaHeaders := map[string]string{"Authorization": "Bearer " + tokens["vela"], "X-Vela-Device-Id": "dev-vela"}
+		plexHeaders := map[string]string{"X-Plex-Token": "test-owner", "Accept": "application/json"}
+		jellyfinHeaders := map[string]string{"Authorization": `MediaBrowser Client="Web", Device="Browser", DeviceId="dev-jellyfin", Version="10.9.0", Token="` + tokens["jellyfin"] + `"`}
+		embyHeaders := map[string]string{"X-Emby-Token": tokens["emby"], "X-Emby-Device-Id": "dev-emby"}
+		typeAhead := func(cursor string) (int, []byte) {
+			body := fmt.Sprintf(`{"idempotencyKey":"global-typeahead","query":"Elena Vance","mode":"typeahead","intent":"typing","generation":8,"limit":1,"cursor":%q}`, cursor)
+			return doReq(http.MethodPost, "/vela/v0/search", body, velaHeaders)
+		}
+		code, data := typeAhead("")
+		var first struct {
+			NextCursor string
+		}
+		if code != 200 || json.Unmarshal(data, &first) != nil || first.NextCursor == "" {
+			t.Fatalf("global typeahead first page: %d %s", code, data)
+		}
+		for _, enabled := range []bool{false, true} {
+			fieldErrors, err := a.pluginsRT.mgr.Configure(ctx, "community.example.archive", map[string]any{"globalSearch": enabled})
+			if err != nil || len(fieldErrors) != 0 {
+				t.Fatalf("configure global search: %v %v", fieldErrors, err)
+			}
+			if !enabled {
+				code, data := typeAhead(first.NextCursor)
+				if code != 200 || !bytes.Contains(data, []byte(`"items":[]`)) {
+					t.Fatalf("cached global typeahead after settings change: %d %s", code, data)
+				}
+			}
+			for _, tc := range []struct {
+				path, body string
+				headers    map[string]string
+			}{
+				{"/vela/v0/search", fmt.Sprintf(`{"idempotencyKey":"global-%t","query":"Elena Vance","mode":"fast"}`, enabled), velaHeaders},
+				{"/hubs/search?query=Elena+Vance", "", plexHeaders},
+				{"/jellyfin/Items?Recursive=true&SearchTerm=Elena+Vance", "", jellyfinHeaders},
+				{"/emby/Search/Hints?searchTerm=Elena+Vance&IncludePeople=true", "", embyHeaders},
+			} {
+				method := http.MethodGet
+				if tc.body != "" {
+					method = http.MethodPost
+				}
+				code, data := doReq(method, tc.path, tc.body, tc.headers)
+				if code != 200 || bytes.Contains(data, []byte("Southern Tide")) != enabled {
+					t.Fatalf("%s with global search %t: %d %s", tc.path, enabled, code, data)
+				}
+			}
+			code, data := doReq(http.MethodPost, "/vela/v0/search", fmt.Sprintf(`{"idempotencyKey":"scoped-%t","query":"Elena Vance","mode":"fast","library":"%d"}`, enabled, libID), velaHeaders)
+			if code != 200 || !bytes.Contains(data, []byte("Southern Tide")) {
+				t.Fatalf("scoped search with global search %t: %d %s", enabled, code, data)
+			}
 		}
 	})
 }

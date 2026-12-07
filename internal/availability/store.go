@@ -125,6 +125,7 @@ CREATE TABLE availability_hidden_retired (
 	store.Register("availability_retention", 2, `CREATE INDEX availability_releases_checked_id ON availability_releases(checked_id);`)
 	// A warm Home checks only recent verified evidence for the current policy.
 	store.Register("availability_retention", 3, `CREATE INDEX availability_releases_verified_home ON availability_releases(policy,verified_at,rating_key,first_verified) WHERE state='verified';`)
+	store.Register("availability_retention", 4, `CREATE INDEX availability_releases_first_verified_home ON availability_releases(policy,first_verified,rating_key) WHERE state='verified';`)
 	store.Register("availability", 7, `ALTER TABLE availability_feeds ADD COLUMN last_new_at BIGINT NOT NULL DEFAULT 0;`)
 	store.Register("availability", 6, hiddenMigration)
 	// covered_since: since when a feed's head polls have overlapped without a

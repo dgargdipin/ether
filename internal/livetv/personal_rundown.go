@@ -441,6 +441,7 @@ func (s *Service) personalLoop() {
 		now := s.o.Now()
 		clockActive := s.advancePersonal(now)
 		personal, err := s.enabledPersonalChannels(s.serviceContext())
+		personal = s.demandedVirtualChannels(personal, now, false)
 		hasPersonal := err == nil && len(personal) > 0
 		if hasPersonal && !now.Before(next) {
 			next = now.Add(time.Minute)

@@ -136,7 +136,7 @@ func TestFailedRequestProbeDiscardsSocketAndRenewsCooldown(t *testing.T) {
 			if command == "STAT" {
 				_, err = p.stat(context.Background(), "a@x")
 			} else {
-				_, _, err = p.body(context.Background(), "a@x", nil, core.PriorityLive)
+				_, _, err = p.body(context.Background(), "a@x", nil, core.PriorityLive, nil)
 			}
 			if !errors.Is(err, ErrServiceUnavailable) {
 				t.Fatalf("first %s returned %v, want service unavailable", command, err)

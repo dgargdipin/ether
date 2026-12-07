@@ -18,6 +18,7 @@ type HomeSituation struct {
 // NeutralHomeRow carries a stable producer identity and semantic row type.
 // Kind is the owner-layout identity (for example a collection rule), not a wire context.
 type NeutralHomeRow struct {
+	CollectionEdited     bool
 	ID, Title, Kind      string
 	Purpose              RowPurpose
 	Type                 MediaType

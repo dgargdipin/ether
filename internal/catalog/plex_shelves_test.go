@@ -14,7 +14,7 @@ func TestPlexShelfDeepPageAndCount(t *testing.T) {
 	c := newChunkTestCatalog(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	c.SetNow(func() time.Time { return now })
-	for i := 0; i < 250; i++ {
+	for i := 0; i < 500; i++ {
 		title := core.Title{Key: core.MovieKey(int64(1000 + i)), Type: core.TypeMovie, Title: "Shelf", Released: now.Add(-time.Duration(i+1) * time.Hour)}
 		if err := c.UpsertTitle(ctx, title, true); err != nil {
 			t.Fatal(err)
@@ -28,26 +28,27 @@ func TestPlexShelfDeepPageAndCount(t *testing.T) {
 		}
 	}
 	recent, err := c.RecentPage(ctx, core.BrowseQuery{Filter: core.Filter{KnownAddedDate: true}, Offset: 220, Limit: 7}, []core.MediaType{core.TypeMovie})
-	if err != nil || recent.Total != 250 || len(recent.Items) != 7 || recent.Items[0].Key != core.MovieKey(1220) {
+	if err != nil || recent.Total != 500 || len(recent.Items) != 7 || recent.Items[0].Key != core.MovieKey(1220) {
 		t.Fatalf("recent deep page %+v %v", recent, err)
 	}
+	// Watched movies with stale offsets must be excluded before counting and paging.
 	deck, err := c.PlexOnDeckPage(ctx, 1, 220, 7, core.Filter{}, false)
-	if err != nil || deck.Total != 250 || len(deck.Items) != 7 || deck.Items[0].Key != core.MovieKey(1220) {
+	if err != nil || deck.Total != 270 || len(deck.Items) != 7 || deck.Items[0].Key != core.MovieKey(1450) {
 		t.Fatalf("onDeck deep page %+v %v", deck, err)
 	}
 	for i, item := range deck.Items {
-		if item.Key != core.MovieKey(int64(1220+i)) {
+		if item.Key != core.MovieKey(int64(1450+i)) {
 			t.Fatalf("onDeck page order: item %d is %v", i, item.Key)
 		}
 	}
 	// Past the end no row carries the total.
 	deck, err = c.PlexOnDeckPage(ctx, 1, 300, 7, core.Filter{}, false)
-	if err != nil || deck.Total != 250 || len(deck.Items) != 0 {
+	if err != nil || deck.Total != 270 || len(deck.Items) != 0 {
 		t.Fatalf("onDeck past the end %+v %v", deck, err)
 	}
 	unwatched := true
 	recent, err = c.RecentPage(ctx, core.BrowseQuery{Filter: core.Filter{KnownAddedDate: true, Group: &core.FilterGroup{Unwatched: &unwatched, UserID: 1}}, Offset: 0, Limit: 3}, []core.MediaType{core.TypeMovie})
-	if err != nil || recent.Total != 20 || len(recent.Items) != 3 || recent.Items[0].Key != core.MovieKey(1230) {
+	if err != nil || recent.Total != 270 || len(recent.Items) != 3 || recent.Items[0].Key != core.MovieKey(1230) {
 		t.Fatalf("filter before page %+v %v", recent, err)
 	}
 	deck, err = c.PlexOnDeckPage(ctx, 2, 0, 7, core.Filter{}, false)

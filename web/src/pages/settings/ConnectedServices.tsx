@@ -1,19 +1,13 @@
-import { Plus } from "lucide-react";
+import { Plug, Plus } from "lucide-react";
 import { librariesApi } from "../libraries/api";
-import {
-  AddCatalogueSource,
-  SourceIcon,
-  sourceName,
-  catalogueGroups,
-} from "../libraries/CatalogueSources";
+import { AddStremioCatalogue, SourceIcon, catalogueGroups } from "../libraries/CatalogueSources";
 import { useStreamEvent } from "../../lib/stream";
 import { isPluginDescriptor, setPluginEnabled, textOf, useRegistry } from "../../lib/extend";
 import { InstalledPluginDrawer } from "../plugins/InstalledPluginDrawer";
-import { ArrIntegrations } from "./ArrIntegrations";
-import { AddSubtitleProvider } from "./AddSubtitleProvider";
+import { ArrIntegrations, useArrIntegrations } from "./ArrIntegrations";
 import { SubtitleCheck } from "./SubtitleCheck";
 import { IntegrationSetupFooter } from "../../components/IntegrationSetupFooter";
-import { Badge, Button, SettingsSection, Spinner, toast } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, SettingsSection, Spinner, Switch, toast } from "@braedonsaunders/appkit-ui";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useApp } from "../../app-context";
@@ -24,13 +18,14 @@ import { TestButton, type TestState } from "../../components/fields";
 import { IntegrationGroup } from "../../components/IntegrationGroup";
 import { IntegrationAppCard } from "../../components/IntegrationAppCard";
 import { secretConfigured } from "../../components/IntegrationAccount";
-import { MDBListMark, SimklMark, TraktMark } from "../../components/integration-brands";
+import { IntegrationMark } from "../../components/integration-brands";
+import { PluginIcon } from "../../components/PluginIcon";
+import type { PluginSummary } from "../plugins/types";
 import { useOwnerViewerPath } from "../../components/pickers";
 import { SaveBar } from "../../components/SaveBar";
-import { LevelBadge } from "../../components/status";
 import { localized, t, tn } from "../../i18n";
 import { api, apiFetch, ApiError, errorMessage, type TestFn } from "../../lib/api";
-import { useAsync } from "../../lib/hooks";
+import { useAsync, useInterval } from "../../lib/hooks";
 import type { EtherConfig } from "../../lib/types";
 import { MetadataCatalogue } from "./MetadataCatalogue";
 import {
@@ -46,11 +41,18 @@ import { PosterAccounts } from "./PosterAccounts";
 import { RatingSources, type RatingSettings } from "../metadata/Ratings";
 import { SimklSettings } from "./SimklIntegration";
 import { MDBListSettings } from "./MDBListIntegration";
-import { PlexServers, PlexServersCard } from "./PlexServers";
+import { PlexServersManager, PlexServersCard, usePlexServers } from "./PlexServers";
+import {
+  ContentIntegrationCards,
+  ContentIntegrationPanel,
+  contentServiceTab,
+  type ContentService,
+} from "./ContentIntegrations";
 import { LanguageFeatures } from "./LanguageFeatures";
 import { LanguageModelSettings } from "./LanguageModel";
 import {
   asObj,
+  CollapsibleGroup,
   environmentLockNote,
   GenericFields,
   SchemaField,
@@ -61,6 +63,10 @@ import * as S from "./schema";
 type Obj = Record<string, unknown>;
 
 export type ServiceTab =
+  | "posterflow"
+  | "tvdb"
+  | "radarr"
+  | "sonarr"
   | "postersplus"
   | "xrdb"
   | "betterposters"
@@ -77,7 +83,10 @@ export type ServiceTab =
   | "subdl"
   | "subsource"
   | "ratings"
-  | "introdb";
+  | "introdb"
+  | "remuxdb";
+
+const BUILTIN_SUBTITLES = ["opensubtitles", "subdl", "subsource"] as const;
 
 const TAB_ORDER: ServiceTab[] = [
   "overview",
@@ -87,22 +96,33 @@ const TAB_ORDER: ServiceTab[] = [
   "rpdb",
   "custom",
   "tmdb",
+  "tvdb",
   "trakt",
   "simkl",
   "mdblist",
+  "plexservers",
+  "posterflow",
+  "radarr",
+  "sonarr",
   "llm",
   "opensubtitles",
   "subdl",
   "subsource",
   "ratings",
   "introdb",
+  "remuxdb",
 ];
 
 /** Overview plus every enabled integration. A disabled URL does not grow a tab. */
 export function integrationTabs(
   enabled: Partial<Record<ServiceTab, boolean>>,
-): { key: ServiceTab; label: string }[] {
+  plugins: { key: string; label: string }[] = [],
+): { key: string; label: string }[] {
   const labels: Record<ServiceTab, string> = {
+    posterflow: "PosterFlow",
+    tvdb: "TheTVDB",
+    radarr: "Radarr",
+    sonarr: "Sonarr",
     postersplus: "PostersPlus",
     xrdb: "XRDB",
     betterposters: "BetterPosters",
@@ -118,15 +138,17 @@ export function integrationTabs(
     opensubtitles: "OpenSubtitles",
     subdl: "SubDL",
     subsource: "SubSource",
-    ratings: t("Ratings"),
+    ratings: t("OMDb and MDBList"),
     introdb: "TheIntroDB",
+    remuxdb: "RemuxDB",
   };
-  return TAB_ORDER.filter(
-    (key) => key === "overview" || key === "tmdb" || key === "introdb" || enabled[key],
-  ).map((key) => ({
-    key,
-    label: labels[key],
-  }));
+  return [
+    ...TAB_ORDER.filter((key) => key === "overview" || enabled[key]).map((key) => ({
+      key,
+      label: labels[key],
+    })),
+    ...plugins,
+  ];
 }
 
 interface Service {
@@ -140,7 +162,8 @@ interface Service {
     | "openSubtitles"
     | "subdl"
     | "subsource"
-    | "markers";
+    | "markers"
+    | "remuxdb";
   endpoint: string;
   /** Boolean this card's switch writes. Omitted fields stay stored. */
   flag: "enabled" | "theIntroDb";
@@ -268,6 +291,14 @@ const SERVICES: Service[] = localized(() => [
     groups: S.MARKERS,
     testLabel: t("Test TheIntroDB"),
     test: (v) => api.testIntroDB(String(v.apiKey ?? "")),
+  },
+  {
+    tab: "remuxdb",
+    configKey: "remuxdb",
+    endpoint: "remuxdb",
+    flag: "enabled",
+    label: "RemuxDB",
+    groups: S.REMUXDB,
   },
 ]);
 
@@ -469,6 +500,16 @@ function mergeSection(
         },
       };
     }
+    case "remuxdb": {
+      const prev = base.remuxdb ?? { enabled: false, baseUrl: "" };
+      return {
+        ...base,
+        remuxdb: {
+          enabled: boolField(section, "enabled", prev.enabled),
+          baseUrl: textField(section, "baseUrl", prev.baseUrl ?? ""),
+        },
+      };
+    }
     case "availability":
       return {
         ...base,
@@ -508,7 +549,7 @@ export function ConnectedServices({
 }: {
   tab: string;
   /** Enabled flags only. The page derives translated labels while rendering. */
-  onEnabled: (enabled: Partial<Record<ServiceTab, boolean>>) => void;
+  onEnabled: (tabs: ReturnType<typeof integrationTabs>) => void;
 }) {
   const { boot, refreshDashboard } = useApp();
   const navigate = useNavigate();
@@ -522,7 +563,6 @@ export function ConnectedServices({
   const metadataEndpoints = sources.data?.endpoints;
   const tmdb = metadataList?.find((source) => source.id === "tmdb");
   const tvdb = metadataList?.find((source) => source.id === "tvdb");
-  const tvdbFromEnvironment = tvdb?.keySource === "environment";
   // i18n: memo holds no copy — only stable config keys and stored values.
   const stored = useMemo(() => {
     if (!cfg) return null;
@@ -534,6 +574,7 @@ export function ConnectedServices({
     } as Record<string, Obj>;
   }, [cfg]);
   const { draft, setDraft, dirty, reset } = useSectionDrafts(stored);
+  const [plexSetup, setPlexSetup] = useState(false);
   const [ratingsSetup, setRatingsSetup] = useState(false);
   const [posterFlags, setPosterFlags] = useState<Record<string, boolean>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -549,7 +590,6 @@ export function ConnectedServices({
     failure: unknown;
   } | null>(null);
   const { locked, enqueue } = useExclusive();
-  const skipSetupOffer = useRef(false);
   const model = useRef({
     draft: null as Record<string, Obj> | null,
     stored: null as Record<string, Obj> | null,
@@ -565,45 +605,176 @@ export function ConnectedServices({
     setVisited((current) => (current.has(tab) ? current : new Set(current).add(tab)));
   }, [tab]);
 
-  // i18n: memo holds no copy — only stable tab keys and boolean flags.
-  const enabled = useMemo(() => {
-    const flags: Partial<Record<ServiceTab, boolean>> = { ...posterFlags };
-    for (const service of SERVICES) {
-      flags[service.tab] = flagOf(stored?.[service.configKey], service.flag);
-    }
-    flags.ratings = true;
-    flags.tmdb = true;
-    flags.introdb = true;
-    flags.plexservers = true;
-    return flags;
-  }, [stored, posterFlags]);
+  const catalogue = useAsync(
+    (signal) => librariesApi.catalogueSources(signal, { includeDisabled: true }),
+    [],
+  );
+  const installed = useAsync(
+    (signal) => apiFetch<{ plugins: PluginSummary[] }>("/plugins", { signal }),
+    [],
+  );
+  const registry = useRegistry("subtitleProvider");
+  const arr = useArrIntegrations();
+  const plexServers = usePlexServers();
+  const [posterFlowEnabled, setPosterFlowEnabled] = useState(false);
+  const [pluginBusy, setPluginBusy] = useState<string | null>(null);
+  const [checkingSubtitles, setCheckingSubtitles] = useState<{ id: string; name: string } | null>(
+    null,
+  );
+  useEffect(() => setCheckingSubtitles(null), [tab]);
+  const reloadPlugins = () => {
+    void installed.reload();
+    void catalogue.reload();
+  };
+  useStreamEvent("plugins.changed", reloadPlugins);
+  const contentServices = (catalogue.data ?? []).filter(
+    (source): source is ContentService => !!source.service,
+  );
+  useInterval(
+    () => void catalogue.reload(),
+    contentServices.some((source) => source.enabled && source.health === "loading") ? 5000 : null,
+  );
+  const enrichmentByProvider = new Map<string, ContentService>();
+  for (const source of contentServices) {
+    if (source.service.role !== "enrichment") continue;
+    const key = `${source.pluginId}:${source.service.key}`;
+    if (!enrichmentByProvider.has(key)) enrichmentByProvider.set(key, source);
+  }
+  const displayedContentServices = [
+    ...contentServices.filter((source) => source.service.role === "catalog"),
+    ...enrichmentByProvider.values(),
+  ];
+  const cataloguePlugins = catalogueGroups(
+    (catalogue.data ?? []).filter((source) => source.pluginId && !source.service),
+  );
+  const descriptors = registry.descriptors.filter(isPluginDescriptor);
+  const subtitlePlugins = (installed.data?.plugins ?? []).flatMap((plugin) => {
+    const descriptor = descriptors.find((provider) => provider.owner === plugin.id);
+    const role = plugin.roles?.find((entry) => entry.role === "subtitles");
+    if (!descriptor && !role && !plugin.capabilities?.includes("subtitles")) return [];
+    const label = textOf(descriptor?.label) || plugin.name;
+    const name = SERVICES.find((service) => service.tab === subtitleBrand(label))?.label ?? label;
+    return [
+      {
+        ...plugin,
+        name,
+        icon: descriptor?.icon || plugin.icon,
+        enabled: plugin.enabled && (role?.on ?? true),
+      },
+    ];
+  });
+  const subtitlesByBrand = new Map<string, (typeof subtitlePlugins)[number]>();
+  for (const plugin of subtitlePlugins) {
+    const key = BUILTIN_SUBTITLES.find((id) => id === subtitleBrand(plugin.name)) ?? plugin.id;
+    const existing = subtitlesByBrand.get(key);
+    if (!existing || (!existing.enabled && plugin.enabled)) subtitlesByBrand.set(key, plugin);
+  }
+  const distinctSubtitlePlugins = [...subtitlesByBrand.values()];
 
-  const flagSig = TAB_ORDER.map((key) => (enabled[key] ? "1" : "0")).join("");
+  const builtinSubtitles = BUILTIN_SUBTITLES.filter(
+    (id) =>
+      flagOf(stored?.[SERVICES.find((service) => service.tab === id)!.configKey], "enabled") ||
+      !distinctSubtitlePlugins.some((plugin) => subtitleBrand(plugin.name) === id),
+  );
+  const visibleSubtitlePlugins = distinctSubtitlePlugins.filter(
+    (plugin) => !builtinSubtitles.some((id) => id === subtitleBrand(plugin.name)),
+  );
+
+  const pluginTabs = [
+    ...displayedContentServices
+      .filter((source) => source.service.configured)
+      .map((source) => ({ key: contentServiceTab(source.id), label: source.name })),
+    ...cataloguePlugins
+      .filter((plugin) => plugin.enabled)
+      .map((plugin) => ({
+        key: catalogueTab(plugin.id),
+        label: plugin.name,
+      })),
+    ...visibleSubtitlePlugins
+      .filter((plugin) => plugin.enabled)
+      .map((plugin) => ({
+        key: subtitleTab(plugin.id),
+        label: plugin.name,
+      })),
+  ];
+  const enabled: Partial<Record<ServiceTab, boolean>> = {
+    ...posterFlags,
+    tmdb: !!stored && stored.catalog?.tmdbDisabled !== true,
+    tvdb:
+      tvdb?.keySource === "environment" ||
+      (!!stored &&
+        stored.catalog?.tvdbDisabled !== true &&
+        (tvdb?.keySource === "built-in" || secretConfigured(stored.catalog?.tvdbKey))),
+    ratings: ratings.data?.enabled,
+    posterflow: posterFlowEnabled,
+    ...arr.enabled,
+  };
+  for (const service of SERVICES)
+    enabled[service.tab] = flagOf(stored?.[service.configKey], service.flag);
+  enabled.plexservers = enabled.plexservers && !!plexServers.data?.length;
+  for (const id of BUILTIN_SUBTITLES) if (!builtinSubtitles.includes(id)) enabled[id] = false;
+
+  const tabs = integrationTabs(enabled, pluginTabs);
+  const tabSignature = JSON.stringify(tabs);
+  const requestedEnabled = tabs.some((item) => item.key === requested);
+  const lastEnabledRoute = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (requested && !requestedEnabled && lastEnabledRoute.current === requested)
+      navigate("/services/overview", { replace: true });
+    lastEnabledRoute.current = requestedEnabled ? requested : undefined;
+  }, [requested, requestedEnabled, navigate]);
   const reported = useRef("");
   useEffect(() => {
-    if (reported.current === flagSig) return;
-    reported.current = flagSig;
-    onEnabled(enabled);
-  }, [flagSig, enabled, onEnabled]);
+    if (reported.current === tabSignature) return;
+    reported.current = tabSignature;
+    onEnabled(tabs);
+  }, [tabSignature, tabs, onEnabled]);
 
-  useEffect(() => {
-    if (!draft || Object.keys(posterFlags).length === 0) return;
-    if (!requested || requested === "overview") {
-      skipSetupOffer.current = false;
-      return;
+  const subtitle = visibleSubtitlePlugins.find(
+    (plugin) => plugin.enabled && subtitleTab(plugin.id) === tab,
+  );
+  const activeContent = displayedContentServices.find(
+    (source) => contentServiceTab(source.id) === tab,
+  );
+  const activePlugin =
+    subtitle ??
+    cataloguePlugins.find((plugin) => plugin.enabled && catalogueTab(plugin.id) === tab);
+  async function togglePlugin(id: string, next: boolean, subtitles = false) {
+    setPluginBusy(id);
+    try {
+      const plugin = installed.data?.plugins?.find((entry) => entry.id === id);
+      const role = subtitles && plugin?.roles?.find((entry) => entry.role === "subtitles");
+      if (role && plugin?.enabled) {
+        const off = plugin
+          .roles!.filter((entry) => (entry.role === "subtitles" ? !next : !entry.on))
+          .map((entry) => entry.role);
+        await apiFetch(`/plugins/${encodeURIComponent(id)}/roles`, {
+          method: "PUT",
+          body: JSON.stringify({ off }),
+        });
+        registry.reload();
+      } else {
+        if (role && next && !role.on) {
+          await apiFetch(`/plugins/${encodeURIComponent(id)}/roles`, {
+            method: "PUT",
+            body: JSON.stringify({
+              off: plugin!
+                .roles!.filter((entry) => entry.role !== "subtitles" && !entry.on)
+                .map((entry) => entry.role),
+            }),
+          });
+        }
+        await setPluginEnabled(id, next);
+      }
+      await Promise.all([installed.reload(), catalogue.reload()]);
+      if (!next && requested === (subtitles ? subtitleTab(id) : catalogueTab(id)))
+        navigate("/services/overview");
+    } catch (error) {
+      toast.error(t("Couldn't save the change"), { description: errorMessage(error) });
+    } finally {
+      setPluginBusy(null);
     }
-    // The server registry is a drawer route, not a service tab.
-    if (requested === "plexservers") return;
-    const key = TAB_ORDER.find((item) => item === requested);
-    if (key && enabled[key]) return;
-    navigate("/services/overview", { replace: true });
-    if (skipSetupOffer.current) return;
-    const service = SERVICES.find((item) => item.tab === key);
-    if (service) {
-      openSectionSetup(service, draft[service.configKey] ?? {});
-    }
-    // Setup openers are stable setState wrappers. Re-running would reset a drawer mid-edit.
-  }, [draft, requested, enabled, navigate, posterFlags]);
+  }
 
   const runTest = useCallback((s: Service, value: Obj) => {
     if (!s.test) return;
@@ -722,24 +893,23 @@ export function ConnectedServices({
       }
     });
 
-  const toggleService = (service: Service, next: boolean) =>
+  const toggleService = (service: Service, next: boolean, configured = false) =>
     enqueue(async () => {
-      if (boot.environmentLocks?.[`${service.configKey}.${service.flag}`]) return;
+      const flagPath = `${service.configKey}.${service.flag}`;
+      if (boot.environmentLocks?.[flagPath] || boot.locked?.includes(flagPath)) return;
       const draftNow = model.current.draft;
       const storedNow = model.current.stored;
       if (!draftNow || !storedNow) return;
       const current = draftNow[service.configKey] ?? {};
-      if (!next) skipSetupOffer.current = true;
 
-      if (next && service.tab !== "plexservers") {
+      if (next && !configured && !serviceConfigured(service, storedNow[service.configKey] ?? {})) {
         openSectionSetup(service, current);
         return;
       }
       const saved = storedNow[service.configKey] ?? {};
       const sectionDirty = JSON.stringify(current) !== JSON.stringify(saved);
-      const enablingDraft = next && sectionDirty;
       // Off persists the flag alone so unsaved fields stay in the draft.
-      const sent = enablingDraft ? { ...current, [service.flag]: true } : { [service.flag]: next };
+      const sent = { [service.flag]: next };
       setBusyId(service.tab);
       try {
         const res = await api.putSection(service.endpoint, sent);
@@ -749,24 +919,24 @@ export function ConnectedServices({
         const section = { ...asObj(storedLatest[service.configKey]), ...resVal };
         if (service.configKey === "llm" && resVal.builtIn !== true) delete section.builtIn;
         section[service.flag] = next;
-        const baseline = enablingDraft ? current : saved;
+        const baseline = saved;
         const unchanged =
           JSON.stringify(draftLatest[service.configKey] ?? null) === JSON.stringify(baseline);
-        const draftNext =
-          !next && sectionDirty
-            ? {
-                ...draftLatest,
-                [service.configKey]: {
-                  ...asObj(draftLatest[service.configKey]),
-                  [service.flag]: false,
-                },
-              }
-            : unchanged
-              ? { ...draftLatest, [service.configKey]: section }
-              : draftLatest;
+        const draftNext = sectionDirty
+          ? {
+              ...draftLatest,
+              [service.configKey]: {
+                ...asObj(draftLatest[service.configKey]),
+                [service.flag]: next,
+              },
+            }
+          : unchanged
+            ? { ...draftLatest, [service.configKey]: section }
+            : draftLatest;
         applySection(service.configKey, section, draftNext);
         if (!next && model.current.tab === service.tab) navigate("/services/overview");
       } catch (e) {
+        if (configured) throw e;
         if (next) {
           const fields =
             e instanceof ApiError && e.fields
@@ -850,8 +1020,18 @@ export function ConnectedServices({
     );
 
   const setupService = sectionSetup?.service;
+  const plexService = SERVICES.find((service) => service.tab === "plexservers")!;
+  const setupPlex = (configured: boolean) => {
+    if (!configured) {
+      setPlexSetup(true);
+      return;
+    }
+    void toggleService(plexService, true, true).catch((error) => {
+      toast.error(t("Couldn't save the change"), { description: errorMessage(error) });
+    });
+  };
   const toggleRatings = (next: boolean) => {
-    if (next) {
+    if (next && !secretConfigured(model.current.ratings?.apiKey)) {
       setRatingsSetup(true);
       return;
     }
@@ -861,10 +1041,11 @@ export function ConnectedServices({
         const current = model.current.ratings ?? ratings.data;
         const res = await apiFetch<RatingSettings>("/discovery/ratings/settings", {
           method: "PUT",
-          body: JSON.stringify({ ...current, enabled: false, apiKey: "" }),
+          body: JSON.stringify({ ...current, enabled: next }),
         });
         model.current.ratings = res;
         ratings.setData(res);
+        if (!next && tab === "ratings") navigate("/services/overview");
       } catch (e) {
         setError(e);
         toast.error(t("Couldn't save the change"), {
@@ -875,6 +1056,54 @@ export function ConnectedServices({
       }
     });
   };
+  const saveMetadata = (patch: Record<string, string | boolean>) =>
+    enqueue(async () => {
+      const res = await api.putSection("catalog", patch);
+      const section = asObj(res.value);
+      const latest = model.current.draft;
+      if (latest)
+        applySection("catalog", section, {
+          ...latest,
+          catalog: {
+            ...section,
+            ...latest.catalog,
+            ...Object.fromEntries(Object.keys(patch).map((field) => [field, section[field]])),
+          },
+        });
+      await Promise.all([sources.reload(), catalogue.reload()]);
+      void refreshDashboard();
+    });
+
+  const metadataCatalogue = (source: "tmdb" | "tvdb", manage = false) => {
+    const metadata = source === "tmdb" ? tmdb : tvdb;
+    const provider = builtinMetadataSources[source];
+    return (
+      <MetadataCatalogue
+        key={source}
+        source={source}
+        identity={{ id: source, name: provider.name }}
+        storedKey={String(stored?.catalog?.[provider.key] ?? "")}
+        bundled={metadata?.keySource === "built-in"}
+        hasDefault={metadata?.hasDefault}
+        fromEnvironment={metadata?.keySource === "environment"}
+        customEndpoint={metadataEndpoints?.[source]}
+        enabled={!!enabled[source]}
+        onSetEnabled={async (on) => {
+          await saveMetadata(source === "tmdb" ? { tmdbDisabled: !on } : { tvdbDisabled: !on });
+          if (!on && manage) navigate("/services/overview");
+        }}
+        locked={locked || busyId !== null || sources.loading}
+        onSave={(key) =>
+          saveMetadata({
+            [provider.key]: key,
+            ...(source === "tmdb" ? { tmdbDisabled: false } : { tvdbDisabled: false }),
+          })
+        }
+        manage={manage}
+      />
+    );
+  };
+  const metadataCards = (["tmdb", "tvdb"] as const).map((source) => metadataCatalogue(source));
   return (
     <>
       <Drawer
@@ -890,17 +1119,19 @@ export function ConnectedServices({
           />
         }
       >
-        <RatingSources
-          setup
-          keysOnly
-          saved={ratings.data ?? null}
-          persist={enqueue}
-          onPersisted={(next) => {
-            model.current.ratings = next;
-            ratings.setData(next);
-            setRatingsSetup(false);
-          }}
-        />
+        {ratingsSetup ? (
+          <RatingSources
+            setup
+            keysOnly
+            saved={ratings.data ?? null}
+            persist={enqueue}
+            onPersisted={(next) => {
+              model.current.ratings = next;
+              ratings.setData(next);
+              setRatingsSetup(false);
+            }}
+          />
+        ) : null}
       </Drawer>
       <Drawer
         open={sectionSetup !== null}
@@ -946,9 +1177,15 @@ export function ConnectedServices({
           </div>
         ) : null}
       </Drawer>
+      {tab === "tvdb" ? metadataCatalogue("tvdb", true) : null}
       {tab === "tmdb" || visited.has("tmdb") ? (
         <div hidden={tab !== "tmdb"}>
-          <IntegrationTab id="tmdb" name="TMDB" enabled ready={Boolean(tmdb?.configured)}>
+          <IntegrationTab
+            id="tmdb"
+            name="TMDB"
+            enabled={!!enabled.tmdb}
+            ready={Boolean(tmdb?.configured)}
+          >
             <TmdbCatalogueSettings
               active={tab === "tmdb"}
               configured={Boolean(tmdb?.configured)}
@@ -983,53 +1220,49 @@ export function ConnectedServices({
           </IntegrationTab>
         </div>
       ) : null}
-      <PosterAccounts locked={locked} tab={tab} onEnabled={setPosterFlags}>
-        {(posterCards, posterSavedNote) => (
-          <div hidden={tab !== "overview"}>
-            <ServiceOverview
-              posterCards={posterCards}
-              posterSavedNote={posterSavedNote}
-              tmdbBundled={tmdb?.keySource === "built-in"}
-              tmdbFromEnvironment={tmdb?.keySource === "environment"}
-              tvdbFromEnvironment={tvdbFromEnvironment}
-              tvdbBundled={tvdb?.keySource === "built-in"}
-              tvdbHasDefault={tvdb?.hasDefault === true}
-              metadataEndpoints={metadataEndpoints}
-              onMetadataSave={(patch) =>
-                enqueue(async () => {
-                  const res = await api.putSection("catalog", patch);
-                  const section = asObj(res.value);
-                  const latest = model.current.draft;
-                  if (latest)
-                    applySection("catalog", section, {
-                      ...latest,
-                      catalog: {
-                        ...section,
-                        ...latest.catalog,
-                        ...Object.fromEntries(
-                          Object.keys(patch).map((field) => [field, section[field]]),
-                        ),
-                      },
-                    });
-                  await sources.reload();
-                  void refreshDashboard();
-                })
-              }
-              onRatingsSetup={toggleRatings}
-              draft={draft}
-              stored={stored}
-              ratings={ratings.data}
-              busyId={busyId}
-              locked={locked}
-              onToggle={(service, next) => void toggleService(service, next)}
-            />
-          </div>
+      <OwnerPosters locked={locked} tab={tab} onEnabled={setPosterFlowEnabled}>
+        {(ownerPosters) => (
+          <PosterAccounts locked={locked} tab={tab} onEnabled={setPosterFlags}>
+            {(posterCards, posterSavedNote) => (
+              <div hidden={tab !== "overview"}>
+                <ServiceOverview
+                  catalogue={catalogue}
+                  cataloguePlugins={cataloguePlugins}
+                  contentServices={displayedContentServices}
+                  reloadContentServices={() => void catalogue.reload()}
+                  subtitlePlugins={visibleSubtitlePlugins}
+                  builtinSubtitles={builtinSubtitles}
+                  pluginBusy={pluginBusy}
+                  togglePlugin={togglePlugin}
+                  arrCards={<ArrIntegrations tab="overview" {...arr} />}
+                  ownerPosters={ownerPosters}
+                  posterCards={posterCards}
+                  posterSavedNote={posterSavedNote}
+                  metadataCards={metadataCards}
+                  metadataEndpoints={metadataEndpoints}
+                  onRatingsSetup={toggleRatings}
+                  onPlexSetup={setupPlex}
+                  plexServers={plexServers}
+                  stored={stored}
+                  ratings={ratings.data}
+                  busyId={busyId}
+                  locked={locked}
+                  onToggle={(service, next) => void toggleService(service, next)}
+                  onSetup={(service) =>
+                    openSectionSetup(service, model.current.draft?.[service.configKey] ?? {})
+                  }
+                />
+              </div>
+            )}
+          </PosterAccounts>
         )}
-      </PosterAccounts>
+      </OwnerPosters>
       {SERVICES.map((s) => {
         if (s.tab === "plexservers" || (tab !== s.tab && !visited.has(s.tab))) return null;
         const value = draft[s.configKey] ?? {};
-        const flagEnv = boot.environmentLocks?.[`${s.configKey}.${s.flag}`];
+        const flagPath = `${s.configKey}.${s.flag}`;
+        const flagEnv = boot.environmentLocks?.[flagPath];
+        const flagLocked = boot.locked?.includes(flagPath);
         const set = (next: Obj) => setDraft({ ...draft, [s.configKey]: next });
         const testButton =
           s.test && s.testLabel ? (
@@ -1047,37 +1280,51 @@ export function ConnectedServices({
               enabled={flagOf(stored?.[s.configKey], s.flag)}
               ready={!s.blockEnable?.(stored?.[s.configKey] ?? {})}
               statusLabel={
-                s.tab === "llm" && stored?.llm?.builtIn === true ? t("Built in") : undefined
+                s.tab === "remuxdb"
+                  ? t("On")
+                  : s.tab === "llm" && stored?.llm?.builtIn === true
+                    ? t("Built in")
+                    : undefined
               }
               onToggle={(next) => void toggleService(s, next)}
-              disabled={locked || !!flagEnv}
-              toggleHelp={flagEnv ? environmentLockNote(flagEnv) : undefined}
+              disabled={locked || !!flagEnv || !!flagLocked}
+              toggleHelp={
+                flagEnv
+                  ? environmentLockNote(flagEnv)
+                  : flagLocked
+                    ? t("Fixed by operator policy")
+                    : undefined
+              }
               test={testButton}
               href={
-                s.tab === "introdb"
-                  ? "/playback/extras"
-                  : s.tab === "opensubtitles" || s.tab === "subdl" || s.tab === "subsource"
-                    ? "/playback/subtitles"
-                    : s.tab === "llm"
-                      ? "/recommendations"
-                      : s.tab === "trakt"
-                        ? ownerPath === "/viewers"
-                          ? "/viewers"
-                          : `${ownerPath}/sign-in?signin=sync`
-                        : "/viewers"
+                s.tab === "remuxdb"
+                  ? "/releases/profiles"
+                  : s.tab === "introdb"
+                    ? "/playback/extras"
+                    : s.tab === "opensubtitles" || s.tab === "subdl" || s.tab === "subsource"
+                      ? "/playback/subtitles"
+                      : s.tab === "llm"
+                        ? "/recommendations"
+                        : s.tab === "trakt"
+                          ? ownerPath === "/viewers"
+                            ? "/viewers"
+                            : `${ownerPath}/sign-in?signin=sync`
+                          : "/viewers"
               }
               usage={
-                s.tab === "introdb"
-                  ? t("Choose intro lookups in Playback › Extras.")
-                  : s.tab === "opensubtitles" || s.tab === "subdl" || s.tab === "subsource"
-                    ? t("Supplies subtitles during playback.")
-                    : s.tab === "llm"
-                      ? t("Powers search, collections and Home recommendations.")
-                      : s.tab === "trakt"
-                        ? t(
-                            "Connect Trakt under each viewer's Sign-in & devices tab, or let viewers connect at /ether/me.",
-                          )
-                        : t("Connect viewer accounts to sync watch history.")
+                s.tab === "remuxdb"
+                  ? t("Choose offered versions in Releases › Profiles.")
+                  : s.tab === "introdb"
+                    ? t("Choose intro lookups in Playback › Extras.")
+                    : s.tab === "opensubtitles" || s.tab === "subdl" || s.tab === "subsource"
+                      ? t("Supplies subtitles during playback.")
+                      : s.tab === "llm"
+                        ? t("Powers search, collections and Home recommendations.")
+                        : s.tab === "trakt"
+                          ? t(
+                              "Connect Trakt under each viewer's Sign-in & devices tab, or let viewers connect at /ether/me.",
+                            )
+                          : t("Connect viewer accounts to sync watch history.")
               }
             >
               {s.form ? (
@@ -1102,27 +1349,89 @@ export function ConnectedServices({
           </div>
         );
       })}
-      <Drawer
-        open={requested === "plexservers"}
-        onClose={() => navigate("/services/overview")}
-        title={
-          <span className="block whitespace-normal">
-            {t("Sync watch state with your Plex servers")}
-          </span>
-        }
-        description={t("Sync watched marks with other Plex Media Servers you run alongside Ether.")}
-        size="xl"
-      >
-        {requested === "plexservers" ? (
-          <PlexServers enabled={cfg?.plexServers?.enabled ?? true} />
-        ) : null}
-      </Drawer>
+      {plexSetup ? (
+        <PlexServersManager
+          enabled={false}
+          servers={plexServers}
+          setup={{
+            cancel: () => setPlexSetup(false),
+            enable: async () => {
+              await toggleService(plexService, true, true);
+              setPlexSetup(false);
+            },
+          }}
+        />
+      ) : null}
+      {tab === "plexservers" ? (
+        <IntegrationTab
+          id="plexservers"
+          name={t("Plex Media Server Sync")}
+          enabled={!!enabled.plexservers}
+          onToggle={(next) => void toggleService(plexService, next)}
+          disabled={
+            locked ||
+            !!boot.environmentLocks?.["plexServers.enabled"] ||
+            boot.locked?.includes("plexServers.enabled")
+          }
+        >
+          <PlexServersManager inline enabled={!!enabled.plexservers} servers={plexServers} />
+        </IntegrationTab>
+      ) : null}
+      {tab === "radarr" || tab === "sonarr" ? <ArrIntegrations tab={tab} {...arr} /> : null}
+      {activeContent ? (
+        <ContentIntegrationPanel
+          key={`${activeContent.id}:${JSON.stringify(activeContent.service.values)}`}
+          source={activeContent}
+          reload={() => void catalogue.reload()}
+        />
+      ) : null}
+      {activePlugin ? (
+        <section className="space-y-4">
+          <InstalledPluginDrawer
+            key={activePlugin.id}
+            pluginId={activePlugin.id}
+            inline
+            inlineTitle={activePlugin.name}
+            enableControl={
+              subtitle ? (
+                <>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setCheckingSubtitles(subtitle)}
+                  >
+                    {t("Check subtitles")}
+                  </Button>
+                  <Switch
+                    aria-label={t("{app} account enabled", { app: subtitle.name })}
+                    checked
+                    disabled={pluginBusy !== null}
+                    onChange={(event) =>
+                      void togglePlugin(subtitle.id, event.currentTarget.checked, true)
+                    }
+                  />
+                </>
+              ) : undefined
+            }
+            initialTab="setup"
+            onClose={() => navigate("/services/overview")}
+            onChanged={reloadPlugins}
+            onRemoved={() => {
+              navigate("/services/overview");
+              reloadPlugins();
+            }}
+          />
+        </section>
+      ) : null}
+      {checkingSubtitles && subtitle?.id === checkingSubtitles.id ? (
+        <SubtitleCheck provider={checkingSubtitles} onClose={() => setCheckingSubtitles(null)} />
+      ) : null}
       {tab === "ratings" || visited.has("ratings") ? (
         <div hidden={tab !== "ratings"}>
           <IntegrationTab
             id="ratings"
             name={t("OMDb and MDBList")}
-            enabled={secretConfigured(ratings.data?.apiKey)}
+            enabled={!!ratings.data?.enabled}
             onToggle={toggleRatings}
           >
             <RatingSources
@@ -1168,121 +1477,181 @@ function SchemaGroups({
   errors: Record<string, string>;
   footer?: ReactNode;
 }) {
-  const known = new Set(service.groups.flatMap((g) => g.fields.map((f) => f.key)));
+  const known = new Set(
+    service.groups.flatMap((g) => [...g.fields, ...(g.more ?? [])].map((f) => f.key)),
+  );
   const extra =
     service.configKey === "markers"
       ? []
       : Object.keys(value).filter((k) => !known.has(k) && k !== service.flag);
-  return service.groups.map((g, i) => {
-    const last = i === service.groups.length - 1;
-    return (
-      <SettingsSection
-        key={`${service.configKey}-${g.title ?? i}`}
-        title={g.title && g.title !== service.label ? g.title : undefined}
-        description={g.description}
-        footer={last ? footer : undefined}
-      >
-        {g.fields.map((f) => (
-          <SchemaField
-            key={f.key}
-            def={f}
-            value={value[f.key]}
-            path={`${service.configKey}.${f.key}`}
-            error={errors[`${service.configKey}.${f.key}`]}
-            onChange={(v) => set({ ...value, [f.key]: v })}
-          />
-        ))}
-        {last && extra.length ? (
-          <GenericFields
-            value={value}
-            keys={extra}
-            onChange={set}
-            errors={errors}
-            prefix={service.configKey}
-          />
-        ) : null}
-      </SettingsSection>
-    );
-  });
+  const main = service.groups.filter((g) => !g.advanced);
+  const advanced = service.groups.filter((g) => g.advanced);
+  return (
+    <>
+      {main.map((g, i) => {
+        const last = i === main.length - 1;
+        return (
+          <SettingsSection
+            key={`${service.configKey}-${g.title ?? i}`}
+            title={g.title && g.title !== service.label ? g.title : undefined}
+            description={g.description}
+            footer={last && !advanced.length ? footer : undefined}
+          >
+            {g.fields.map((f) => (
+              <SchemaField
+                key={f.key}
+                def={f}
+                value={value[f.key]}
+                path={`${service.configKey}.${f.key}`}
+                error={errors[`${service.configKey}.${f.key}`]}
+                onChange={(v) => set({ ...value, [f.key]: v })}
+              />
+            ))}
+            {last && extra.length ? (
+              <GenericFields
+                value={value}
+                keys={extra}
+                onChange={set}
+                errors={errors}
+                prefix={service.configKey}
+              />
+            ) : null}
+          </SettingsSection>
+        );
+      })}
+      {advanced.map((g, i) => (
+        <CollapsibleGroup
+          key={`${service.configKey}-${g.id ?? g.title ?? i}`}
+          group={g}
+          value={value}
+          onChange={set}
+          errors={errors}
+          prefix={service.configKey}
+        />
+      ))}
+      {advanced.length && footer ? footer : null}
+    </>
+  );
+}
+
+const catalogueTab = (id: string) => `catalogue-${encodeURIComponent(id)}`;
+const subtitleTab = (id: string) => `subtitle-${encodeURIComponent(id)}`;
+
+function subtitleBrand(name: string) {
+  return name
+    .toLowerCase()
+    .replace(/\s+subtitles?$/i, "")
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function serviceConfigured(service: Service, saved: Obj) {
+  switch (service.tab) {
+    case "trakt":
+    case "simkl":
+      return !!saved.clientId;
+    case "llm":
+      return languageModelReady({ ...saved, enabled: true });
+    case "opensubtitles":
+    case "subdl":
+    case "subsource":
+    case "introdb":
+      return secretConfigured(saved.apiKey);
+    case "remuxdb":
+      return true;
+    default:
+      return false;
+  }
 }
 
 function ServiceOverview({
+  catalogue,
+  cataloguePlugins,
+  contentServices,
+  reloadContentServices,
+  subtitlePlugins,
+  builtinSubtitles,
+  pluginBusy,
+  togglePlugin,
+  arrCards,
+  ownerPosters,
   stored,
   ratings,
   busyId,
   locked,
   onToggle,
+  onSetup,
   posterCards,
   posterSavedNote,
-  tmdbBundled,
-  tmdbFromEnvironment,
-  tvdbFromEnvironment = false,
-  tvdbBundled,
-  tvdbHasDefault,
+  metadataCards,
   metadataEndpoints,
-  onMetadataSave,
   onRatingsSetup,
+  onPlexSetup,
+  plexServers,
 }: {
-  tmdbBundled: boolean;
-  tmdbFromEnvironment: boolean;
-  /** ETHER_TVDB_API_KEY sets the TheTVDB key. */
-  tvdbFromEnvironment?: boolean;
-  tvdbBundled: boolean;
-  tvdbHasDefault: boolean;
-  /** Active environment base URL overrides for metadata services. */
+  catalogue: ReturnType<typeof useAsync<Awaited<ReturnType<typeof librariesApi.catalogueSources>>>>;
+  cataloguePlugins: ReturnType<typeof catalogueGroups>;
+  contentServices: ContentService[];
+  reloadContentServices: () => void;
+  subtitlePlugins: PluginSummary[];
+  builtinSubtitles: string[];
+  pluginBusy: string | null;
+  togglePlugin: (id: string, enabled: boolean, subtitles?: boolean) => Promise<void>;
+  arrCards: ReactNode;
+  ownerPosters: ReactNode;
+  metadataCards: ReactNode;
   metadataEndpoints?: MetadataEndpoints;
-  onMetadataSave: (patch: Record<string, string | boolean>) => Promise<void>;
   onRatingsSetup: (next: boolean) => void;
+  onPlexSetup: (configured: boolean) => void;
+  plexServers: ReturnType<typeof usePlexServers>;
   posterCards: ReactNode;
   posterSavedNote?: ReactNode;
-  draft: Record<string, Obj>;
   stored: Record<string, Obj> | null;
   ratings: RatingSettings | undefined;
   busyId: string | null;
   locked: boolean;
   onToggle: (service: Service, next: boolean) => void;
+  onSetup: (service: Service) => void;
 }) {
-  const catalogue = useAsync(
-    (signal) => librariesApi.catalogueSources(signal, { includeDisabled: true }),
-    [],
-  );
   const [addingSource, setAddingSource] = useState(false);
-  const [managingCatalogue, setManagingCatalogue] = useState<string | null>(null);
-  const [togglingCatalogue, setTogglingCatalogue] = useState<string | null>(null);
-  const subtitlePlugins = useRegistry("subtitleProvider").descriptors.filter(isPluginDescriptor);
-  const [addingSubtitles, setAddingSubtitles] = useState(false);
-  const [checkingSubtitles, setCheckingSubtitles] = useState<{ id: string; name: string } | null>(
-    null,
-  );
-  const [ownerPostersSaved, setOwnerPostersSaved] = useState(false);
-  useStreamEvent("plugins.changed", () => {
-    void catalogue.reload();
-  });
+  const { boot } = useApp();
   const service = (tab: Service["tab"]) => SERVICES.find((s) => s.tab === tab)!;
   const saved = (tab: Service["tab"]) => stored?.[service(tab).configKey] ?? {};
   const on = (tab: Service["tab"]) => flagOf(saved(tab), service(tab).flag);
   const switchesHeld = locked || busyId !== null;
-  const envLocks = useApp().boot?.environmentLocks;
-  async function toggleCatalogue(id: string, enabled: boolean) {
-    setTogglingCatalogue(id);
-    try {
-      await setPluginEnabled(id, enabled);
-      await catalogue.reload();
-    } catch (error) {
-      toast.error(t("Couldn't save the change"), { description: errorMessage(error) });
-    } finally {
-      setTogglingCatalogue(null);
-    }
-  }
+  const envLocks = boot.environmentLocks;
+  const lockNote = (path: string) =>
+    envLocks?.[path]
+      ? environmentLockNote(envLocks[path])
+      : boot.locked?.includes(path)
+        ? t("Fixed by operator policy")
+        : undefined;
+  const controls = (id: Service["tab"]) => {
+    const { configKey, flag, label } = service(id);
+    const path = `${configKey}.${flag}`;
+    const fixed = boot.locked?.includes(path) || !!envLocks?.[path];
+    return {
+      logo: <IntegrationMark id={id} />,
+      enabled: on(id),
+      busy: busyId === id,
+      disabled: switchesHeld || fixed,
+      onToggle: (next: boolean) => onToggle(service(id), next),
+      configureHref: on(id) ? `/services/${id}` : undefined,
+      onConfigure: () => onToggle(service(id), true),
+      configureDisabled: switchesHeld || fixed,
+      configureLabel: t(on(id) ? "Manage {app}" : "Set up {app}", { app: label }),
+    };
+  };
   return (
     <>
-      <IntegrationGroup
-        title={t("Catalogues")}
+      <ContentIntegrationCards
+        groupTitle={t("Catalogues")}
+        services={contentServices.filter((source) => source.service.role === "catalog")}
+        reload={reloadContentServices}
         footer={
-          <div className="space-y-2">
+          <div className="space-y-4">
             <Button variant="secondary" onClick={() => setAddingSource(true)}>
               <Plus size={14} />
-              {t("Add catalogue source")}
+              {t("Stremio add-on")}
             </Button>
             {metadataEndpoints?.cinemeta ? (
               <p className="[overflow-wrap:anywhere] text-xs text-fg-muted">
@@ -1295,111 +1664,32 @@ function ServiceOverview({
           </div>
         }
       >
-        {(["tmdb", "tvdb"] as const).map((source) => (
-          <MetadataCatalogue
-            key={source}
-            identity={{ id: source, name: builtinMetadataSources[source].name }}
-            source={source}
-            storedKey={String(stored?.catalog?.[builtinMetadataSources[source].key] ?? "")}
-            bundled={source === "tmdb" ? tmdbBundled : tvdbBundled}
-            hasDefault={source === "tvdb" && tvdbHasDefault}
-            fromEnvironment={source === "tmdb" ? tmdbFromEnvironment : tvdbFromEnvironment}
-            customEndpoint={metadataEndpoints?.[source]}
-            enabled={
-              source === "tmdb"
-                ? stored?.catalog?.tmdbDisabled !== true
-                : tvdbFromEnvironment || tvdbBundled || secretConfigured(stored?.catalog?.tvdbKey)
-            }
-            onSetEnabled={async (enabled) => {
-              await onMetadataSave(
-                source === "tmdb" ? { tmdbDisabled: !enabled } : { tvdbKey: "" },
-              );
-              void catalogue.reload();
-            }}
-            locked={switchesHeld}
-            onSave={async (key) => {
-              await onMetadataSave({
-                [builtinMetadataSources[source].key]: key,
-                ...(source === "tmdb" ? { tmdbDisabled: false } : {}),
-              });
-              void catalogue.reload();
-            }}
+        {metadataCards}
+        {cataloguePlugins.map((source) => (
+          <IntegrationAppCard
+            key={source.id}
+            identity={{ id: source.id, name: source.name }}
+            logo={<SourceIcon source={source} size={40} />}
+            description={tn(source.entries.length, "{count} catalogue", "{count} catalogues")}
+            enabled={source.enabled}
+            busy={pluginBusy === source.id}
+            disabled={switchesHeld || pluginBusy !== null}
+            configureDisabled={switchesHeld || pluginBusy !== null}
+            onToggle={(next) => void togglePlugin(source.id, next)}
+            status={switchStatus(source.enabled, !source.lastError, t("Needs attention"))}
+            configureLabel={t(source.enabled ? "Manage {app}" : "Set up {app}", {
+              app: source.name,
+            })}
+            configureHref={source.enabled ? `/services/${catalogueTab(source.id)}` : undefined}
+            onConfigure={() => void togglePlugin(source.id, true)}
           />
         ))}
-        {catalogueGroups((catalogue.data ?? []).filter((source) => source.pluginId)).map(
-          (source) => (
-            <IntegrationAppCard
-              key={source.id}
-              identity={{ id: source.id, name: source.name }}
-              logo={<SourceIcon source={source} size={40} />}
-              description={[
-                tn(source.entries.length, "{count} catalogue", "{count} catalogues"),
-                ...source.entries.map(sourceName),
-                source.libraries.length
-                  ? t("Used by: {libraries}", {
-                      libraries: source.libraries.map((lib) => lib.name).join(", "),
-                    })
-                  : t("No libraries use this source yet."),
-              ].join(" · ")}
-              enabled={source.enabled}
-              busy={togglingCatalogue === source.id}
-              disabled={switchesHeld || togglingCatalogue !== null}
-              onToggle={(enabled) => void toggleCatalogue(source.id, enabled)}
-              status={
-                <>
-                  {!source.enabled ? <Badge variant="secondary">{t("Off")}</Badge> : null}
-                  <LevelBadge
-                    level={
-                      source.health === "unknown"
-                        ? "unknown"
-                        : source.health === "ok"
-                          ? "ok"
-                          : "warn"
-                    }
-                    label={
-                      source.health === "unknown"
-                        ? t("Not loaded yet")
-                        : source.health === "ok"
-                          ? t("Healthy")
-                          : source.lastError || t("Needs attention")
-                    }
-                  />
-                </>
-              }
-              configureLabel={
-                source.enabled
-                  ? t("Manage {app}", { app: source.name })
-                  : t("Set up {app}", { app: source.name })
-              }
-              onConfigure={() => setManagingCatalogue(source.id)}
-              details={source.entries
-                .filter((entry) => entry.lastError)
-                .map((entry) => (
-                  <p key={entry.id} className="text-danger">
-                    {sourceName(entry)}: {entry.lastError}
-                  </p>
-                ))}
-            />
-          ),
-        )}
-      </IntegrationGroup>
+      </ContentIntegrationCards>
       {catalogue.error ? (
         <ErrorPanel error={catalogue.error} onRetry={() => void catalogue.reload()} />
       ) : null}
-      {managingCatalogue ? (
-        <InstalledPluginDrawer
-          pluginId={managingCatalogue}
-          initialTab="setup"
-          onClose={() => setManagingCatalogue(null)}
-          onChanged={() => void catalogue.reload()}
-          onRemoved={() => {
-            setManagingCatalogue(null);
-            void catalogue.reload();
-          }}
-        />
-      ) : null}
       {addingSource ? (
-        <AddCatalogueSource
+        <AddStremioCatalogue
           onClose={() => setAddingSource(false)}
           onAdded={() => void catalogue.reload()}
         />
@@ -1407,16 +1697,13 @@ function ServiceOverview({
       <IntegrationGroup title={t("Watch tracking")}>
         <IntegrationAppCard
           identity={{ id: "trakt", name: "Trakt" }}
-          logo={<TraktMark />}
           description={t("Sync watch history and lists with Trakt.")}
           status={switchStatus(
             on("trakt"),
             Boolean(saved("trakt").clientId),
             t("Needs a client ID"),
           )}
-          enabled={on("trakt")}
-          busy={locked || busyId === "trakt"}
-          disabled={switchesHeld || !!envLocks?.["trakt.enabled"]}
+          {...controls("trakt")}
           details={
             envLocks?.["trakt.enabled"] ? (
               <p className="text-xs text-fg-muted">
@@ -1424,13 +1711,9 @@ function ServiceOverview({
               </p>
             ) : null
           }
-          onToggle={(next) => onToggle(service("trakt"), next)}
-          configureHref="/services/trakt"
-          configureLabel={on("trakt") ? t("Manage Trakt") : t("Set up Trakt")}
         />
         <IntegrationAppCard
           identity={{ id: "simkl", name: "Simkl" }}
-          logo={<SimklMark />}
           description={t(
             "Connect a viewer's Simkl account to import watched history and send completed playback.",
           )}
@@ -1439,9 +1722,7 @@ function ServiceOverview({
             Boolean(saved("simkl").clientId),
             t("Needs a client ID"),
           )}
-          enabled={on("simkl")}
-          busy={locked || busyId === "simkl"}
-          disabled={switchesHeld || !!envLocks?.["simkl.enabled"]}
+          {...controls("simkl")}
           details={
             envLocks?.["simkl.enabled"] ? (
               <p className="text-xs text-fg-muted">
@@ -1449,21 +1730,13 @@ function ServiceOverview({
               </p>
             ) : null
           }
-          onToggle={(next) => onToggle(service("simkl"), next)}
-          configureHref="/services/simkl"
-          configureLabel={on("simkl") ? t("Manage Simkl") : t("Set up Simkl")}
         />
         <IntegrationAppCard
           identity={{ id: "mdblist", name: "MDBList" }}
-          logo={<MDBListMark />}
           description={t("Sync watch history with MDBList. Each viewer pastes their own API key.")}
           status={switchStatus(on("mdblist"), true, "")}
-          enabled={on("mdblist")}
-          busy={locked || busyId === "mdblist"}
-          disabled={switchesHeld}
-          onToggle={(next) => onToggle(service("mdblist"), next)}
-          configureHref="/services/mdblist"
-          configureLabel={on("mdblist") ? t("Manage MDBList") : t("Set up MDBList")}
+          {...controls("mdblist")}
+
           details={
             metadataEndpoints?.mdblist ? (
               <p className="[overflow-wrap:anywhere] text-xs text-fg-muted">
@@ -1476,38 +1749,38 @@ function ServiceOverview({
           }
         />
         <PlexServersCard
-          enabled={on("plexservers")}
+          enabled={on("plexservers") && !!plexServers.data?.length}
+          servers={plexServers}
           busy={locked || busyId === "plexservers"}
-          disabled={switchesHeld}
+          disabled={
+            switchesHeld ||
+            !!envLocks?.["plexServers.enabled"] ||
+            !!boot.locked?.includes("plexServers.enabled")
+          }
           onToggle={(next) => onToggle(service("plexservers"), next)}
+          onSetup={onPlexSetup}
         />
       </IntegrationGroup>
       <>
-        <IntegrationGroup
-          title={t("Artwork and ratings")}
-          footer={
-            posterSavedNote ??
-            (ownerPostersSaved ? (
-              <p className="text-sm text-fg-muted" role="status">
-                {t(
-                  "Apps reload posters the next time they open a library; some may need to be restarted.",
-                )}
-              </p>
-            ) : null)
-          }
+        <ContentIntegrationCards
+          groupTitle={t("Metadata")}
+          services={contentServices.filter((source) => source.service.role === "enrichment")}
+          reload={reloadContentServices}
+          footer={posterSavedNote}
         >
           {posterCards}
-          <OwnerPosters locked={locked} onSaved={() => setOwnerPostersSaved(true)} />
+          {ownerPosters}
           <IntegrationAppCard
             identity={{ id: "ratings", name: t("OMDb and MDBList") }}
             description={t("IMDb, Rotten Tomatoes and other rating badges.")}
             status={ratingsStatus(ratings)}
-            enabled={secretConfigured(ratings?.apiKey)}
+            enabled={!!ratings?.enabled}
             busy={locked || busyId === "ratings"}
             disabled={switchesHeld}
             onToggle={onRatingsSetup}
-            configureHref="/services/ratings"
-            configureLabel={t(secretConfigured(ratings?.apiKey) ? "Manage {app}" : "Set up {app}", {
+            configureHref={ratings?.enabled ? "/services/ratings" : undefined}
+            onConfigure={() => onRatingsSetup(true)}
+            configureLabel={t(ratings?.enabled ? "Manage {app}" : "Set up {app}", {
               app: t("OMDb and MDBList"),
             })}
             details={
@@ -1521,133 +1794,103 @@ function ServiceOverview({
               ) : null
             }
           />
-        </IntegrationGroup>
+        </ContentIntegrationCards>
       </>
       <IntegrationGroup
         title={t("Subtitle providers")}
         setting="subtitle-providers"
         footer={
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-            <Button variant="secondary" onClick={() => setAddingSubtitles(true)}>
-              <Plus size={14} />
-              {t("Add subtitle provider")}
-            </Button>
-            <p className="text-sm text-fg-muted">
-              {t("Every provider that is on is searched, and the best match for the file is used.")}
-            </p>
-          </div>
+          <p className="text-sm text-fg-muted">
+            {t("Every provider that is on is searched, and the best match for the file is used.")}
+          </p>
         }
       >
-        <IntegrationAppCard
-          identity={{ id: "opensubtitles", name: "OpenSubtitles" }}
-          description={t("Fetch subtitles when a release doesn't include them.")}
-          status={
-            <>
-              <Badge variant="secondary">{t("Built-in")}</Badge>
-              {switchStatus(
-                on("opensubtitles"),
-                Boolean(saved("opensubtitles").apiKey),
-                t("Needs an API key"),
-              )}
-            </>
-          }
-          enabled={on("opensubtitles")}
-          busy={locked || busyId === "opensubtitles"}
-          disabled={switchesHeld}
-          onToggle={(next) => onToggle(service("opensubtitles"), next)}
-          configureHref="/services/opensubtitles"
-          configureLabel={
-            on("opensubtitles") ? t("Manage OpenSubtitles") : t("Set up OpenSubtitles")
-          }
-        />
-        <IntegrationAppCard
-          identity={{ id: "subdl", name: "SubDL" }}
-          description={t("Fetch subtitles from SubDL when a release doesn't include them.")}
-          status={
-            <>
-              <Badge variant="secondary">{t("Built-in")}</Badge>
-              {switchStatus(on("subdl"), Boolean(saved("subdl").apiKey), t("Needs an API key"))}
-            </>
-          }
-          enabled={on("subdl")}
-          busy={locked || busyId === "subdl"}
-          disabled={switchesHeld}
-          onToggle={(next) => onToggle(service("subdl"), next)}
-          configureHref="/services/subdl"
-          configureLabel={on("subdl") ? t("Manage SubDL") : t("Set up SubDL")}
-        />
-        <IntegrationAppCard
-          identity={{ id: "subsource", name: "SubSource" }}
-          description={t("Fetch subtitles from SubSource when a release doesn't include them.")}
-          status={
-            <>
-              <Badge variant="secondary">{t("Built-in")}</Badge>
-              {switchStatus(
-                on("subsource"),
-                Boolean(saved("subsource").apiKey),
-                t("Needs an API key"),
-              )}
-            </>
-          }
-          enabled={on("subsource")}
-          busy={locked || busyId === "subsource"}
-          disabled={switchesHeld}
-          onToggle={(next) => onToggle(service("subsource"), next)}
-          configureHref="/services/subsource"
-          configureLabel={on("subsource") ? t("Manage SubSource") : t("Set up SubSource")}
-        />
-        {subtitlePlugins.map((provider) => {
-          const name = textOf(provider.label) || provider.owner;
-          const isStremio = Boolean((provider.meta as { stremio?: boolean } | undefined)?.stremio);
-          return (
-            <IntegrationAppCard
-              key={provider.id}
-              identity={{ id: provider.id, name }}
-              logo={
-                provider.icon && /^(https?:|\/|data:)/.test(provider.icon) ? (
-                  <img src={provider.icon} alt="" />
-                ) : undefined
-              }
-              description={t(
-                "Offered beside your other subtitle providers; a file downloads only when picked.",
-              )}
-              status={
-                <>
-                  <Badge variant="secondary">{isStremio ? t("Stremio add-on") : t("Plugin")}</Badge>
-                  <Badge variant="success">{t("On")}</Badge>
-                </>
-              }
-              action={
-                <Button
-                  size="sm"
-                  variant="outline"
-                  aria-label={t("Check subtitles from {name}", { name })}
-                  onClick={() => setCheckingSubtitles({ id: provider.owner, name })}
-                >
-                  {t("Check subtitles")}
-                </Button>
-              }
-              configureHref={`/plugins/installed?plugin=${encodeURIComponent(provider.owner)}&tab=setup`}
-              configureLabel={t("Open plugin")}
-            />
-          );
-        })}
+        {builtinSubtitles.includes("opensubtitles") ? (
+          <IntegrationAppCard
+            identity={{ id: "opensubtitles", name: "OpenSubtitles" }}
+            description={t("Fetch subtitles when a release doesn't include them.")}
+            status={switchStatus(
+              on("opensubtitles"),
+              Boolean(saved("opensubtitles").apiKey),
+              t("Needs an API key"),
+            )}
+            {...controls("opensubtitles")}
+          />
+        ) : null}
+        {builtinSubtitles.includes("subdl") ? (
+          <IntegrationAppCard
+            identity={{ id: "subdl", name: "SubDL" }}
+            description={t("Fetch subtitles from SubDL when a release doesn't include them.")}
+            status={switchStatus(
+              on("subdl"),
+              Boolean(saved("subdl").apiKey),
+              t("Needs an API key"),
+            )}
+            {...controls("subdl")}
+          />
+        ) : null}
+        {builtinSubtitles.includes("subsource") ? (
+          <IntegrationAppCard
+            identity={{ id: "subsource", name: "SubSource" }}
+            description={t("Fetch subtitles from SubSource when a release doesn't include them.")}
+            status={switchStatus(
+              on("subsource"),
+              Boolean(saved("subsource").apiKey),
+              t("Needs an API key"),
+            )}
+            {...controls("subsource")}
+          />
+        ) : null}
+        {subtitlePlugins.map((provider) => (
+          <IntegrationAppCard
+            key={provider.id}
+            identity={{ id: provider.id, name: provider.name }}
+            logo={
+              <PluginIcon
+                src={provider.icon}
+                fallback={<Plug aria-hidden />}
+                className="rounded-md"
+              />
+            }
+            description={t(
+              "Offered beside your other subtitle providers; a file downloads only when picked.",
+            )}
+            enabled={provider.enabled}
+            status={switchStatus(provider.enabled, true, "")}
+            busy={pluginBusy === provider.id}
+            disabled={switchesHeld || pluginBusy !== null}
+            configureDisabled={switchesHeld || pluginBusy !== null}
+            onToggle={(next) => void togglePlugin(provider.id, next, true)}
+            sourceLabel={t("Plugin")}
+            configureHref={provider.enabled ? `/services/${subtitleTab(provider.id)}` : undefined}
+            onConfigure={() => void togglePlugin(provider.id, true, true)}
+            configureLabel={t(provider.enabled ? "Manage {app}" : "Set up {app}", {
+              app: provider.name,
+            })}
+          />
+        ))}
       </IntegrationGroup>
-      {addingSubtitles ? <AddSubtitleProvider onClose={() => setAddingSubtitles(false)} /> : null}
-      {checkingSubtitles ? (
-        <SubtitleCheck provider={checkingSubtitles} onClose={() => setCheckingSubtitles(null)} />
-      ) : null}
-      <ArrIntegrations />
+      {arrCards}
       <IntegrationGroup title={t("Playback extras")}>
         <IntegrationAppCard
           identity={{ id: "introdb", name: "TheIntroDB" }}
           description={t("Intro and credits markers so viewers can skip them.")}
           status={introStatus(on("introdb"), saved("introdb").apiKey)}
-          enabled={on("introdb")}
-          onToggle={(next) => onToggle(service("introdb"), next)}
-          disabled={switchesHeld}
-          configureHref="/services/introdb"
-          configureLabel={t(on("introdb") ? "Manage {app}" : "Set up {app}", { app: "TheIntroDB" })}
+          {...controls("introdb")}
+        />
+        <IntegrationAppCard
+          identity={{ id: "remuxdb", name: "RemuxDB" }}
+          description={t(
+            "Fills in real video, audio and subtitle tracks before Play, sending only the IMDb ID (with season and episode) and a random ID per start.",
+          )}
+          status={switchStatus(on("remuxdb"), true, "")}
+          {...controls("remuxdb")}
+          onConfigure={() => onSetup(service("remuxdb"))}
+          details={
+            lockNote("remuxdb.enabled") ? (
+              <p className="text-xs text-fg-muted">{lockNote("remuxdb.enabled")}</p>
+            ) : null
+          }
         />
       </IntegrationGroup>
       <IntegrationGroup title={t("Smart features")}>
@@ -1657,14 +1900,7 @@ function ServiceOverview({
             "Describe-it collections, themed Home rows, natural-language search and recaps.",
           )}
           status={llmStatus(on("llm"), saved("llm"))}
-          enabled={on("llm")}
-          busy={locked || busyId === "llm"}
-          disabled={switchesHeld}
-          onToggle={(next) => onToggle(service("llm"), next)}
-          configureHref="/services/llm"
-          configureLabel={t(on("llm") ? "Manage {app}" : "Set up {app}", {
-            app: t("Language model"),
-          })}
+          {...controls("llm")}
         />
       </IntegrationGroup>
     </>

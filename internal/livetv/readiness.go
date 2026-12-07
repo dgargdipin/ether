@@ -322,6 +322,7 @@ func (s *Service) readyProgrammes(c Channel, ps []Programme) []Programme {
 	defer s.mu.Unlock()
 	for i, p := range ps {
 		if sub, ok := s.programmeSubs[programmeReadinessKey(p)]; ok {
+			sub.End = p.End
 			ps[i] = sub
 		}
 	}

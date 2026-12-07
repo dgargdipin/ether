@@ -137,7 +137,7 @@ func (h *host) Settings(ctx context.Context) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NonSecretSettings(row.Settings, row.Schema, settingsSecrets(r)), nil
+	return runtimeContentSettings(r, row), nil
 }
 
 const (
@@ -168,8 +168,12 @@ func (h *host) checkSecretAccess(ctx context.Context, name string) (Record, erro
 }
 
 func (h *host) SecretGet(ctx context.Context, name string) (string, error) {
-	if _, err := h.checkSecretAccess(ctx, name); err != nil {
+	r, err := h.checkSecretAccess(ctx, name)
+	if err != nil {
 		return "", err
+	}
+	if _, value := contentEnvironment(r.Manifest, name); value != "" {
+		return value, nil
 	}
 	row, err := h.m.store.requestSettings(ctx, h.plugin)
 	if err != nil {
@@ -691,7 +695,8 @@ func (h *host) ViewerGranted(ctx context.Context) (json.RawMessage, error) {
 		return nil, err
 	}
 	p := r.Manifest.Ether.Permissions.Viewers
-	allowed := (!g.revoked("viewers.watch_history") && normLevel(p.WatchHistory) != "none") || (!g.revoked("viewers.identity") && normLevel(p.Identity) != "none")
+	history := normLevel(p.WatchHistory)
+	allowed := (!g.revoked("viewers.watch_history") && (history == "all" || history == "granted_viewers")) || (!g.revoked("viewers.identity") && normLevel(p.Identity) != "none")
 	if !allowed || len(g.Viewers) == 0 {
 		return json.RawMessage(`[]`), nil
 	}
@@ -706,15 +711,19 @@ func (h *host) ViewerHistory(ctx context.Context, viewerID int64, limit, offset 
 	if err != nil {
 		return nil, err
 	}
-	if err := h.deny(r, g, "viewers.watch_history", normLevel(r.Manifest.Ether.Permissions.Viewers.WatchHistory),
+	level := normLevel(r.Manifest.Ether.Permissions.Viewers.WatchHistory)
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	if level == "own_items" {
+		return h.ownItemHistory(ctx, r, g, viewerID, limit, offset)
+	}
+	if err := h.deny(r, g, "viewers.watch_history", level,
 		func(l string) bool { return viewerOK(g, l, viewerID) }); err != nil {
 		return nil, err
 	}
 	if h.m.deps.Backends.ViewerHistory == nil {
 		return nil, ErrUnavailable
-	}
-	if limit <= 0 || limit > 200 {
-		limit = 200
 	}
 	return h.m.deps.Backends.ViewerHistory(ctx, viewerID, limit, offset)
 }

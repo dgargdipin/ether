@@ -21,6 +21,9 @@ func (e *Engine) PageDocument(ctx context.Context, key core.PageKey) (core.PageD
 		return core.PageDocument{}, &ValidationError{Problems: []Problem{{"page", "must be home or library:<id>/<tab>"}}}
 	}
 	p, saved := e.Page(ctx, key)
+	if !saved {
+		p = e.editableDefaultPage(ctx, p)
+	}
 	doc := core.PageDocument{Page: p, Saved: saved, ViewersWithChanges: []core.ViewerChanges{}, DefaultLength: e.opts.MaxHomeRows}
 	if id, _, ok := key.Library(); ok {
 		libs := e.pageLibraries(ctx)
@@ -73,19 +76,31 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 	}
 	out := core.PageSources{Sources: []core.PageSource{}, Libraries: libs}
 	var cardRefs []core.ParamOption
+	etherNames := map[string]string{}
 	for _, sp := range e.collectionSpecs(ctx) {
-		if sp.OwnerUserID == 0 && sp.Enabled && sp.RatingKey != "" {
+		if sp.OwnerUserID == 0 && sp.BrowseInApps && sp.RatingKey != "" {
 			cardRefs = append(cardRefs, core.ParamOption{Value: sp.RatingKey, Label: sp.Name})
 		}
-		if sp.OwnerUserID == 0 {
-			out.Collections = append(out.Collections, core.CollectionRef{ID: sp.ID, Name: sp.Name, Count: sp.ItemCount})
+		if sp.BuiltIn && strings.HasPrefix(sp.ID, etherCollectionPrefix) {
+			etherNames[sp.ID] = sp.Name
+			continue
 		}
+		out.Collections = append(out.Collections, core.CollectionRef{
+			ID:        sp.ID,
+			Name:      sp.Name,
+			Count:     sp.ItemCount,
+			MediaType: sp.MediaType,
+		})
 	}
 	for _, s := range e.SourceInfos() {
-		if s.HomeOnly && key != core.PageHome {
+		if key != core.PageHome && (s.HomeOnly || (tvLibrarySource(s.Kind) &&
+			!slices.ContainsFunc(pageLibs, func(l core.PageLibrary) bool { return l.Plugin == "" && l.MediaType == core.TypeShow }))) {
 			continue
 		}
 		ps := core.PageSource{RowSourceInfo: s, Used: used[s.Kind]}
+		if id := etherRowCollectionID(s.Kind); etherNames[id] != "" {
+			ps.CollectionID, ps.CollectionName = id, etherNames[id]
+		}
 		for _, l := range pageLibs {
 			if s.Library != 0 && s.Library != l.ID {
 				continue
@@ -117,6 +132,25 @@ func (e *Engine) PageSources(ctx context.Context, key core.PageKey) (core.PageSo
 			}
 		}
 		e.pluginSourceRefs(ctx, &ps, pageLibs)
+		if s.Kind == SourceShelf {
+			ps.CollectionIDs = map[string]string{}
+			for _, lib := range pageLibs {
+				for _, shelf := range lib.Shelves {
+					id := shelfCollectionID(lib.PluginID, shelf.Value)
+					if etherNames[id] != "" && ps.CollectionIDs[shelf.Value] == "" {
+						ps.CollectionIDs[shelf.Value] = id
+					}
+				}
+			}
+		}
+		for id, name := range etherNames {
+			if strings.HasPrefix(id, etherRowCollectionID(s.Kind)+"--") {
+				if ps.CollectionNames == nil {
+					ps.CollectionNames = map[string]string{}
+				}
+				ps.CollectionNames[id] = name
+			}
+		}
 		if s.Kind == SourceCollectionCards {
 			ps.Refs = cardRefs
 		}
@@ -147,18 +181,44 @@ func hasCaps(have, need []string) bool {
 // CollectionUsage lists where a collection is a row ("Used on" in
 // Collection Studio). pageName names a page for the owner.
 func (e *Engine) CollectionUsage(ctx context.Context, collectionID string, pageName func(core.PageKey) string) []core.PageUsage {
-	out := []core.PageUsage{}
-	for _, p := range e.Pages(ctx) {
-		for _, r := range p.Rows {
-			if r.Source.Kind != SourceCollection || r.Source.Param("collection", "") != collectionID {
-				continue
+	usesCollection := func(src core.RowSource) bool {
+		return src.ReferencesCollection(func(id string) bool { return id == collectionID }) ||
+			editableEtherSource(src.Kind) && etherCollectionForSource(src) == collectionID
+	}
+	pages := e.Pages(ctx)
+	if strings.HasPrefix(collectionID, etherCollectionPrefix) {
+		addDefault := func(key core.PageKey) {
+			if page, saved := e.Page(ctx, key); !saved {
+				pages = append(pages, e.editableDefaultPage(ctx, page))
 			}
-			u := core.PageUsage{Page: p.Key, RowID: r.ID, RowName: r.Name, Placement: r.Placement.Mode, Position: r.Placement.Position,
+		}
+		addDefault(core.PageHome)
+		for _, lib := range e.pageLibraries(ctx) {
+			for _, tab := range lib.RowsTabs {
+				addDefault(core.LibraryPage(lib.ID, tab.Key))
+			}
+		}
+	}
+	out := []core.PageUsage{}
+	for _, p := range pages {
+		for _, r := range p.Rows {
+			usage := core.PageUsage{Page: p.Key, RowID: r.ID, RowName: r.Name, Placement: r.Placement.Mode, Position: r.Placement.Position,
 				Schedule: ScheduleSummary(r.Placement.When, r.Placement.Devices)}
 			if pageName != nil {
-				u.PageName = pageName(p.Key)
+				usage.PageName = pageName(p.Key)
 			}
-			out = append(out, u)
+			if usesCollection(r.Source) {
+				out = append(out, usage)
+			}
+			if r.CollectionPage != nil {
+				for _, child := range r.CollectionPage.Rows {
+					if usesCollection(child.Source) {
+						childUse := usage
+						childUse.RowID, childUse.RowName, childUse.ParentRowID = child.ID, child.Name, r.ID
+						out = append(out, childUse)
+					}
+				}
+			}
 		}
 	}
 	return out

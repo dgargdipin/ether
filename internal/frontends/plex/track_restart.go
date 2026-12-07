@@ -24,8 +24,8 @@ import (
 // The track change pins the release. Every play of the same version on this
 // viewer, client and title then opens that exact release while its session is
 // live, or within trackRestartWindow of the change or of the last stop. A
-// pinned release that can no longer open fails with the usual error instead
-// of switching. Picking another version, or playing again after the window,
+// pinned release that can no longer open falls back through normal version
+// admission. Picking another version, or playing again after the window,
 // ends the pin.
 const trackRestartWindow = 2 * time.Minute
 

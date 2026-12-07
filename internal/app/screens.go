@@ -37,7 +37,7 @@ func (a *App) screenFrontendPublished(frontendID string) bool {
 	if a == nil || a.cfg == nil {
 		return frontendID == "vela"
 	}
-	return frontendDesired(a.cfg.Get(), frontend.Protocol(frontendID))
+	return frontendDesired(a.cfg.Read(), frontend.Protocol(frontendID))
 }
 
 func (a *App) screenPublishStatus(ctx context.Context, mgr *plugins.Manager, rec plugins.Record, frontendID string) (bool, string) {

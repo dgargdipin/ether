@@ -43,7 +43,7 @@ func (a *App) clientsStatusValue() clientsDirStatus {
 	info := a.clientsDirInfo()
 	var cfg config.Config
 	if a != nil && a.cfg != nil {
-		cfg = a.cfg.Get()
+		cfg = a.cfg.Read()
 	}
 	status := clientsDirStatus{
 		FromEnvironment: info.FromEnvironment,

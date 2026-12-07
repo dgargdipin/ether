@@ -8,12 +8,20 @@ import (
 )
 
 func (s *Service) Hubs(ctx context.Context, u *core.User, limit int, language string) ([]core.Hub, error) {
+	return s.ScopedHubs(ctx, u, limit, language, nil, nil)
+}
+
+// ScopedHubs builds configured Watchlist rows with membership applied before limiting.
+func (s *Service) ScopedHubs(ctx context.Context, u *core.User, limit int, language string, rows []core.Row, scope func([]core.Title) []core.Title) ([]core.Hub, error) {
 	cfg, err := s.settings(ctx)
 	if err != nil || !cfg.Enabled {
 		return nil, err
 	}
 	if u == nil {
 		return nil, core.ErrUnauthorized
+	}
+	if u.ID <= 0 {
+		return nil, nil
 	}
 	items, err := s.itemsForUser(ctx, u.ID, u, 0, true)
 	if err != nil || len(items) == 0 {
@@ -23,10 +31,31 @@ func (s *Service) Hubs(ctx context.Context, u *core.User, limit int, language st
 		limit = 12
 	}
 
+	if scope != nil {
+		titles := make([]core.Title, 0, len(items))
+		for _, item := range items {
+			titles = append(titles, item.Title)
+		}
+		allowed := make(map[core.RatingKey]bool, len(items))
+		for _, title := range scope(titles) {
+			allowed[title.Key] = true
+		}
+		kept := items[:0]
+		for _, item := range items {
+			if allowed[item.Title.Key] {
+				kept = append(kept, item)
+			}
+		}
+		items = kept
+	}
+
+	if rows == nil {
+		rows = s.homeRows(ctx, u)
+	}
 	labels := watchlistLabels(language)
 	now := s.o.Now()
 	var out []core.Hub
-	for _, row := range s.homeRows(ctx, u) {
+	for _, row := range rows {
 		name := strings.TrimSpace(row.Name)
 		if name == "" {
 			name = labels.name

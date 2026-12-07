@@ -128,6 +128,18 @@ func decisionAudioKbps(info core.MediaInfo, d core.Decision) int {
 	}
 }
 
+// EncodedBitrates returns the target rates used for the streams being encoded.
+// A copied stream retains its measured bitrate in the input metadata.
+func EncodedBitrates(info core.MediaInfo, d core.Decision) (video, audio int) {
+	if d.EncodesVideo(info) {
+		video = videoBitrate(info, d)
+	}
+	if !d.AudioCopy {
+		audio = decisionAudioKbps(info, d)
+	}
+	return video, audio
+}
+
 // minRungVideoKbps is the floor videoBitrate gives an encode's video.
 const minRungVideoKbps = 200
 
@@ -191,8 +203,8 @@ func buildRungs(info core.MediaInfo, primary core.Decision, adapt adaptiveSettin
 		d.VideoCopy = false
 		d.MaxHeight = h
 		d.BitrateKbps = total
-		// Keep HDR only when the primary keeps it in HEVC; otherwise the
-		// cheap, universally decoded SDR H.264 encode.
+		// Keep the base's HEVC output when both endpoints support it.
+		// Other lower rungs use SDR H.264.
 		d.VideoCodec = "h264"
 		d.ToneMap = primary.ToneMap || encodedRange(v) != rangeSDR
 		if keepsHDR(v) && !primary.ToneMap && (primary.VideoCodec == "hevc" || (primary.VideoCopy && v.Codec == "hevc")) {
@@ -208,9 +220,29 @@ func buildRungs(info core.MediaInfo, primary core.Decision, adapt adaptiveSettin
 			avgKbps: total, peakKbps: peakKbps(total),
 			codecs: rungCodecs(info, d, h),
 		})
+		if adapt.LadderSDRHEVC && encodedRange(v) == rangeSDR {
+			// Preserve the original H.264 rendition for clients with an
+			// earlier playlist. Both encoders still start only on request.
+			hevc := rungs[len(rungs)-1]
+			hevc.id += "-hevc"
+			hevc.decision.VideoCodec = "hevc"
+			hevc.codecs = rungCodecs(info, hevc.decision, h)
+			rungs = append(rungs, hevc)
+		}
 		below = total
 	}
 	return rungs
+}
+
+func (m *Manager) useSDRHEVCLadder(req core.HLSRequest, proto string, d core.Decision) bool {
+	// A copied HEVC base does not establish that this worker can encode
+	// HEVC or that the client accepts HEVC in the transcode target.
+	if proto != core.ProtocolHLS || d.VideoCopy || d.ToneMap || d.VideoCodec != "hevc" ||
+		!slices.Contains(req.LadderVideoCodecs, "hevc") {
+		return false
+	}
+	_, hardware := (runSpec{Info: req.Info, Decision: d, Accel: m.hw, Features: m.feat}).videoEncoder()
+	return hardware
 }
 
 // rungMaxHeightPercent bounds a rung's class height against the
@@ -611,6 +643,7 @@ func (s *Session) ServeRungPlaylist(w http.ResponseWriter, r *http.Request, rung
 		http.NotFound(w, r)
 		return
 	}
+	s.touchPlaylistLocked()
 	s.mu.Unlock()
 	if err := s.awaitLiveTarget(r.Context(), t); err != nil {
 		http.Error(w, "live playlist unavailable", http.StatusServiceUnavailable)

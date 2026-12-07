@@ -67,7 +67,7 @@ function canonicalTab(tab: LibraryTab): LibraryTab {
 }
 
 function summarizeTab(tab: LibraryTab, availableFacets: LibraryAvailableFacets): string {
-  if (tab.kind === "recommended") return t("Rows arranged in Recommendations");
+  if (tab.kind === "recommended") return t("Rows arranged in Home screens");
   const parts: string[] = [];
   if (tab.kind === "live") {
     parts.push(t("Live streams"));

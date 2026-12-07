@@ -165,3 +165,73 @@ func TestArrLibrarySync(t *testing.T) {
 		t.Fatalf("failed sync did not preserve membership/status: %d calls, %s", calls.Load(), w.Body)
 	}
 }
+
+func TestArrKindToggle(t *testing.T) {
+	cfg, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{cfg: cfg, db: store.OpenTest(t)}
+	if err := cfg.Update(func(c *config.Config) error {
+		c.ArrIntegrations = []config.ArrIntegration{
+			{ID: "movies", Kind: "radarr", Name: "Movies", URL: "http://radarr:7878", APIKey: "movie-token"},
+			{ID: "archive", Kind: "radarr", Name: "Archive", URL: "http://archive:7878", APIKey: "archive-token"},
+			{ID: "shows", Kind: "sonarr", Name: "Shows", URL: "http://sonarr:8989", APIKey: "show-token"},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	handler := (&librariesConsole{app: a}).arrIntegrationsHandler()
+	toggle := func(body string, status int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/kind/radarr", strings.NewReader(body)))
+		if w.Code != status || strings.Contains(w.Body.String(), "-token") {
+			t.Fatalf("toggle: %d %s", w.Code, w.Body)
+		}
+	}
+	toggle(`{}`, http.StatusBadRequest)
+	toggle(`{"enabled":false}`, http.StatusOK)
+	rows := cfg.Read().ArrIntegrations
+	if len(rows) != 3 || !rows[0].Disabled || !rows[1].Disabled || rows[2].Disabled || rows[0].APIKey != "movie-token" {
+		t.Fatalf("disable changed unrelated settings or lost a connection")
+	}
+	if _, ok := a.arrConnection("arr:movies"); ok {
+		t.Fatal("paused connection is available for sync")
+	}
+	toggle(`{"enabled":true}`, http.StatusOK)
+	if row, ok := a.arrConnection("arr:archive"); !ok || row.APIKey != "archive-token" {
+		t.Fatal("resume failed to restore the saved connection")
+	}
+}
+
+func TestArrKindToggleKeepsEnvironmentInstancesLocked(t *testing.T) {
+	t.Setenv(config.ArrIntegrationsEnv, `[{"id":"env","kind":"radarr","name":"Env","url":"http://radarr:7878","apiKey":"env-key"}]`)
+	cfg, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Update(func(c *config.Config) error {
+		c.ArrIntegrations = append(c.ArrIntegrations, config.ArrIntegration{
+			ID: "owner", Kind: "radarr", Name: "Owner", URL: "http://owner:7878", APIKey: "owner-key",
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{cfg: cfg}
+	w := httptest.NewRecorder()
+	(&librariesConsole{app: a}).arrIntegrationsHandler().ServeHTTP(
+		w, httptest.NewRequest(http.MethodPut, "/kind/radarr", strings.NewReader(`{"enabled":false}`)),
+	)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("locked toggle: %d %s", w.Code, w.Body)
+	}
+	if _, ok := a.arrConnection("arr:owner"); !ok {
+		t.Fatal("rejected toggle partially disabled the owner's connection")
+	}
+	if _, ok := a.arrConnection("arr:env"); !ok {
+		t.Fatal("environment connection became unavailable")
+	}
+}

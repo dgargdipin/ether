@@ -37,9 +37,9 @@ func TestVelaHomeAdvancesWarmContinuationAfterTimelineCompletion(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	page := core.RowPage{Key: core.PageHome, Mode: core.PageCurated, Rows: []core.Row{
-		{Source: core.RowSource{Kind: "continue-watching"}, Placement: core.RowPlacement{Mode: core.PlacementShow}},
-		{Source: core.RowSource{Kind: "up-next"}, Placement: core.RowPlacement{Mode: core.PlacementShow}},
+	page := core.RowPage{Key: core.PageHome, Rows: []core.Row{
+		{Source: core.RowSource{Kind: "continue-watching"}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1}},
+		{Source: core.RowSource{Kind: "up-next"}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2}},
 	}}
 	if _, err := a.personalize.SavePage(ctx, page); err != nil {
 		t.Fatal(err)

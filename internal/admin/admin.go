@@ -130,6 +130,16 @@ type ConsoleListenerStatus struct {
 // collections, catalogue helper, image proxy) are required. Only the
 // tuning knobs, Logger/Logs, the dashboard status providers, Extensions,
 // ValidateExtra, DiskUsage and UI have defaults or may be left empty.
+// IndexerTestReport carries credential-free identity and route diagnostics for
+// an indexer or identity test.
+type IndexerTestReport struct {
+	Profile     string `json:"profile,omitempty"`
+	RuleID      string `json:"ruleId,omitempty"`
+	UserAgent   string `json:"userAgent,omitempty"`
+	RequestType string `json:"requestType,omitempty"`
+	Route       string `json:"route,omitempty"`
+}
+
 type Deps struct {
 	ProxyAuth          *ProxyAuth
 	SetupCode          *SetupCode
@@ -221,12 +231,14 @@ type Deps struct {
 	Sessions Sessions
 
 	// Provider/integration testers used by the wizard and settings pages.
-	TestProviderSpeed func(context.Context, string, string) speedtest.Result
-	TestUsenet        func(ctx context.Context, p config.UsenetProvider) error
-	TestIndexer       func(ctx context.Context, ix config.Indexer) error
+	TestProviderSpeed   func(context.Context, string, string) speedtest.Result
+	TestUsenet          func(ctx context.Context, p config.UsenetProvider) error
+	TestIndexer         func(ctx context.Context, ix config.Indexer) error
+	TestIndexerDetailed func(ctx context.Context, ix config.Indexer) (IndexerTestReport, error)
 	// TestIndexerIdentity runs a single caps request through the resolved
 	// identity for ix under policy.
-	TestIndexerIdentity func(ctx context.Context, ix config.Indexer, policy config.ClientIdentity) (config.Identity, error)
+	TestIndexerIdentity         func(ctx context.Context, ix config.Indexer, policy config.ClientIdentity) (config.Identity, error)
+	TestIndexerIdentityDetailed func(ctx context.Context, ix config.Indexer, policy config.ClientIdentity) (IndexerTestReport, error)
 	// IndexerPreview renders the masked sample requests for a rule or indexer draft.
 	IndexerPreview    func(req IndexerPreviewRequest) (any, error)
 	TestDebrid        func(ctx context.Context, p config.DebridProvider) error
@@ -261,6 +273,7 @@ type Deps struct {
 	CatalogBarsChanged  func(prev, next config.Catalog)
 	RemoteStatus        StatusFunc // "remote" — remote access
 	HWAccelStatus       StatusFunc // "hwaccel" — transcoding hardware
+	RetestHardware      func()
 
 	// CacheRestartRequired reports whether the saved folder/storage differs
 	// from the running cache, including changes made during initial setup.
@@ -277,6 +290,8 @@ type Deps struct {
 	// DatabaseCompactStatus reports what compacting the database would take
 	// and any compaction running; DatabaseCompact starts one. Both optional.
 	DatabaseCompactStatus StatusFuncE
+	MaintenanceStatus     StatusFuncE
+	RunMaintenance        func(context.Context, string, bool) (any, error)
 	DatabaseCompact       StatusFuncE
 
 	// ResolverTraces backs GET /ether/api/traces.
@@ -310,7 +325,8 @@ type Deps struct {
 	ActivityStats ActivityStats
 
 	// Collections backs /api/collections* (Collection Studio).
-	Collections CollectionStudio
+	Collections           CollectionStudio
+	CollectionViewerCount func(context.Context, *core.User, core.LibraryID, core.CollectionSpec) (int, error)
 	// AddonCatalogImports backs /api/collections/addon-imports*.
 	AddonCatalogImports AddonCatalogImporter
 	// CatalogHelper backs /api/catalog/*.
@@ -397,6 +413,8 @@ type Handler struct {
 	loginBodySlots chan struct{}
 	proxyHintNames proxyHintCache
 	imports        providerImports
+	rebuilds       collectionRebuilds
+	pagePreviews   pagePreviewCache
 }
 
 // NewHandler builds the admin handler. It panics when Deps.Config is nil.
@@ -648,7 +666,10 @@ func (h *Handler) routes() *route.Mux {
 	api("GET /api/system/load", h.handleSystemLoad)
 	api("GET /api/status", h.handleWidget)
 	api("GET /api/status/{name}", h.handleStatus)
+	api("POST /api/status/hwaccel/retest", h.handleHardwareRetest)
 	api("POST /api/status/database/check", h.handleDatabaseCheck)
+	api("GET /api/maintenance", h.handleMaintenance)
+	api("POST /api/maintenance/{task}", h.handleMaintenance)
 	api("GET /api/status/database/compact", h.handleDatabaseCompact)
 	api("POST /api/status/database/compact", h.handleDatabaseCompact)
 	api("GET /api/traces", h.handleTraces)
@@ -690,6 +711,17 @@ func (h *Handler) routes() *route.Mux {
 		prefix := "/api/" + path
 		serve := h.requireAuth(route.StripPrefix(prefix, route.OpaqueChi(handler)).ServeHTTP)
 		mux.Handle(prefix+"/", serve)
+		if path == "arr-integrations" {
+			mux.Handle("POST "+prefix+"/title", requireCSRF(func(w http.ResponseWriter, r *http.Request) {
+				if core.IsGrantCredential(tokenFromRequest(r)) {
+					if viewer, err := h.portalViewer(r); err == nil && viewer != nil && !viewer.IsOwner {
+						writeError(w, http.StatusForbidden, "forbidden", "Owner access required")
+						return
+					}
+				}
+				serve(w, r)
+			}))
+		}
 		// Serve the subtree root directly. ServeMux's slash redirect otherwise
 		// loses the outer /ether prefix after the console strips it.
 		mux.Handle(prefix, h.requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -727,7 +759,7 @@ func (h *Handler) handleConsoleListener(w http.ResponseWriter, r *http.Request) 
 	}
 	var cfg config.Config
 	if h.deps.Config != nil {
-		cfg = h.deps.Config.Get()
+		cfg = h.deps.Config.Read()
 	}
 	writeJSON(w, http.StatusOK, ConsoleListenerStatus{
 		ConfiguredPort: cfg.Server.ConsolePort,

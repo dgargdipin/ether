@@ -88,7 +88,7 @@ func setDescribeModel(t *testing.T, db *sql.DB, cat *catalog.Catalog, svc *colle
 	t.Helper()
 	setDescribeAgentModel(t, db, cat, svc, draftReplyModel{chat}, nil)
 }
-func setDescribeAgentModel(t *testing.T, db *sql.DB, cat *catalog.Catalog, svc *collections.Service, model agent.Model, logger *slog.Logger) {
+func setDescribeAgentModel(t *testing.T, db *sql.DB, cat *catalog.Catalog, svc *collections.Service, model agent.Model, logger *slog.Logger) *agent.Service {
 	t.Helper()
 	catalogue := tools.NewCatalogue()
 	if err := catalogue.Register(builtin.All(builtin.Deps{
@@ -103,7 +103,93 @@ func setDescribeAgentModel(t *testing.T, db *sql.DB, cat *catalog.Catalog, svc *
 	})...); err != nil {
 		t.Fatal(err)
 	}
-	svc.SetDescribeAgent(agent.New(agent.Options{Model: model, Catalogue: catalogue, Store: agent.NewStore(db), Logger: logger}))
+	runner := agent.New(agent.Options{Model: model, Catalogue: catalogue, Store: agent.NewStore(db), Logger: logger})
+	svc.SetDescribeAgent(runner)
+	return runner
+}
+
+func TestDescribeChildrenDraft(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cat, err := catalog.New(db, nil, config.Catalog{Language: "en-US", Region: "US"}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		title, genre, rating string
+		adult                bool
+	}{
+		{"Family cartoon", "Animation", "TV-Y7", false},
+		{"All-ages cartoon", "Animation", "TV-Y", false},
+		{"Wrestling", "Reality", "TV-PG", false},
+		{"Talk show", "Talk", "TV-PG", false},
+		{"Evening news", "News", "TV-G", false},
+		{"Soap opera", "Soap", "TV-PG", false},
+		{"Teen sitcom", "Comedy", "TV-14", false},
+		{"Unrated cartoon", "Animation", "", false},
+		{"Flagged adult", "Animation", "PG", true},
+	}
+	for i, sample := range cases {
+		id := int64(i + 1)
+		if err := cat.UpsertTitle(ctx, core.Title{
+			Key: core.ShowKey(id), Type: core.TypeShow, IDs: core.IDs{TMDB: id}, Title: sample.title,
+			Genres: []string{"Family", sample.genre}, ContentRating: sample.rating, Adult: sample.adult,
+			Released: time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC), VoteCount: 100,
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc, err := collections.New(db, cat, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat := &describeChat{genre: "Family"}
+	runner := setDescribeAgentModel(t, db, cat, svc, draftReplyModel{chat}, nil)
+	raw, err := chat.Chat(ctx, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _, err := svc.Draft(ctx, raw, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(label string, spec *core.CollectionSpec, want int) {
+		t.Helper()
+		preview, err := svc.Preview(ctx, *spec, 12)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var titles []string
+		for _, title := range preview.Items {
+			titles = append(titles, title.Title)
+		}
+		t.Logf("%s: %v", label, titles)
+		if len(titles) != want {
+			t.Fatalf("%s: got %d titles, want %d", label, len(titles), want)
+		}
+		if label == "after" {
+			for _, title := range titles {
+				if title != "Family cartoon" && title != "All-ages cartoon" {
+					t.Errorf("unexpected title %q", title)
+				}
+			}
+		}
+	}
+	check("before", before, 8)
+	after, err := runner.DescribeCollection(ctx, "Animated movies and family films that are safe for children ages 8 and 11.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("after", after, 2)
+	younger, err := runner.DescribeCollection(ctx, "Safe for children ages 8 and 5.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("ages 8 and 5", younger, 1)
 }
 
 func TestDescriptiveSearch(t *testing.T) {

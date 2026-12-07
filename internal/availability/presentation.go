@@ -122,7 +122,7 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return out, err
 	}
-	if used := out.Usage["feedRequests"]; used > int64(live.FeedRequests) && out.Ceilings["feedRequests"] >= used {
+	if used := out.Usage["feedRequests"]; (live.FeedRequests > 0 || live.CustomBudgets()) && used > int64(live.FeedRequests) && out.Ceilings["feedRequests"] >= used {
 		out.OverAllowance = true
 	}
 	rows, err = s.db.QueryContext(ctx, `SELECT CASE WHEN state='verified' AND (verified_at<? OR policy<>?) THEN 'stale' ELSE state END AS label,COUNT(*) FROM availability_releases GROUP BY label`, s.now().Add(-6*time.Hour).Unix(), s.policy())
@@ -228,20 +228,29 @@ func (s *Service) verifiedKeys(ctx context.Context) []core.RatingKey {
 
 // HomeRowsRevision tracks the evidence that feeds Newly Available shelves
 // and moves verified titles forward in discovery rows.
-func (s *Service) HomeRowsRevision(ctx context.Context) string {
-	revision, _ := reqmemo.Do(ctx, fmt.Sprintf("availability:home-revision:%p", s), func() (string, error) {
-		input := s.discoverySnapshot()
-		if !input.availability.NewlyAvailable && !input.availability.PreferVerified {
-			return "", nil
-		}
-		keys := s.verifiedKeysSnapshot(ctx, input.now, input.policy)
-		ordered := make([]byte, 0, 8*len(keys))
+func (s *Service) HomeRowsRevision(ctx context.Context, windows []HomeWindow) string {
+	input := s.discoverySnapshot()
+	if !input.availability.NewlyAvailable && !input.availability.PreferVerified {
+		return ""
+	}
+	hash := sha256.New()
+	writeKeys := func(keys []core.RatingKey) {
+		var buf [8]byte
 		for _, key := range keys {
-			ordered = binary.BigEndian.AppendUint64(ordered, uint64(key))
+			binary.BigEndian.PutUint64(buf[:], uint64(key))
+			hash.Write(buf[:])
 		}
-		return fmt.Sprintf("%t.%t.%x", input.availability.NewlyAvailable, input.availability.PreferVerified, sha256.Sum256(ordered)), nil
-	})
-	return revision
+		hash.Write(make([]byte, 8))
+	}
+	if input.availability.PreferVerified {
+		writeKeys(s.verifiedKeysSnapshot(ctx, input.now, input.policy))
+	}
+	if input.availability.NewlyAvailable {
+		for _, window := range windows {
+			writeKeys(s.homeKeys(ctx, input, window))
+		}
+	}
+	return fmt.Sprintf("%t.%t.%x", input.availability.NewlyAvailable, input.availability.PreferVerified, hash.Sum(nil))
 }
 
 // verifiedKeysSnapshot is read once per request: Home prioritizes every
@@ -286,44 +295,110 @@ func (s *Service) Prioritize(ctx context.Context, items []core.Title) []core.Tit
 	sort.SliceStable(out, func(i, j int) bool { return known[out[i].Key] && !known[out[j].Key] })
 	return out
 }
-func (s *Service) Hubs(ctx context.Context, limit int) []core.Hub {
+
+// HomeWindow selects a Home shelf's media and lookback. The first row of
+// each media type keeps its existing hub ID, including for clients' More links.
+type HomeWindow struct {
+	Media  core.MediaType
+	Window string
+	RowID  string
+}
+
+func (w HomeWindow) cutoff(now time.Time) time.Time {
+	// Use rolling durations so the row ages out consistently across time zones.
+	days := 60
+	switch w.Window {
+	case "2-weeks":
+		days = 14
+	case "1-month":
+		days = 30
+	case "3-months":
+		days = 90
+	}
+	return now.Add(-time.Duration(days) * 24 * time.Hour)
+}
+
+func (s *Service) homeKeys(ctx context.Context, input discoverySnapshot, window HomeWindow) []core.RatingKey {
+	keys, _ := reqmemo.Do(ctx, fmt.Sprintf("availability:home:%p:%s:%s:%s", s, input.policy, window.Media, window.Window), func() ([]core.RatingKey, error) {
+		lo, hi := core.MovieKey(0), core.ShowKey(0)
+		var extraLo, extraHi core.RatingKey
+		if window.Media == core.TypeEpisode {
+			lo, hi = core.EpisodeKey(0, 0, 0), core.CollectionKey(0)
+			extraLo = core.RatingKey(core.AllocatedEpisodeBase + 1)
+			extraHi = core.RatingKey(core.AllocatedEpisodeBase + core.AllocatedKeyMaxSeq)
+		}
+		// Group within the indexed policy and time range. Bound the candidate
+		// pool separately for each media type so a busy TV feed cannot crowd
+		// movies out before catalogue and viewer filtering.
+		rows, err := s.db.QueryContext(ctx, `SELECT rating_key FROM availability_releases
+ WHERE state='verified' AND policy=? AND first_verified BETWEEN ? AND ?
+ AND ((rating_key>=? AND rating_key<?) OR (rating_key>=? AND rating_key<?))
+ GROUP BY rating_key ORDER BY MAX(first_verified) DESC, rating_key LIMIT 1000`,
+			input.policy, window.cutoff(input.now).Unix(), input.now.Unix(), lo, hi, extraLo, extraHi)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var keys []core.RatingKey
+		for rows.Next() {
+			var key core.RatingKey
+			if err := rows.Scan(&key); err != nil {
+				return nil, err
+			}
+			keys = append(keys, key)
+		}
+		return keys, rows.Err()
+	})
+	// The catalogue may compact the input when it deduplicates keys.
+	return slices.Clone(keys)
+}
+
+func (s *Service) Hubs(ctx context.Context, limit int, windows []HomeWindow) []core.Hub {
+	return s.ScopedHubs(ctx, limit, windows, nil)
+}
+
+// ScopedHubs applies library membership before taking the requested prefix.
+func (s *Service) ScopedHubs(ctx context.Context, limit int, windows []HomeWindow, scope func([]core.Title) []core.Title) []core.Hub {
+	// Coalesce discovery requests until the next leader cycle. Feed polling
+	// and queued watchlist checks keep their own schedules.
+	s.noteDiscoveryDemand()
 	input := s.discoverySnapshot()
 	if !input.availability.NewlyAvailable {
 		return nil
 	}
-	keys := s.verifiedKeysSnapshot(ctx, input.now, input.policy)
-	if len(keys) == 0 {
-		return nil
-	}
-	items, err := s.d.Catalog.CachedTitles(ctx, keys)
-	if err != nil {
-		return nil
-	}
-	items = s.filterDiscoverySnapshot(ctx, items, input)
 	limit = min(200, max(1, limit))
-	movie := core.Hub{ID: "availability.movies", Title: "Newly available movies", Type: core.TypeMovie}
-	tv := core.Hub{ID: "availability.episodes", Title: "Newly available episodes", Type: core.TypeEpisode}
-	for _, t := range items {
-		if !t.IsReleased(input.now) {
+	var out []core.Hub
+	for _, window := range windows {
+		keys := s.homeKeys(ctx, input, window)
+		if len(keys) == 0 {
 			continue
 		}
-		switch t.Type {
-		case core.TypeMovie:
-			if len(movie.Items) < limit {
-				movie.Items = append(movie.Items, t)
-			}
-		case core.TypeEpisode:
-			if len(tv.Items) < limit {
-				tv.Items = append(tv.Items, t)
+		items, err := s.d.Catalog.CachedTitles(ctx, keys)
+		if err != nil {
+			continue
+		}
+		items = s.filterDiscoverySnapshot(ctx, items, input)
+		if scope != nil {
+			items = scope(items)
+		}
+		hub := core.Hub{ID: "availability.movies", Title: "Newly available movies", Type: window.Media}
+		if window.Media == core.TypeEpisode {
+			hub.ID, hub.Title = "availability.episodes", "Newly available episodes"
+		}
+		if window.RowID != "" {
+			hub.ID += "." + window.RowID
+		}
+		for _, title := range items {
+			if title.Type == window.Media && title.IsReleased(input.now) {
+				hub.Items = append(hub.Items, title)
+				if len(hub.Items) == limit {
+					break
+				}
 			}
 		}
-	}
-	var out []core.Hub
-	if len(movie.Items) > 0 {
-		out = append(out, movie)
-	}
-	if len(tv.Items) > 0 {
-		out = append(out, tv)
+		if len(hub.Items) > 0 {
+			out = append(out, hub)
+		}
 	}
 	return out
 }

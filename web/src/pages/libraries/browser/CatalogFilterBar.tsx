@@ -1,7 +1,8 @@
 import { Button, Input } from "@braedonsaunders/appkit-ui";
-import { Plus, Search, Sparkles, Undo2, X } from "lucide-react";
+import { Plus, Sparkles, Undo2, X } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { t } from "../../../i18n";
+import { CatalogSearch } from "./CatalogSearch";
 import { catalogValueLabel } from "./catalogValueLabel";
 import { api, apiFetch } from "../../../lib/api";
 import { useAsync, useDebouncedValue } from "../../../lib/hooks";
@@ -261,59 +262,48 @@ export function CatalogFilterBar({
     >
       <div className="catalog-query-search">
         {leading}
-        <form
-          className="catalog-unified-search"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const text = latestParams.current.get("q") || "";
-            if (aiEnabled && text.trim()) onAISearch?.(text);
+        <CatalogSearch
+          label={t("Find a title")}
+          placeholder={
+            aiEnabled ? t("Search titles or describe what you want…") : t("Search catalog…")
+          }
+          value={params.get("q") || ""}
+          onChange={(text) => {
+            const p = new URLSearchParams(latestParams.current);
+            p.delete("page");
+            text ? p.set("q", text) : p.delete("q");
+            publish(p);
           }}
-        >
-          <Search size={16} aria-hidden />
-          <Input
-            aria-label={t("Find a title")}
-            maxLength={1000}
-            placeholder={
-              aiEnabled ? t("Search titles or describe what you want…") : t("Search catalog…")
-            }
-            value={params.get("q") || ""}
-            onChange={(e) => {
-              const p = new URLSearchParams(latestParams.current);
-              p.delete("page");
-              e.target.value ? p.set("q", e.target.value) : p.delete("q");
-              publish(p);
-            }}
-          />
-          {params.get("q") || "" ? (
-            <Button
-              type="button"
-              size="icon"
-              variant="ghost"
-              aria-label={t("Clear search")}
-              onClick={() => {
-                setUndo(latestParams.current.toString());
-                const next = new URLSearchParams(latestParams.current);
-                next.delete("q");
-                next.delete("page");
-                publish(next);
-              }}
-            >
-              <X size={14} />
-            </Button>
-          ) : null}
-          {aiEnabled ? (
-            <Button
-              size="icon"
-              type="button"
-              variant="ghost"
-              aria-label={t("Search with AI")}
-              disabled={aiBusy || !(params.get("q") || "").trim()}
-              onClick={() => onAISearch?.(latestParams.current.get("q") || "")}
-            >
-              <Sparkles size={15} className={aiBusy ? "animate-pulse" : ""} />
-            </Button>
-          ) : null}
-        </form>
+          onClear={() => {
+            setUndo(latestParams.current.toString());
+            const next = new URLSearchParams(latestParams.current);
+            next.delete("q");
+            next.delete("page");
+            publish(next);
+          }}
+          onSubmit={
+            aiEnabled
+              ? () => {
+                  const text = latestParams.current.get("q") || "";
+                  if (text.trim()) onAISearch?.(text);
+                }
+              : undefined
+          }
+          action={
+            aiEnabled ? (
+              <Button
+                size="icon"
+                type="button"
+                variant="ghost"
+                aria-label={t("Search with AI")}
+                disabled={aiBusy || !(params.get("q") || "").trim()}
+                onClick={() => onAISearch?.(latestParams.current.get("q") || "")}
+              >
+                <Sparkles size={15} className={aiBusy ? "animate-pulse" : ""} />
+              </Button>
+            ) : null
+          }
+        />
         {!collection ? (
           <Button
             size="sm"

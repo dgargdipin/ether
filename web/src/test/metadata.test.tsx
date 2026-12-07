@@ -491,10 +491,8 @@ describe("Metadata artwork studio", () => {
 
   it("opens Recommendations at /recommendations", async () => {
     renderAppWith("/recommendations", () => undefined);
-    expect(
-      await screen.findByRole("heading", { name: "Recommendations" }, WAIT),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Recommendations" })).toHaveAttribute(
+    expect(await screen.findByRole("heading", { name: "Home screens" }, WAIT)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Home screens" })).toHaveAttribute(
       "href",
       "/recommendations",
     );

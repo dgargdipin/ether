@@ -3,14 +3,114 @@ package vela
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 )
+
+type librarySlotScreens struct{ frontend.PluginScreens }
+
+func (librarySlotScreens) ScreenNavigation(_ context.Context, _ *frontend.Viewer, client frontend.ScreenClient) (json.RawMessage, error) {
+	if client.Renderer < 26 {
+		return json.RawMessage(`[]`), nil
+	}
+	return json.RawMessage(`[{"kind":"screen","id":"games","title":"Games","library":"38","page":"index","document":{"renderer":26,"href":"/vela/v0/screens/games/pages/index/document"}}]`), nil
+}
+
+func (librarySlotScreens) ScreenSurfaces(context.Context, *frontend.Viewer, frontend.ScreenClient) (json.RawMessage, error) {
+	return json.RawMessage(`[]`), nil
+}
+
+func TestVelaLibrarySlotNavigation(t *testing.T) {
+	views := []frontend.View{
+		{ID: "38", Name: "Games", Type: frontend.TypeShow, PluginID: "games", KindKey: "game"},
+		{ID: "1", Name: "Movies", Type: frontend.TypeMovie},
+		{ID: "61", Name: "Books", Type: frontend.TypeMovie, PluginID: "books", KindKey: "book"},
+	}
+	exp := cachedBootstrapExperience{Experience: frontendtest.Experience{
+		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) { return views, nil },
+		LibraryItemsFunc: func(_ context.Context, _ *frontend.Viewer, _ frontend.Device, id string, _ frontend.ItemQuery) (frontend.Page, error) {
+			if id != "38" {
+				t.Fatalf("direct browse used library %q", id)
+			}
+			return frontend.Page{}, nil
+		},
+	}}
+	seal, err := encryption(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := &instance{seal: seal, host: frontend.Host{Identity: identityFake{}, Experience: exp, Screens: librarySlotScreens{}}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /vela/v0/bootstrap", i.bootstrap)
+	mux.HandleFunc("GET /vela/v0/libraries", i.libraries)
+	mux.HandleFunc("GET /vela/v0/libraries/{id}/items", i.libraryItems)
+	for _, tc := range []struct {
+		name, listRenderer, bootstrapRenderer string
+		wantLibraries                         []string
+		wantScreen                            bool
+	}{
+		{"published client", "", "26", []string{"1", "61"}, true},
+		{"explicit older renderer", "26", "26", []string{"1", "61"}, true},
+		{"no compatible document", "25", "25", []string{"38", "1", "61"}, false},
+		{"slot-aware client", "27", "27", []string{"38", "1", "61"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fetch := func(path, renderer string) object {
+				t.Helper()
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				r.Header.Set("Authorization", "Bearer token")
+				r.Header.Set("X-Vela-Device-Id", "device")
+				if renderer != "" {
+					r.Header.Set("X-Vela-Screen-Renderer", renderer)
+				}
+				w := httptest.NewRecorder()
+				mux.ServeHTTP(w, r)
+				var out object
+				if err := json.Unmarshal(w.Body.Bytes(), &out); w.Code != http.StatusOK || err != nil {
+					t.Fatalf("%s: %d %s (%v)", path, w.Code, w.Body.String(), err)
+				}
+				return out
+			}
+			nav := fetch("/vela/v0/bootstrap", tc.bootstrapRenderer)["navigation"].([]any)
+			if tc.wantScreen {
+				if len(nav) != 1 || nav[0].(object)["id"] != "games" || nav[0].(object)["library"] != "38" {
+					t.Fatalf("navigation = %v, want one screen for library 38", nav)
+				}
+			} else if len(nav) != 0 {
+				t.Fatalf("navigation = %v, want no compatible screen", nav)
+			}
+
+			const listPath = "/vela/v0/libraries?limit=1"
+			var gotLibraries []string
+			path := listPath
+			for idx := range tc.wantLibraries {
+				page := fetch(path, tc.listRenderer)
+				for _, item := range page["items"].([]any) {
+					gotLibraries = append(gotLibraries, item.(object)["id"].(string))
+				}
+				cursor, more := page["nextCursor"].(string)
+				if more != (idx+1 < len(tc.wantLibraries)) {
+					t.Fatalf("unexpected continuation at page %d: %v", idx+1, page)
+				}
+				if !more {
+					break
+				}
+				path = listPath + "&cursor=" + url.QueryEscape(cursor)
+			}
+			if !slices.Equal(gotLibraries, tc.wantLibraries) {
+				t.Fatalf("library tabs = %v, want %v", gotLibraries, tc.wantLibraries)
+			}
+			fetch("/vela/v0/libraries/38/items", tc.listRenderer)
+		})
+	}
+}
 
 func TestProjectLibrary(t *testing.T) {
 	cases := []struct {

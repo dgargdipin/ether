@@ -392,14 +392,26 @@ func (s *Service) screenPlan(c Channel, runner transcode.ContinuousRunner, forma
 	return s.signalPlan(c, "reconnecting", "", format)
 }
 func (s *Service) startBroadcast(ctx context.Context, ss *session) error {
+	if err := ss.live(ctx); err != nil {
+		return err
+	}
+	failed, err := s.startBroadcastAttempt(ctx, ss, nil)
+	if failed != nil && ss.live(ctx) == nil {
+		s.sessionLog(ss).Info("live broadcast retrying cold", "reason", err)
+		_, err = s.startBroadcastAttempt(ctx, ss, failed)
+	}
+	return err
+}
+
+func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed *broadcast) (*broadcast, error) {
 	ss.mu.Lock()
 	c, user, caps, refused := ss.info.Channel, ss.user, ss.caps, ss.steadyRefused
 	ss.mu.Unlock()
 	if !s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode) {
 		if c.Kind == "iptv" {
-			return fmt.Errorf("%w: %w", errSteadyRefused, core.ErrVideoTranscodingDisabled)
+			return nil, fmt.Errorf("%w: %w", errSteadyRefused, core.ErrVideoTranscodingDisabled)
 		}
-		return core.ErrVideoTranscodingDisabled
+		return nil, core.ErrVideoTranscodingDisabled
 	}
 	runner, ok := s.transcoder().(transcode.ContinuousRunner)
 	if !ok {
@@ -407,13 +419,18 @@ func (s *Service) startBroadcast(ctx context.Context, ss *session) error {
 			ss.mu.Lock()
 			ss.steadyRefused = steadyRefusedNoTranscoder
 			ss.mu.Unlock()
-			return fmt.Errorf("%w: no continuous transcoder", errSteadyRefused)
+			return nil, fmt.Errorf("%w: no continuous transcoder", errSteadyRefused)
 		}
-		return core.ErrNotAvailable
+		return nil, core.ErrNotAvailable
 	}
 	key := broadcastKey{channelID: c.ID}
 	if c.Personal != nil {
 		key.viewerID = user.ID
+	}
+	// A failed shared output may still have viewers. Leave their leases
+	// attached and start this tune on a separate output if it is still registered.
+	if failed != nil && s.broadcasts.running(key) == failed {
+		key.recoveryID = ss.info.ID
 	}
 	var format transcode.RawFormat
 	var outputHeight, bitrate int
@@ -421,7 +438,7 @@ func (s *Service) startBroadcast(ctx context.Context, ss *session) error {
 	if c.Kind == "iptv" {
 		if refused != "" {
 			// A direct tune that Steady already refused never escalates back.
-			return fmt.Errorf("%w: %s", errSteadyRefused, refused)
+			return nil, fmt.Errorf("%w: %s", errSteadyRefused, refused)
 		}
 		full := 0
 		if running := s.broadcasts.running(key); running != nil {
@@ -431,7 +448,7 @@ func (s *Service) startBroadcast(ctx context.Context, ss *session) error {
 			ss.mu.Lock()
 			ss.steadyRefused = steadyRefusedCopy
 			ss.mu.Unlock()
-			return fmt.Errorf("%w: direct copy preferred", errSteadyRefused)
+			return nil, fmt.Errorf("%w: direct copy preferred", errSteadyRefused)
 		} else {
 			var code, detail string
 			var admissionErr error
@@ -441,14 +458,14 @@ func (s *Service) startBroadcast(ctx context.Context, ss *session) error {
 			ss.mu.Unlock()
 			admitted, code, detail, admissionErr = s.admitSteadySeed(ctx, c, direct, ss.cachedMasterFor(inputURL))
 			if admissionErr != nil {
-				return admissionErr
+				return nil, admissionErr
 			}
 			if code != "" {
 				s.sessionLog(ss).Info("live playback path selected", "path", "direct", "reason", code, "detail", detail)
 				ss.mu.Lock()
 				ss.steadyRefused = code
 				ss.mu.Unlock()
-				return fmt.Errorf("%w: %s", errSteadyRefused, detail)
+				return nil, fmt.Errorf("%w: %s", errSteadyRefused, detail)
 			}
 			format, full = admitted.shape.format, admitted.shape.bitrateKbps
 		}
@@ -503,26 +520,41 @@ func (s *Service) startBroadcast(ctx context.Context, ss *session) error {
 	}
 	lease, info, err := s.launchBroadcast(startCtx, ss, broadcastLaunch{channel: c, user: user, caps: caps, key: key, runner: runner, format: format, outputHeight: outputHeight, bitrate: bitrate, admitted: admitted, logAttrs: attrs})
 	if err != nil {
-		return err
+		return nil, err
+	}
+	attached := false
+	defer func() {
+		if !attached {
+			lease.close()
+			s.broadcasts.discardCold(lease.broadcast)
+		}
+	}()
+	if err := s.awaitBroadcastStart(startCtx, ss, lease, c, caps); err != nil {
+		if lease.joined && !errors.Is(err, context.Canceled) {
+			return lease.broadcast, err
+		}
+		return nil, err
 	}
 	ss.mu.Lock()
-	if ss.closed {
-		ss.mu.Unlock()
-		lease.close()
-		return core.ErrNotFound
+	defer ss.mu.Unlock()
+	if ss.closed || ss.ctx != nil && ss.ctx.Err() != nil {
+		return nil, core.ErrNotFound
+	}
+	if _, err := lease.renditionOutput(false); err != nil {
+		if lease.joined {
+			return lease.broadcast, err
+		}
+		return nil, err
 	}
 	ss.broadcast = lease
 	ss.info.MediaInfo = &info
-	ss.mu.Unlock()
+	attached = true
+	return nil, nil
+}
+
+func (s *Service) awaitBroadcastStart(ctx context.Context, ss *session, lease *broadcastLease, c Channel, caps core.ClientCaps) error {
 	if provider, ok := lease.broadcast.planner.(*providerBroadcastPlanner); ok && !s.coldFallbackAllowed(c) {
-		if err := provider.awaitFirstPicture(startCtx); err != nil {
-			ss.mu.Lock()
-			if ss.broadcast == lease {
-				ss.broadcast = nil
-			}
-			ss.mu.Unlock()
-			lease.close()
-			s.broadcasts.discardCold(lease.broadcast)
+		if err := provider.awaitFirstPicture(ctx); err != nil {
 			return err
 		}
 	}
@@ -530,17 +562,39 @@ func (s *Service) startBroadcast(ctx context.Context, ss *session) error {
 	if c.Kind == "iptv" && browserRelayStartup(caps) {
 		minSegments = browserOpeningSegments
 	}
-	if err := awaitBroadcastCushion(startCtx, lease, c.Kind == "iptv", minSegments); err != nil {
-		ss.mu.Lock()
-		if ss.broadcast == lease {
-			ss.broadcast = nil
-		}
-		ss.mu.Unlock()
-		lease.close()
-		s.broadcasts.discardCold(lease.broadcast)
+	cushionCtx := ctx
+	if lease.reusedRendition {
+		// An existing rendition should already have an opening window.
+		// Give it one cut to recover without spending the cold startup budget.
+		var cancel context.CancelFunc
+		cushionCtx, cancel = context.WithTimeout(ctx, broadcastSegment(lease)+time.Second)
+		defer cancel()
+	}
+	if err := awaitBroadcastCushion(cushionCtx, lease, c.Kind == "iptv", minSegments); err != nil {
 		return err
 	}
-	return nil
+	index, err := lease.renditionOutput(false)
+	if err != nil {
+		return err
+	}
+	latest, ok := index.Latest()
+	if !ok {
+		return core.ErrNotAvailable
+	}
+	end := latest.Start.Add(latest.Duration)
+	segments, err := s.broadcastPlaylistWindow(ctx, ss, index, s.broadcastWindowStart(lease, end), end)
+	if err != nil {
+		return err
+	}
+	if len(segments) < minSegments {
+		return core.ErrNotAvailable
+	}
+	if media, ok := index.(interface {
+		Playable(segments []transcode.Segment, fmp4, warm bool) bool
+	}); ok && !media.Playable(segments, broadcastUsesFMP4(caps), lease.reusedRendition) {
+		return core.ErrNotAvailable
+	}
+	return ctx.Err()
 }
 
 // broadcastLaunch is everything a viewer's continuous output needs: the

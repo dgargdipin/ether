@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 // maxSearchQueries bounds one resolution's query log. Fan-out searches ask
@@ -26,10 +27,11 @@ type SearchQuery struct {
 	Season  string `json:"season,omitempty"`
 	Episode string `json:"episode,omitempty"`
 	// IDs lists the identifier parameters sent, e.g. "tvdbid=81189".
-	IDs     string `json:"ids,omitempty"`
-	Results int    `json:"results"`
-	Err     string `json:"err,omitempty"`
-	Rescue  bool   `json:"rescue,omitempty"`
+	IDs      string        `json:"ids,omitempty"`
+	Results  int           `json:"results"`
+	Err      string        `json:"err,omitempty"`
+	Rescue   bool          `json:"rescue,omitempty"`
+	Duration time.Duration `json:"duration,omitempty"`
 }
 
 // SearchLog collects the indexer queries one resolution made.
@@ -62,13 +64,19 @@ func WithSearchRescue(ctx context.Context) context.Context {
 	return context.WithValue(ctx, searchRescueKey{}, true)
 }
 
+// SearchIsRescue reports whether a query is part of second-pass discovery.
+func SearchIsRescue(ctx context.Context) bool {
+	rescue, _ := ctx.Value(searchRescueKey{}).(bool)
+	return rescue
+}
+
 // NoteSearchQuery appends q to ctx's query log, if any.
 func NoteSearchQuery(ctx context.Context, q SearchQuery) {
 	l, _ := ctx.Value(searchLogKey{}).(*SearchLog)
 	if l == nil {
 		return
 	}
-	if rescue, _ := ctx.Value(searchRescueKey{}).(bool); rescue {
+	if SearchIsRescue(ctx) {
 		q.Rescue = true
 	}
 	l.mu.Lock()

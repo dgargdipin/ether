@@ -220,17 +220,19 @@ func buildContinuousRTXArgs(r EncoderRequest, plan continuousRTXPlan, videoURL, 
 	return args
 }
 
-func continuousRTXMuxArgs(r EncoderRequest, plan continuousRTXPlan, h264Sock, audioSock *rawSocket, base string, startSeq, tsOffsetTick int64) []string {
+func (m *Manager) continuousRTXMuxArgs(r EncoderRequest, plan continuousRTXPlan, h264Sock, audioSock *rawSocket, base string, startSeq, tsOffsetTick int64) []string {
 	// Open raw PCM first (32-byte probe) so audioSock is accepted immediately
 	// without waiting for NVEncC's first H.264 IDR packet.
-	args := []string{
-		"-hide_banner", "-loglevel", "warning", "-stats_period", "1", "-progress", "pipe:2", "-nostdin", "-y",
-		"-thread_queue_size", "32", "-probesize", "32", "-analyzeduration", "0", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", audioSock.url(),
-		"-thread_queue_size", "32", "-probesize", "8192", "-analyzeduration", "0", "-f", "mpegts", "-i", h264Sock.url(),
+	args := []string{"-hide_banner", "-loglevel", "warning", "-stats_period", "1", "-progress", "pipe:2", "-nostdin", "-y"}
+	args = m.appendContinuousInputQueue(args, "32")
+	args = append(args, "-probesize", "32", "-analyzeduration", "0", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", audioSock.url())
+	args = m.appendContinuousInputQueue(args, "32")
+	args = append(args,
+		"-probesize", "8192", "-analyzeduration", "0", "-f", "mpegts", "-i", h264Sock.url(),
 		"-map", "1:v:0", "-map", "0:a:0",
 		"-c:v", "copy", "-bsf:v", "dump_extra", "-flags", "+global_header+cgop",
 		"-c:a", "aac", "-b:a", fmt.Sprintf("%dk", plan.audioKbps), "-ar", "48000", "-ac", "2",
-	}
+	)
 	return append(args, continuousTeeArgs(r, base, startSeq, tsOffsetTick)...)
 }
 
@@ -724,7 +726,7 @@ func (e *continuousEncoder) startRTXChild(startSeq, startTick, tsOffsetTick int6
 		return nil, err
 	}
 
-	muxArgs := continuousRTXMuxArgs(e.req, plan, h264Sock, audioSock, e.store.url(), startSeq, tsOffsetTick)
+	muxArgs := e.m.continuousRTXMuxArgs(e.req, plan, h264Sock, audioSock, e.store.url(), startSeq, tsOffsetTick)
 	muxProc, muxErr := e.m.startContinuous(e.ctx, muxArgs, e.dir, false, []*rawSocket{h264Sock, audioSock}, e.stream, nil, e.speedObserver)
 	if muxErr != nil {
 		rtxCancel()

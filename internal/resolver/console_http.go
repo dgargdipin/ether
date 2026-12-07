@@ -56,8 +56,8 @@ type ConsoleDeps struct {
 //	POST   /health   {key, releaseId}
 //	POST   /forget   {key}
 //	GET    /pins
-//	POST   /pins     {key, releaseId, note, fallback?}
-//	POST   /pins/batch {pins: [{key, releaseId}], note, fallback?}
+//	POST   /pins     {key, releaseId | infoHash, name?, note, fallback?}
+//	POST   /pins/batch {pins: [{key, releaseId | infoHash, name?}], note, fallback?}
 //	DELETE /pins/{key}
 //	GET    /blocklist?key=&source=&q=&limit=&offset=
 //	POST   /blocklist {releaseId, key, reason, name, indexer}
@@ -93,6 +93,7 @@ func (s *Service) ConsoleHandler(deps ConsoleDeps) http.Handler {
 	mux.HandleFunc("POST /source-overrides/preview", h.previewOverride)
 	mux.HandleFunc("POST /source-overrides", h.putOverride)
 	mux.HandleFunc("DELETE /source-overrides/{key}", h.removeOverride)
+	mux.HandleFunc("POST /nzb", h.addNZB)
 	mux.HandleFunc("GET /pins", h.listPins)
 	mux.HandleFunc("POST /pins", h.pin)
 	mux.HandleFunc("POST /pins/batch", h.pinBatch)
@@ -465,6 +466,8 @@ func (h *consoleAPI) pin(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Key       string `json:"key"`
 		ReleaseID string `json:"releaseId"`
+		InfoHash  string `json:"infoHash"`
+		Name      string `json:"name"`
 		Note      string `json:"note"`
 		// Fallback is optional: omitted or false keeps today's strict pin.
 		Fallback bool `json:"fallback"`
@@ -476,25 +479,45 @@ func (h *consoleAPI) pin(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if in.ReleaseID == "" {
-		consoleError(w, http.StatusBadRequest, "invalid", "releaseId is required")
+	hasID := strings.TrimSpace(in.ReleaseID) != ""
+	hasHash := strings.TrimSpace(in.InfoHash) != ""
+	if hasID == hasHash {
+		consoleError(w, http.StatusBadRequest, "invalid", "provide releaseId or infoHash")
+		return
+	}
+	if len(in.Name) > 500 {
+		consoleError(w, http.StatusBadRequest, "invalid", "name is too long")
 		return
 	}
 	if len(in.Note) > 500 {
 		consoleError(w, http.StatusBadRequest, "invalid", "note is too long")
 		return
 	}
-	// The release comes from the server's own search results, never from
-	// the request, so a pin cannot point the server at an arbitrary URL.
-	rel, found := h.s.LookupRelease(in.ReleaseID)
-	if !found {
-		h.fail(w, ErrUnknownRelease)
-		return
-	}
+	var t *core.Title
 	name := ""
 	if h.deps.Catalog != nil {
-		if t, err := h.deps.Catalog.Get(r.Context(), key); err == nil && t != nil {
-			name = consoleTitleName(t)
+		if got, err := h.deps.Catalog.Get(r.Context(), key); err == nil && got != nil {
+			t = got
+			name = consoleTitleName(got)
+		}
+	}
+	// A pin never reads a URL, magnet or tracker from the request: either the
+	// release comes from the server's own search results, or Ether builds a
+	// trackerless magnet itself from a validated BitTorrent info hash.
+	var rel core.Release
+	if hasID {
+		var found bool
+		rel, found = h.s.LookupRelease(in.ReleaseID)
+		if !found {
+			h.fail(w, ErrUnknownRelease)
+			return
+		}
+	} else {
+		var valid bool
+		rel, valid = h.s.infoHashRelease(r.Context(), key, t, in.InfoHash, in.Name)
+		if !valid {
+			consoleError(w, http.StatusBadRequest, "invalid", "infoHash must be a 40-character hex or 32-character base32 info hash")
+			return
 		}
 	}
 	p, err := h.s.PinWithFallback(r.Context(), key, name, rel, in.Note, in.Fallback)
@@ -511,6 +534,8 @@ func (h *consoleAPI) pinBatch(w http.ResponseWriter, r *http.Request) {
 		Pins []struct {
 			Key       string `json:"key"`
 			ReleaseID string `json:"releaseId"`
+			InfoHash  string `json:"infoHash"`
+			Name      string `json:"name"`
 		} `json:"pins"`
 		Note string `json:"note"`
 		// Fallback applies to every pin in the batch; omitted means strict.
@@ -542,24 +567,43 @@ func (h *consoleAPI) pinBatch(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		if item.ReleaseID == "" {
-			consoleError(w, http.StatusBadRequest, "invalid", "releaseId is required")
+		hasID := strings.TrimSpace(item.ReleaseID) != ""
+		hasHash := strings.TrimSpace(item.InfoHash) != ""
+		if hasID == hasHash {
+			consoleError(w, http.StatusBadRequest, "invalid", "provide releaseId or infoHash")
 			return
 		}
-		rel, found := h.s.LookupRelease(item.ReleaseID)
-		if !found {
-			h.fail(w, ErrUnknownRelease)
+		if len(item.Name) > 500 {
+			consoleError(w, http.StatusBadRequest, "invalid", "name is too long")
 			return
 		}
-		if h.s.isBad(rel.ID) {
-			h.fail(w, ErrPinBlocked)
-			return
-		}
+		var t *core.Title
 		name := ""
 		if h.deps.Catalog != nil {
-			if t, err := h.deps.Catalog.Get(r.Context(), key); err == nil && t != nil {
-				name = consoleTitleName(t)
+			if got, err := h.deps.Catalog.Get(r.Context(), key); err == nil && got != nil {
+				t = got
+				name = consoleTitleName(got)
 			}
+		}
+		var rel core.Release
+		if hasID {
+			var found bool
+			rel, found = h.s.LookupRelease(item.ReleaseID)
+			if !found {
+				h.fail(w, ErrUnknownRelease)
+				return
+			}
+		} else {
+			var valid bool
+			rel, valid = h.s.infoHashRelease(r.Context(), key, t, item.InfoHash, item.Name)
+			if !valid {
+				consoleError(w, http.StatusBadRequest, "invalid", "infoHash must be a 40-character hex or 32-character base32 info hash")
+				return
+			}
+		}
+		if h.s.isBadRelease(rel) {
+			h.fail(w, ErrPinBlocked)
+			return
 		}
 		ready = append(ready, prepared{key: key, name: name, rel: rel})
 	}

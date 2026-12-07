@@ -25,6 +25,7 @@ admin/admin.go routes GET /api/llm/providers | read
 admin/admin.go routes GET /api/logs | read
 admin/admin.go routes GET /api/logs/download | read
 admin/admin.go routes GET /api/logs/stream | read
+admin/admin.go routes GET /api/maintenance | read
 admin/admin.go routes GET /api/me | read
 admin/admin.go routes GET /api/me/apps | read
 admin/admin.go routes GET /api/me/devices | read
@@ -76,6 +77,7 @@ admin/collections_api.go collectionRoutes GET /api/collections/addon-imports | r
 admin/collections_api.go collectionRoutes GET /api/collections/template-bundles | read
 admin/collections_api.go collectionRoutes GET /api/collections/templates | read
 admin/collections_api.go collectionRoutes GET /api/collections/{id} | read
+admin/collections_api.go collectionRoutes GET /api/collections/{id}/rebuild | read
 admin/collections_api.go collectionRoutes GET /api/collections/{id}/artwork | read
 admin/collections_api.go collectionRoutes GET /api/image | derived
 admin/collections_api.go collectionRoutes GET /api/image/generated | derived
@@ -128,6 +130,7 @@ admin/viewers_api.go personalizationRoutes GET /api/viewers/{id}/catalog-rules |
 admin/viewers_api.go personalizationRoutes GET /api/viewers/{id}/plex-watch | read
 admin/viewers_api.go personalizationRoutes GET /api/viewers/{id}/taste | read
 admin/viewers_api.go personalizationRoutes GET /api/viewers/{id}/trakt/unmatched | read
+admin/viewers_api.go personalizationRoutes GET /api/viewers/{id}/recommendation-languages | read
 admin/viewers_api.go personalizationRoutes POST /api/viewers/{id}/trakt | action
 admin/viewers_api.go personalizationRoutes POST /api/viewers/{id}/trakt/check | action
 admin/viewers_api.go personalizationRoutes POST /api/viewers/{id}/trakt/device | action
@@ -149,6 +152,7 @@ app/build_integrations.go buildIntegrations * /.well-known/oauth-protected-resou
 app/build_integrations.go buildIntegrations * /.well-known/oauth-protected-resource/ether/mcp | protocol
 app/build_integrations.go buildIntegrations * /ether | shell
 app/build_integrations.go buildIntegrations * /ether/ | mount
+app/build_integrations.go buildIntegrations pattern arrdownload.Prefix | protocol
 app/cache.go cacheHandler GET / | read
 app/cache.go cacheHandler GET /releases/{id} | read
 app/cache_warming.go registerWarmingControls GET /warming | read
@@ -198,6 +202,7 @@ app/extensions.go extensionHandlers mount "updates" | mount
 app/extensions.go extensionHandlers mount "viewer-plex-defaults" | mount
 app/frontend_adapter.go mountAdapterMedia pattern frontendadapter.KindMediaPath | protocol
 app/libraries_console.go handler GET /catalogue-sources | derived
+app/libraries_console.go handler GET /child-setup | read
 app/libraries_console.go handler GET /{id}/cache | read
 app/libraries_console.go handler GET /{id}/facets/{field...} | derived
 app/libraries_console.go handler GET /{id}/item/{ref} | read
@@ -279,6 +284,7 @@ livetv/handler.go ownerHandler GET /channels/page | read
 livetv/handler.go ownerHandler GET /channels/summary | read
 livetv/handler.go ownerHandler GET /channels/{id} | read
 livetv/handler.go ownerHandler GET /channels/{id}/logo | derived
+livetv/handler.go ownerHandler GET /channels/{id}/programme-art/{programme} | derived
 livetv/handler.go ownerHandler GET /channels/{id}/sources/status | read
 livetv/handler.go ownerHandler GET /diagnostics | read
 livetv/handler.go ownerHandler GET /groups | read

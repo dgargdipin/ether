@@ -1318,6 +1318,10 @@ func (p *fixturePlayback) current() core.Playback {
 			if pb := rt.currentPlayback(); pb != nil {
 				return pb
 			}
+		} else if rt, ok := p.f.srv.getHost().Sessions.(*sessions.LocalRuntime); ok {
+			if pb := rt.Playback(); pb != nil {
+				return pb
+			}
 		}
 	}
 	return p.f.playback

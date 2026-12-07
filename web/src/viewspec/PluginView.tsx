@@ -33,6 +33,7 @@ export interface PluginViewDoc {
 }
 
 interface ViewResponse {
+  nextRefreshSec?: number;
   spec: unknown;
   data?: unknown;
   title?: string;
@@ -156,6 +157,7 @@ export function PluginView({
   useEffect(() => {
     const ctl = new AbortController();
     setError(null);
+    let nextRefresh: ReturnType<typeof setTimeout> | undefined;
     apiFetch<ViewResponse>(pluginViewPath(plugin, page, viewParams), {
       method: "POST",
       signal: ctl.signal,
@@ -174,13 +176,23 @@ export function PluginView({
         };
         setDoc(loaded);
         onDocRef.current?.(loaded);
+        if (
+          typeof res.nextRefreshSec === "number" &&
+          Number.isFinite(res.nextRefreshSec) &&
+          res.nextRefreshSec > 0
+        ) {
+          nextRefresh = setTimeout(refresh, Math.min(60, Math.max(5, res.nextRefreshSec)) * 1000);
+        }
       })
       .catch((e: unknown) => {
         if (ctl.signal.aborted) return;
         setError(e);
       });
-    return () => ctl.abort();
-  }, [plugin, page, viewParams, tick]);
+    return () => {
+      ctl.abort();
+      clearTimeout(nextRefresh);
+    };
+  }, [plugin, page, viewParams, tick, refresh]);
 
   const open = useCallback(
     (target: PluginOpen) => {

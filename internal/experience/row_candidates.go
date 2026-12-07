@@ -24,6 +24,8 @@ type RankedCandidate struct {
 	Key            core.RatingKey
 	ItemCount      int
 	ItemBadges     map[core.RatingKey]string
+
+	CollectionEdited bool
 }
 
 // CandidateRanker assembles one ranked pool for a visit. A non-nil predicate

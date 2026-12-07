@@ -10,7 +10,7 @@ import (
 // GraphError is a transcode this ffmpeg cannot build. The message is
 // owner-visible (Activity and the transcoder health card). It is not an
 // ffmpeg stderr tail, and it is not retried as the same filter graph.
-type GraphError struct{ Message string }
+type GraphError struct{ Message, Code string }
 
 func (e *GraphError) Error() string {
 	if e == nil {

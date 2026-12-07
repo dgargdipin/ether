@@ -1,6 +1,7 @@
 package personalize
 
 import (
+	"context"
 	"fmt"
 	"sync"
 
@@ -124,7 +125,12 @@ func (e *Engine) rowKindRegistry() *RowKindRegistry {
 }
 
 // RegisterRowSourceKind adds a row source to this engine.
-func (e *Engine) RegisterRowSourceKind(k RowSourceKind) error { return e.rowKindRegistry().Register(k) }
+func (e *Engine) RegisterRowSourceKind(k RowSourceKind) error {
+	if err := e.rowKindRegistry().Register(k); err != nil {
+		return err
+	}
+	return e.registerEtherCollection(context.Background(), k.Info())
+}
 
 // UnregisterRowSourceKind removes a runtime row source from this engine.
 func (e *Engine) UnregisterRowSourceKind(kind string) { e.rowKindRegistry().Unregister(kind) }

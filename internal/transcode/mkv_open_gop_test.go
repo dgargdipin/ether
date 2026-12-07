@@ -260,9 +260,9 @@ func TestIntegrationMatroskaOpenGOPCopyTimeline(t *testing.T) {
 		{"long-gop-mid", 192, 12 * time.Second, openGOPx265(24, "ctu=32:no-sao=1:cbqpoffs=3")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// The unindexed plan of a feature-length title, which the copy
-			// sample cannot cover whole: long GOPs leave empty Clusters.
-			e := newRealEnv(t, WithoutHWDetection(), withCopySample(64))
+			// Retain the legacy VOD coverage for a stored index that
+			// contains only the opening keyframe.
+			e := newRealEnv(t, WithoutHWDetection())
 			// Small pictures: the x265 encodes dominated this test.
 			e.genAt(t, "320x180", "remux.mkv", 24, openGOPx265(tc.keyint, "ctu=64")...)
 			e.genAt(t, "320x180", "web.mkv", 24, tc.other...)
@@ -284,6 +284,7 @@ func TestIntegrationMatroskaOpenGOPCopyTimeline(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				info.Keyframes = e.keyframeIndex(t, "remux.mkv")[:1]
 				caps := appleTV
 				caps.HLSContainers = []string{"mkv"}
 				opts := allow()
@@ -725,6 +726,7 @@ func TestMatroskaUnspliceableRunFails(t *testing.T) {
 		}))
 	info := mustParse(t, "mkv_hevc_hdr10.json")
 	info.Duration = 24 * time.Second
+	info.Keyframes = everyKeyframe(info.Duration, 4*time.Second)
 	d := core.Decision{Kind: core.DecisionRemux, Container: ContainerMatroska, VideoCopy: true, AudioCopy: true, AudioStream: 1}
 	hs, err := m.StartHLS(t.Context(), core.HLSRequest{SessionID: "unspliceable", InputURL: a, Info: info, Decision: d})
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/state"
 )
 
 const activityScanLimit = 10000
@@ -572,6 +573,7 @@ func (s *Service) Resume(ctx context.Context, viewer *core.Viewer, _ core.Device
 	fetch := min(max(target*2, 50), activityScanLimit+1)
 	processed := 0
 	var items []core.Title
+	seenShows := map[core.RatingKey]bool{}
 	for {
 		states, err := s.d.State.InProgress(ctx, v.ID, fetch)
 		if err != nil {
@@ -604,7 +606,7 @@ func (s *Service) Resume(ctx context.Context, viewer *core.Viewer, _ core.Device
 			if err = ctx.Err(); err != nil {
 				return page, err
 			}
-			if libScoped && !libMembers[status.Key] {
+			if state.ContinueFinished(status) || (libScoped && !libMembers[status.Key]) {
 				continue
 			}
 			title, err := visibility.GetTitle(ctx, status.Key)
@@ -632,6 +634,12 @@ func (s *Service) Resume(ctx context.Context, viewer *core.Viewer, _ core.Device
 				if !matches {
 					continue
 				}
+			}
+			if show := title.EpisodeShowKey(); show != 0 {
+				if seenShows[show] {
+					continue
+				}
+				seenShows[show] = true
 			}
 			items = append(items, *title)
 			if !requireExact && len(items) == target {

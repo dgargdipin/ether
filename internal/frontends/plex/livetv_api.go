@@ -363,9 +363,9 @@ func (s *Server) liveGuideLogo(r *http.Request, c frontend.LiveTVChannel) string
 	}
 	// These clients load guide thumbnails as standalone URLs without auth headers.
 	u := url.URL{Scheme: scheme, Host: host, Path: "/livetv/channels/" + c.ID + "/logo.png", RawPath: path}
-	q := url.Values{}
-	q.Set("X-Plex-Token", pr.Token)
-	u.RawQuery = q.Encode()
+	if pr.Token != "" {
+		u.RawQuery = url.Values{"X-Plex-Token": {pr.Token}}.Encode()
+	}
 	return u.String()
 }
 

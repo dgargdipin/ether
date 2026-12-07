@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/retryafter"
 )
 
 // FlushOne delivers at most one queued event under the per-viewer lease. The
@@ -32,12 +31,12 @@ func (s Service) FlushOne(ctx context.Context, user int64) error {
 		return err
 	}
 	if grant.ClientID != s.Auth.ClientID {
-		return s.exportFailure(ctx, user, lease, errors.New("simkl: app credentials changed; reconnect required"))
+		return s.syncFailure(ctx, user, lease, errors.New("simkl: app credentials changed; reconnect required"))
 	}
 	if time.Until(grant.ExpiresAt) < 24*time.Hour {
 		grant, err = s.Tokens.Refresh(ctx, user, lease, s.Auth)
 		if err != nil {
-			return s.exportFailure(ctx, user, lease, err)
+			return s.syncFailure(ctx, user, lease, err)
 		}
 	}
 	var key, at, next int64
@@ -56,7 +55,7 @@ func (s Service) FlushOne(ctx context.Context, user int64) error {
 	if rating.Kind() == core.KindEpisode {
 		verified, err = s.Auth.IsOrdinaryTV(ctx, rating.TMDB())
 		if err != nil {
-			return s.exportFailure(ctx, user, lease, err)
+			return s.syncFailure(ctx, user, lease, err)
 		}
 	}
 	if !verified {
@@ -103,7 +102,7 @@ func (s Service) FlushOne(ctx context.Context, user int64) error {
 		return s.dropUnsupported(ctx, user, lease, key, at, "not_found")
 	}
 	if err != nil {
-		return s.exportFailure(ctx, user, lease, err)
+		return s.syncFailure(ctx, user, lease, err)
 	}
 	_, err = s.Tokens.DB.ExecContext(ctx, `DELETE FROM simkl_outbox WHERE user_id=? AND rating_key=? AND watched_at=? AND EXISTS(SELECT 1 FROM simkl_tokens WHERE user_id=? AND lease_id=? AND lease_until>?)`, user, key, at, user, lease, time.Now().UnixMilli())
 	return err
@@ -130,44 +129,6 @@ func (s Service) dropUnsupported(ctx context.Context, user int64, lease string, 
 	}
 	return tx.Commit()
 }
-func (s Service) exportFailure(ctx context.Context, user int64, lease string, err error) error {
-	now := time.Now()
-	delay := time.Minute
-	expire := false
-	var api *APIError
-	if errors.As(err, &api) && api.Code == "invalid_grant" {
-		_, e := s.Tokens.DB.ExecContext(ctx, `UPDATE simkl_tokens SET last_warning='auth_revoked',backoff_until=? WHERE user_id=? AND lease_id=?`, now.Add(365*24*time.Hour).UnixMilli(), user, lease)
-		if e != nil {
-			return e
-		}
-		if s.OnTokenExpired != nil {
-			s.OnTokenExpired(user, api.Error())
-		}
-		return err
-	}
-	if errors.As(err, &api) && api.Status == 429 {
-		if d, ok := retryafter.Parse(api.RetryAfter, now, 0); ok && d >= time.Second {
-			delay = d
-		}
-	}
-	var h *HTTPError
-	if errors.As(err, &h) {
-		expire = h.Status == 401
-		if h.Status == 429 {
-			if d, ok := retryafter.Parse(h.RetryAfter, now, 0); ok && d >= time.Second {
-				delay = d
-			}
-		}
-	}
-	query := `UPDATE simkl_tokens SET backoff_until=? WHERE user_id=? AND lease_id=?`
-	if expire {
-		query = `UPDATE simkl_tokens SET backoff_until=?,expires_at=0 WHERE user_id=? AND lease_id=?`
-	}
-	if _, e := s.Tokens.DB.ExecContext(ctx, query, now.Add(delay).UnixMilli(), user, lease); e != nil {
-		return e
-	}
-	return err
-}
 
 // RunDelivery is a leader-only loop. State events are enqueued by every node,
 // but a shared per-viewer lease fences concurrent manual sync and delivery.
@@ -192,7 +153,7 @@ func runDelivery(ctx context.Context, service func() Service, enabled func() boo
 			continue
 		}
 		s := service()
-		rows, err := s.Tokens.DB.QueryContext(ctx, `SELECT user_id FROM (SELECT DISTINCT o.user_id FROM simkl_outbox o JOIN simkl_tokens t ON t.user_id=o.user_id WHERE t.backoff_until<=?) queued ORDER BY CASE WHEN user_id > ? THEN 0 ELSE 1 END, user_id LIMIT 100`, time.Now().UnixMilli(), cursor)
+		rows, err := s.Tokens.DB.QueryContext(ctx, `SELECT user_id FROM (SELECT DISTINCT o.user_id FROM simkl_outbox o JOIN simkl_tokens t ON t.user_id=o.user_id WHERE t.backoff_until<=? AND t.last_warning<>'auth_revoked') queued ORDER BY CASE WHEN user_id > ? THEN 0 ELSE 1 END, user_id LIMIT 100`, time.Now().UnixMilli(), cursor)
 		if err != nil {
 			if ctx.Err() == nil {
 				log.Warn("simkl: queue scan failed", "err", err)

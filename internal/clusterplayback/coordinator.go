@@ -488,6 +488,31 @@ func (r *Runtime) Stop(id string) {
 	r.stop(context.Background(), id)
 }
 
+// RetireForVersionSwitch seals the outgoing execution within the caller's
+// budget. A replacement still has to pass the durable placement fence.
+func (r *Runtime) RetireForVersionSwitch(ctx context.Context, id string) error {
+	outcome, known := r.EncoderRetirement(id)
+	if !known {
+		prior, err := r.o.Placement.Lookup(ctx, id)
+		switch {
+		case errors.Is(err, sql.ErrNoRows), errors.Is(err, placement.ErrFenced), err == nil && prior.Retired:
+			return nil
+		case err != nil:
+			return err
+		default:
+			r.stop(ctx, id)
+			return core.ErrEncoderPending
+		}
+	}
+	r.stop(ctx, id)
+	select {
+	case <-outcome.EncoderDone():
+		return outcome.EncoderErr()
+	case <-ctx.Done():
+		return core.ErrEncoderPending
+	}
+}
+
 func (r *Runtime) stop(ctx context.Context, id string) {
 	// Public Stop seals authority; only the controller maintenance loop may
 	// perform worker retirement RPCs. A hung encoder cannot delay this path.

@@ -83,6 +83,17 @@ type requestStoredRatingFacts struct {
 	byKey map[core.RatingKey]storedRatingFacts
 }
 
+func (c *Catalog) storedRatingMemo(ctx context.Context, generation uint64) *requestStoredRatingFacts {
+	facts, _ := reqmemo.Do(ctx, fmt.Sprintf("catalog:stored-ratings:%p:%d", c, generation), func() (*requestStoredRatingFacts, error) {
+		return &requestStoredRatingFacts{byKey: make(map[core.RatingKey]storedRatingFacts)}, nil
+	})
+	return facts
+}
+
+func storedEnforcementSQL() string {
+	return `CASE WHEN enforcement_rating<>'' THEN enforcement_rating WHEN content_rating='' AND (` + adultKeywordsExistsSQL("catalog_titles.key") + `) THEN '` + contentrating.UncertifiedAdult + `' ELSE '' END`
+}
+
 // loadStoredRatings copies known local certifications onto remote summaries.
 // Repeated ranking passes often share titles but carry different summaries.
 // Share the stored facts, then apply them to each summary independently.
@@ -90,9 +101,7 @@ func (c *Catalog) loadStoredRatings(ctx context.Context, out []core.Title, idx m
 	if c == nil || c.db == nil || len(out) == 0 {
 		return nil
 	}
-	facts, _ := reqmemo.Do(ctx, fmt.Sprintf("catalog:stored-ratings:%p:%d", c, c.writeGen.Load()), func() (*requestStoredRatingFacts, error) {
-		return &requestStoredRatingFacts{byKey: make(map[core.RatingKey]storedRatingFacts)}, nil
-	})
+	facts := c.storedRatingMemo(ctx, c.writeGen.Load())
 	facts.mu.Lock()
 	defer facts.mu.Unlock()
 	var missing []core.RatingKey
@@ -101,7 +110,7 @@ func (c *Catalog) loadStoredRatings(ctx context.Context, out []core.Title, idx m
 			missing = append(missing, key)
 		}
 	}
-	enfCol := `CASE WHEN enforcement_rating<>'' THEN enforcement_rating WHEN content_rating='' AND (` + adultKeywordsExistsSQL("catalog_titles.key") + `) THEN '` + contentrating.UncertifiedAdult + `' ELSE '' END`
+	enfCol := storedEnforcementSQL()
 	for part := range store.Chunks(missing, 200) {
 		args := make([]any, len(part))
 		for i, key := range part {

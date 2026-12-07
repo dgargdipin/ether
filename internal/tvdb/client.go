@@ -204,9 +204,23 @@ func NewSource(cacheDir string, settings func() (key, language string)) *Client 
 
 // NewConfigSource resolves key provenance with the key on every request.
 func NewConfigSource(cacheDir string, settings func() (savedKey, language string)) *Client {
-	c := NewSource(cacheDir, settings)
+	return NewSwitchableSource(cacheDir, func() (string, string, bool) {
+		saved, language := settings()
+		return saved, language, true
+	})
+}
+
+// NewSwitchableSource supports pausing the source while retaining its key.
+func NewSwitchableSource(cacheDir string, settings func() (savedKey, language string, enabled bool)) *Client {
+	c := NewSource(cacheDir, func() (string, string) {
+		key, language, _ := settings()
+		return key, language
+	})
 	c.resolve = func() (string, bool) {
-		saved, _ := settings()
+		saved, _, enabled := settings()
+		if !enabled && EnvKey() == "" {
+			return "", false
+		}
 		return ResolveCredential(saved)
 	}
 	return c

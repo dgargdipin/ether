@@ -198,7 +198,7 @@ func (m *DeviceManager) complete(ctx context.Context, user int64, claim string, 
 	if n != 1 {
 		return "", ErrNoPending
 	}
-	res, err = tx.ExecContext(ctx, `INSERT INTO simkl_tokens(user_id,client_id,access_token,refresh_token,expires_at) VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET client_id=excluded.client_id,access_token=excluded.access_token,refresh_token=excluded.refresh_token,expires_at=excluded.expires_at,snapshot='',backoff_until=0,next_post=0,last_warning='' WHERE simkl_tokens.lease_until<?`, user, token.ClientID, a, r, now.Add(time.Duration(token.ExpiresIn)*time.Second).Unix(), now.UnixMilli())
+	res, err = tx.ExecContext(ctx, `INSERT INTO simkl_tokens(user_id,client_id,access_token,refresh_token,expires_at) VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET client_id=excluded.client_id,access_token=excluded.access_token,refresh_token=excluded.refresh_token,expires_at=excluded.expires_at,snapshot='',next_import=0,backoff_until=0,next_post=0,last_warning='' WHERE simkl_tokens.lease_until<?`, user, token.ClientID, a, r, now.Add(time.Duration(token.ExpiresIn)*time.Second).Unix(), now.UnixMilli())
 	if err != nil {
 		return "", err
 	}

@@ -39,10 +39,15 @@ func (m *Manager) FeedSources() []core.ReleaseFeed {
 		c.capsMu.Unlock()
 		anime := animeOnly(cfg, caps)
 		categories := supportedCategories(recentCategories(cfg), caps)
+		feedLimit := maxDailyFeedHits
+		if cfg.UnlimitedDailyLimit {
+			feedLimit = 0
+		}
 		f := core.ReleaseFeed{
 			ID: c.indexerID(), Name: c.Name(), Generation: hex.EncodeToString(sum[:]), Protocol: cfg.Protocol,
 			Categories: categories, Supported: hasRecentFeed(cfg) && !anime && len(categories) > 0,
-			DailyLimit: c.DailyAPILimit(), PageMax: page, DailyFeedLimit: maxDailyFeedHits,
+			DailyLimit: c.DailyAPILimit(), UnlimitedDailyLimit: cfg.UnlimitedDailyLimit,
+			PageMax: page, DailyFeedLimit: feedLimit,
 			SinglePage: cfg.UsesBackend(), AnimeOnly: anime,
 		}
 		if !f.Supported {

@@ -47,6 +47,7 @@ type Source struct {
 	Palettes         *PaletteCache
 	Now              func() time.Time
 	Variants         func(*core.Title, string) (*frontend.ArtworkImages, bool)
+	CachedVariants   func(*core.Title, string) (*frontend.ArtworkImages, bool)
 	Metadata         func(context.Context, frontend.ArtworkRequest, frontend.Image) frontend.Image
 	meta             *MetadataQueue
 	VirtualSeason    func(context.Context, *core.User, core.RatingKey) (*core.Title, error)
@@ -171,7 +172,7 @@ type frontendArtworkEntry struct {
 	remotePath                    string
 	immutable                     bool
 	channel                       bool
-	programmePath                 string
+	programmePath, programmeTitle string
 	channelLogo                   string
 	channelSourceID               string
 	channelNumber, channelName    string
@@ -354,6 +355,10 @@ func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]fro
 	var entries []frontendArtworkEntry
 	posterGen := a.PosterGeneration()
 	primaryOnly := frontend.PrimaryArtworkOnly(ctx)
+	variantsFor := a.Variants
+	if frontend.StoredArtwork(ctx) {
+		variantsFor = a.CachedVariants
+	}
 	var haveKind map[string]bool
 	if primaryOnly {
 		haveKind = map[string]bool{}
@@ -414,8 +419,8 @@ func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]fro
 		if a.LandscapeThumb && item.kind == frontend.ImageThumb {
 			if title != nil {
 				path := title.BackdropPath
-				if a.Variants != nil {
-					if variants, ready := a.Variants(title, req.Device.Language); ready && variants != nil {
+				if variantsFor != nil {
+					if variants, ready := variantsFor(title, req.Device.Language); ready && variants != nil {
 						for _, file := range variants.Backdrops {
 							if !validRemoteArtwork(file.FilePath) || file.Width <= file.Height {
 								continue
@@ -478,7 +483,7 @@ func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]fro
 		} else if validRemoteArtwork(title.StillPath) {
 			add(frontend.ImageStill, "still\x00"+title.StillPath, frontendArtworkEntry{remotePath: title.StillPath})
 		}
-		if virtualSeason == nil && a.Variants != nil {
+		if virtualSeason == nil && variantsFor != nil {
 			needVariants := !primaryOnly
 			if primaryOnly {
 				for _, k := range []string{frontend.ImagePoster, frontend.ImageBackdrop, frontend.ImageLogo, frontend.ImageStill} {
@@ -489,7 +494,7 @@ func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]fro
 				}
 			}
 			if needVariants {
-				variants, ready := a.Variants(title, req.Device.Language)
+				variants, ready := variantsFor(title, req.Device.Language)
 				if ready && variants != nil {
 					for _, group := range []struct {
 						kind  string

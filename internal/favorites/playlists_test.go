@@ -3,6 +3,7 @@ package favorites
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -384,5 +385,40 @@ func TestFavoritesPlaylistsEditPlaylist(t *testing.T) {
 	updatedFav, err := wrapper.EditPlaylist(ctx, 1, fav.Key, core.PlaylistEdit{Title: &favTitle})
 	if err != nil || updatedFav.Title != "My Favs" || len(updatedFav.Items) != 1 || updatedFav.Items[0] != core.MovieKey(20) {
 		t.Fatalf("favorites EditPlaylist = %+v %v", updatedFav, err)
+	}
+}
+
+// Artwork reads can run without a request memo and must still share the
+// Favorites marker lookup, even when the viewer has no marked playlist.
+func TestPlaylistArtworkBoundsMissingMarkerReads(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	base := state.New(db, state.Options{}).Playlists()
+	playlists := &Playlists{Base: base, Marked: base.(core.MarkedPlaylists)}
+	movie := core.MovieKey(1)
+	var keys []core.RatingKey
+	for range 11 {
+		pl, err := playlists.Create(ctx, 1, "Playlist", []core.RatingKey{movie})
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, pl.Key)
+	}
+
+	measured, stats := store.WithQueryStats(ctx)
+	page, _, err := playlists.PreparePlaylistArtwork(measured, 1, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		items, err := playlists.PlaylistItemKeys(page, 1, key, 0, playlistArtworkHeadLimit)
+		if err != nil || len(items) != 1 || items[0] != movie {
+			t.Fatalf("playlist %v artwork members = %v, %v", key, items, err)
+		}
+	}
+	for _, stmt := range stats.Statements() {
+		if strings.Contains(stmt.SQL, "FROM state_playlist_markers") && stmt.Count > 1 {
+			t.Errorf("artwork page performed %d Favorites marker reads, want at most one", stmt.Count)
+		}
 	}
 }

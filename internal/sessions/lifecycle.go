@@ -21,8 +21,22 @@ func newPlaybackLifecycle() *playbackLifecycle {
 	return &playbackLifecycle{gates: make(map[string]*playbackGate)}
 }
 func (l *playbackLifecycle) acquire(ctx context.Context, key string) (func(), error) {
+	return l.acquireMode(ctx, key, true)
+}
+
+// TryAcquire takes an idle gate without joining its waiters.
+func (l *playbackLifecycle) TryAcquire(key string) (func(), bool) {
+	unlock, _ := l.acquireMode(context.Background(), key, false)
+	return unlock, unlock != nil
+}
+
+func (l *playbackLifecycle) acquireMode(ctx context.Context, key string, wait bool) (func(), error) {
 	l.mu.Lock()
 	g := l.gates[key]
+	if !wait && g != nil {
+		l.mu.Unlock()
+		return nil, nil
+	}
 	if g == nil {
 		g = &playbackGate{token: make(chan struct{}, 1)}
 		g.token <- struct{}{}

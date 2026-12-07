@@ -99,3 +99,16 @@ func PrimaryArtworkOnly(ctx context.Context) bool {
 	only, _ := ctx.Value(primaryArtworkOnlyKey{}).(bool)
 	return only
 }
+
+// WithStoredArtwork uses existing artwork variants and image metadata without
+// scheduling an upstream read or a hash job.
+func WithStoredArtwork(ctx context.Context) context.Context {
+	return context.WithValue(ctx, storedArtworkKey{}, true)
+}
+
+type storedArtworkKey struct{}
+
+func StoredArtwork(ctx context.Context) bool {
+	stored, _ := ctx.Value(storedArtworkKey{}).(bool)
+	return stored
+}

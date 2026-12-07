@@ -22,6 +22,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	clientcaps "github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
@@ -94,6 +95,9 @@ func playbackMessage(err error) string {
 	if msg := frontend.PlaybackSourceProblemText(err); msg != "" {
 		return msg
 	}
+	if errors.Is(err, frontend.ErrVersionUnavailable) {
+		return "This version isn't available right now. Pick another version."
+	}
 	var bedtime *frontend.ErrBedtime
 	if errors.As(err, &bedtime) {
 		return bedtime.Error()
@@ -156,6 +160,8 @@ func (s *Server) writeStartErr(w http.ResponseWriter, r *http.Request, pr *Reque
 	status := http.StatusBadRequest
 	w.Header().Del("Retry-After")
 	switch {
+	case errors.Is(err, frontend.ErrVersionUnavailable):
+		status = http.StatusConflict
 	case errors.Is(err, frontend.ErrNotFound), errors.Is(err, frontend.ErrNotAvailable):
 		status = http.StatusNotFound
 	case errors.Is(err, frontend.ErrUnauthorized):
@@ -471,6 +477,12 @@ func (p playRequest) normalizedSettings() playRequest {
 // subsequent starts). Quality limits from the query are also in opts. Keep the
 // original options since prepare adds owner limits and track preferences.
 func (p playRequest) sameSettings(other playRequest) bool {
+	// A saved decision cannot outlive a device edit or a changed declaration
+	// for an edited device. Omitted loader fields are inherited before this check.
+	if (p.caps.OwnerPlayback.Active() || other.caps.OwnerPlayback.Active()) &&
+		(!reflect.DeepEqual(p.caps, other.caps) || p.client != other.client) {
+		return false
+	}
 	p, other = p.normalizedSettings(), other.normalizedSettings()
 	// The burn option is compared in opts. Of the remaining modes, only
 	// none changes what the encoder delivers.
@@ -478,6 +490,28 @@ func (p playRequest) sameSettings(other playRequest) bool {
 		p.subtitles, other.subtitles = "", ""
 	}
 	return reflect.DeepEqual(p, other)
+}
+
+// sameHLSStartSettings accepts a loader declining direct play when the
+// admitted decision already requires HLS remux. All other controls still
+// have to match, including the right to direct-stream and the chosen tracks.
+func (p playRequest) sameHLSStartSettings(expected playRequest, entry *transcodeEntry, pr *Request, rebound bool) bool {
+	if entry != nil && entry.decision.Kind == frontend.DecisionRemux &&
+		p.protocol == "hls" && !p.opts.DirectPlay && expected.opts.DirectPlay && p.opts.DirectStream &&
+		!p.caps.OwnerPlayback.Active() && reflect.DeepEqual(p.sourceSelectionCaps(), expected.sourceSelectionCaps()) {
+		// A named profile or profile-extra target can apply constraints only
+		// after the loader declines Direct Play. Honor those restrictions.
+		_, namedProfile := deviceProfile(pr)
+		if !entry.opts.DirectPlay || (!namedProfile && pr.ProfileExtra == "") {
+			proposed := expected
+			proposed.opts.DirectPlay = false
+			return p.sameReboundSettings(proposed)
+		}
+	}
+	if rebound {
+		return p.sameReboundSettings(expected)
+	}
+	return p.sameSettings(expected)
 }
 
 // sameReboundSettings applies the stricter match needed when a start uses a
@@ -592,7 +626,8 @@ func mergeSessionProfile(pr *Request, entry *transcodeEntry) *Request {
 	cp.Platform = cmp.Or(cp.Platform, rc.platform, entry.caps.Platform)
 	cp.PlatformVersion = cmp.Or(cp.PlatformVersion, rc.platformVersion)
 	cp.Device = cmp.Or(cp.Device, rc.device, entry.caps.Device)
-	cp.Model = cmp.Or(cp.Model, rc.model)
+	cp.DeviceName = cmp.Or(cp.DeviceName, entry.caps.DeviceName)
+	cp.Model = cmp.Or(cp.Model, rc.model, entry.caps.Model)
 	cp.ProfileName = cmp.Or(cp.ProfileName, rc.profileName)
 	cp.ProfileExtra = cmp.Or(cp.ProfileExtra, rc.profileExtra)
 	cp.ClientCapabilities = cmp.Or(cp.ClientCapabilities, rc.clientCapabilities)
@@ -698,7 +733,7 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 		}
 	}
 	caps := s.clientCapsForKey(capsPR, key)
-	if s.dvBaseOnly(capsPR, key) {
+	if !(caps.DolbyVision && (caps.OwnerPlayback.DV || caps.OwnerPlayback.DVProfiles)) && s.dvBaseOnly(capsPR, key) {
 		caps.DolbyVisionBaseOnly = true // this start stalled in Dolby Vision
 	}
 	if s.segmentedSurroundOff(capsPR) {
@@ -963,6 +998,20 @@ func (p *playRequest) sourceSelectionCaps() frontend.ClientCaps {
 		caps.MaxHeightSource = p.sourceLimits.MaxHeightSource
 		caps.MaxBitrateKbps = p.sourceLimits.MaxBitrateKbps
 		caps.DefaultRemoteBitrate = p.sourceLimits.DefaultRemoteBitrate
+	}
+	// Mobile quality presets shape delivery from the preferred source within
+	// its device ceiling. Keep owner bitrate policy and copy-only playback.
+	if clientcaps.Mobile(caps) {
+		if caps.NoVideoTranscode && p.caps.MaxHeight > 0 && (caps.MaxHeight == 0 || p.caps.MaxHeight < caps.MaxHeight) {
+			caps.MaxHeight = p.caps.MaxHeight
+		}
+		if !caps.NoVideoTranscode && !p.ownerBitrateCap {
+			if !caps.OwnerPlayback.Bitrate && caps.QualityRuleMaxBitrateKbps == 0 {
+				caps.MaxBitrateKbps = 0
+				caps.DefaultRemoteBitrate = false
+			}
+			return caps
+		}
 	}
 	// SD delivery caps always shape the encode, never source selection.
 	// A client transcode quality hint (maxVideoBitrate) also never caps
@@ -1341,7 +1390,8 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (*fro
 		requested.sourceRelease = ps.Resolution.Release.ID
 	}
 	next := &transcodeEntry{
-		id: p.sessionID, playID: ps.ID, playbackID: pr.SessionID, userID: pr.User.ID, clientID: pr.ClientID, key: p.key,
+		localOnly: frontend.LocalPlayback(ctx),
+		id:        p.sessionID, playID: ps.ID, playbackID: pr.SessionID, userID: pr.User.ID, clientID: pr.ClientID, key: p.key,
 		requested: requested,
 		decision:  dec, info: ps.Info, subtitle: subtitle, caps: p.caps, opts: p.opts, offset: p.offset, updatedAt: s.now(),
 	}
@@ -1366,6 +1416,13 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), playbackAdmissionTimeout)
 	defer cancel()
 	r = r.WithContext(ctx)
+	phase := "request"
+	var key frontend.RatingKey
+	defer func() {
+		if err := ctx.Err(); err != nil {
+			s.log.Warn("decision interrupted", "key", key, "phase", phase, "err", err)
+		}
+	}()
 	if s.refuseCapability(w, r) {
 		return
 	}
@@ -1377,6 +1434,7 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 	}
 	pr := FromContext(ctx)
 	if arm, err := s.parsePlayRequest(r); err == nil {
+		key = arm.key
 		owner := decisionOwner(pr)
 		owner.Generation = arm.sessionID
 		s.decisionArms.Arm(owner, arm.key)
@@ -1387,6 +1445,7 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 	}
 	// A slow source search must not hold the owner gates (timeline and stop
 	// share them) or outlast the client's request timeout.
+	phase = "source wait"
 	preparedCtx, t, err := s.awaitSource(ctx, r, pr)
 	if playbackAdmissionInterrupted(w, r, ctx) {
 		return
@@ -1405,6 +1464,7 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx = preparedCtx
 	r = r.WithContext(ctx)
+	phase = "owner gate"
 	unlockOwner, locked := s.lockPlaybackRequest(w, r)
 	if !locked {
 		if pr.User != nil {
@@ -1423,6 +1483,7 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusBadRequest)
 		return
 	}
+	phase = "encoder gate"
 	unlockEncoder, lockErr := s.lockEncoder(ctx, p.sessionID)
 	if lockErr != nil {
 		playbackAdmissionInterrupted(w, r, ctx)
@@ -1430,6 +1491,7 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 	}
 	defer unlockEncoder()
 
+	phase = "admission"
 	t, ps, dec, err := s.prepare(ctx, pr, &p)
 	if playbackAdmissionInterrupted(w, r, ctx) {
 		return
@@ -1459,6 +1521,7 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		s.write(w, r, s.decisionError(ctx, pr, t, err, p))
 		return
 	}
+	phase = "response rendering"
 	renderStarted := time.Now()
 	mc := s.decisionContainer(ctx, pr, t, ps, dec, p)
 	renderTime := time.Since(renderStarted)
@@ -1567,7 +1630,11 @@ func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request) 
 	if !strings.HasSuffix(r.URL.Path, "/decision") {
 		endpoint = "start"
 	}
-	source, err := pw.PrepareWithin(p.sourceDecisionContext(ctx), decisionSourceWait, pr.User, p.key, p.sourceSelectionCaps(), release, exact)
+	sourceCtx, caps := p.sourceDecisionContext(ctx), p.sourceSelectionCaps()
+	source, err := pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, caps, release, exact)
+	if exact && ctx.Err() == nil && versionSourceUnavailable(err) {
+		source, err = pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, caps, "", false)
+	}
 	if err != nil {
 		s.log.Debug("Plex source wait failed", "key", p.key, "session", p.sessionID, "endpoint", endpoint, "duration", time.Since(start), "err", err)
 		return ctx, t, err
@@ -2282,10 +2349,7 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 	if reboundPrior {
 		expected.sessionID = p.sessionID
 	}
-	settingsMatch := p.sameSettings(expected)
-	if reboundPrior {
-		settingsMatch = p.sameReboundSettings(expected)
-	}
+	settingsMatch := p.sameHLSStartSettings(expected, entry, startPR, reboundPrior)
 	if !ok || ps == nil || !settingsMatch {
 		var diff []string
 		if ok && entry != nil {
@@ -2295,7 +2359,12 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 				diff = p.settingsDiff(expected)
 			}
 		}
-		s.log.Info("start re-preparing", "key", p.key, "session", p.sessionID, "hasEntry", ok, "hasSession", ps != nil, "reboundPrior", reboundPrior, "diff", diff)
+		s.log.Info("start re-preparing", "key", p.key, "session", p.sessionID, "hasEntry", ok, "hasSession", ps != nil, "reboundPrior", reboundPrior, "diff", diff,
+			"directPlay", p.opts.DirectPlay, "priorDirectPlay", expected.opts.DirectPlay,
+			"directStream", p.opts.DirectStream, "priorDirectStream", expected.opts.DirectStream,
+			"maxBitrateKbps", p.opts.MaxBitrateKbps, "priorMaxBitrateKbps", expected.opts.MaxBitrateKbps,
+			"maxHeight", p.opts.MaxHeight, "priorMaxHeight", expected.opts.MaxHeight,
+			"burnSubtitles", p.opts.BurnSubtitles, "priorBurnSubtitles", expected.opts.BurnSubtitles)
 		// A client can change quality or tracks in start itself, without a
 		// preceding decision request. Reapply the normal policy and decision
 		// path before deciding whether a running encoder can be reused.
@@ -2322,10 +2391,9 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		entry.decision = dec
 		startPR = mergeSessionProfile(pr, entry)
 	}
-	cancel()
-	ctx = r.Context()
 	s.playbackOwners.Bind(pr.User.ID, pr.ClientID, p.key, pr.SessionID, ps.ID, true, s.now())
 	preserveStartIdentity(entry, pr, priorEntry)
+	entry.localOnly = entry.localOnly || frontend.LocalPlayback(ctx)
 	s.transcodes.put(entry)
 
 	dec := frontend.HLSDecision(entry.decision, p.opts.DirectPlay, func() frontend.Decision {
@@ -2377,7 +2445,12 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 			s.writeMasterPlaylist(w, r, p.sessionID, existing, ps.Info, dec)
 			return
 		}
-		s.stopPlexHLS(p.sessionID)
+		if err := s.retirePlexHLSForRestart(ctx, p.sessionID, existing); err != nil {
+			if !playbackAdmissionInterrupted(w, r, ctx) {
+				s.writeStartErr(w, r, pr, err)
+			}
+			return
+		}
 	}
 	var resumeHint time.Duration
 	if dec.VideoCopy {
@@ -2413,6 +2486,10 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		SegmentDuration:     segmentDuration,
 		Continuous:          segmentDuration > 0 || rokuCopyNeedsContinuousHLS(startPR, dec),
 	})
+	if err != nil && playbackAdmissionInterrupted(w, r, ctx) {
+		s.log.Warn("HLS start interrupted", "key", p.key, "session", p.sessionID, "phase", "encoder start", "err", ctx.Err())
+		return
+	}
 	if err != nil {
 		s.writeStartErr(w, r, pr, err)
 		return
@@ -2481,22 +2558,22 @@ func (s *Server) writeMasterPlaylist(w http.ResponseWriter, r *http.Request, ses
 		http.Error(w, "playback unavailable", 503)
 		return
 	}
+	if t, ok := hs.(frontend.HLSPlaylistToucher); ok {
+		t.TouchPlaylist()
+	}
 	entry, _ := s.transcodes.get(sessionID)
 	subtitleTags, subtitleGroup := s.textRenditionTags(r, sessionID, hs, entry, info, dec)
-	// A ladder-capable session advertises every rung; the client's native
-	// ABR (AVPlayer, hls.js) steps between them and the session starts a
-	// rung's encoder lazily on its first segment request. The primary
-	// rung keeps the historic "base" URI.
+	// The master lists only rungs the client can switch between. The media
+	// routes still serve every session rung and start its encoder on demand.
 	baseBandwidth := 0
-	if ls, ok := hs.(frontend.HLSLadderSession); ok {
-		rungs := ls.Rungs()
+	if rungs := frontend.HLSMasterRungs(hs); len(rungs) > 0 {
 		if singleRungHLSClient(r, entry, dec) && len(rungs) > 1 {
 			rungs = rungs[:1]
 		}
-		if len(rungs) == 1 {
+		if len(rungs) == 1 && rungs[0].ID == "base" {
 			baseBandwidth = rungs[0].Bandwidth
 		}
-		if len(rungs) > 1 {
+		if len(rungs) > 1 || rungs[0].ID != "base" {
 			var b strings.Builder
 			b.WriteString("#EXTM3U\n" + subtitleTags)
 			for _, rg := range rungs {
@@ -2639,6 +2716,8 @@ func (s *Server) handleTranscodeSession(w http.ResponseWriter, r *http.Request) 
 					writeHTTPError(w, http.StatusNotFound)
 					return
 				}
+				w, finish := s.trackTranscodeResponse(w, r, id)
+				defer finish()
 				cw := s.newCountWriter(w, r)
 				ls.ServeRungSegment(cw, r, rungID, n)
 				cw.finish()
@@ -2655,9 +2734,19 @@ func (s *Server) handleTranscodeSession(w http.ResponseWriter, r *http.Request) 
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
+	w, finish := s.trackTranscodeResponse(w, r, id)
+	defer finish()
 	cw := s.newCountWriter(w, r)
 	hs.ServeSegment(cw, r, n)
 	cw.finish()
+}
+
+// trackTranscodeResponse links the public encoder ID to its source play.
+func (s *Server) trackTranscodeResponse(w http.ResponseWriter, r *http.Request, id string) (http.ResponseWriter, func()) {
+	if entry, ok := s.transcodes.get(id); ok {
+		return frontend.TrackEncodedResponse(w, r, s.playback(), entry.playID)
+	}
+	return w, func() {}
 }
 
 // segmentNumber extracts the segment index from names like "00012.ts",
@@ -3640,7 +3729,23 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unlockOwner()
-	source := s.plexSources().Part(pr.User.ID, pr.ClientID, key, releaseID)
+	ik := s.playIdentityFor(pr, key)
+	partRelease := frontend.ExactVersionRelease(releaseID, frontend.ReleaseVariant{})
+	if frontend.IsExplicitVersionSlotSelector(releaseID) {
+		offer, _ := s.issuedVersion(ik, releaseID)
+		partRelease = frontend.ExactVersionRelease(releaseID, offer)
+	}
+	// A decision can admit a replacement for this Part. Keep subsequent
+	// reads on that same source, including range requests.
+	if releaseID != "" && !download {
+		if admitted, ok := s.playIDs.admittedPartRelease(ik, id); ok {
+			partRelease = admitted
+		}
+	}
+	source := s.plexSources().Part(pr.User.ID, pr.ClientID, key, partRelease)
+	if partRelease == "" && !frontend.IsAutoVersionSelector(releaseID) {
+		source.Matches, source.AnonymousContinuation = false, false
+	}
 	ps, ok := source.Session, source.Matches
 	live, anonymousContinuation := source.PreviousID, source.AnonymousContinuation
 	if anonymousContinuation {
@@ -3685,7 +3790,7 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 		}
 		s.observeClientAdmission(pr, caps)
 		// A restart after a track change keeps the release being watched.
-		ps, err = s.prepareIssuedVersion(ctx, pr, key, caps, releaseID, s.selections.get(pr.User.ID, int64(key)).audioStream)
+		ps, err = s.prepareIssuedVersion(ctx, pr, key, caps, releaseID, s.selections.get(pr.User.ID, int64(key)).audioStream, !download)
 		if playbackAdmissionInterrupted(w, r, ctx) {
 			return
 		}
@@ -3694,8 +3799,6 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 			s.writePartErr(w, r, pr, err)
 			return
 		}
-		// The picked version fell back: the playback kept the session that
-		// already plays the automatic choice, so this read continues it.
 		ok = live != "" && ps.ID == live
 		if !ok {
 			s.observePlaybackDecision(ctx, pr, &playRequest{key: key, caps: caps, partReleaseID: releaseID, requestedPart: id}, ps)
@@ -3814,7 +3917,7 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 // Part acquisition failures distinguish an absent provider file from a failed
 // upstream transport; the conversion start routes retain their own contract.
 func (s *Server) writePartErr(w http.ResponseWriter, r *http.Request, pr *Request, err error) {
-	if errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, frontend.ErrUnauthorized) || errors.Is(err, frontend.ErrStreamLimit) || errors.Is(err, frontend.ErrPrepareSlow) || errors.Is(err, frontend.ErrPreparing) || errors.Is(err, frontend.ErrDownloadQueued) || errors.Is(err, frontend.ErrJobsBusy) || errors.Is(err, frontend.ErrArchiveUnstreamable) || errors.As(err, new(*frontend.IndexersPausedError)) {
+	if errors.Is(err, frontend.ErrVersionUnavailable) || errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, frontend.ErrUnauthorized) || errors.Is(err, frontend.ErrStreamLimit) || errors.Is(err, frontend.ErrPrepareSlow) || errors.Is(err, frontend.ErrPreparing) || errors.Is(err, frontend.ErrDownloadQueued) || errors.Is(err, frontend.ErrJobsBusy) || errors.Is(err, frontend.ErrArchiveUnstreamable) || errors.As(err, new(*frontend.IndexersPausedError)) {
 		s.writeStartErr(w, r, pr, err)
 		return
 	}

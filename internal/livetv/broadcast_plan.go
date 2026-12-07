@@ -94,7 +94,7 @@ func (p *scheduleBroadcastPlanner) startPlanner(parent context.Context) {
 	} else {
 		// Seed the actual broadcast pod, including title moments, before the
 		// encoder can publish. Guide rows alone omit these opening elements.
-		p.window = p.s.broadcastSchedule(p.workerCtx, p.s.plannedChannel(p.s.graphicsChannel(c)), now, now.Add(12*time.Minute), true)
+		p.window = p.s.snapshotBroadcastSchedule(p.workerCtx, c, now, now.Add(12*time.Minute), true)
 	}
 	go p.planWorker()
 }
@@ -106,8 +106,7 @@ func (p *scheduleBroadcastPlanner) planWorker() {
 		case <-p.workerCtx.Done():
 			return
 		case now := <-p.requests:
-			c := p.s.graphicsChannel(p.channel)
-			c = p.s.personalChannel(p.workerCtx, c, &p.user)
+			c := p.s.personalChannel(p.workerCtx, p.channel, &p.user)
 			var ps []Programme
 			if c.Personal != nil {
 				ps, _ = p.s.programmes(p.workerCtx, c, now, now.Add(12*time.Minute))
@@ -115,10 +114,12 @@ func (p *scheduleBroadcastPlanner) planWorker() {
 					ps = append([]Programme{welcome}, ps...)
 				}
 			} else {
-				ps = p.s.broadcastSchedule(p.workerCtx, p.s.plannedChannel(c), now, now.Add(12*time.Minute), true)
+				ps = p.s.snapshotBroadcastSchedule(p.workerCtx, c, now, now.Add(12*time.Minute), true)
 			}
 			for i := range ps {
-				ps[i].policyTag = p.s.programmePolicy(p.workerCtx, ps[i])
+				if ps[i].policyTag == nil {
+					ps[i].policyTag = p.s.programmePolicy(p.workerCtx, ps[i])
+				}
 			}
 			p.mu.Lock()
 			p.window = ps

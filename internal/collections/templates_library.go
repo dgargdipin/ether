@@ -8,16 +8,19 @@ import (
 )
 
 // Library templates are the facet collections Ether used to create on every
-// install (one per film genre and TV network). A fresh install now creates
-// none; the owner adds them from these templates or their bundles. Each is a
-// local catalogue facet, so it builds from the facet index without TMDB.
+// install (one per film genre and TV network), plus TV genres and film studios.
+// A fresh install creates none; the owner adds them from these templates or
+// their bundles. Each is a local catalogue facet, so it builds from the facet
+// index without TMDB.
 
 var (
-	catGenres   = extend.T("Genres").Source
-	catNetworks = extend.T("TV networks").Source
-	catStudios  = extend.T("Studios").Source
+	catMovieGenres = extend.T("Movie genres").Source
+	catTVGenres    = extend.T("TV genres").Source
+	catNetworks    = extend.T("TV networks").Source
+	catStudios     = extend.T("Movie studios").Source
 
 	descGenre   = extend.T("Every film in this genre from your catalogue, most popular first.").Source
+	descTVGenre = extend.T("Every series in this genre from your catalogue, most popular first.").Source
 	descNetwork = extend.T("Every series from this network in your catalogue, most popular first.").Source
 	descStudio  = extend.T("Every film from this studio in your catalogue, most popular first.").Source
 )
@@ -36,7 +39,11 @@ func facetTpl(name, media, field string, values ...string) core.CollectionSpec {
 }
 
 func genreDef(id, name, genre string) templateDef {
-	return templateDef{"genre-movie-" + id, name, descGenre, catGenres, facetTpl(name, MediaMovie, "genre", genre)}
+	return templateDef{"genre-movie-" + id, name, descGenre, catMovieGenres, facetTpl(name, MediaMovie, "genre", genre)}
+}
+
+func tvGenreDef(id, name string, genres ...string) templateDef {
+	return templateDef{"genre-tv-" + id, name, descTVGenre, catTVGenres, facetTpl(name, MediaShow, "genre", genres...)}
 }
 
 func networkDef(id, name string, values ...string) templateDef {
@@ -67,6 +74,23 @@ var libraryTemplateDefs = []templateDef{
 	genreDef("thriller", extend.T("Thrillers").Source, "Thriller"),
 	genreDef("war", extend.T("War Movies").Source, "War"),
 	genreDef("western", extend.T("Westerns").Source, "Western"),
+
+	tvGenreDef("action-adventure", extend.T("Action & Adventure Series").Source, "Action & Adventure"),
+	tvGenreDef("animation", extend.T("Animated Series").Source, "Animation"),
+	tvGenreDef("comedy", extend.T("Comedy Series").Source, "Comedy"),
+	tvGenreDef("crime", extend.T("Crime Series").Source, "Crime"),
+	tvGenreDef("documentary", extend.T("Documentary Series").Source, "Documentary"),
+	tvGenreDef("drama", extend.T("Drama Series").Source, "Drama"),
+	tvGenreDef("family", extend.T("Family Series").Source, "Family"),
+	tvGenreDef("kids", extend.T("Kids Series").Source, "Kids"),
+	tvGenreDef("mystery", extend.T("Mystery Series").Source, "Mystery"),
+	tvGenreDef("news", extend.T("News & Current Affairs").Source, "News"),
+	tvGenreDef("reality", extend.T("Reality TV").Source, "Reality"),
+	tvGenreDef("sci-fi-fantasy", extend.T("Sci-Fi & Fantasy Series").Source, "Sci-Fi & Fantasy"),
+	tvGenreDef("soap", extend.T("Soap Operas").Source, "Soap"),
+	tvGenreDef("talk", extend.T("Talk Shows").Source, "Talk"),
+	tvGenreDef("war-politics", extend.T("War & Politics Series").Source, "War & Politics"),
+	tvGenreDef("western", extend.T("Western Series").Source, "Western"),
 
 	networkDef("hbo", extend.T("HBO").Source, "HBO"),
 	networkDef("netflix", extend.T("Netflix").Source, "Netflix"),
@@ -130,6 +154,9 @@ func init() {
 		{ID: "movie-genres", Name: extend.T("Movie genres").Source, Category: library,
 			Description: extend.T("One collection per film genre, from Action to Westerns, built from your own catalogue.").Source,
 			TemplateIDs: libraryTemplateIDs("genre-movie-")},
+		{ID: "tv-genres", Name: extend.T("TV genres").Source, Category: library,
+			Description: extend.T("One collection per TV genre, from Action & Adventure to Westerns, built from your own catalogue.").Source,
+			TemplateIDs: libraryTemplateIDs("genre-tv-")},
 		{ID: "tv-networks", Name: extend.T("TV networks").Source, Category: library,
 			Description: extend.T("One collection per major TV network and streaming service, such as HBO, Netflix and the BBC.").Source,
 			TemplateIDs: libraryTemplateIDs("network-")},

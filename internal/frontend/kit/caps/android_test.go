@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 func TestAndroidRealProfiles(t *testing.T) {
@@ -85,4 +87,46 @@ func TestAndroidRealProfiles(t *testing.T) {
 		}
 	})
 
+}
+
+func TestAndroidSourceCeilingFromDecoderAndDevice(t *testing.T) {
+	profile := DeviceProfile{
+		MaxStreamingBitrate: 2_000_000,
+		DirectPlayProfiles:  []DirectPlayProfile{{Type: "Video", Container: "mkv", VideoCodec: "h264,hevc"}},
+		CodecProfiles: []CodecProfile{
+			{Type: "Video", Codec: "h264", Conditions: []ProfileCondition{{Property: "VideoLevel", Condition: "LessThanEqual", Value: "42"}}},
+			{Type: "Video", Codec: "hevc", Conditions: []ProfileCondition{{Property: "VideoRangeType", Condition: "EqualsAny", Value: "SDR|HDR10"}}},
+		},
+	}
+	for _, protocol := range []core.Protocol{"emby", "jellyfin", "silo", "vela"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			device := DeviceInfo{Protocol: protocol, Product: "Player", Platform: "Android"}
+			for _, tc := range []struct {
+				name string
+				p    DeviceProfile
+				h, w int
+			}{
+				{"unreported", DeviceProfile{}, 0, 1080},
+				{"unbounded HEVC alongside HD H264", profile, 0, 2160},
+				{"device declares HD", profile, 1080, 1080},
+				{"device declares UHD", DeviceProfile{}, 2160, 2160},
+			} {
+				device.MaxHeight = tc.h
+				got, err := (Builder{}).Build(context.Background(), device, tc.p, nil, "")
+				if err != nil || got.MaxHeight != tc.w || (tc.h > 0 && !got.ExplicitMaxHeight) {
+					t.Fatalf("%s: height=%d explicit=%v err=%v", tc.name, got.MaxHeight, got.ExplicitMaxHeight, err)
+				}
+				if tc.p.MaxStreamingBitrate > 0 && (!got.HDR10 || got.MaxBitrateKbps != 2000) {
+					t.Fatalf("%s: HDR or delivery cap lost: %+v", tc.name, got)
+				}
+			}
+			hd := profile
+			hd.CodecProfiles = append(hd.CodecProfiles, CodecProfile{Type: "Video", Codec: "hevc", Conditions: []ProfileCondition{{Property: "VideoLevel", Condition: "LessThanEqual", Value: "120"}}})
+			device.MaxHeight = 0
+			got, err := (Builder{}).Build(context.Background(), device, hd, nil, "")
+			if err != nil || got.MaxHeight != 1080 || !got.ExplicitMaxHeight {
+				t.Fatalf("HD decoder limit: height=%d explicit=%v err=%v", got.MaxHeight, got.ExplicitMaxHeight, err)
+			}
+		})
+	}
 }

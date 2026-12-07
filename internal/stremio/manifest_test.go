@@ -10,6 +10,29 @@ import (
 	"testing"
 )
 
+func TestMetaPreviewRefAIOMetadataAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, imdb string
+		tmdb, tvdb       int64
+	}{
+		{"IMDb resource ID", `{"id":"tt16995302","_imdbId":"tt123","_tmdbId":"1137888","_tvdbId":362654}`, "tt16995302", 1137888, 362654},
+		{"MAL resource ID", `{"id":"mal:5114","_imdbId":"tt1355642","_tmdbId":31911,"_tvdbId":"85249"}`, "tt1355642", 31911, 85249},
+		{"existing fields take priority", `{"id":"tmdb:550","tmdb_id":123,"moviedb_id":44,"_tmdbId":888,"imdbId":"tt0137523","_imdbId":"tt456","tvdb_id":5,"_tvdbId":4}`, "tt0137523", 550, 5},
+		{"MAL ID alone", `{"id":"mal:5114","_tmdbId":null,"_tvdbId":"not a number","_imdbId":"N/A"}`, "", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var item MetaPreview
+			if err := json.Unmarshal([]byte(tc.body), &item); err != nil {
+				t.Fatal(err)
+			}
+			imdb, tmdb, tvdb := item.Ref()
+			if imdb != tc.imdb || tmdb != tc.tmdb || tvdb != tc.tvdb {
+				t.Fatalf("Ref() = (%q, %d, %d), want (%q, %d, %d)", imdb, tmdb, tvdb, tc.imdb, tc.tmdb, tc.tvdb)
+			}
+		})
+	}
+}
+
 func TestNormalizeURL(t *testing.T) {
 	for raw, want := range map[string]string{
 		"https://addon.example/manifest.json":                           "https://addon.example",

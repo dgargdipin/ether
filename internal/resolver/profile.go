@@ -412,6 +412,21 @@ func ApplyClientRulesForTitle(q config.Quality, caps core.ClientCaps, user *core
 	return caps
 }
 
+// mobileAuto reports a phone or tablet streaming playback request.
+func mobileAuto(caps core.ClientCaps) bool {
+	return !caps.Download && caps.BroadcastBitrateKbps <= 0 && clientreg.Mobile(caps)
+}
+
+// mobileSourceCeiling separates source eligibility from the app's output
+// resolution: a phone's requested streaming quality shapes delivery, while
+// sources are held to the device's own ceiling (after owner rules).
+func mobileSourceCeiling(caps core.ClientCaps) int {
+	if !mobileAuto(caps) {
+		return 0
+	}
+	return caps.SourceCompatibilityCaps().MaxHeight
+}
+
 // applyRuleLimits lowers caps to the accumulated rule limits.
 func applyRuleLimits(caps core.ClientCaps, eff *ruleEffect) core.ClientCaps {
 	l := eff.limits
@@ -472,6 +487,7 @@ func applyClientRules(q config.Quality, caps core.ClientCaps, user *core.User, t
 			} else {
 				caps.MaxHeightSource = fmt.Sprintf("quality rule (%s profile)", prof.Name)
 			}
+			caps.DeviceMaxHeight = targetHeight
 			eff.lifted = targetHeight
 		}
 		if caps.MaxHeight >= 2160 && prof.AllowHDR && !caps.ExplicitNoHDR && caps.Protocol != "vela" {
@@ -605,6 +621,9 @@ func decideProfile(q config.Quality, caps core.ClientCaps, user *core.User, targ
 		ceiling, ceilingSource = caps.MaxHeight, caps.MaxHeightSource
 		prof.AllowHDR = prof.AllowHDR && caps.HDR10
 		prof.AllowDolbyVision = prof.AllowDolbyVision && caps.DolbyVision
+	}
+	if mobile := mobileSourceCeiling(caps); mobile > 0 && (ceiling == 0 || mobile < ceiling) {
+		ceiling, ceilingSource = mobile, "mobile device ceiling"
 	}
 	if ceiling > 0 && (prof.MaxHeight == 0 || prof.MaxHeight > ceiling) {
 		prof.MaxHeight = ceiling

@@ -24,7 +24,7 @@ func (s TokenStore) AcquireLease(ctx context.Context, user int64, now time.Time)
 		return "", err
 	}
 	id := hex.EncodeToString(b[:])
-	res, err := s.DB.ExecContext(ctx, `UPDATE simkl_tokens SET lease_id=?,lease_until=? WHERE user_id=? AND lease_until<? AND backoff_until<=?`, id, now.Add(90*time.Second).UnixMilli(), user, now.UnixMilli(), now.UnixMilli())
+	res, err := s.DB.ExecContext(ctx, `UPDATE simkl_tokens SET lease_id=?,lease_until=? WHERE user_id=? AND lease_until<? AND backoff_until<=? AND last_warning<>'auth_revoked'`, id, now.Add(90*time.Second).UnixMilli(), user, now.UnixMilli(), now.UnixMilli())
 	if err != nil {
 		return "", err
 	}

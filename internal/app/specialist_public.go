@@ -37,7 +37,7 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	if a.certs != nil {
 		background.start(func() { a.certs.RunSharedSync(ctx, plextv.DefaultCertSyncInterval) })
 	}
-	cfg := a.cfg.Get()
+	cfg := a.cfg.Read()
 	if cfg.Plex.SecureConnections == "required" && a.certs != nil {
 		info := a.certs.Info()
 		now := time.Now()
@@ -134,10 +134,9 @@ func (a *App) startServerWorkers(ctx context.Context, g *backgroundGroup) {
 	g.start(func() { a.catalog.FinishStartup(ctx) })
 	// Every node that serves search keeps its own long-tail index.
 	g.start(func() { a.catalog.RunTail(ctx) })
-	g.start(func() { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.Run) })
-	g.start(func() { a.cluster.RunAsLeader(ctx, "collection refresh", a.collections.Run) })
+	g.start(func() { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.RunFeatureWorkers) })
 	g.start(func() { a.trakt.Start(ctx) })
-	g.start(func() { a.cluster.RunAsLeader(ctx, "database maintenance", a.maintainDB) })
+	g.start(func() { a.cluster.RunAsLeader(ctx, "scheduled maintenance", a.runMaintenance) })
 	g.start(func() { a.cluster.RunAsLeader(ctx, "poll limiter maintenance", a.maintainPollBuckets) })
 	g.start(func() { a.runFlows(ctx) })
 	g.start(func() { a.runLiveEvents(ctx) })

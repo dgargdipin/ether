@@ -20,18 +20,24 @@ import (
 
 // identity is what makes two Prepare calls the same playback.
 type identity struct {
-	userID         int64
-	clientID       string
-	key            core.RatingKey
-	surface        string
-	variant        string
-	exact          bool
-	discNavigation bool
+	userID           int64
+	clientID         string
+	key              core.RatingKey
+	surface          string
+	variant          string
+	exact            bool
+	staticRead       bool
+	discNavigation   bool
+	automaticVersion bool
+	replacement      bool // staged Auto source while the current delivery is still open
 }
 
 // generation is one opened source of a session. A failover creates a new
 // generation; the old one is retired and closed once in-flight reads end.
 type generation struct {
+	historyRecorded      atomic.Bool
+	historyReason        string
+	historyFailover      bool
 	warmReads            *core.WarmReadWindow
 	prewarmReads         *core.WarmReadWindow
 	backgroundReadBytes  atomic.Int64
@@ -41,6 +47,7 @@ type generation struct {
 	indexedHeader        []byte
 	observation          core.PlaybackSourceObservation
 	reads                pendingSourceReads
+	trialSourceBps       float64      // recorded by candidate admission before selection
 	stallTimes           [3]time.Time // guarded by sess.mu
 	standby              standbyState
 	recovery             recoveryState
@@ -70,6 +77,7 @@ type generation struct {
 	// articleMissing records that a read hit core.ErrArticleMissing.
 	articleMissing     atomic.Bool
 	backgroundFailover atomic.Bool // at most one recovery worker for this source
+	badReadMarked      atomic.Bool // record permanent read failure once per source
 	originalRejected   bool        // guarded by the failover semaphore
 	readFailure        error       // protected by mu; distinguishes transient failover from bad data
 	retryEpoch         uint64
@@ -265,9 +273,14 @@ type session struct {
 	noVideoTranscode      atomic.Int32 // 0=from caps, 1=off, 2=on
 	title                 *core.Title
 	titleName             string
+	qualityOrder          []core.QualityItem
 	profileKey            string // profileKey of the resolving profile
 	originalLanguage      string // catalogue language when this session was selected
 	startedAt             time.Time
+	startupDeadline       time.Time // guarded by mu, survives generation and encoder changes
+	startupReady          bool
+	startupRecovering     bool
+	startupFailed         bool
 	// kindOpen opens a non-catalogue plugin item's bytes (spec §15.1). When
 	// set, the session bypasses resolution/failover and opens this source
 	// directly, then runs the normal probe/decision pipeline.
@@ -354,8 +367,8 @@ type session struct {
 	decisionReason   string
 	deliveryDecision *core.Decision
 
-	// Brokered HTTP counts bytes written to the viewer instead of encoder input.
-	progressiveOutput bool
+	// Encoded responses are metered at the client-facing writer.
+	encodedOutput bool
 
 	// Whether the current decision copies each stream; a remux with
 	// decisionAudioCopy false is transcoding only the audio.
@@ -550,6 +563,7 @@ func (s *session) recordMediaBytes(n int, now time.Time) {
 		return
 	}
 	s.mediaBytes.Add(int64(n))
+	s.rate.add(int64(n), now)
 	s.touchMedia(now)
 }
 
@@ -581,14 +595,6 @@ func (s *session) markDirectPlay() bool {
 	return first
 }
 
-func (s *session) addBytes(n int, now time.Time) {
-	if n <= 0 {
-		return
-	}
-	s.bytes.Add(int64(n))
-	s.rate.add(int64(n), now)
-}
-
 // toSource maps a virtual (client-facing) offset into generation g.
 func (s *session) toSource(g *generation, v int64) int64 {
 	s.mu.Lock()
@@ -598,15 +604,6 @@ func (s *session) toSource(g *generation, v int64) int64 {
 		return v
 	}
 	return MapOffset(v, virtual, g.timeMapSnapshot())
-}
-
-// servedBytesLocked preserves source-byte accounting for transports that
-// do not meter their client output. Caller holds s.mu.
-func (s *session) servedBytesLocked() int64 {
-	if s.progressiveOutput {
-		return s.mediaBytes.Load()
-	}
-	return s.bytes.Load()
 }
 
 func (s *session) snapshot(now time.Time) *core.PlaySession {
@@ -631,7 +628,7 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		DecisionReason:    s.decisionReason,
 		DecisionVideoCopy: s.decisionVideoCopy,
 		DecisionAudioCopy: s.decisionAudioCopy,
-		BytesServed:       s.servedBytesLocked(),
+		BytesServed:       s.mediaBytes.Load(),
 		SpeedBps:          s.rate.rate(now),
 		LastActive:        s.lastActive,
 		ViewerState:       s.viewerState,
@@ -657,7 +654,7 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		ps.Source = g.src
 		ps.Info = g.infoSnapshot()
 		ps.AudioFallback = g.audioFallback
-		ps.SegmentStart = segmentStart(s.title, res.Release, ps.Info.Duration)
+		ps.SegmentStart = segmentStart(s.title, res.Release, g.src, ps.Info.Duration)
 		ps.Origin = sourceOrigin(g.src, res.Release)
 		ps.SourceIndexer = res.Release.Indexer
 	}
@@ -666,7 +663,7 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 
 // sourceOrigin names the service a generation streams from.
 func sourceOrigin(src core.MediaSource, release core.Release) string {
-	if o, ok := src.(core.OriginSource); ok {
+	if o, ok := sharedInner(src).(core.OriginSource); ok {
 		if name := strings.TrimSpace(o.Origin()); name != "" {
 			return name
 		}
@@ -783,17 +780,20 @@ func (r *rateMeter) rate(now time.Time) int64 {
 	return sum / rateWindow
 }
 
-func (g *generation) noteReadFailure(err error) {
+// noteReadFailure reports whether this is the first permanent read failure.
+func (g *generation) noteReadFailure(err error) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	wasPermanent := permanentSourceFailure(g.readFailure)
 	// Keep the strongest evidence for recovery and slot cooldown decisions.
 	if g.readFailure == nil || errors.Is(err, core.ErrOriginalLost) ||
-		(!permanentSourceFailure(g.readFailure) &&
+		(!wasPermanent &&
 			(permanentSourceFailure(err) ||
 				(truncatedSourceFailure(err) && !truncatedSourceFailure(g.readFailure)) ||
 				(errors.Is(err, debrid.ErrRateLimited) && !truncatedSourceFailure(g.readFailure)))) {
 		g.readFailure = err
 	}
+	return !wasPermanent && permanentSourceFailure(err)
 }
 
 func (s *session) setAlternateMeta(versionSelector, qualityFallback string) {

@@ -94,11 +94,11 @@ func (i *instance) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := frontend.WithClientIP(r.Context(), ip)
 	// The device identity stays per install link; the player identity comes
-	// from this request's agent (stremioClient), so a link shared between
+	// from this request's headers, so a link shared between
 	// Stremio Web and a native app gets each player's own capabilities.
-	product, platform := stremioClient(r.UserAgent())
+	product, platform := streamClient(r)
 	declaration := caps.DeviceInfo{Protocol: "stremio", ClientID: device.ID, Product: product, Platform: platform}
-	web := product == "Stremio" && platform == ""
+	web := platform == "Web"
 	if web {
 		declaration.VideoCodecs = []string{"h264"}
 		declaration.AudioCodecs = []string{"aac"}
@@ -115,11 +115,21 @@ func (i *instance) stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	plan := frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "stremio", Item: key, Caps: profile.Client, Intent: frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true, DirectStream: true, Protocol: frontend.ProtocolHTTP}}}
-	if web {
-		plan.Intent.Options.HTTPContainer = "fmp4"
-	}
+	var lazy string
 	finishOffer := frontend.MeasureWait(ctx, "stremio.issue_offer")
-	lazy, err := i.host.LazyStreams.Issue(ctx, credential, plan)
+	if web {
+		issuer, ok := i.host.LazyStreams.(frontend.LazyHLSStreams)
+		if !ok {
+			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		plan.Caps.HLSContainers = []string{"fmp4"}
+		plan.Intent.Options.DirectPlay = false
+		plan.Intent.Options.Protocol = frontend.ProtocolHLS
+		lazy, err = issuer.IssueHLS(ctx, credential, plan, frontend.StreamRequest{Format: frontend.StreamHLS})
+	} else {
+		lazy, err = i.host.LazyStreams.Issue(ctx, credential, plan)
+	}
 	finishOffer()
 	if err != nil {
 		if frontend.WritePlaybackPending(w, err, r.Header.Get("Accept-Language")) || frontend.WritePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {

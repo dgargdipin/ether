@@ -55,12 +55,14 @@ import type {
   DiskInfo,
   UploadBudgetStatus,
   EtherConfig,
+  ConfigResponse,
   EtherUser,
   FieldError,
   CatalogEntry,
   IdentityRule,
   IdentityTestResult,
   Indexer,
+  IndexerTestResult,
   IndexerOrder,
   IndexerPreviewRequest,
   LLMModel,
@@ -193,7 +195,7 @@ export function setToken(token: string): void {
   }
 }
 
-export type CollectionBulkAction = "delete" | "publish" | "unpublish" | "rebuild";
+export type CollectionBulkAction = "delete" | "rebuild";
 export const MAX_BULK_COLLECTIONS = 500;
 
 export type CollectionBulkResult =
@@ -429,7 +431,9 @@ export const api = {
   syncPlexFriends: () => post<{ ok: boolean }>("/plex/friends/sync"),
 
   // ---- Config ---------------------------------------------------------------
-  getConfig: async () => (await apiFetch<{ config: EtherConfig }>("/config")).config,
+  getConfig: async () => (await apiFetch<ConfigResponse>("/config")).config,
+  getConfigResponse: (includeStreamLimit: boolean) =>
+    apiFetch<ConfigResponse>(includeStreamLimit ? "/config?include=streamLimit" : "/config"),
   putConfig: async (config: EtherConfig) =>
     (await put<{ config: EtherConfig }>("/config", config)).config,
   getSection: <T>(section: string) =>
@@ -489,7 +493,7 @@ export const api = {
   testUsenet: (p: UsenetProvider) => post<TestResult>("/test/usenet", p),
   setupPreset: (id: string) =>
     apiFetch<{ name: string; url: string }>(`/setup/presets/${encodeURIComponent(id)}`),
-  testIndexer: (ix: Indexer) => post<TestResult>("/test/indexer", ix),
+  testIndexer: (ix: Indexer) => post<IndexerTestResult>("/test/indexer", ix),
   /** The one indexer search order: owner indexers and plugin sources together. */
   indexerOrder: (signal?: AbortSignal) => apiFetch<IndexerOrder>("/indexer-order", { signal }),
   saveIndexerOrder: (order: string[]) => put<IndexerOrder>("/indexer-order", { order }),
@@ -592,6 +596,13 @@ export const api = {
   supportArchive: (id: string) =>
     apiBlob(`${API_BASE}/support/captures/${encodeURIComponent(id)}/archive`),
 
+  maintenanceStatus: (signal?: AbortSignal) =>
+    apiFetch<{ canRun: boolean; tasks: MaintenanceTask[] }>("/maintenance", { signal }),
+  runMaintenance: (task: string, confirmed: boolean) =>
+    post<{ confirmationRequired?: boolean }>(`/maintenance/${encodeURIComponent(task)}`, {
+      confirmed,
+    }),
+
   // ---- Updates -----------------------------------------------------------------
   checkUpdates: () => post<UpdateStatus>("/updates/check", {}),
   updateStatus: () => apiFetch<UpdateStatus>("/updates/"),
@@ -649,6 +660,8 @@ export const api = {
   createCollection: (spec: CollectionSpec) => post<CollectionSpec>("/collections", spec),
   updateCollection: (id: string, spec: CollectionSpec) =>
     put<CollectionSpec>(`/collections/${encodeURIComponent(id)}`, spec),
+  resetEtherCollection: (id: string) =>
+    post<CollectionSpec>(`/collections/${encodeURIComponent(id)}/reset`),
   deleteCollection: (id: string) =>
     apiFetch<null>(`/collections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   bulkCollections: (ids: string[], action: CollectionBulkAction) =>
@@ -662,10 +675,18 @@ export const api = {
         signal,
       })
     )?.uses ?? [],
-  rebuildCollection: (id: string) =>
-    post<{ itemCount: number; lastBuiltAt: string }>(
+  rebuildCollection: async (id: string) => {
+    const job = await post<{ job: string; id: string }>(
       `/collections/${encodeURIComponent(id)}/rebuild`,
-    ),
+    );
+    const path = `/collections/${encodeURIComponent(job.id)}/rebuild${qs({ job: job.job, wait: 1 })}`;
+    for (;;) {
+      const result = await apiFetch<
+        { status: "running" } | { itemCount: number; lastBuiltAt: string }
+      >(path);
+      if ("itemCount" in result) return result;
+    }
+  },
   templates: async () =>
     (await apiFetch<{ templates: CollectionTemplate[] | null }>("/collections/templates"))
       .templates ?? [],
@@ -679,9 +700,10 @@ export const api = {
     post<CollectionTemplateBundlePreview>(
       `/collections/template-bundles/${encodeURIComponent(id)}/preview`,
     ),
-  applyTemplateBundle: (id: string) =>
+  applyTemplateBundle: (id: string, templateIds?: string[]) =>
     post<CollectionTemplateBundleApplyResult>(
       `/collections/template-bundles/${encodeURIComponent(id)}/apply`,
+      templateIds === undefined ? undefined : { templateIds },
     ),
   addonCatalogImports: async (): Promise<AddonCatalogImportList> => {
     const res = await apiFetch<AddonCatalogImportList | null>("/collections/addon-imports");
@@ -775,7 +797,8 @@ export const api = {
 
   // ---- Viewers -------------------------------------------------------------------
   viewers: async () => (await apiFetch<{ viewers: Viewer[] | null }>("/viewers")).viewers ?? [],
-  viewer: (id: number) => apiFetch<ViewerDetail>(`/viewers/${id}`),
+  viewer: (id: number, signal?: AbortSignal) =>
+    apiFetch<ViewerDetail>(`/viewers/${id}`, { signal }),
   taste: (id: number) => apiFetch<TasteProfile>(`/viewers/${id}/taste`),
   putOverrides: (id: number, overrides: TasteOverride[]) =>
     put<TasteProfile>(`/viewers/${id}/taste/overrides`, { overrides }),
@@ -785,8 +808,8 @@ export const api = {
   pages: () => apiFetch<PageSummary[]>("/pages"),
   page: (key: PageKey, signal?: AbortSignal) => apiFetch<PageDoc>(`${pagePath(key)}`, { signal }),
   /** Saves the whole page; the server answers 409 when someone else saved it first. */
-  putPage: (page: RowPage) =>
-    apiFetch<PageDoc>(pagePath(page.key), {
+  putPage: (page: RowPage, variant?: number) =>
+    apiFetch<PageDoc>(`${pagePath(page.key)}${qs({ variant })}`, {
       method: "PUT",
       body: JSON.stringify(page),
       headers: { "If-Match": String(page.revision) },
@@ -824,7 +847,7 @@ export const api = {
     post<PagePreview>(`${pagePath(key)}/preview`, body, signal),
   previewPageRow: (
     key: PageKey,
-    body: Omit<PreviewRequest, "page"> & { row: PageRow; collectionPage?: boolean },
+    body: PreviewRequest & { row: PageRow; collectionPage?: boolean },
     signal?: AbortSignal,
   ) => post<RowPreview>(`${pagePath(key)}/rows/preview`, body, signal),
   pageImpact: (key: PageKey, page: RowPage, signal?: AbortSignal) =>
@@ -880,4 +903,12 @@ export function errorMessage(err: unknown): string {
   }
   if (err instanceof Error) return err.message;
   return String(err);
+}
+
+export interface MaintenanceTask {
+  id: string;
+  lastRun?: string;
+  nextRun?: string;
+  running: boolean;
+  failure?: string;
 }

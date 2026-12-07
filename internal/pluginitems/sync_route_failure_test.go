@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
@@ -40,8 +41,9 @@ func (j syncFailureJobs) UpdateSyncJob(pluginID, kindKey, state, code, outcome, 
 // with the same redacted diagnostic, even when the runtime cancels the job.
 func TestSyncRouteFailureSurvivesCallAndJob(t *testing.T) {
 	ctx := context.Background()
-	s, db := openTestService(t, Options{})
-	m, err := plugins.New(plugins.Deps{DB: db})
+	now := func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }
+	s, db := openTestService(t, Options{Now: now})
+	m, err := plugins.New(plugins.Deps{DB: db, Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,5 +151,28 @@ func TestSyncRouteFailureSurvivesCallAndJob(t *testing.T) {
 	state, err := s.SyncStateOf(ctx, id, "albums")
 	if err != nil || state.Failure != nil || state.LastError != "" {
 		t.Fatal("successful sync did not clear the failure")
+	}
+
+	s.SetHealth(m)
+	rt.reply = plugins.Response{
+		Status:  http.StatusTooManyRequests,
+		Headers: map[string]string{"Retry-After": "600"},
+		Body:    json.RawMessage(`{"error":{"code":"rate_limited","message":"Upstream is cooling down"}}`),
+	}
+	for range 5 {
+		res, err := s.SyncKind(ctx, id, "albums", SyncOptions{})
+		var failure *plugins.RouteFailure
+		if !errors.As(err, &failure) || !failure.IsRetryable() || res.RetryAfter != 5*time.Minute {
+			t.Fatalf("sync backoff = %v, err = %v", res.RetryAfter, err)
+		}
+	}
+	record, err := m.Get(ctx, id)
+	if err != nil || !record.Enabled {
+		t.Fatalf("enabled = %t, err = %v", record.Enabled, err)
+	}
+	health, err := m.HealthOf(ctx, id)
+	if err != nil || health.Status != "error" || health.LastError != "Upstream is cooling down" ||
+		!health.NextRetry.Equal(now().Add(5*time.Minute)) {
+		t.Fatalf("health = %+v, err = %v", health, err)
 	}
 }

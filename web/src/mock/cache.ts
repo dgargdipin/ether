@@ -9,19 +9,19 @@ export function createCacheMock(
   const GiB = 1024 ** 3;
   const files: NonNullable<CacheSnapshot["files"]> = [
     {
-      libraryKey: "pk-demo-games",
-      library: "Games",
+      libraryKey: "pk-demo-recordings",
+      library: "Recordings",
       ref: "blob:" + "a".repeat(64),
-      name: "Arcade.iso",
+      name: "Archive-one.iso",
       size: 15 * GiB,
       lastOpen: new Date(Date.now() - 3600000).toISOString(),
       inUse: false,
     },
     {
-      libraryKey: "pk-demo-games",
-      library: "Games",
+      libraryKey: "pk-demo-recordings",
+      library: "Recordings",
       ref: "blob:" + "b".repeat(64),
-      name: "Adventure.iso",
+      name: "Archive-two.iso",
       size: 3 * GiB,
       lastOpen: new Date().toISOString(),
       inUse: true,

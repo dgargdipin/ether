@@ -82,9 +82,13 @@ type streamReport struct {
 	ChunkP95MS      float64     `json:"chunkP95Ms"`
 	ChunkMaxMS      float64     `json:"chunkMaxMs"`
 	SeeksOK         int         `json:"seeksOk,omitempty"`
-	SeekP50MS       float64     `json:"seekP50Ms,omitempty"`
-	SeekP95MS       float64     `json:"seekP95Ms,omitempty"`
-	SeekMaxMS       float64     `json:"seekMaxMs,omitempty"`
+	SeekTTFBP50MS   *float64    `json:"seekTtfbP50Ms,omitempty"`
+	SeekTTFBP95MS   *float64    `json:"seekTtfbP95Ms,omitempty"`
+	SeekTTFBMaxMS   *float64    `json:"seekTtfbMaxMs,omitempty"`
+	SeekTTFBsMS     []float64   `json:"seekTtfbsMs,omitempty"`
+	SeekP50MS       *float64    `json:"seekP50Ms,omitempty"`
+	SeekP95MS       *float64    `json:"seekP95Ms,omitempty"`
+	SeekMaxMS       *float64    `json:"seekMaxMs,omitempty"`
 	SeekLatenciesMS []float64   `json:"seekLatenciesMs,omitempty"`
 	Stalls          int         `json:"stalls"`
 	StallMS         float64     `json:"stallMs"`
@@ -109,8 +113,10 @@ type summaryReport struct {
 	TTFBP50MS       float64        `json:"ttfbP50Ms"`
 	TTFBP95MS       float64        `json:"ttfbP95Ms"`
 	TotalSeeks      int            `json:"totalSeeks,omitempty"`
-	SeekP50MS       float64        `json:"seekP50Ms,omitempty"`
-	SeekP95MS       float64        `json:"seekP95Ms,omitempty"`
+	SeekTTFBP50MS   *float64       `json:"seekTtfbP50Ms,omitempty"`
+	SeekTTFBP95MS   *float64       `json:"seekTtfbP95Ms,omitempty"`
+	SeekP50MS       *float64       `json:"seekP50Ms,omitempty"`
+	SeekP95MS       *float64       `json:"seekP95Ms,omitempty"`
 	TotalBytesRead  int64          `json:"totalBytesRead"`
 	AggregateMbps   float64        `json:"aggregateMbps"`
 	TotalStalls     int            `json:"totalStalls"`
@@ -152,7 +158,8 @@ func run() error {
 	flag.DurationVar(&cfg.SeekEvery, "seek-every", 4*time.Second, "playback interval between scripted seek operations")
 	flag.Float64Var(&cfg.SLO.MaxDecisionP95MS, "max-decision-p95-ms", 0, "SLO: fail if decision p95 exceeds this ms (0 disables)")
 	flag.Float64Var(&cfg.SLO.MaxTTFBP95MS, "max-ttfb-p95-ms", 0, "SLO: fail if TTFB p95 exceeds this ms (0 disables)")
-	flag.Float64Var(&cfg.SLO.MaxSeekP95MS, "max-seek-p95-ms", 0, "SLO: fail if seek p95 exceeds this ms (0 disables)")
+	flag.Float64Var(&cfg.SLO.MaxSeekTTFBP95MS, "max-seek-ttfb-p95-ms", 0, "SLO: fail if seek first-body-byte p95 exceeds this ms (0 disables)")
+	flag.Float64Var(&cfg.SLO.MaxSeekP95MS, "max-seek-p95-ms", 0, "SLO: fail if seek full-chunk p95 exceeds this ms (0 disables)")
 	flag.IntVar(&cfg.SLO.MaxStalls, "max-stalls", -1, "SLO: fail if total stalls exceeds this count (<0 disables)")
 	flag.Float64Var(&cfg.SLO.MinAggregateMbps, "min-aggregate-mbps", 0, "SLO: fail if aggregate Mbps is below this value (0 disables)")
 	flag.StringVar(&cfg.Baseline, "baseline", "", "optional path to previous report.json for baseline diffing")
@@ -534,6 +541,7 @@ func runDirectPlayStream(ctx context.Context, client *http.Client, cfg benchConf
 	streamStart := time.Now()
 	deadline := streamStart.Add(cfg.Duration)
 	var chunkLatencies []float64
+	var seekTTFBs []float64
 	var seekLatencies []float64
 	var seqBytes int64
 	seekIdx := 0
@@ -554,7 +562,7 @@ func runDirectPlayStream(ctx context.Context, client *http.Client, cfg benchConf
 			if part.Size > 0 && seekEnd >= part.Size {
 				seekEnd = part.Size - 1
 			}
-			_, seekDur, sn, st, serr := rangeRead(ctx, client, cfg, sessID, part.Key, newOffset, seekEnd)
+			seekTTFB, seekDur, sn, st, serr := rangeRead(ctx, client, cfg, sessID, part.Key, newOffset, seekEnd)
 			if st > 0 {
 				rep.StatusCounts[st]++
 			}
@@ -566,7 +574,9 @@ func runDirectPlayStream(ctx context.Context, client *http.Client, cfg benchConf
 			seqBytes += sn
 			offset = newOffset + sn
 			curPosMS = targetMS
+			seekTTFBs = append(seekTTFBs, ms(seekTTFB))
 			seekLatencies = append(seekLatencies, ms(seekDur))
+			rep.SeekTTFBsMS = seekTTFBs
 			rep.SeekLatenciesMS = seekLatencies
 			rep.SeeksOK++
 			sendTimeline(ctx, client, cfg, sessID, ratingKey, "playing", curPosMS, meta.Duration)
@@ -627,9 +637,12 @@ func runDirectPlayStream(ctx context.Context, client *http.Client, cfg benchConf
 	rep.ChunkP50MS = percentile(chunkLatencies, 50)
 	rep.ChunkP95MS = percentile(chunkLatencies, 95)
 	rep.ChunkMaxMS = percentile(chunkLatencies, 100)
-	rep.SeekP50MS = percentile(seekLatencies, 50)
-	rep.SeekP95MS = percentile(seekLatencies, 95)
-	rep.SeekMaxMS = percentile(seekLatencies, 100)
+	rep.SeekTTFBP50MS = seekPercentile(seekTTFBs, 50)
+	rep.SeekTTFBP95MS = seekPercentile(seekTTFBs, 95)
+	rep.SeekTTFBMaxMS = seekPercentile(seekTTFBs, 100)
+	rep.SeekP50MS = seekPercentile(seekLatencies, 50)
+	rep.SeekP95MS = seekPercentile(seekLatencies, 95)
+	rep.SeekMaxMS = seekPercentile(seekLatencies, 100)
 	rep.StallMS = round2(rep.StallMS)
 	rep.Passed = true
 	return rep
@@ -702,6 +715,34 @@ func plexJSONStatusWithProfile(ctx context.Context, client *http.Client, cfg ben
 	return resp.StatusCode, nil
 }
 
+// readBodyWithTTFB drains r and returns the duration from t0 until the first
+// body byte arrives (true first-body-byte TTFB, not just HTTP response headers)
+// alongside the total byte count read.
+func readBodyWithTTFB(t0 time.Time, r io.Reader) (ttfb time.Duration, n int64, err error) {
+	var first [1]byte
+	for {
+		fn, ferr := r.Read(first[:])
+		if fn > 0 {
+			ttfb = time.Since(t0)
+			n = int64(fn)
+			if ferr == io.EOF {
+				return ttfb, n, nil
+			}
+			if ferr != nil {
+				return ttfb, n, ferr
+			}
+			rest, cerr := io.Copy(io.Discard, r)
+			return ttfb, n + rest, cerr
+		}
+		if ferr == io.EOF {
+			return 0, 0, nil
+		}
+		if ferr != nil {
+			return 0, 0, ferr
+		}
+	}
+}
+
 func rangeRead(ctx context.Context, client *http.Client, cfg benchConfig, sessID, path string, start, end int64) (ttfb, total time.Duration, n int64, status int, err error) {
 	rctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
@@ -716,16 +757,16 @@ func rangeRead(ctx context.Context, client *http.Client, cfg benchConfig, sessID
 		return 0, time.Since(t0), 0, 0, err
 	}
 	defer resp.Body.Close()
-	ttfb = time.Since(t0)
 	status = resp.StatusCode
 	if status != http.StatusPartialContent {
+		ttfb = time.Since(t0)
 		_, _ = io.Copy(io.Discard, resp.Body)
 		if status == http.StatusOK {
 			return ttfb, time.Since(t0), 0, status, errors.New("HTTP 200: server ignored Range request (want 206)")
 		}
 		return ttfb, time.Since(t0), 0, status, fmt.Errorf("HTTP %d", status)
 	}
-	n, err = io.Copy(io.Discard, resp.Body)
+	ttfb, n, err = readBodyWithTTFB(t0, resp.Body)
 	total = time.Since(t0)
 	if err != nil {
 		return ttfb, total, n, status, err
@@ -879,7 +920,7 @@ func aggregateSummary(cfg benchConfig, started, finished time.Time, streams []st
 		StreamDurationS: cfg.Duration.Seconds(),
 		Streams:         streams,
 	}
-	var decs, ttfbs, seeks []float64
+	var decs, ttfbs, seekTTFBs, seeks []float64
 	for _, s := range streams {
 		if s.Passed {
 			sum.PassedStreams++
@@ -888,7 +929,8 @@ func aggregateSummary(cfg benchConfig, started, finished time.Time, streams []st
 		} else {
 			sum.FailedStreams++
 		}
-		sum.TotalSeeks += s.SeeksOK
+		sum.TotalSeeks += len(s.SeekLatenciesMS)
+		seekTTFBs = append(seekTTFBs, s.SeekTTFBsMS...)
 		seeks = append(seeks, s.SeekLatenciesMS...)
 		sum.TotalBytesRead += s.BytesRead
 		sum.TotalStalls += s.Stalls
@@ -897,8 +939,10 @@ func aggregateSummary(cfg benchConfig, started, finished time.Time, streams []st
 	sum.DecisionP95MS = percentile(decs, 95)
 	sum.TTFBP50MS = percentile(ttfbs, 50)
 	sum.TTFBP95MS = percentile(ttfbs, 95)
-	sum.SeekP50MS = percentile(seeks, 50)
-	sum.SeekP95MS = percentile(seeks, 95)
+	sum.SeekTTFBP50MS = seekPercentile(seekTTFBs, 50)
+	sum.SeekTTFBP95MS = seekPercentile(seekTTFBs, 95)
+	sum.SeekP50MS = seekPercentile(seeks, 50)
+	sum.SeekP95MS = seekPercentile(seeks, 95)
 	wallSec := finished.Sub(started).Seconds()
 	if wallSec > 0 && sum.TotalBytesRead > 0 {
 		sum.AggregateMbps = round2((float64(sum.TotalBytesRead) * 8.0) / wallSec / 1_000_000.0)
@@ -908,7 +952,7 @@ func aggregateSummary(cfg benchConfig, started, finished time.Time, streams []st
 
 func printTable(w io.Writer, s summaryReport) {
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	fmt.Fprintf(tw, "STREAM\tSTATUS\tMODE\tTITLE\tRES\tDECISION_MS\tTTFB_MS\tCHUNKS\tAVG_MBPS\tCHUNK_P95_MS\tSEEKS\tSEEK_P95_MS\tSTALLS\tERR\n")
+	fmt.Fprintf(tw, "STREAM\tSTATUS\tMODE\tTITLE\tRES\tDECISION_MS\tTTFB_MS\tCHUNKS\tAVG_MBPS\tCHUNK_P95_MS\tSEEKS\tSEEK_TTFB_P95_MS\tSEEK_P95_MS\tSTALLS\tERR\n")
 	for _, st := range s.Streams {
 		status := "PASS"
 		if !st.Passed {
@@ -925,18 +969,32 @@ func printTable(w io.Writer, s summaryReport) {
 		if mode == "" {
 			mode = "directplay"
 		}
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%.1f\t%.1f\t%d\t%.2f\t%.1f\t%d\t%.1f\t%d\t%s\n",
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%.1f\t%.1f\t%d\t%.2f\t%.1f\t%d\t%.1f\t%.1f\t%d\t%s\n",
 			st.StreamIndex, status, mode, title, st.Resolution, st.DecisionMS, st.TTFBMS,
-			st.ChunksOK, st.AvgMbps, st.ChunkP95MS, st.SeeksOK, st.SeekP95MS, st.Stalls, st.Error)
+			st.ChunksOK, st.AvgMbps, st.ChunkP95MS, st.SeeksOK, seekMetric(st.SeekTTFBP95MS), seekMetric(st.SeekP95MS), st.Stalls, st.Error)
 	}
 	_ = tw.Flush()
 	seekNote := ""
 	if s.TotalSeeks > 0 {
-		seekNote = fmt.Sprintf(" | seeks=%d p50=%.1fms p95=%.1fms", s.TotalSeeks, s.SeekP50MS, s.SeekP95MS)
+		seekNote = fmt.Sprintf(" | seeks=%d ttfb=%.1f/%.1fms full=%.1f/%.1fms", s.TotalSeeks, seekMetric(s.SeekTTFBP50MS), seekMetric(s.SeekTTFBP95MS), seekMetric(s.SeekP50MS), seekMetric(s.SeekP95MS))
 	}
 	fmt.Fprintf(w, "\nSummary: %d/%d passed | decision p50=%.1fms p95=%.1fms | ttfb p50=%.1fms p95=%.1fms%s | aggregate=%.2f Mbps | total=%.1f MiB | stalls=%d\n",
 		s.PassedStreams, len(s.Streams), s.DecisionP50MS, s.DecisionP95MS, s.TTFBP50MS, s.TTFBP95MS,
 		seekNote, s.AggregateMbps, float64(s.TotalBytesRead)/(1024*1024), s.TotalStalls)
+}
+
+func seekPercentile(samples []float64, p float64) *float64 {
+	if len(samples) == 0 {
+		return nil
+	}
+	return new(percentile(samples, p))
+}
+
+func seekMetric(value *float64) float64 {
+	if value == nil {
+		return 0
+	}
+	return *value
 }
 
 func percentile(vals []float64, p float64) float64 {

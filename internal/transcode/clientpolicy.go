@@ -93,8 +93,7 @@ func ClientPolicyFor(c core.ClientCaps) ClientPolicy {
 	return ResolvePolicy(c, nil)
 }
 
-// ResolvePolicy layers owner overrides on the registry, then lets a runtime
-// declaration replace Dolby Vision profiles and subtitle codecs unless forced.
+// ResolvePolicy combines the registry and runtime declarations with owner edits.
 func ResolvePolicy(c core.ClientCaps, overrides []core.ClientCapabilityOverride) ClientPolicy {
 	c = ApplyForcedOverrides(c, "", overrides)
 	got := clientreg.Policy(identityOf(c), overrides)
@@ -131,60 +130,86 @@ func supportsSubtitle(c core.ClientCaps, codec string) bool {
 	return slices.Contains(ClientPolicyFor(c).SubtitleCodecs, codec)
 }
 
-// ApplyForcedOverrides replaces only explicitly edited facts after runtime
-// declarations. Matching is identical to the registry baseline's selectors.
+// ApplyForcedOverrides applies device edits (including registry device rows)
+// and forced app edits over runtime declarations.
 func ApplyForcedOverrides(c core.ClientCaps, model string, overrides []core.ClientCapabilityOverride) core.ClientCaps {
-	if !slices.ContainsFunc(overrides, func(o core.ClientCapabilityOverride) bool { return o.Force }) {
-		return c
+	id := identityWith(c.Product, c.Platform, c.Device, c.DeviceName, c.Model, c.Version)
+	id.PlatformVersion = c.PlatformVersion
+	if model != "" {
+		id.Model = model
 	}
-	id := identityOf(c)
-	id.Model = model
 	for _, i := range clientreg.MatchingOverrides(id, overrides) {
 		o := overrides[i]
-		if !o.Force {
+		if !o.Force && o.Device == "" && o.ID == "" {
 			continue
 		}
 		before := c
 		if o.VideoCodecs != nil {
 			c.VideoCodecs = slices.Clone(o.VideoCodecs)
+			c.OwnerPlayback.Video = true
 		}
-		if o.AudioCodecs != nil {
-			c.AudioCodecs = slices.Clone(o.AudioCodecs)
+		if len(o.AudioCodecs) > 0 {
+			base := clientreg.Playback(id, nil)
+			c.AudioCodecs = core.AddAudioCodecs(c.AudioCodecs, base.Audio)
+			c.AudioCodecs = core.AddAudioCodecs(c.AudioCodecs, o.AudioCodecs)
+			c.OwnerPlayback.Audio = core.AddAudioCodecs(c.OwnerPlayback.Audio, o.AudioCodecs)
 		}
 		if o.Containers != nil {
 			c.Containers = slices.Clone(o.Containers)
+			c.OwnerPlayback.Containers = true
 		}
 		if o.SubtitleCodecs != nil {
 			c.SubtitleCodecs = slices.Clone(o.SubtitleCodecs)
+			c.OwnerPlayback.Subtitles = true
 		}
 		if o.DolbyVisionProfiles != nil {
 			c.DVProfiles = slices.Clone(o.DolbyVisionProfiles)
 			c.DVProfileVariants = nil
 			c.DVProfilesExplicit = len(o.DolbyVisionProfiles) == 0
 			c.DVProfilesForced = len(o.DolbyVisionProfiles) > 0
+			c.OwnerPlayback.DVProfiles = true
 		}
 		if o.MaxHeight > 0 {
 			c.MaxHeight = o.MaxHeight
+			c.VideoMaxHeights = nil
 			c.ExplicitMaxHeight = true
 			c.MaxHeightSource = "App compatibility forced override"
+			c.OwnerPlayback.Height = true
 		}
 		if o.MaxBitrateKbps > 0 {
 			c.MaxBitrateKbps = o.MaxBitrateKbps
 			c.DefaultRemoteBitrate = false
+			c.OwnerPlayback.Bitrate = true
 		}
 		if o.HDR10 != nil {
 			c.HDR10 = *o.HDR10
 			c.ExplicitNoHDR = !*o.HDR10
+			c.OwnerPlayback.HDR = true
 		}
 		if o.DolbyVision != nil {
 			c.DolbyVision = *o.DolbyVision
 			c.DolbyVisionBaseOnly = !*o.DolbyVision
+			c.OwnerPlayback.DV = true
 		}
 		if o.AlwaysEncodeVideo {
 			c.AlwaysEncodeVideo = true
 		}
 		if !reflect.DeepEqual(before, c) {
 			c.ForcedOverrideApplied = true
+		}
+	}
+	if c.OwnerPlayback.DVProfiles && !c.OwnerPlayback.DV && len(c.DVProfiles) > 0 && !c.DolbyVisionBaseOnly {
+		c.DolbyVision = true
+	}
+	if c.OwnerPlayback.DV && c.DolbyVision && !c.OwnerPlayback.DVProfiles {
+		if c.Protocol == "plex" {
+			// Profile-extra can subtract DV profiles. A positive owner edit
+			// restores the registry set unless the owner named profiles.
+			c.DVProfiles = slices.Clone(clientreg.Policy(id, overrides).DolbyVisionProfiles)
+		}
+		if !c.DVProfilesExplicit && len(c.DVProfiles) == 0 {
+			// Enable single-layer P5 and P8. P7 requires a profile edit.
+			c.DVProfiles = []int{5, 8}
 		}
 	}
 	return c

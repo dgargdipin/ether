@@ -36,6 +36,9 @@ var ErrLiveGuideStale = errors.New("frontend: live guide snapshot changed")
 // ErrStreamLimit identifies exhausted playback admission.
 var ErrStreamLimit = core.ErrStreamLimit
 
+// ServerStreamLimitError identifies the server-wide concurrency policy.
+type ServerStreamLimitError = core.ServerStreamLimitError
+
 // ProviderConnectionCapError reports that a live media provider's concurrent
 // connection limit has been reached.
 type ProviderConnectionCapError = core.ProviderConnectionCapError

@@ -111,6 +111,7 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 			}
 			return meta.Path, meta.Size, true
 		},
+		ExternalMediaInfo: a.newRemuxDB().Lookup,
 		ContentIDOf: func(releaseID string) string {
 			if a.resolver == nil {
 				return ""
@@ -147,11 +148,11 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		if ev.Kind == "stop" && ev.Session != nil && ev.Session.ID != "" && a.frontends != nil && a.frontends.broker != nil {
 			broker := a.frontends.broker
 			playID := ev.Session.ID
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			a.background.start(func(parent context.Context) {
+				ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 				defer cancel()
 				broker.CleanupStoppedPlayback(ctx, playID)
-			}()
+			})
 		}
 		a.notifySessionsChanged()
 	})
@@ -243,7 +244,7 @@ func (a *App) buildEncoder(ctx context.Context, cfg config.Config) error {
 	tracePlayback := os.Getenv("ETHER_TRACE_PLAYBACK") == "1"
 	a.tracePlayback = tracePlayback
 	if a.opts.FixtureTranscoder == nil {
-		a.transcoder, err = transcode.New(cfg.Transcode, log, transcode.WithPauseRetention(cfg.Server.PausedStreamRetention()), transcode.WithEvents(a.eventBus), transcode.WithDecodeStore(a.db), transcode.WithRuntimeDir(filepath.Join(dataDir, "tools")), transcode.WithTracePlayback(tracePlayback), transcode.WithCPULoad(a.transcodeCPUPercent), transcode.WithOnChange(a.publishDashboard), transcode.WithSubtitleOpener(a.openTranscodeSubtitle), transcode.WithEncoderObserver(func(sessionID string, started bool, excerpt string) {
+		a.transcoder, err = transcode.New(cfg.Transcode, log, transcode.WithPauseRetention(cfg.Server.PausedStreamRetention()), transcode.WithEvents(a.eventBus), transcode.WithDecodeStore(a.db), transcode.WithCapabilityIdentity(a.clusterNodeID(), a.opts.Version), transcode.WithRuntimeDir(filepath.Join(dataDir, "tools")), transcode.WithTracePlayback(tracePlayback), transcode.WithCPULoad(a.transcodeCPUPercent), transcode.WithOnChange(a.publishDashboard), transcode.WithSubtitleOpener(a.openTranscodeSubtitle), transcode.WithEncoderObserver(func(sessionID string, started bool, excerpt string) {
 			if !started && excerpt != "" {
 				a.observePlayTimeline(playback.TimelineEvent{
 					SessionID: a.resolvePlayLogSession(sessionID),

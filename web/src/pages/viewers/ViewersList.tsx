@@ -1,3 +1,5 @@
+import { ConfigSection } from "../../components/ConfigSection";
+import { PERSONAL_TOUCHES } from "../settings/schema";
 import {
   Avatar,
   Button,
@@ -118,7 +120,16 @@ export default function ViewersList({ tab = "people" }: { tab?: ViewersTab }) {
           />
         </>
       )}
-      {tab === "watchlists" && <WatchlistAlerts />}
+      {tab === "watchlists" && (
+        <>
+          <WatchlistAlerts />
+          <ConfigSection
+            configKey="personalize"
+            groups={PERSONAL_TOUCHES}
+            label={t("Personal touches")}
+          />
+        </>
+      )}
       {tab === "security" && <SignInLockouts />}
     </DomainPage>
   );
@@ -135,7 +146,8 @@ function limitsSummary(u: EtherUser | undefined): string {
         rating: ratingLevelLabel(u.maxContentRating).split(" · ").join("/"),
       }),
     );
-  return parts.length ? parts.join(" · ") : t("Server defaults");
+  if (!u.maxContentRating && !u.isOwner) parts.push(t("No content rating limit"));
+  return parts.length ? parts.join(" · ") : "—";
 }
 
 function People() {
@@ -274,7 +286,7 @@ function People() {
           },
           {
             key: "limits",
-            header: t("Limits"),
+            header: t("Viewing limits"),
             cell: (v) => (
               <span className="text-fg-muted">
                 {users.data ? limitsSummary(byId.get(v.id)) : ""}

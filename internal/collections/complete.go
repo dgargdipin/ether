@@ -57,13 +57,13 @@ func (s *Service) VisitOwned(ctx context.Context, user *core.User, typ core.Medi
 	return s.visitOwned(ctx, user, typ, query, batchSize, after, false, visit)
 }
 
-// VisitPublishedCollections shares collection index order with ordinary
+// VisitSharedCollections shares collection index order with ordinary
 // browse and uses indexed card reads for each bounded batch of public specs.
-func (s *Service) VisitPublishedCollections(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, visit func([]core.Collection) (bool, error)) (bool, error) {
+func (s *Service) VisitSharedCollections(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, visit func([]core.Collection) (bool, error)) (bool, error) {
 	return s.visitOwned(ctx, user, typ, query, batchSize, after, true, visit)
 }
 
-func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, publishedOnly bool, visit func([]core.Collection) (bool, error)) (bool, error) {
+func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, sharedOnly bool, visit func([]core.Collection) (bool, error)) (bool, error) {
 	batchSize = max(1, batchSize)
 	batchRows := make([]*specRow, 0, batchSize)
 	flush := func() (bool, error) {
@@ -72,7 +72,7 @@ func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.Medi
 		}
 		var cols []core.Collection
 		var err error
-		if publishedOnly {
+		if sharedOnly {
 			keys := make([]core.RatingKey, 0, len(batchRows))
 			for _, row := range batchRows {
 				key := row.key()
@@ -103,7 +103,7 @@ func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.Medi
 		}
 		return visit(nonempty)
 	}
-	stop, err := s.visitCollectionSpecs(ctx, user, typ, query, batchSize, after, publishedOnly, func(row *specRow) (bool, error) {
+	stop, err := s.visitCollectionSpecs(ctx, user, typ, query, batchSize, after, sharedOnly, func(row *specRow) (bool, error) {
 		batchRows = append(batchRows, row)
 		if len(batchRows) == batchSize {
 			return flush()
@@ -116,7 +116,7 @@ func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.Medi
 	if stop, err := flush(); stop || err != nil {
 		return false, err
 	}
-	if !publishedOnly {
+	if !sharedOnly {
 		if stop, err := visit(s.listEphemeral(user, typ)); stop || err != nil {
 			return false, err
 		}
@@ -231,10 +231,20 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 		return nil, nil, err
 	}
 	members := make([]*memberSet, len(rows))
+	served := make([][]core.RatingKey, len(rows))
+	dynamic := make([]bool, len(rows))
 	var all [2][]core.RatingKey
 	var seen [2]map[core.RatingKey]bool
 	groups := make([]int, len(rows))
 	for i, row := range rows {
+		if _, dynamicSource := etherSource(row.spec); dynamicSource {
+			keys, ms, err := s.serveWithMembers(ctx, row, user, true)
+			if err != nil {
+				return nil, nil, fmt.Errorf("collections: live row: %w", err)
+			}
+			served[i], members[i], dynamic[i] = keys, ms, true
+			continue
+		}
 		ms, err := s.membersFor(ctx, row, true)
 		if err != nil {
 			return nil, nil, fmt.Errorf("collections: complete list: %w", err)
@@ -264,7 +274,6 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 			snapshots[g] = snap
 		}
 	}
-	served := make([][]core.RatingKey, len(rows))
 	var statusKeys []core.RatingKey
 	state := s.stateDep()
 	if user != nil && state != nil {
@@ -292,7 +301,7 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 		}
 	}
 	for i, row := range rows {
-		if len(members[i].keys) == 0 {
+		if dynamic[i] || len(members[i].keys) == 0 {
 			continue
 		}
 		keys := s.serveMembersWithStatuses(ctx, row, user, members[i], snapshots[groups[i]], statuses, true)

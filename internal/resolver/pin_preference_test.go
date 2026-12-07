@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -165,13 +166,32 @@ func TestPreferredPinFallsBackWhenUnhealthy(t *testing.T) {
 // Only a strict pin may start on an inconclusive health sample: a preference
 // has an alternative, so a timed-out sample falls back like a failure.
 func TestPreferredPinDoesNotKeepUnverifiedSample(t *testing.T) {
-	ctx := context.Background()
-	svc := New(&fakeIndexer{releases: movieReleases()}, timeoutHealth(map[string]error{"sd720": context.DeadlineExceeded}), nil, testCfg(), Options{})
+	ctx := t.Context()
+	var checks atomic.Int32
+	health := windowHealth(func(_ context.Context, id string) (bool, error) {
+		if id == "sd720" {
+			checks.Add(1)
+			return false, context.DeadlineExceeded
+		}
+		return true, nil
+	})
+	svc := New(&fakeIndexer{releases: movieReleases()}, health, openTestDB(t), testCfg(), Options{})
 	defer svc.Close()
 	preferRelease(t, svc, "sd720", true)
-	res, err := svc.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
-	if err != nil || res.Release.ID == "sd720" || res.PreferenceFailed != "sd720" {
-		t.Fatalf("unverified preference: %+v %v", res, err)
+	viewer := &core.User{ID: 7, Username: "carol"}
+	rel, _ := svc.LookupRelease("sd720")
+	if err := svc.RecordViewerChoice(ctx, viewer.ID, matrixTitle(), "", rel, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		res, err := svc.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps(), User: viewer})
+		if err != nil || res.Release.ID == "sd720" || res.PreferenceFailed != "sd720" {
+			t.Fatalf("unverified preference: %+v %v", res, err)
+		}
+		if got := checks.Load(); got != 1 {
+			t.Fatalf("timed-out preference checked %d times, want 1", got)
+		}
 	}
 }
 
@@ -293,8 +313,8 @@ func TestExplicitPickBypassesPreference(t *testing.T) {
 	}
 }
 
-// Viewer remembered choices (title and show) keep precedence over a preference.
-func TestViewerChoiceBeatsPreference(t *testing.T) {
+// A playable preferred pin leads Auto when a viewer saved a title choice.
+func TestPreferenceBeatsViewerChoice(t *testing.T) {
 	ctx := context.Background()
 	svc := New(&fakeIndexer{releases: movieReleases()}, fakeHealth{}, openTestDB(t), testCfg(), Options{})
 	defer svc.Close()
@@ -306,11 +326,11 @@ func TestViewerChoiceBeatsPreference(t *testing.T) {
 	}
 	req := core.ResolveRequest{Title: matrixTitle(), Client: webCaps(), User: viewer}
 	res, err := svc.Resolve(ctx, req)
-	if err != nil || res.Release.ID != "hd" {
-		t.Fatalf("viewer choice: %+v %v", res, err)
+	if err != nil || res.Release.ID != "sd720" {
+		t.Fatalf("preferred pin with viewer choice: %+v %v", res, err)
 	}
-	if id, _ := svc.PreferredRelease(req); id != "" {
-		t.Fatalf("preference reported over a viewer choice: %q", id)
+	if id, eligible := svc.PreferredRelease(req); id != "sd720" || !eligible {
+		t.Fatalf("preferred pin lookup = %q, %t", id, eligible)
 	}
 	other := core.ResolveRequest{Title: matrixTitle(), Client: webCaps(), User: &core.User{ID: 8}}
 	if res, err := svc.Resolve(ctx, other); err != nil || res.Release.ID != "sd720" {
@@ -454,9 +474,8 @@ func TestPinModeMigrationAndRekey(t *testing.T) {
 	}
 }
 
-// A viewer's show-level episode choice keeps precedence over a preference that
-// does not match it; without a matching candidate the preference is next.
-func TestShowChoiceBeatsPreference(t *testing.T) {
+// A playable preferred pin leads Auto even with a saved show choice.
+func TestPreferenceBeatsShowChoice(t *testing.T) {
 	ctx := context.Background()
 	cfg := testCfg()
 	cfg.Resolver.OfferHigherVersions = true
@@ -481,11 +500,11 @@ func TestShowChoiceBeatsPreference(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := svc.Resolve(ctx, core.ResolveRequest{Title: ep2, User: viewer, Client: appleTVCaps()})
-	if err != nil || res.Release.ID != "ep2-1080p-remux" {
-		t.Fatalf("show choice: %+v %v", res, err)
+	if err != nil || res.Release.ID != web.ID {
+		t.Fatalf("preferred pin with show choice: %+v %v", res, err)
 	}
-	if p, _ := svc.PinFor(ep2.Key); p.LastStatus != "" {
-		t.Fatalf("show choice still tried the preference: %+v", p)
+	if p, _ := svc.PinFor(ep2.Key); p.LastStatus != PinHealthy {
+		t.Fatalf("preferred pin status: %+v", p)
 	}
 	res, err = svc.Resolve(ctx, core.ResolveRequest{Title: ep2, User: &core.User{ID: 8}, Client: appleTVCaps()})
 	if err != nil || res.Release.ID != "ep2-1080p-webdl" || svc.Traces()[0].PinStatus != "used" {

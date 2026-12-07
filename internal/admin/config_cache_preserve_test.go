@@ -98,7 +98,7 @@ func TestConcurrentConfigSectionsPreserveBothEdits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, got := range []config.Config{s.Get(), onDisk} {
+	for _, got := range []config.Config{s.Read(), onDisk} {
 		if got.Server.FriendlyName != "Den" || got.Extras.Enabled {
 			t.Fatal("concurrent section saves did not preserve both edits")
 		}

@@ -17,6 +17,7 @@ import { useAsync } from "../../lib/hooks";
 import {
   PIN_STATUS_LABEL,
   PIN_UPKEEP_LABEL,
+  hasReleaseQuality,
   qualityLabel,
   releaseConsole,
   type Pin,
@@ -164,8 +165,15 @@ export function PinnedTab() {
                     {p.release.name}
                   </span>
                   <span className="text-xs text-fg-muted">
-                    {qualityLabel(p.release.info)} · {formatBytes(p.release.size)} ·{" "}
-                    {p.release.indexer}
+                    {[
+                      hasReleaseQuality(p.release.info) || p.release.size > 0
+                        ? qualityLabel(p.release.info)
+                        : null,
+                      p.release.size > 0 ? formatBytes(p.release.size) : null,
+                      p.release.indexer,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
                   </span>
                 </span>
               ),

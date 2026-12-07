@@ -10,10 +10,12 @@ import {
   toast,
 } from "@braedonsaunders/appkit-ui";
 import { useEffect, useState } from "react";
+import { useAppOptional } from "../app-context";
 import { t, tn } from "../i18n";
 import { apiFetch, errorMessage } from "../lib/api";
+import { DailyLimitField } from "./DailyLimitField";
 import { Drawer } from "./Drawer";
-import { SchemaField } from "../pages/settings/SchemaForm";
+import { environmentLockNote, SchemaField } from "../pages/settings/SchemaForm";
 import { SettingsRow } from "./SettingsRow";
 
 type Result = {
@@ -21,6 +23,7 @@ type Result = {
     id: string;
     name: string;
     dailyLimit: number;
+    unlimitedDailyLimit?: boolean;
     dailyGrabs: number;
     /** "torrent" for Torznab indexers; empty or "usenet" for Newznab. */
     protocol?: string;
@@ -40,7 +43,16 @@ type Result = {
 type Tag = { id: number; label: string };
 
 type Saved = {
-  config?: { disabled?: boolean; url?: string; apiKey?: string; tags?: number[] };
+  config?: {
+    disabled?: boolean;
+    url?: string;
+    apiKey?: string;
+    dailyLimit?: number;
+    unlimitedDailyLimit?: boolean;
+    dailyGrabs?: number;
+    priority?: number;
+    tags?: number[];
+  };
   status?: string;
   kept?: boolean;
 };
@@ -55,6 +67,10 @@ function useProwlarrImport({
   const [disabled, setDisabled] = useState(false);
   const [url, setURL] = useState("");
   const [key, setKey] = useState("");
+  const [dailyLimit, setDailyLimit] = useState(0);
+  const [unlimitedDailyLimit, setUnlimitedDailyLimit] = useState(false);
+  const [dailyGrabs, setDailyGrabs] = useState(0);
+  const [priority, setPriority] = useState(0);
   const [tags, setTags] = useState<string[]>([]);
   const [tagOptions, setTagOptions] = useState<Tag[]>([]);
   const [tagsLoaded, setTagsLoaded] = useState(false);
@@ -89,6 +105,12 @@ function useProwlarrImport({
         const nextKey = saved.config?.apiKey ?? "";
         setURL((prev) => prev || nextURL);
         setKey((prev) => prev || nextKey);
+        if (saved.config?.dailyLimit !== undefined) setDailyLimit(saved.config.dailyLimit);
+        if (saved.config?.unlimitedDailyLimit !== undefined) {
+          setUnlimitedDailyLimit(Boolean(saved.config.unlimitedDailyLimit));
+        }
+        if (saved.config?.dailyGrabs !== undefined) setDailyGrabs(saved.config.dailyGrabs);
+        if (saved.config?.priority !== undefined) setPriority(saved.config.priority);
         setTags((prev) => (prev.length ? prev : (saved.config?.tags ?? []).map(String)));
         setStatus((prev) => prev || saved.status || "");
         setKept((prev) => prev || Boolean(saved.kept));
@@ -118,10 +140,12 @@ function useProwlarrImport({
       url: string;
       apiKey: string;
       dailyLimit: number;
+      unlimitedDailyLimit?: boolean;
       dailyGrabs: number;
       priority: number;
       tags?: number[];
-    } = { disabled, url, apiKey: key, dailyLimit: 0, dailyGrabs: 0, priority: 0 };
+    } = { disabled, url, apiKey: key, dailyLimit, dailyGrabs, priority };
+    if (unlimitedDailyLimit) config.unlimitedDailyLimit = true;
     if (tags.length) config.tags = tags.map(Number);
     return config;
   }
@@ -157,6 +181,10 @@ function useProwlarrImport({
     setURL,
     key,
     setKey,
+    dailyLimit,
+    setDailyLimit,
+    unlimitedDailyLimit,
+    setUnlimitedDailyLimit,
     tags,
     setTags,
     tagOptions,
@@ -175,6 +203,24 @@ function useProwlarrImport({
 type ProwlarrState = ReturnType<typeof useProwlarrImport>;
 
 function ProwlarrFields({ s }: { s: ProwlarrState }) {
+  const boot = useAppOptional()?.boot;
+  const locked = boot?.locked ?? [];
+  const wholeLocked = locked.includes("prowlarr");
+  const disabledLocked = wholeLocked || locked.includes("prowlarr.disabled");
+  const tagsLocked = wholeLocked || locked.includes("prowlarr.tags");
+  const dailyLimitEnv =
+    boot?.environmentLocks?.["prowlarr.dailyLimit"] ??
+    boot?.environmentLocks?.["prowlarr.unlimitedDailyLimit"];
+  const dailyLimitPolicy =
+    wholeLocked ||
+    locked.includes("prowlarr.dailyLimit") ||
+    locked.includes("prowlarr.unlimitedDailyLimit");
+  const dailyLimitLockNote = dailyLimitEnv
+    ? environmentLockNote(dailyLimitEnv)
+    : dailyLimitPolicy
+      ? t("Fixed by operator policy")
+      : undefined;
+
   return (
     <>
       {s.status === "unreachable" ? (
@@ -190,6 +236,7 @@ function ProwlarrFields({ s }: { s: ProwlarrState }) {
         <Switch
           aria-label={t("Enabled")}
           checked={!s.disabled}
+          disabled={disabledLocked}
           onChange={(e) => s.setDisabled(!e.currentTarget.checked)}
         />
       </label>
@@ -224,6 +271,7 @@ function ProwlarrFields({ s }: { s: ProwlarrState }) {
             <div className="space-y-2 sm:w-72">
               <MultiSelect
                 value={s.tags}
+                disabled={tagsLocked}
                 onChange={(next) => {
                   s.setTags(next);
                   s.setResult(null);
@@ -241,7 +289,7 @@ function ProwlarrFields({ s }: { s: ProwlarrState }) {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={s.busy || !s.url || !s.key}
+                disabled={s.busy || !s.url || !s.key || tagsLocked}
                 onClick={() =>
                   void s.loadTags().catch((e) => {
                     toast.error(errorMessage(e));
@@ -255,6 +303,16 @@ function ProwlarrFields({ s }: { s: ProwlarrState }) {
               ) : null}
             </div>
           }
+        />
+        <DailyLimitField
+          dailyLimit={s.dailyLimit}
+          unlimitedDailyLimit={s.unlimitedDailyLimit}
+          lockNote={dailyLimitLockNote}
+          onChange={(next) => {
+            s.setDailyLimit(next.dailyLimit);
+            s.setUnlimitedDailyLimit(next.unlimitedDailyLimit);
+            s.setResult(null);
+          }}
         />
       </SettingsSection>
     </>
@@ -299,7 +357,18 @@ function ProwlarrResults({ s }: { s: ProwlarrState }) {
           {result.indexers.map((i) => (
             <li key={i.id} className="flex flex-wrap items-center gap-2">
               <Badge variant="outline">{i.protocol === "torrent" ? "Torznab" : "Newznab"}</Badge>
-              <span>{t("{name} · Automatic limits", { name: i.name })}</span>
+              <span>
+                {i.unlimitedDailyLimit
+                  ? t("{name} · Unlimited", { name: i.name })
+                  : i.dailyLimit > 0
+                    ? tn(
+                        i.dailyLimit,
+                        "{name} · {count} API request a day",
+                        "{name} · {count} API requests a day",
+                        { name: i.name },
+                      )
+                    : t("{name} · Automatic limits", { name: i.name })}
+              </span>
             </li>
           ))}
         </ul>

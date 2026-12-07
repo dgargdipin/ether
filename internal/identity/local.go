@@ -24,6 +24,7 @@ type Local struct {
 	db              *sql.DB
 	verify          func(string, string) bool
 	onViewerCreated atomic.Pointer[func(viewerID int64, username, role, source string)]
+	background      *backgroundWrites
 }
 
 // SetOnViewerCreated installs an optional observer invoked after a local viewer
@@ -56,7 +57,7 @@ func NewLocal(db *sql.DB) (*Local, error) {
 	if db == nil {
 		return nil, errors.New("identity: database required")
 	}
-	return &Local{db: db, verify: verifyPassword}, nil
+	return &Local{db: db, verify: verifyPassword, background: backgroundFor(db)}, nil
 }
 
 func validUsername(s string) bool {
@@ -210,7 +211,7 @@ func (l *Local) Authenticate(ctx context.Context, username, password string) (vi
 		return 0, 0, core.ErrUnauthorized
 	}
 	if strings.HasPrefix(hash, argonLegacy.prefix()) {
-		go l.rehash(viewerID, username, password)
+		l.background.start(func() { l.rehash(viewerID, username, password) })
 	}
 	return viewerID, identityID, nil
 }

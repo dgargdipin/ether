@@ -59,7 +59,7 @@ type Options struct {
 	// Watchlisted lists every viewer's watchlisted movies and shows.
 	Watchlisted func(context.Context) (map[int64][]core.RatingKey, error)
 	// LookAheads lists the server-wide Look Ahead collections.
-	LookAheads func(context.Context) ([]LookAhead, error)
+	LookAheads func(context.Context, time.Time, time.Time, int) ([]LookAhead, error)
 	// Allowed applies the owner's content policy for a viewer (rating caps,
 	// library restrictions, a show's inherited policy).
 	Allowed func(context.Context, *core.User, *core.Title) bool
@@ -79,6 +79,8 @@ const (
 	maxSpan = 100 * 24 * time.Hour
 	// maxEntries bounds one response.
 	maxEntries = 2500
+	// tasteSeedLimit bounds the number of titles informing recommendations.
+	tasteSeedLimit = 400
 	// cacheTTL is how long an assembled calendar is reused.
 	cacheTTL = 2 * time.Minute
 	// cacheSize bounds the number of cached calendars.
@@ -428,7 +430,7 @@ func (s *Service) build(ctx context.Context, q Query, now time.Time) (*Response,
 				keys = append(keys, k)
 			}
 			if q.Movies == "foryou" && s.o.LookAheads != nil {
-				las, err := s.o.LookAheads(ctx)
+				las, err := s.o.LookAheads(ctx, from, until, tasteSeedLimit)
 				if err != nil {
 					return nil, err
 				}
@@ -592,8 +594,8 @@ func (s *Service) taste(ctx context.Context, shows, movies map[core.RatingKey]*i
 		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-	if len(keys) > 400 {
-		keys = keys[:400]
+	if len(keys) > tasteSeedLimit {
+		keys = keys[:tasteSeedLimit]
 	}
 	counts := map[string]float64{}
 	if gr, ok := s.o.Catalog.(interface {

@@ -10,16 +10,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
-	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // preferVideoCopy holds the primary while verifying compatible alternatives
 // within the existing alternate preparation budget.
 func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.QualityProfile, primary *generation, tried []string) *generation {
-	mode, videoOff := m.config().Resolver.PreferDirectVersions, m.videoOff(s.caps)
-	if mode == "off" && !videoOff {
-		return nil
-	}
+	videoOff := m.videoOff(s.caps)
 	// A disc open keeps the authored disc it resolved. A video file that copies
 	// video has no menus: swapping one in fails the disc session as
 	// feature_unavailable. Phone and tablet viewports cap the height below the
@@ -59,25 +55,8 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 	}
 	slot, _ := m.deps.Transcoder.(interface{ VideoEncoderBusy(string) bool })
 	encoderBusy := slot != nil && slot.VideoEncoderBusy(s.caps.MultiviewGroup)
-	if !videoOff {
-		if !encoderBusy {
-			releaseID := primary.releaseID()
-			if reader, ok := m.deps.Resolver.(viewerChoiceReader); ok && releaseID != "" &&
-				reader.ActiveViewerChoiceRelease(core.ResolveRequest{Title: s.title, Client: s.caps, User: &s.user, Prefer: s.prefer}) == releaseID {
-				return nil
-			}
-			if mode == "only" && s.caps.PreferredSourceHeight < 720 {
-				// An output cap can require encoding even when the device
-				// supports the source. Use the negotiated device capabilities
-				// with the delivery limits cleared to distinguish the two.
-				compatOpts := opts
-				compatOpts.MaxBitrateKbps, compatOpts.MaxHeight, compatOpts.MaxWidth = 0, 0, 0
-				compat := transcode.Decide(info, s.caps.SourceCompatibilityCaps(), compatOpts, transcode.Policy{})
-				if compat.Kind != "" && !compat.EncodesVideo(info) {
-					return nil
-				}
-			}
-		}
+	if !videoOff && !encoderBusy {
+		return nil
 	}
 	wanted, _ := m.wantedAudioLanguages(s, profile)
 	preferredAudio := func(info core.MediaInfo) bool {
@@ -99,14 +78,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 			(opts.DirectStream && d.Kind != "" && d.Kind != core.DecisionDirectPlay && d.VideoCopy)
 	}
 
-	// When the primary can play, avoid spending most of the startup budget
-	// proving that a different source saves an encode. Preserve the longer
-	// search when a video encode is forbidden or cannot be admitted.
-	budget := 1750 * time.Millisecond
-	if videoOff || encoderBusy {
-		budget = 3 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(withDeferredGenerationFills(ctx), budget)
+	ctx, cancel := context.WithTimeout(withDeferredGenerationFills(ctx), 3*time.Second)
 	defer cancel()
 	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
 	estimator, _ := m.deps.Resolver.(interface {
@@ -121,12 +93,12 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 		alternates = ranked.PlaybackAlternates(ctx, req, profile, primary.res)
 	}
 	var candidates []core.Release
-	for _, alt := range alternates {
+	for _, alt := range s.orderFallbackQuality(alternates) {
 		if ctx.Err() != nil || len(candidates) >= failoverRaceWidth {
 			break
 		}
 		if alt.ID == "" || alt.ID == primary.releaseID() || alt.OpensOnDemand() ||
-			slices.Contains(tried, alt.ID) || alt.Info.Edition != primary.res.Release.Info.Edition {
+			slices.Contains(tried, alt.ID) {
 			continue
 		}
 		m.mu.Lock()
@@ -155,7 +127,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 		candidates = append(candidates, alt)
 	}
 
-	verify := func(g *generation) error {
+	verify := func(_ context.Context, g *generation) error {
 		info := g.infoSnapshot()
 		switch {
 		case ctx.Err() != nil:
@@ -188,8 +160,16 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 		return nil
 	}
 	g.res.VersionSelector = primary.res.VersionSelector
+	g.res.AutoSelectionReason = core.AutoEncoderBusy
+	g.res.SelectionDetail = "The higher-ranked version needed video encoding and all video encoder slots were occupied"
+	if videoOff {
+		g.res.AutoSelectionReason = core.AutoEncoderDisabled
+		g.res.SelectionDetail = "The higher-ranked version needed video encoding and video transcoding was disabled"
+	}
 	g.res.Alternates = append([]core.Release{primary.res.Release}, primary.res.Alternates...)
 	g.res.Alternates = slices.DeleteFunc(g.res.Alternates, func(alt core.Release) bool { return alt.ID == g.releaseID() })
-	m.log.Info("selected alternate that copies video", "session", s.id, "release", g.releaseID())
+	m.log.Info("selected alternate that copies video", "session", s.id, "release", g.releaseID(),
+		"chosen_score", g.res.Release.Score, "previous_release", primary.releaseID(), "previous_score", primary.res.Release.Score,
+		"reason", g.res.AutoSelectionReason)
 	return g
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // The release console is the owner's view into release selection: an
@@ -350,7 +351,7 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 	if t == nil {
 		return nil, fmt.Errorf("resolver: nil title")
 	}
-	if s.indexer == nil {
+	if s.indexer == nil && s.vault == nil {
 		return nil, fmt.Errorf("resolver: no indexer configured")
 	}
 	profile, caps, err := s.consoleProfile(ctx, opts.Profile, t)
@@ -358,20 +359,27 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 		return nil, err
 	}
 	sreq := s.searchRequest(ctx, t)
+	req := core.ResolveRequest{Title: t, Client: caps}
+	library, _, _, _ := s.libraryCandidates(ctx, req, sreq, profile, "", nil, true)
 	start := time.Now()
-	fresh := opts.Fresh || s.searchNeedsRefresh(ctx, t, sreq)
-	results, cached, err := s.searchWithNumbering(ctx, &sreq, fresh)
-	if err != nil {
-		return nil, err
+	var results []core.Release
+	var cached bool
+	if s.indexer != nil {
+		fresh := opts.Fresh || s.searchNeedsRefresh(ctx, t, sreq)
+		results, cached, err = s.searchWithNumbering(withSeasonSplit(ctx, wantedAudio(profile, nil, s.catalogLanguage()), t), &sreq, fresh)
+		if err != nil && len(library) == 0 {
+			return nil, err
+		}
 	}
 	out := &ConsoleSearch{TitleKey: t.Key, TitleName: consoleTitleName(t), Profile: profile.Name,
 		Cached: cached, SearchedAt: s.now(), Duration: time.Since(start), Releases: []ConsoleRelease{}}
-	s.rememberReleases(t, results)
-	if s.searchObserved != nil {
+	if err == nil && s.searchObserved != nil && len(results) > 0 {
 		s.searchObserved(ctx, t, results)
 	}
-
-	req := core.ResolveRequest{Title: t, Client: caps}
+	for _, r := range library {
+		results = withRelease(results, r)
+	}
+	s.rememberReleases(t, results)
 	pinID := ""
 	if p, ok := s.PinFor(t.Key); ok {
 		out.Pin = &p
@@ -623,10 +631,8 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 	}
 	wg.Wait()
 
-	for _, f := range fetched {
-		if f.err != nil {
-			return nil, f.err
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	var rawPacks []core.Release
@@ -648,6 +654,17 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 	for _, f := range fetched {
 		for _, rel := range f.results {
 			collectPack(rel)
+		}
+	}
+
+	// A failed episode lookup can still be covered by a pack or coexist
+	// with results for other episodes. Report an error only if no lookup
+	// supplied anything the drawer can show.
+	if len(rawPacks) == 0 && !slices.ContainsFunc(fetched, func(f epFetch) bool { return len(f.results) > 0 }) {
+		for _, f := range fetched {
+			if f.err != nil {
+				return nil, f.err
+			}
 		}
 	}
 
@@ -849,25 +866,63 @@ func (s *Service) verifiedAt(ctx context.Context, id string) (time.Time, bool) {
 // failures are reported but change nothing. titleKey, when known, names
 // the title for the blocklist.
 func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey core.RatingKey) (HealthResult, error) {
+	// A release ID can be shared by pins targeting different files.
+	// Without a title, only a single matching pin is unambiguous.
+	s.con.mu.Lock()
+	if keys := s.con.pinsByRelease[releaseID]; titleKey == 0 && len(keys) == 1 {
+		titleKey = keys[0]
+	}
+	pin, hasPin := s.con.pins[titleKey]
+	s.con.mu.Unlock()
 	rel, ok := s.LookupRelease(releaseID)
+	if hasPin && pin.Release.ID == releaseID {
+		rel, ok = pin.Release, true
+	}
 	if !ok {
 		return HealthResult{}, ErrUnknownRelease
 	}
-	if s.indexer == nil {
+	vkey := vault.KeyOf(rel)
+	if s.indexer == nil && (vkey == "" || s.vault == nil || rel.Protocol == core.ProtocolTorrent) {
 		return HealthResult{}, fmt.Errorf("resolver: no indexer configured")
 	}
 	start := time.Now()
 	res := HealthResult{ReleaseID: releaseID, Source: "check"}
 	definitive := false
-	nzb, err := s.indexer.FetchNZB(ctx, rel)
+	var nzb []byte
+	var vaultRec *vault.Record
+	var err error
+	if vkey != "" && s.vault != nil && rel.Protocol != core.ProtocolTorrent {
+		vaultRec, err = s.vault.Get(ctx, vkey)
+		if err == nil && vaultRec != nil && vaultRec.Kind == vault.KindUsenet && len(vaultRec.XML) > 0 {
+			nzb = vaultRec.XML
+		} else if s.indexer != nil {
+			vaultRec = nil
+			nzb, err = s.indexer.FetchNZB(ctx, rel)
+		} else if err == nil {
+			err = vault.ErrPayloadMissing
+		}
+	} else {
+		nzb, err = s.indexer.FetchNZB(ctx, rel)
+	}
 	var extraKeys []string
 	if err == nil {
-		rel, extraKeys = s.learnReleaseContent(ctx, rel, nzb)
+		rel, extraKeys = s.learnReleaseContent(ctx, titleKey, rel, nzb)
 	}
 	switch {
 	case err != nil:
 		res.Reason = "nzb fetch: " + err.Error()
 		definitive = permanentGrabFailure(err)
+	case s.health == nil && vkey != "" && vaultRec != nil && s.verifier != nil:
+		healthy, verr := vault.VerifyRecord(ctx, vaultRec, s.verifier)
+		switch {
+		case healthy && verr == nil:
+			res.Healthy = true
+			s.markVerifiedKeys(ctx, s.allVerificationKeys(rel, extraKeys...))
+		case verr == nil:
+			res.Reason, definitive = "health: missing articles", true
+		default:
+			res.Reason, definitive = verr.Error(), permanentFailure(verr)
+		}
 	case s.health == nil:
 		res.Healthy = true
 		res.Reason = "no health checker configured"
@@ -897,6 +952,13 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 	res.CheckedAt, res.Duration = s.now(), time.Since(start)
 	if res.Healthy || definitive {
 		s.recordReputation(ctx, rel.Indexer, res.Healthy)
+	}
+	if vkey != "" && s.vault != nil {
+		if res.Healthy {
+			_ = s.vault.MarkHealth(ctx, vkey, vault.HealthOK)
+		} else if definitive {
+			_ = s.vault.MarkHealth(ctx, vkey, vault.HealthDead)
+		}
 	}
 	if definitive {
 		s.rememberTitleFor(rel, titleKey)

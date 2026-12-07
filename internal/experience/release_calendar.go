@@ -2,8 +2,9 @@ package experience
 
 import (
 	"context"
+	"strconv"
+
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // ScheduledVisibility applies the library and maturity policy to dates
@@ -23,8 +24,8 @@ func (s *Service) ScheduledVisibility(ctx context.Context, viewer *core.Viewer, 
 		}
 	}
 	parents := map[core.RatingKey]core.Title{}
-	if len(roots) > 0 && s.d.ParentTitles != nil {
-		parents, err = s.d.ParentTitles(ctx, roots)
+	if len(roots) > 0 && s.d.VisibilityRows != nil {
+		parents, err = s.d.VisibilityRows(ctx, roots, core.VisibilityFacts)
 		if err != nil {
 			return nil, err
 		}
@@ -36,30 +37,36 @@ func (s *Service) ScheduledVisibility(ctx context.Context, viewer *core.Viewer, 
 	var scopedType core.MediaType
 	var restricted bool
 	if viewID != "" {
-		views, err := s.Views(ctx, v)
-		if err != nil {
-			return nil, err
-		}
-		var view frontend.View
-		for _, candidate := range views {
-			if candidate.ID == viewID {
-				view = candidate
-				break
+		var libraryID core.LibraryID
+		if s.d.PluginLibraries != nil {
+			lib, typ, err := s.publishedLibraryByViewID(ctx, v, viewID)
+			if err != nil {
+				return nil, err
+			}
+			if strconv.FormatInt(int64(lib.ID), 10) != viewID {
+				return nil, core.ErrNotFound
+			}
+			if lib.Source == core.LibraryPlugin {
+				return map[core.RatingKey]bool{}, nil
+			}
+			libraryID, scopedType = lib.ID, typ
+		} else {
+			for _, lib := range s.libraries() {
+				if strconv.Itoa(lib.ID) == viewID && SectionAllowed(v, lib.ID) {
+					libraryID, scopedType = core.LibraryID(lib.ID), lib.Type
+					break
+				}
+			}
+			if libraryID == 0 {
+				return nil, core.ErrNotFound
 			}
 		}
-		if view.ID == "" {
-			return nil, core.ErrNotFound
-		}
-		if view.PluginID != "" {
-			return map[core.RatingKey]bool{}, nil
-		}
-		scopedType = view.Type
-		if s.d.LibraryMembers != nil {
+		if s.d.LibraryMembers != nil && len(titles) > 0 {
 			keys := make([]core.RatingKey, 0, len(titles))
 			for _, title := range titles {
 				keys = append(keys, title.Key)
 			}
-			scoped, _, restricted, err = s.d.LibraryMembers(ctx, view.LibraryID, keys)
+			scoped, _, restricted, err = s.d.LibraryMembers(ctx, libraryID, keys)
 			if err != nil {
 				return nil, err
 			}

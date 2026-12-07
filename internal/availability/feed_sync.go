@@ -267,7 +267,7 @@ func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled
 }
 
 // Pagination always counts the raw page, including excluded categories. A page
-// full of books or games must not look like the end of the movie/TV feed.
+// full of non-video releases must not look like the end of the movie/TV feed.
 func feedCategories(f core.ReleaseFeed, rs []core.Release) []core.Release {
 	if len(f.Categories) == 0 {
 		return rs

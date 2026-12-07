@@ -40,7 +40,7 @@ func TestMetadataNativeAndStremioUseSharedCollectionPath(t *testing.T) {
 			metadataBody, _ := json.Marshal(map[string]any{"title": title})
 			if foreign {
 				metadataRoute = "/meta/movie/tt0017136.json"
-				metadataBody = []byte(`{"meta":{"id":"tt0017136","type":"movie","name":"Metropolis","moviedb_id":19,"imdb_id":"tt0017136","releaseInfo":"1927","released":"1927-01-10T00:00:00Z","description":"A city divided","poster":"https://example.test/poster.jpg"}}`)
+				metadataBody = []byte(`{"meta":{"id":"tt0017136","type":"movie","name":"Metropolis","_tmdbId":"19","_imdbId":"tt0017136","releaseInfo":"1927","released":"1927-01-10T00:00:00Z","description":"A city divided","poster":"https://example.test/poster.jpg"}}`)
 			}
 			h.rt.routes[metadataRoute] = func(req plugins.Request) (plugins.Response, error) {
 				metadataCalls++

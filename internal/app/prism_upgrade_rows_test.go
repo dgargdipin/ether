@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -145,6 +146,52 @@ var upgradeRenamedColumns = map[string]map[string]upgradeColumnRename{
 	"auth_users": {"allowed_sections": {to: "allowed_libraries", component: "auth", version: 9}}, // auth/9 (v0.3.8 libraries)
 }
 
+// Compare the complete collection document after applying the expected
+// visibility change, and keep comparing every surviving delivered column.
+func migratedCollectionRows(t *testing.T, columns []string, rows []string, dropEnabled bool) []string {
+	t.Helper()
+	enabled := slices.Index(columns, "enabled")
+	specJSON := slices.Index(columns, "spec_json")
+	var expected []string
+	for _, row := range rows {
+		var values []json.RawMessage
+		if err := json.Unmarshal([]byte(row), &values); err != nil {
+			t.Fatal(err)
+		}
+		var raw string
+		if err := json.Unmarshal(values[specJSON], &raw); err != nil {
+			t.Fatal(err)
+		}
+		var spec map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+			t.Fatal(err)
+		}
+		delete(spec, "enabled")
+		if string(values[enabled]) == "0" {
+			spec["browseInApps"] = json.RawMessage("false")
+			delete(spec, "targets")
+		}
+		doc, err := json.Marshal(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		values[specJSON], err = json.Marshal(string(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dropEnabled {
+			values = slices.Delete(values, enabled, enabled+1)
+		}
+		encoded, err := json.Marshal(values)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected = append(expected, string(encoded))
+	}
+	sort.Strings(expected)
+	return expected
+}
+
 func assertUpgradeTables(t *testing.T, db *sql.DB, before map[string]upgradeTable) {
 	t.Helper()
 	applied, err := store.AppliedMigrations(context.Background(), db)
@@ -161,9 +208,17 @@ func assertUpgradeTables(t *testing.T, db *sql.DB, before map[string]upgradeTabl
 				columns[i] = rename.to
 			}
 		}
-		if got := withoutSeededMeta(t, name, readUpgradeRows(t, db, name, columns)); !reflect.DeepEqual(got, withoutSeededMeta(t, name, table.rows)) {
+		want := withoutSeededMeta(t, name, table.rows)
+		if name == "collections_specs" && applied["collections"] >= 19 {
+			dropEnabled := applied["collections"] >= 20
+			want = migratedCollectionRows(t, columns, want, dropEnabled)
+			if dropEnabled {
+				columns = slices.DeleteFunc(columns, func(col string) bool { return col == "enabled" })
+			}
+		}
+		if got := withoutSeededMeta(t, name, readUpgradeRows(t, db, name, columns)); !reflect.DeepEqual(got, want) {
 			// Fixture credentials are synthetic; include the whole row to identify the lost field.
-			t.Errorf("delivered table %s columns %v: got %v want %v", name, table.columns, got, table.rows)
+			t.Errorf("delivered table %s columns %v: got %v want %v", name, columns, got, want)
 		}
 	}
 }
@@ -284,7 +339,7 @@ func verifyPrismMigrationFailure(t *testing.T, dialect store.Dialect, target str
 		last = target
 		version = targetVersion
 	}
-	t.Logf("inject failure after DDL for final pending migration %s/%d", last, version)
+	t.Logf("inject bookkeeping failure for migration %s/%d", last, version)
 	trigger := fmt.Sprintf(`CREATE TRIGGER reject_final_migration BEFORE INSERT ON schema_migrations WHEN NEW.component='%s' AND NEW.version=%d BEGIN SELECT RAISE(ABORT,'acceptance final-step failure'); END`, last, version)
 	if dialect == store.Postgres {
 		trigger = fmt.Sprintf(`CREATE FUNCTION reject_final_migration() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.component='%s' AND NEW.version=%d THEN RAISE EXCEPTION 'acceptance final-step failure'; END IF; RETURN NEW; END; $$; CREATE TRIGGER reject_final_migration BEFORE INSERT ON schema_migrations FOR EACH ROW EXECUTE FUNCTION reject_final_migration()`, last, version)

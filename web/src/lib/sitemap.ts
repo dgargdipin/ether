@@ -92,7 +92,7 @@ const PAGES = localized<PageDef[]>(() => [
   },
   {
     href: "/recommendations",
-    title: t("Recommendations"),
+    title: t("Home screens"),
     sections: [],
     keywords: searchTerms(
       msg("home rows pages designer layout personalized curated library recommended plex"),
@@ -443,6 +443,12 @@ const PAGES = localized<PageDef[]>(() => [
         title: "TheIntroDB",
         keywords: searchTerms(msg("introdb intro credits markers skip")),
       },
+      {
+        key: "remuxdb",
+        href: "/services/overview#remuxdb",
+        title: "RemuxDB",
+        keywords: searchTerms(msg("remuxdb tracks audio subtitles versions")),
+      },
     ],
     keywords: searchTerms(msg("settings integrations")),
   },
@@ -459,6 +465,11 @@ const PAGES = localized<PageDef[]>(() => [
     title: t("Maintenance"),
     sections: [],
     keywords: searchTerms(msg("server maintenance")),
+  },
+  {
+    href: "/maintenance/schedule",
+    title: t("Schedule"),
+    sections: [],
   },
   {
     href: "/maintenance/backups",

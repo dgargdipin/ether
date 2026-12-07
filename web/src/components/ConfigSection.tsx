@@ -4,7 +4,7 @@ import { useApp } from "../app-context";
 import { t } from "../i18n";
 import { api, ApiError } from "../lib/api";
 import { useAsync } from "../lib/hooks";
-import type { EtherConfig } from "../lib/types";
+import type { ConfigResponse, EtherConfig } from "../lib/types";
 import {
   asObj,
   hasFieldError,
@@ -86,6 +86,7 @@ export function ConfigSection({
   hidden = false,
   show,
   fieldDisabled,
+  fieldHelp,
 }: {
   /** Key in config.json, e.g. "cache" or "openSubtitles". */
   configKey: string;
@@ -120,6 +121,7 @@ export function ConfigSection({
   /** Which groups to render; all of them when omitted. Hidden groups keep their edits. */
   show?: (group: FieldGroup, index: number) => boolean;
   /** Disables fields that do not apply for the current draft while preserving their values. */
+  fieldHelp?: (field: FieldDef, response: ConfigResponse) => ReactNode;
   fieldDisabled?: (field: FieldDef, draft: Obj) => boolean;
 }) {
   const { refreshDashboard } = useApp();
@@ -127,8 +129,9 @@ export function ConfigSection({
     schemaId === undefined ? [] : typeof schemaId === "string" ? [schemaId] : schemaId;
   const served = useSettingsSchemas(schemaIds);
   const groups = givenGroups ?? served.groups;
-  const config = useAsync(() => api.getConfig(), []);
-  const cfg = config.data;
+  const includeStreamLimit = configKey === "server" && Boolean(fieldHelp);
+  const config = useAsync(() => api.getConfigResponse(includeStreamLimit), [includeStreamLimit]);
+  const cfg = config.data?.config;
   const stored = cfg ? asObj((cfg as unknown as Obj)[configKey]) : null;
   const { draft, setDraft, dirty, reset } = useDraft<Obj>(stored);
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -186,7 +189,7 @@ export function ConfigSection({
   const renderField = (f: FieldDef, reactKey: string) => (
     <SchemaField
       key={reactKey}
-      def={f}
+      def={config.data && fieldHelp ? { ...f, help: fieldHelp(f, config.data) } : f}
       value={draft[f.key]}
       path={`${configKey}.${f.key}`}
       error={errors[`${configKey}.${f.key}`]}

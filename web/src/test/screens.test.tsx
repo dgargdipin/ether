@@ -1,5 +1,5 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { calls, renderApp } from "./harness";
 
 const WAIT = { timeout: 4000 };
@@ -246,8 +246,7 @@ describe("Overview", () => {
 describe("Updates settings", () => {
   it("shows update status and asks the server to install", async () => {
     const { fake } = renderApp("/maintenance/updates");
-    expect(await screen.findByText(/Version 0\.9\.1/, {}, WAIT)).toBeInTheDocument();
-    expect(screen.getByText(/03:00–06:00 local time/)).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Update now" }, WAIT)).toBeInTheDocument();
     expect(screen.getByText(/Last checked /)).toBeInTheDocument();
     expect(screen.getByText(/Next check/)).toBeInTheDocument();
     expect(calls(fake, "POST", "/updates/check")).toHaveLength(0);
@@ -273,7 +272,7 @@ describe("Updates settings", () => {
     expect(await screen.findByText(/Release notes open in Ether/)).toBeInTheDocument();
   });
 
-  it("keeps the channel up front and tucks the window, feed and wait behind more options", async () => {
+  it("keeps the channel up front and tucks the feed and wait behind more options", async () => {
     renderApp("/maintenance/updates");
     expect(await screen.findByLabelText("Check for updates", {}, WAIT)).toBeInTheDocument();
     expect(screen.getByLabelText("Channel")).toBeInTheDocument();
@@ -281,12 +280,56 @@ describe("Updates settings", () => {
     expect(screen.queryByLabelText("Update feed")).toBeNull();
     expect(screen.queryByLabelText("Wait for playback to finish")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "More options: Release channel" }));
+    expect(screen.queryByLabelText("Maintenance window starts")).toBeNull();
+    expect(screen.getByLabelText("Update feed")).toHaveValue("");
+    expect(screen.getByLabelText("Wait for playback to finish")).toHaveValue(null); // an empty duration amount
+  });
+
+  it("shows the shared window, saves new hours and lists scheduled tasks", async () => {
+    const { fake } = renderApp("/maintenance/schedule");
     expect(await screen.findByLabelText("Maintenance window starts", {}, WAIT)).toHaveValue(
       "03:00",
     );
     expect(screen.getByLabelText("Maintenance window ends")).toHaveValue("06:00");
-    expect(screen.getByLabelText("Update feed")).toHaveValue("");
-    expect(screen.getByLabelText("Wait for playback to finish")).toHaveValue(null); // an empty duration amount
+    expect(await screen.findByText("Check and optimize database")).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Maintenance window starts"), {
+      target: { value: "23:00" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/updates")).toHaveLength(1));
+    expect(calls(fake, "PUT", "/config/updates")[0]?.body).toMatchObject({
+      maintenanceStart: "23:00",
+      maintenanceEnd: "06:00",
+    });
+  });
+
+  it("shows the window lock source and asks for confirmation during playback", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      const { fake } = renderApp("/maintenance/schedule", {}, (server) => {
+        server.state.boot.environmentLocks = {
+          "updates.maintenanceStart": "ETHER_MAINTENANCE_START",
+        };
+        const original = server.fetch;
+        server.fetch = async (input, init) => {
+          const response = await original(input, init);
+          if (String(input).endsWith("/maintenance/database")) {
+            return Response.json({ confirmationRequired: true });
+          }
+          return response;
+        };
+      });
+      expect(await screen.findByLabelText("Maintenance window starts", {}, WAIT)).toBeDisabled();
+      expect(
+        screen.getByText(/Set by the ETHER_MAINTENANCE_START environment variable/),
+      ).toBeVisible();
+      const buttons = await screen.findAllByRole("button", { name: "Run now" });
+      fireEvent.click(buttons[1]!);
+      await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+      expect(calls(fake, "POST", "/maintenance/database")).toHaveLength(1);
+    } finally {
+      confirm.mockRestore();
+    }
   });
 
   it("disables Check for updates and hides raw Go updater errors when the build lacks a release key", async () => {

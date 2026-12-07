@@ -261,6 +261,7 @@ func All(d Deps) []tools.Tool {
 	out = append(out, qualityProfilesTool(d), qualityOrderTool(d))
 	out = append(out, qualityRulesTools(d)...)
 	out = append(out, writeTools(d)...)
+	out = append(out, liveTVGroupTools(d)...)
 	out = append(out, webTools()...)
 	out = append(out, onairTools(d)...)
 	out = append(out, channelBuilderTools(d)...)

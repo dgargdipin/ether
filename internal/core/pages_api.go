@@ -15,10 +15,10 @@ const (
 )
 
 // RowPresentation is how an app should draw a served row; the engine fills
-// it from the page row (or the source's defaults for Ether's picks). Apps
+// it from the page row and the source defaults. Apps
 // that can't draw a value fall back to a standard shelf.
 type RowPresentation struct {
-	// RowID is the page row ("" for one of Ether's picks).
+	// RowID is the page row when this presentation belongs to a page.
 	RowID string `json:"rowId,omitempty"`
 	// Layout is standard, hero, wide, tiles or tracks; "" is the app default.
 	Layout string `json:"layout,omitempty"`
@@ -63,7 +63,8 @@ type PageLibrary struct {
 	// MediaType is movie or show for catalogue libraries; "" otherwise.
 	MediaType MediaType `json:"mediaType,omitempty"`
 	// Plugin is the providing plugin's display name ("" for catalogue).
-	Plugin string `json:"plugin,omitempty"`
+	Plugin   string `json:"plugin,omitempty"`
+	PluginID string `json:"-"`
 	// Caps are the Cap* values the library has.
 	Caps []string `json:"caps"`
 	// Card is the library's card shape.
@@ -72,7 +73,8 @@ type PageLibrary struct {
 	RowsTabs []PageTab `json:"rowsTabs,omitempty"`
 	// Shelves are a plugin library's declared shelves (key and label), the
 	// choices of the Plugin Shelf source on its pages.
-	Shelves []ParamOption `json:"shelves,omitempty"`
+	Shelves   []ParamOption     `json:"shelves,omitempty"`
+	ShelfTabs map[string]string `json:"-"`
 }
 
 // PageTab is one rows tab of a library.
@@ -88,7 +90,9 @@ type PageSummary struct {
 	Library    LibraryID `json:"library,omitempty"`
 	Tab        string    `json:"tab,omitempty"`
 	Experience string    `json:"experience"`
-	Mode       string    `json:"mode"`
+	MediaType  MediaType `json:"mediaType,omitempty"`
+	PluginID   string    `json:"pluginId,omitempty"`
+	Catalogue  bool      `json:"catalogue,omitempty"`
 	RowCount   int       `json:"rowCount"`
 	Saved      bool      `json:"saved"`
 	// Apps lists the apps that show the page (vela, plex, mediaBrowser, silo).
@@ -126,14 +130,19 @@ type PageSources struct {
 
 // CollectionRef names a collection for the source picker.
 type CollectionRef struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Count int    `json:"count"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Count     int    `json:"count"`
+	MediaType string `json:"mediaType,omitempty"`
 }
 
 // PageSource is one entry of GET /pages/{key}/sources: a source and
 // whether it fits this page.
 type PageSource struct {
+	CollectionID    string            `json:"collectionId,omitempty"`
+	CollectionName  string            `json:"collectionName,omitempty"`
+	CollectionIDs   map[string]string `json:"collectionIds,omitempty"`
+	CollectionNames map[string]string `json:"collectionNames,omitempty"`
 	RowSourceInfo
 	// Available is false when no library of the page has what it needs;
 	// Unavailable says why in plain words.
@@ -162,16 +171,12 @@ type PagePreviewRequest struct {
 	Count int       `json:"count,omitempty"`
 }
 
-// PagePreview is the response: the served rows in order, Ether's picks it
-// could still use (the folded "Ether's picks" section), the rows not shown
-// with a reason, the summary counts, and, for a viewer with limits, the
-// access strip.
+// PagePreview lists served rows in viewer order and includes diagnostics for hidden rows.
 type PagePreview struct {
-	Summary  PreviewCounts `json:"summary"`
-	Rows     []HomeRow     `json:"rows"`
-	Picks    []PreviewPick `json:"picks"`
-	NotShown []NotShownRow `json:"notShown"`
-	Access   *ViewerAccess `json:"access,omitempty"`
+	Summary                 PreviewCounts `json:"summary"`
+	Rows                    []HomeRow     `json:"rows"`
+	Access                  *ViewerAccess `json:"access,omitempty"`
+	PersonalPicksPendingFor string        `json:"personalPicksPendingFor,omitempty"`
 	// GeneratedAt and Context echo the request.
 	GeneratedAt time.Time  `json:"generatedAt"`
 	Context     HubContext `json:"context"`
@@ -183,38 +188,10 @@ type PreviewCounts struct {
 	Rows   int `json:"rows"`
 	Length int `json:"length"`
 	Pinned int `json:"pinned"`
-	Shown  int `json:"shown"`
-	// Auto counts rows Ether chose (Auto rows and its picks).
-	Auto int `json:"auto"`
-	// Picks is how many of Ether's picks the page could still use.
-	Picks int `json:"picks"`
-	// PicksOn is whether the page lets Ether add its picks.
-	PicksOn bool `json:"picksOn"`
-	// Chosen counts the page's own rows on it (Rows less Ether's picks).
-	Chosen int `json:"chosen"`
+	Auto   int `json:"auto"`
 	// AppOnly counts rows only some apps draw (plugin rows Vela draws);
 	// they are not in Rows and don't count toward the length.
 	AppOnly int `json:"appOnly"`
-}
-
-// PreviewPick is one of Ether's picks not on the page right now.
-type PreviewPick struct {
-	Kind     string `json:"kind"`
-	Title    string `json:"title"`
-	Personal bool   `json:"personal"`
-	Why      string `json:"why"`
-}
-
-// NotShownRow is a page row that isn't on the page for this viewer and
-// moment, with the strongest reason and, when previewing elsewhere would
-// show it, where.
-type NotShownRow struct {
-	RowID  string `json:"row,omitempty"`
-	Title  string `json:"title"`
-	Reason string `json:"reason"`
-	// PreviewAs is a viewer who would see it; PreviewAt a moment it shows.
-	PreviewAs int64      `json:"previewAs,omitempty"`
-	PreviewAt *time.Time `json:"previewAt,omitempty"`
 }
 
 // ViewerAccess is the Viewer access strip: what limits the previewed viewer.
@@ -247,12 +224,17 @@ type CollectionPagePreview struct {
 type PageImpact struct {
 	Viewers     int `json:"viewers"`
 	WithChanges int `json:"withChanges"`
+	// SharedRowViewers lists variant viewers eligible to inherit each newly added shared row.
+	SharedRowViewers map[string][]ViewerChanges `json:"sharedRowViewers,omitempty"`
+	// NotAddedRowViewers lists curated Home viewers who need the row added explicitly.
+	NotAddedRowViewers map[string][]ViewerChanges `json:"notAddedRowViewers,omitempty"`
 }
 
 // RowPreviewRequest is POST /pages/{key}/rows/preview: one draft row's
 // titles for the drawer's Content tab (a fan-out returns one per library).
 type RowPreviewRequest struct {
 	CollectionPage bool      `json:"collectionPage,omitempty"`
+	Page           *RowPage  `json:"page,omitempty"`
 	Row            Row       `json:"row"`
 	Viewer         int64     `json:"viewer,omitempty"`
 	Device         string    `json:"device"`
@@ -263,12 +245,13 @@ type RowPreviewRequest struct {
 // PageUsage is one place a collection is used (GET /collections/{id}/usage
 // returns {"uses": []PageUsage}).
 type PageUsage struct {
-	Page      PageKey `json:"page"`
-	PageName  string  `json:"pageName"`
-	RowID     string  `json:"rowId"`
-	RowName   string  `json:"rowName"`
-	Placement string  `json:"placement"` // pinned | show | auto | hide
-	Position  int     `json:"position,omitempty"`
+	Page        PageKey `json:"page"`
+	PageName    string  `json:"pageName"`
+	RowID       string  `json:"rowId"`
+	ParentRowID string  `json:"parentRowId,omitempty"`
+	RowName     string  `json:"rowName"`
+	Placement   string  `json:"placement"` // pinned | show | auto | hide
+	Position    int     `json:"position,omitempty"`
 	// Schedule is a plain-words summary ("Fri–Sat evenings"); "" any time.
 	Schedule string `json:"schedule,omitempty"`
 }

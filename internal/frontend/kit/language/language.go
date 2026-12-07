@@ -1,7 +1,19 @@
 // Package language exposes the shared language-tag validation to frontends.
 package language
 
-import "github.com/braedonsaunders/ether/internal/langtag"
+import (
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/langtag"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
+)
+
+// ProbedAudioLanguages returns the known languages of a source's audio tracks.
+func ProbedAudioLanguages(info core.MediaInfo) []string {
+	if info.Estimated {
+		return nil
+	}
+	return releasepolicy.ProbedAudioLanguages(info.Streams)
+}
 
 // Valid reports whether value is an accepted BCP 47 language tag.
 func Valid(value string) bool {

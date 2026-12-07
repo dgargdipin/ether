@@ -518,9 +518,12 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		}
 	}
 
+	// The channel-table fallback is complete even while FTS is backfilling.
+	// Cache it by channel generation independently of FTS readiness.
+	fallbackCtx := context.WithValue(ctx, watchSearchEpochKey{}, gen)
 	searchCtx := ctx
 	if searchReady {
-		searchCtx = context.WithValue(ctx, watchSearchEpochKey{}, gen)
+		searchCtx = fallbackCtx
 	}
 
 	// 1a. Broadcaster callsign indexed lookup.
@@ -536,7 +539,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		if len(targetedIDs) >= watchSearchTotalChannelCap {
 			break
 		}
-		ids, err := s.searchWatchChannelsByPhrase(searchCtx, pg, searchReady, phrase, callsignPerQueryLimit)
+		ids, err := s.searchWatchChannelsByPhrase(searchCtx, fallbackCtx, pg, searchReady, phrase, callsignPerQueryLimit)
 		if err != nil {
 			return nil, "", err
 		}
@@ -567,7 +570,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 			if len(targetedIDs) >= watchSearchTotalChannelCap {
 				break
 			}
-			ids, err := s.searchWatchChannelsByPhrase(searchCtx, pg, searchReady, phrase, watchPerQueryLimit)
+			ids, err := s.searchWatchChannelsByPhrase(searchCtx, fallbackCtx, pg, searchReady, phrase, watchPerQueryLimit)
 			if err != nil {
 				return nil, "", err
 			}
@@ -579,7 +582,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 
 	// 1c. Stremio event channels (guideId = "event:...").
 	if len(targetedIDs) < watchSearchTotalChannelCap {
-		ids, err := s.searchWatchChannelsByPhrase(searchCtx, pg, searchReady, []string{"event"}, watchPerQueryLimit)
+		ids, err := s.searchWatchChannelsByPhrase(searchCtx, fallbackCtx, pg, searchReady, []string{"event"}, watchPerQueryLimit)
 		if err != nil {
 			return nil, "", err
 		}
@@ -953,7 +956,7 @@ func (s *Service) collectWatchChannelIDs(ctx context.Context, query string, args
 	return ids, rows.Err()
 }
 
-func (s *Service) searchWatchChannelsByPhrase(ctx context.Context, pg, searchReady bool, phrase []string, limit int) ([]string, error) {
+func (s *Service) searchWatchChannelsByPhrase(ctx, fallbackCtx context.Context, pg, searchReady bool, phrase []string, limit int) ([]string, error) {
 	words := sanitizeWatchTokens(phrase)
 	if len(words) == 0 {
 		return nil, nil
@@ -1018,9 +1021,9 @@ func (s *Service) searchWatchChannelsByPhrase(ctx context.Context, pg, searchRea
 	// Indexed prefix fallbacks while SQLite backfill is still running on a cold DB.
 	if !searchReady && len(out) < limit {
 		if compact != "" {
-			cids, err := s.collectWatchChannelIDs(ctx,
-				`SELECT id FROM livetv_channels WHERE `+sqliteCompactNameExpr+`>=? AND `+sqliteCompactNameExpr+`<? LIMIT ?`,
-				compact, compact+"\uffff", limit,
+			cids, err := s.watchChannelIDs(fallbackCtx,
+				`SELECT id FROM livetv_channels WHERE `+sqliteCompactNameExpr+`>=?1 AND `+sqliteCompactNameExpr+`<(?1 || char(65535)) LIMIT ?2`,
+				compact, limit,
 			)
 			if err != nil {
 				return nil, err
@@ -1028,9 +1031,9 @@ func (s *Service) searchWatchChannelsByPhrase(ctx context.Context, pg, searchRea
 			appendIDs(cids)
 		}
 		prefix := words[0]
-		nids, err := s.collectWatchChannelIDs(ctx,
-			`SELECT id FROM livetv_channels WHERE lower(coalesce(json_extract(data,'$.name'),''))>=? AND lower(coalesce(json_extract(data,'$.name'),''))<? LIMIT ?`,
-			prefix, prefix+"\uffff", limit,
+		nids, err := s.watchChannelIDs(fallbackCtx,
+			`SELECT id FROM livetv_channels WHERE lower(coalesce(json_extract(data,'$.name'),''))>=?1 AND lower(coalesce(json_extract(data,'$.name'),''))<(?1 || char(65535)) LIMIT ?2`,
+			prefix, limit,
 		)
 		if err != nil {
 			return nil, err

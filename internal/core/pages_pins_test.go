@@ -14,15 +14,15 @@ func TestNormalizePinsKeepsPositionsUnique(t *testing.T) {
 		pinned("bbbbbbbb", 1, everyone),
 		pinned("cccccccc", 1, everyone),
 		pinned("dddddddd", 2, everyone),
-		pinned("eeeeeeee", 1, luca), // shows with a different audience: may share #1
+		pinned("eeeeeeee", 1, luca),
 	}, Variants: []PageVariant{{Viewer: 7, Rows: []RowOverride{
 		{Row: "aaaaaaaa", Placement: &RowPlacement{Mode: PlacementPinned, Position: 3, Audience: everyone}},
 		{Row: "bbbbbbbb", Placement: &RowPlacement{Mode: PlacementPinned, Position: 3, Audience: everyone}},
 	}}}}
 	p.NormalizePins()
-	want := map[string]int{"aaaaaaaa": 1, "bbbbbbbb": 2, "cccccccc": 3, "dddddddd": 4, "eeeeeeee": 1}
-	for _, r := range p.Rows {
-		if r.Placement.Position != want[r.ID] {
+	want := map[string]int{"aaaaaaaa": 1, "bbbbbbbb": 2, "cccccccc": 3, "dddddddd": 5, "eeeeeeee": 4}
+	for i, r := range p.Rows {
+		if r.Placement.Position != want[r.ID] || r.Placement.Position != i+1 {
 			t.Errorf("%s pinned to #%d, want #%d", r.ID, r.Placement.Position, want[r.ID])
 		}
 	}

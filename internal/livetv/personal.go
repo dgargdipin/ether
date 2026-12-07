@@ -57,7 +57,7 @@ func (s *Service) personalChannel(ctx context.Context, c Channel, u *core.User) 
 // viewerSchedule reads materialized programming only; it never calls the picker.
 func (s *Service) viewerSchedule(ctx context.Context, c Channel, from, until time.Time) []Programme {
 	if c.Personal == nil {
-		return s.virtualProgrammes(c, from, until, "raw")
+		return s.virtualProgrammes(c, from, until, "guide")
 	}
 	ps, err := s.personalProgrammes(ctx, c, c.personalViewer, from, until)
 	if err != nil {

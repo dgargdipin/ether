@@ -68,7 +68,7 @@ FROM wanted`
 		}
 		// Keep the probes in one query plan. Repeating the entire CASE and
 		// correlated subqueries per title made statement compilation dominate.
-		query := "WITH wanted(key, lo, hi, series) AS (VALUES " + strings.Join(values, ",") + ") " + affinitySQL
+		query := "WITH wanted(key, lo, hi, series) AS (VALUES " + strings.Join(values, ",") + ")"
 		// SQLite can read the bounded key window from one JSON parameter.
 		// Keep one cached plan across window sizes instead of compiling a
 		// different VALUES statement for every candidate count. JSON integer
@@ -82,9 +82,12 @@ FROM wanted`
 			query = `WITH wanted(key, lo, hi, series) AS MATERIALIZED (
                 SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
                        json_extract(value, '$[2]'), json_extract(value, '$[3]')
-                FROM json_each(?)) ` + affinitySQL
+                FROM json_each(?))`
 			args = []any{string(raw)}
 		}
+		// Ordinary matches need no affinity entry. Compute the indexed
+		// probes once and only send known titles back to the caller.
+		query += ", ranked(key, affinity) AS MATERIALIZED (" + affinitySQL + ") SELECT key, affinity FROM ranked WHERE affinity > 0"
 		args = append(args, userID, userID, userID)
 		rows, err := s.db.QueryContext(ctx, query, args...)
 		if err != nil {
@@ -97,9 +100,7 @@ FROM wanted`
 				rows.Close()
 				return nil, err
 			}
-			if level > 0 {
-				out[core.RatingKey(k)] = level
-			}
+			out[core.RatingKey(k)] = level
 		}
 		err = rows.Err()
 		rows.Close()

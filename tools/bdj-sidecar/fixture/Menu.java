@@ -3,6 +3,8 @@ import java.awt.Color;
 import java.awt.Component;
 import java.awt.Font;
 import java.awt.Graphics;
+import java.awt.event.KeyAdapter;
+import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.io.IOException;
@@ -10,12 +12,15 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import javax.tv.xlet.Xlet;
 import javax.tv.xlet.XletContext;
+import org.bluray.ui.event.HRcEvent;
 import org.dvb.event.EventManager;
 import org.dvb.event.UserEvent;
 import org.dvb.event.UserEventListener;
 import org.dvb.event.UserEventRepository;
 import org.havi.ui.HScene;
+import org.havi.ui.HTextButton;
 import org.havi.ui.HSceneFactory;
+import org.havi.ui.event.HMouseCapabilities;
 
 public class Menu implements Xlet, UserEventListener {
     private HScene scene;
@@ -27,16 +32,44 @@ public class Menu implements Xlet, UserEventListener {
         scene = HSceneFactory.getInstance().getDefaultHScene();
         card = new Card();
         card.setBounds(0, 0, 1920, 1080);
-        card.addMouseListener(new MouseAdapter() {
+        scene.add(card);
+        // With direct pointer support the hit target is an offset child
+        // distinct from the component that owns keyboard focus.
+        boolean directPointer = HMouseCapabilities.getInputDeviceSupported();
+        Component target = card;
+        if (directPointer) {
+            target = new Component() {};
+            target.setBounds(30, 30, 40, 40);
+            scene.add(target, 0);
+        }
+        target.addMouseListener(new MouseAdapter() {
             public void mousePressed(MouseEvent event) {
-                color = Color.RED;
-                caption = "Pointer received";
-                card.repaint();
+                int want = directPointer ? 20 : 50;
+                if (event.getX() == want && event.getY() == want) {
+                    event.consume();
+                    color = Color.RED;
+                    caption = "Pointer received";
+                    card.repaint();
+                }
             }
         });
-        scene.add(card);
+        HTextButton focusTarget = new HTextButton() {
+            public void paint(Graphics g) {}
+        };
+        focusTarget.setBounds(100, 30, 160, 40);
+        focusTarget.addKeyListener(new KeyAdapter() {
+            public void keyPressed(KeyEvent event) {
+                if (event.getKeyCode() == KeyEvent.VK_ENTER) {
+                    color = Color.YELLOW;
+                    caption = "Focus target activated";
+                    card.repaint();
+                }
+            }
+        });
+        scene.add(focusTarget, 0);
         UserEventRepository keys = new UserEventRepository("Fixture");
         keys.addAllArrowKeys();
+        keys.addKey(HRcEvent.VK_POPUP_MENU);
         EventManager.getInstance().addUserEventListener(this, keys);
     }
 
@@ -55,8 +88,13 @@ public class Menu implements Xlet, UserEventListener {
     }
 
     public void userEventReceived(UserEvent event) {
-        color = Color.GREEN;
-        caption = "Key received";
+        if (event.getCode() == HRcEvent.VK_POPUP_MENU) {
+            color = Color.ORANGE;
+            caption = "Popup key received";
+        } else {
+            color = Color.GREEN;
+            caption = "Key received";
+        }
         card.repaint();
     }
 

@@ -245,3 +245,6 @@ type AdaptiveHLSSession = core.AdaptiveHLSSession
 type QualityLimitation = core.QualityLimitation
 type HLSDiagnosticSession = core.HLSDiagnosticSession
 type HLSPreparationEvent = core.HLSPreparationEvent
+
+// VersionIneligibleError reports a terminal client delivery refusal for a version.
+type VersionIneligibleError = core.VersionIneligibleError

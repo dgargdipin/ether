@@ -3,6 +3,7 @@ package vela
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"strconv"
 	"strings"
@@ -131,6 +132,64 @@ func TestVelaPlaybackOutputInvariants(t *testing.T) {
 		i.command(w, r)
 		if w.Code != 200 || s.plan["paths"].([]object)[0]["timelineOriginSeconds"] != 1433.5 || s.position.Seconds() != 1433.5 {
 			t.Fatal("seek origin was doubled/lost", w.Code, s.plan)
+		}
+	})
+	t.Run("seek to the end of a finite HLS title", func(t *testing.T) {
+		const duration = 2762880 * time.Millisecond
+		var started []time.Duration
+		var reported frontend.Timeline
+		var stopped bool
+		sessions := frontendtest.Sessions{
+			StartStreamFunc: func(_ context.Context, _ frontend.SessionAccess, _ string, req frontend.StreamRequest) (string, error) {
+				started = append(started, req.Position)
+				return "/sessions/media/session/grant/master.m3u8", nil
+			},
+			ReportFunc: func(_ context.Context, _ frontend.SessionAccess, _ string, timeline frontend.Timeline) error {
+				reported = timeline
+				return nil
+			},
+			StopFunc: func(context.Context, frontend.SessionAccess, string) error {
+				stopped = true
+				return nil
+			},
+		}
+		s := &playSession{
+			id: "session", titleID: "episode", scope: "fake-family", viewer: 1, device: "dev-1",
+			source: 1, seek: 1, signal: make(chan struct{}),
+			media: core.MediaInfo{Duration: duration, Streams: []core.StreamInfo{
+				{Type: "video", Codec: "h264"},
+				{Type: "audio", Codec: "eac3", Channels: 6, Language: "eng"},
+			}},
+			plan: object{"sessionId": "session", "state": "paused", "selectedPathId": "primary",
+				"paths": []object{{"id": "primary", "transport": "hls"}}},
+		}
+		i := &instance{host: frontend.Host{Identity: identityFake{}, Sessions: sessions}, sessions: map[string]*playSession{"session": s}}
+		seek := func(seconds float64, generation int) object {
+			t.Helper()
+			r := velaReq("POST", "/vela/v0/sessions/session/commands", "")
+			r.SetPathValue("id", "session")
+			raw := json.RawMessage(fmt.Sprintf(`{"kind":"seek","positionSeconds":%g,"sourceGeneration":1,"seekGeneration":%d}`, seconds, generation))
+			w := httptest.NewRecorder()
+			i.command(w, r.WithContext(context.WithValue(r.Context(), bodyKey{}, raw)))
+			var plan object
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &plan) != nil {
+				t.Fatalf("seek response %d: %s", w.Code, w.Body.String())
+			}
+			return plan
+		}
+		if plan := seek(2761, 1); plan["state"] != "paused" || len(started) != 1 || started[0] != 2761*time.Second {
+			t.Fatalf("ordinary seek: %+v, stream starts %v", plan, started)
+		}
+		plan := seek(duration.Seconds()-0.0001, 2)
+		if plan["state"] != "ended" || plan["positionSeconds"] != duration.Seconds() || plan["seekGeneration"] != float64(3) {
+			t.Fatalf("end seek: %+v", plan)
+		}
+		if !stopped || len(started) != 1 || reported.State != "ended" || reported.Position != duration || reported.Duration != duration {
+			t.Fatalf("end seek side effects: stopped %v, starts %v, report %+v", stopped, started, reported)
+		}
+		eventPlan, _ := s.events[len(s.events)-1]["plan"].(object)
+		if eventPlan["state"] != "ended" || eventPlan["positionSeconds"] != duration.Seconds() {
+			t.Fatalf("end seek event: %+v", eventPlan)
 		}
 	})
 	t.Run("sanitized manifests", func(t *testing.T) {

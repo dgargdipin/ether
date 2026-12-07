@@ -68,6 +68,7 @@ type homeBuildFunc func(ctx context.Context, r *http.Request) homeBuild
 
 type homeEntry struct {
 	key         string
+	route       string
 	hard        homeStamp
 	soft        string
 	body, gz    []byte
@@ -128,6 +129,7 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 	}
 	key := s.homeKey(route, r, pr)
 	hard, soft := s.homeStamps(pr, rev)
+	hard.recommendations = s.sectionRecommendationRevision(route, pr.User.ID)
 	for waited := false; ; waited = true {
 		now := time.Now()
 		s.homeCache().mu.Lock()
@@ -197,7 +199,7 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 		return
 	}
 	tmpl, prc := detachedTemplate(r, pr)
-	s.storeHome(ctx, &homeEntry{key: key, hard: hard, soft: soft, body: body, gz: gz, offset: b.mc.Offset, total: b.mc.TotalSize,
+	s.storeHome(ctx, &homeEntry{key: key, route: route, hard: hard, soft: soft, body: body, gz: gz, offset: b.mc.Offset, total: b.mc.TotalSize,
 		builtAt: time.Now(), usedAt: time.Now(), provisional: b.provisional, pluginItems: b.pluginItems, impressions: impressions, warm: warm, section: b.section,
 		build: build, tmpl: tmpl, pr: prc})
 }
@@ -315,13 +317,28 @@ func (s *Server) homeKey(route string, r *http.Request, pr *Request) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+type recommendationRevisionSource interface {
+	RecommendationRevision(viewerID int64) uint64
+}
+
+func (s *Server) sectionRecommendationRevision(route string, viewerID int64) uint64 {
+	if !strings.HasPrefix(route, "hubs/sections/") {
+		return 0
+	}
+	if source, ok := s.recommender().(recommendationRevisionSource); ok {
+		return source.RecommendationRevision(viewerID)
+	}
+	return 0
+}
+
 type homeStamp struct {
-	authorization string
-	kindSync      uint64
+	authorization   string
+	recommendations uint64
+	kindSync        uint64
 }
 
 func (s homeStamp) matches(other homeStamp, pluginItems bool) bool {
-	return s.authorization == other.authorization && (!pluginItems || s.kindSync == other.kindSync)
+	return s.authorization == other.authorization && s.recommendations == other.recommendations && (!pluginItems || s.kindSync == other.kindSync)
 }
 
 // homeStamps returns the hard stamp (a mismatch rebuilds on the request)
@@ -365,6 +382,9 @@ func (s *Server) storeHome(ctx context.Context, e *homeEntry) {
 		return
 	}
 	if old := c.entries[e.key]; old != nil {
+		if old.hard.recommendations > e.hard.recommendations {
+			return
+		}
 		c.bytes -= old.size
 		e.queued = old.queued
 		if old.flight != nil {
@@ -436,6 +456,7 @@ func (s *Server) refreshHome(key string) {
 	}
 	e.queued = false
 	build, tmpl, prc, section := e.build, e.tmpl, e.pr, e.section
+	route, recorded := e.route, e.hard
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(s.ctx, homeRefreshTimeout)
 	defer cancel()
@@ -450,6 +471,11 @@ func (s *Server) refreshHome(key string) {
 		return
 	}
 	hard, soft := s.homeStamps(pr, rev)
+	hard.recommendations = s.sectionRecommendationRevision(route, pr.User.ID)
+	if strings.HasPrefix(route, "hubs/sections/") && !recorded.matches(hard, e.pluginItems) {
+		// The next request can build under the current model and layout.
+		return
+	}
 	flight := &homeFlight{hard: hard, done: make(chan struct{})}
 	c.mu.Lock()
 	if cur := c.entries[key]; cur != nil && cur.flight == nil {
@@ -482,7 +508,7 @@ func (s *Server) refreshHome(key string) {
 		tmpl, prc = cur.tmpl, cur.pr
 	}
 	c.mu.Unlock()
-	s.storeHome(ctx, &homeEntry{key: key, hard: hard, soft: soft, body: body, gz: gzipBody(body), offset: b.mc.Offset, total: b.mc.TotalSize,
+	s.storeHome(ctx, &homeEntry{key: key, route: route, hard: hard, soft: soft, body: body, gz: gzipBody(body), offset: b.mc.Offset, total: b.mc.TotalSize,
 		builtAt: time.Now(), usedAt: usedAt, provisional: b.provisional, pluginItems: b.pluginItems, impressions: impressions, warm: warm, section: section,
 		build: build, tmpl: tmpl, pr: prc})
 }

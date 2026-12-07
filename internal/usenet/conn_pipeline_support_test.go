@@ -12,5 +12,5 @@ import (
 // A framing/transport failure poisons the remaining window; a complete missing
 // response or corrupt yEnc body does not. Every index is delivered exactly once.
 func (c *Conn) bodyPipeline(ctx context.Context, ids []string, opt *yenc.DecodeOptions, deliver func(int, *yenc.Part, error)) {
-	c.bodyPipelineStarted(ctx, ids, opt, nil, deliver)
+	c.bodyPipelineStarted(ctx, ids, opt, nil, nil, deliver)
 }

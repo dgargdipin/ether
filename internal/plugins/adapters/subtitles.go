@@ -184,7 +184,7 @@ func (p *subtitleProvider) Download(ctx context.Context, c subtitles.Candidate) 
 		return nil, err
 	}
 	if resp.Status >= 400 {
-		p.mgr.RecordFailure(ctx, p.id, fmt.Sprintf("subtitle download HTTP %d", resp.Status))
+		p.mgr.RecordResponseFailure(ctx, p.id, resp, fmt.Sprintf("subtitle download HTTP %d", resp.Status))
 		return nil, fmt.Errorf("subtitle download HTTP %d", resp.Status)
 	}
 	var result struct {

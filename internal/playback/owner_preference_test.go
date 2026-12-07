@@ -209,12 +209,12 @@ func TestEncoderCapacityKeepsPlayingPreference(t *testing.T) {
 		{name: "no pin", wantSubstitution: true},
 		{name: "remembered UHD with idle encoder", remembered: "A", idle: true},
 		{name: "remembered UHD with busy encoder", remembered: "A", wantSubstitution: true},
-		{name: "remembered source failed before primary", remembered: "C", idle: true, wantSubstitution: true},
+		{name: "remembered source failed before primary", remembered: "C", idle: true},
 		{name: "preference playing", prefer: "A"},
 		{name: "strict pin", strict: "A"},
 		{name: "preference elsewhere", prefer: "C", wantSubstitution: true},
 		{name: "only when possible with compatible UHD and output cap", codec: "hevc", idle: true},
-		{name: "only when possible with incompatible UHD and output cap", codec: "h264", idle: true, wantSubstitution: true},
+		{name: "only when possible with incompatible UHD and output cap", codec: "h264", idle: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fetched = 0
@@ -640,5 +640,25 @@ func TestPlexRetryClaimFollowsPreference(t *testing.T) {
 				t.Fatalf("claimed session preference=%q failed=%v triedB=%v", pref, failed, triedB)
 			}
 		})
+	}
+}
+
+func TestNewPreferredPinReplacesPreparedAutoSession(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("A", 4<<20, time.Minute), mkv("B", 4<<20, time.Minute)}, []string{"A", "B"})
+	pins := &preferenceResolver{Resolver: h.resolver}
+	h.m.deps.Resolver = pins
+	caps := defaultCaps("pin-after-prepare")
+	first, err := h.m.PrepareSurface(t.Context(), owner, movieKey, caps, "", false)
+	if err != nil || first == nil || first.Resolution.Release.ID != "A" {
+		t.Fatalf("first preparation: %+v %v", first, err)
+	}
+	h.m.waitResumeSaves()
+	pins.set("", "B", true)
+	h.resolver.mu.Lock()
+	slices.Reverse(h.resolver.candidates)
+	h.resolver.mu.Unlock()
+	second, err := h.m.PrepareSurface(t.Context(), owner, movieKey, caps, "", false)
+	if err != nil || second == nil || second.Resolution.Release.ID != "B" {
+		t.Fatalf("preparation reused a source ahead of the pin: %+v %v", second, err)
 	}
 }

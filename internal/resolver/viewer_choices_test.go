@@ -2,11 +2,40 @@ package resolver
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+type positiveHashCache struct{}
+
+func (positiveHashCache) KnownCached(string) bool { return true }
+
+func TestVersionCacheLabelKeepsOrdinaryHashHits(t *testing.T) {
+	svc := New(&fakeIndexer{}, fakeHealth{}, nil, testCfg(), Options{})
+	defer svc.Close()
+	svc.SetSourceSignals(positiveHashCache{})
+	key := matrixTitle().Key
+	rel := core.Release{ID: "m", InfoHash: strings.Repeat("a", 40), Protocol: core.ProtocolTorrent, Name: "Matrix.1999.1080p.BluRay.REMUX.mkv"}
+	if got, _ := svc.classifyVariantAvailability(t.Context(), key, rel, false, true); got != core.VersionCached {
+		t.Fatalf("ordinary hash hit = %s, want cached", got)
+	}
+	rel.TorrentFiles = []core.ReleaseFile{{Path: "Matrix.mkv"}, {Path: "Matrix.srt"}, {Path: "Sample/clip.mkv"}}
+	if got, _ := svc.classifyVariantAvailability(t.Context(), key, rel, false, true); got != core.VersionCached {
+		t.Fatalf("video with a subtitle sidecar = %s, want cached", got)
+	}
+	rel.TorrentFiles[1].Path = "Another.Movie.mkv"
+	if got, _ := svc.classifyVariantAvailability(t.Context(), key, rel, false, true); got != core.VersionFetch {
+		t.Fatalf("multi-title pack hash hit = %s, want fetch", got)
+	}
+	rel.TorrentFiles = nil
+	rel.Name = "Matrix.1999.4K.UHD.COMPLETE.BLURAY"
+	if got, _ := svc.classifyVariantAvailability(t.Context(), key, rel, false, true); got != core.VersionFetch {
+		t.Fatalf("disc hash hit = %s, want fetch", got)
+	}
+}
 
 func testEpisodeTitle(tmdb int64, season, ep int) *core.Title {
 	return &core.Title{

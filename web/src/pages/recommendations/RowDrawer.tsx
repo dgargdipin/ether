@@ -2,7 +2,7 @@
 // picking a source turns it into that row's settings, and clicking a row
 // opens the same drawer to edit it. Every change goes straight into the page
 // draft, so the page behind it previews it as you go.
-import { Badge, Button, Input, Spinner, Switch, cn } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, Input, Spinner, Switch, cn, toast } from "@braedonsaunders/appkit-ui";
 import {
   ArrowDown,
   ArrowUp,
@@ -19,7 +19,9 @@ import {
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
-import { editCollectionHref, newCollectionHref, pluginCollectionHref } from "../collections/links";
+import { checkLivePreview } from "./previewRatings";
+import { editCollectionHref, newCollectionHref } from "../collections/links";
+import { useCollectionUsage } from "../collections/UsedOn";
 import { ChipGroup, Segmented } from "../../components/fields";
 import { SubtabNav } from "../../components/layout";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
@@ -27,10 +29,12 @@ import { viewerName } from "../../components/pickers";
 import { t, tn } from "../../i18n";
 import { useLocale } from "../../i18n/react";
 import { api, errorMessage, isAbort } from "../../lib/api";
-import type { Device, Viewer } from "../../lib/contract";
+import type { CollectionSpec, Device, Viewer } from "../../lib/contract";
 import {
   MAX_ROWS_PER_LIBRARY_ROW,
+  FEATURED_BANNER,
   SOURCE_GROUP_ORDER,
+  audienceNeedsViewer,
   daypartLabel,
   deviceLabel,
   fillLibrary,
@@ -51,7 +55,7 @@ import {
   type PageLibrary,
   type PageRow,
   type PageSource,
-  type PlacementMode,
+  type PreviewRequest,
   type PreviewRow,
   type RowCard,
   type RowLook,
@@ -61,40 +65,71 @@ import {
   type RowStyle,
   type Schedule,
   type SchedulePreset,
+  type SourcesDoc,
 } from "../../lib/pages";
-import { KindChip, RowGrid, VelaOnlyChip } from "./RowVisuals";
+import {
+  KindChip,
+  previewCountReason,
+  previewHiddenReason,
+  RowGrid,
+  VelaOnlyChip,
+  placementLabel,
+} from "./RowVisuals";
 
 export type DrawerState =
   | {
       kind: "add";
       at: number;
       picking: boolean;
+      replacing?: boolean;
+      beforeIndex?: number;
       tab?: "settings" | "content";
       preset?: { source: string; params: Record<string, string> };
     }
-  | { kind: "edit"; rowId: string; tab?: "settings" | "content" };
+  | { kind: "edit"; rowId: string; hubId?: string; tab?: "settings" | "content" };
 
 export interface DrawerContext {
   pageKey: string;
-  curated: boolean;
+  pageName: string;
+
   /** The library of a library page; null on Home. */
   library: PageLibrary | null;
   /** Every library a Home row can draw from. */
   libraries: PageLibrary[];
   sources: PageSource[] | null;
+  collections?: SourcesDoc["collections"];
+  collectionSpecs?: ReadonlyMap<string | undefined, CollectionSpec>;
+  rowPreviews?: PreviewRow[];
+  previewPositions?: ReadonlyMap<string, number>;
+  firstProgressTitle?: string;
+  rowPositions?: ReadonlyMap<string, number>;
   sourcesError: unknown;
   viewers: Viewer[];
   /** Editing for one viewer: only Look and Placement change, just for them. */
   editingFor: Viewer | null;
-  preview: { viewer?: number; device: Device; at: string };
+  preview: PreviewRequest;
+  previewRating?: string;
   /** The draft's rows, so the picker says what's already on the page. */
   rows?: PageRow[];
+  position: number;
+  visiblePosition?: number;
+  visiblePositions?: number;
 }
 
 /** "New collection…": Collection Studio, which comes back here with it as a new row. */
-function newCollectionLink(pageKey: string): string {
+function newCollectionLink(
+  pageKey: string,
+  viewer?: Viewer | null,
+  position?: number,
+  prompt?: string,
+): string {
   const back = new URLSearchParams({ page: pageKey });
-  return newCollectionHref({ returnTo: `/recommendations?${back}&add=collection:` });
+  if (viewer) back.set("editing", String(viewer.id));
+  if (position) back.set("position", String(position));
+  return newCollectionHref({
+    returnTo: `/recommendations?${back}&add=collection:`,
+    ...(prompt ? { describe: prompt } : {}),
+  });
 }
 
 // ---------------------------------------------------------------- layout bits
@@ -189,14 +224,20 @@ interface PickEntry {
   params: Record<string, string>;
   /** Rows of exactly this entry (this collection, this shelf) in the draft. */
   used: number;
+  existingPosition?: number;
+  mediaType?: string;
 }
 
 function entriesFor(
   sources: PageSource[],
   rows: PageRow[] | undefined,
   libraryNames: Map<number, string>,
+  collectionMediaTypes?: Map<string, string>,
+  specs?: ReadonlyMap<string | undefined, CollectionSpec>,
+  rowPositions?: ReadonlyMap<string, number>,
 ): PickEntry[] {
   const out: PickEntry[] = [];
+  const positionOf = (row: PageRow | undefined) => row && rowPositions?.get(row.id);
   const usedBy = (kind: string, key?: string, value?: string) =>
     rows
       ? rows.filter((r) => r.source.kind === kind && (!key || r.source.params?.[key] === value))
@@ -218,18 +259,41 @@ function entriesFor(
           ? (r.label.split(" › ", 2) as [string, string])
           : ["", r.label];
         const sub = s.group === "plugins" ? lib || s.plugin || undefined : undefined;
+        const mediaType = s.kind === "collection" ? collectionMediaTypes?.get(r.value) : undefined;
         out.push({
           key: `${s.kind}:${r.value}`,
           source: s,
           sub,
-          terms: `${terms} ${lib}`,
+          mediaType,
+          terms: `${terms} ${lib} ${collectionSearchTerms(specs?.get(r.value))}`,
           title: humanize(shelf),
           description:
             s.kind === "collection"
-              ? t("Your collection")
-              : [s.plugin, lib].filter(Boolean).join(" · ") || s.title,
+              ? mediaType === "show"
+                ? t("TV shows")
+                : mediaType === "mixed"
+                  ? t("Movies & TV shows")
+                  : mediaType === "movie"
+                    ? t("Movies")
+                    : t("Your collection")
+              : s.kind === "surface"
+                ? t("Drawn by {plugin} in Vela", {
+                    plugin: s.plugin ?? r.label.split(" · ")[0] ?? t("a plugin"),
+                  })
+                : [s.plugin, lib].filter(Boolean).join(" · ") || s.title,
           params: { [ref.key]: r.value },
           used: rows ? usedBy(s.kind, ref.key, r.value) : s.used,
+          existingPosition:
+            s.kind === "collection"
+              ? positionOf(
+                  rows?.find(
+                    (row) =>
+                      row.placement.mode === "pinned" &&
+                      row.source.kind === s.kind &&
+                      row.source.params?.[ref.key] === r.value,
+                  ),
+                )
+              : undefined,
         });
       }
       continue;
@@ -239,14 +303,32 @@ function entriesFor(
       key: s.kind,
       source: s,
       sub: s.group === "plugins" ? s.plugin || undefined : undefined,
-      terms,
-      title: humanize(s.title),
+      terms: `${terms} ${collectionSearchTerms(specs?.get(s.collectionId))}`,
+      title: s.collectionName ?? humanize(s.title),
       description: s.description,
       params: {},
       used: rows ? usedBy(s.kind) : s.used,
     });
+    for (const [id, name] of Object.entries(s.collectionNames ?? {})) {
+      out.push({
+        key: id,
+        source: { ...s, collectionId: id, collectionName: name },
+        title: name,
+        description: s.description,
+        terms: `${terms} ${collectionSearchTerms(specs?.get(id))}`,
+        params: {},
+        used: rows?.filter((row) => row.source.collectionId === id).length ?? 0,
+        existingPosition: positionOf(
+          rows?.find((row) => row.placement.mode === "pinned" && row.source.collectionId === id),
+        ),
+      });
+    }
   }
   return out;
+}
+
+function isBuiltInRow(source: PageSource): boolean {
+  return source.kind !== "collection" && !source.plugin && source.group !== "plugins";
 }
 
 function PickButton({
@@ -275,11 +357,19 @@ function PickButton({
       >
         <span className="flex flex-wrap items-center gap-1.5">
           <span className="text-sm font-medium text-fg">{e.title}</span>
-          <KindChip personal={e.source.personal} />
+          <span className="inline-flex items-center gap-1.5">
+            {isBuiltInRow(e.source) ? <Badge variant="outline">{t("Built in")}</Badge> : null}
+            {e.used > 0 ? (
+              <span className="text-[11px] text-fg-subtle">
+                {e.existingPosition
+                  ? t("Already row #{n} on this page", { n: e.existingPosition })
+                  : t("used here")}
+              </span>
+            ) : null}
+          </span>
           {e.source.kind === "surface" || e.source.kind.startsWith("surface:") ? (
             <VelaOnlyChip />
           ) : null}
-          {e.used > 0 ? <span className="text-[11px] text-fg-subtle">{t("used here")}</span> : null}
         </span>
         <span className="block text-xs text-fg-muted">
           {pluginGroup && e.source.plugin && !e.description.includes(e.source.plugin)
@@ -291,40 +381,96 @@ function PickButton({
   );
 }
 
+function collectionSearchTerms(spec?: CollectionSpec): string {
+  if (!spec) return "";
+  const rules = spec.rules.filter((rule) =>
+    ["genre", "contentRating", "group"].includes(rule.field),
+  );
+  return [
+    spec.description,
+    ...rules.map((rule) => {
+      const text = [rule.label, ...(rule.labels ?? []), JSON.stringify(rule.value)].join(" ");
+      if (
+        rule.field === "genre" &&
+        /(?:16|10751)/.test(text) &&
+        !["isNot", "notIn"].includes(rule.op)
+      )
+        return `${text} animated family`;
+      return rule.field === "contentRating" &&
+        /\b(?:G|PG|TV-Y7?|TV-G|TV-PG)\b/i.test(text.replaceAll("PG-13", "")) &&
+        !["isNot", "notIn", "gte"].includes(rule.op)
+        ? `${text} family children`
+        : text;
+    }),
+  ].join(" ");
+}
+
+const familySearchTerms =
+  /\b(kids?|grandkids?|animated|animation|children|child|cartoons?|family)\b/i;
+
 function SourcePicker({
   sources,
+  collections,
+  specs,
+  position,
   error,
   onPick,
   rows,
+  rowPositions,
   pageKey,
+  editingFor,
   libraries,
 }: {
   sources: PageSource[] | null;
+  collections?: SourcesDoc["collections"];
+  specs?: DrawerContext["collectionSpecs"];
+  position: number;
   error: unknown;
   onPick: (s: PageSource, params: Record<string, string>) => void;
   rows?: PageRow[];
+  rowPositions?: ReadonlyMap<string, number>;
   pageKey: string;
+  editingFor: Viewer | null;
   libraries: PageLibrary[];
 }) {
   const [q, setQ] = useState("");
+  const [collectionMedia, setCollectionMedia] = useState<"all" | "movie" | "show">("all");
   const { locale } = useLocale();
+  const collectionMediaTypes = useMemo(
+    () => new Map((collections ?? []).map((c) => [c.id, c.mediaType ?? ""])),
+    [collections],
+  );
   const groups = useMemo(() => {
     const needle = q.trim().toLowerCase();
     const names = new Map(libraries.map((l) => [l.id, l.name]));
-    const entries = entriesFor(sources ?? [], rows, names).filter(
-      (e) => !needle || `${e.title} ${e.description} ${e.terms}`.toLowerCase().includes(needle),
-    );
+    const entries = entriesFor(
+      sources ?? [],
+      rows,
+      names,
+      collectionMediaTypes,
+      specs,
+      rowPositions,
+    ).filter((e) => {
+      const haystack = `${e.title} ${e.description} ${e.terms}`.toLowerCase();
+      return (
+        !needle ||
+        haystack.includes(needle) ||
+        (familySearchTerms.test(needle) && familySearchTerms.test(haystack))
+      );
+    });
     const byGroup = new Map<string, PickEntry[]>();
     for (const e of entries) {
-      const g = e.source.group || "more";
-      byGroup.set(g, [...(byGroup.get(g) ?? []), e]);
+      const g = e.source.kind === "collection" ? "collections" : e.source.group || "more";
+      const group = byGroup.get(g) ?? [];
+      group.push(e);
+      byGroup.set(g, group);
     }
     return [...byGroup.entries()]
-      .sort(
-        ([a], [b]) =>
-          ((SOURCE_GROUP_ORDER.indexOf(a) + 100) % 100) -
-          ((SOURCE_GROUP_ORDER.indexOf(b) + 100) % 100),
-      )
+      .sort(([a], [b]) => {
+        const rank = (group: string) =>
+          group === "collections" ? -1 : (SOURCE_GROUP_ORDER.indexOf(group) + 100) % 100;
+        return rank(a) - rank(b);
+      })
       .map(([g, items]) => ({
         group: g,
         label: sourceGroupLabel(g),
@@ -332,21 +478,44 @@ function SourcePicker({
         items:
           g === "plugins"
             ? [...items].sort((a, b) => (a.sub ?? "").localeCompare(b.sub ?? ""))
-            : items,
-      }));
-  }, [sources, q, locale, rows, libraries]);
+            : g === "collections" && collectionMedia !== "all"
+              ? items.filter((item) =>
+                  collectionMedia === "movie"
+                    ? !item.mediaType || item.mediaType === "movie" || item.mediaType === "mixed"
+                    : item.mediaType === "show" || item.mediaType === "mixed",
+                )
+              : items,
+      }))
+      .map((group) =>
+        group.group === "collections"
+          ? {
+              ...group,
+              items: group.items.sort(
+                (a, b) =>
+                  Number(b.source.kind === "collection") - Number(a.source.kind === "collection"),
+              ),
+            }
+          : group,
+      );
+  }, [
+    sources,
+    q,
+    locale,
+    rows,
+    libraries,
+    collectionMediaTypes,
+    collectionMedia,
+    specs,
+    rowPositions,
+  ]);
   const canCollect = (sources ?? []).some((s) => s.kind === "collection" && s.available);
+  const emptySearch = Boolean(q.trim() && groups.every((group) => !group.items.length));
   if (error) return <p className="text-sm text-danger">{errorMessage(error)}</p>;
   if (!sources) return <Spinner size={18} label={t("Loading what can fill a row")} />;
   return (
     <div className="space-y-4">
       <div>
         <h3 className="text-base font-semibold text-fg">{t("What fills this row?")}</h3>
-        <p className="text-sm text-fg-muted">
-          {t(
-            "Built-in rows, your collections and plugin rows that fit this page. Pick one to set it up.",
-          )}
-        </p>
       </div>
       {sources.some((source) => source.unavailable === "metadata_source_unavailable") ? (
         <p className="text-sm text-fg-muted">
@@ -367,19 +536,57 @@ function SourcePicker({
           onChange={(e) => setQ(e.currentTarget.value)}
         />
       </div>
-      {groups.length === 0 ? (
-        <p className="text-sm text-fg-muted">{t("Nothing matches that search.")}</p>
+      {emptySearch ? (
+        <div className="space-y-2 rounded-lg border border-border p-3 text-sm">
+          <p>{t("No rows match “{query}”.", { query: q.trim() })}</p>
+          {canCollect ? (
+            <Link
+              to={newCollectionLink(pageKey, editingFor, position, q.trim())}
+              className="font-medium text-primary hover:underline"
+            >
+              {t("Make one: Describe it →")}
+            </Link>
+          ) : null}
+        </div>
+      ) : null}
+      {canCollect && !groups.some((group) => group.group === "collections") ? (
+        <Link
+          to={newCollectionLink(pageKey, editingFor, position)}
+          className="inline-flex items-center gap-1 text-sm font-medium text-primary hover:underline"
+        >
+          <Plus size={13} /> {t("New collection…")}
+        </Link>
       ) : null}
       <div className="space-y-4">
         {groups.map((g) => (
           <div key={g.group} role="group" aria-label={g.label}>
-            <h4 className="mb-1 text-xs font-semibold uppercase tracking-wider text-fg-subtle">
-              {g.label}
-            </h4>
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold uppercase tracking-wider text-fg-subtle">
+                {g.label}
+              </h4>
+              {g.group === "collections" && collectionMediaTypes.size > 0 ? (
+                <Segmented
+                  size="sm"
+                  ariaLabel={t("Filter collections by media type")}
+                  value={collectionMedia}
+                  onChange={setCollectionMedia}
+                  options={[
+                    { value: "all", label: t("All") },
+                    { value: "movie", label: t("Movies") },
+                    { value: "show", label: t("TV shows") },
+                  ]}
+                />
+              ) : null}
+            </div>
+            {g.group === "collections" ? (
+              <p className="mb-1 text-xs text-fg-muted">
+                {t("These are your collections. Edit them in Collections.")}
+              </p>
+            ) : null}
             <div className="grid items-start gap-x-4 gap-y-0.5 sm:grid-cols-2">
               {g.group === "collections" && canCollect ? (
                 <Link
-                  to={newCollectionLink(pageKey)}
+                  to={newCollectionLink(pageKey, editingFor, position)}
                   className="col-span-full flex w-full flex-wrap items-baseline gap-x-1.5 rounded-lg border border-transparent px-2.5 py-1.5 text-sm font-medium text-primary hover:border-border hover:bg-surface"
                 >
                   <Plus size={13} /> {t("New collection…")}
@@ -387,6 +594,11 @@ function SourcePicker({
                     {t("Opens Collection Studio, then comes back here")}
                   </span>
                 </Link>
+              ) : null}
+              {g.group === "collections" && g.items.length === 0 ? (
+                <p className="col-span-full px-2.5 py-2 text-xs text-fg-muted">
+                  {t("No collections match this filter.")}
+                </p>
               ) : null}
               {g.items.map((e, i) => (
                 <PickButton
@@ -452,7 +664,7 @@ function FacetPicker({
             if (v === "ether") onChange("");
           }}
           options={[
-            { value: "ether", label: t("Ether picks for each viewer"), disabled },
+            { value: "ether", label: t("Ether picks"), disabled },
             { value: "pin", label: t("Pick one…"), disabled },
           ]}
         />
@@ -461,7 +673,7 @@ function FacetPicker({
         <div className="space-y-2">
           {value ? (
             <p className="text-sm">
-              {t("Pinned to:")}{" "}
+              {t("Selected:")}{" "}
               <Badge variant="info">{values?.find((v) => v.value === value)?.label ?? value}</Badge>
             </p>
           ) : null}
@@ -726,7 +938,7 @@ function LibrariesSection({
       },
     });
   return (
-    <Section title={t("Libraries")} hint={t("Where the titles come from.")}>
+    <Section title={t("Libraries")} hint={t("Choose which libraries this row uses.")}>
       <Line label={t("Draw from")}>
         <Segmented
           ariaLabel={t("Draw from")}
@@ -1069,7 +1281,7 @@ function LookSection({
     onChange(next);
   };
   return (
-    <Section title={t("Look")} hint={t("Changes show in the page as you make them.")}>
+    <Section title={t("Look of this row")} hint={t("Changes this page only")}>
       <div className="space-y-2">
         <div
           role="radiogroup"
@@ -1126,16 +1338,6 @@ function LookSection({
       {!collectionCards ? (
         <>
           <Line
-            label={hideWatchedLabel(experience)}
-            hint={t("Leave out titles the viewer has finished. Every app honours it.")}
-          >
-            <Switch
-              aria-label={hideWatchedLabel(experience)}
-              checked={Boolean(look.hideWatched)}
-              onChange={(e) => patch({ hideWatched: e.currentTarget.checked })}
-            />
-          </Line>
-          <Line
             label={t("Numbered")}
             hint={t(
               "Number the first ten, Top 10 style. Plex, Vela, Silo, Jellyfin and Emby show it.",
@@ -1174,18 +1376,6 @@ function LookSection({
               />
             </Line>
           ) : null}
-          <Line label={t("Titles other rows show")}>
-            <Segmented
-              ariaLabel={t("Titles other rows show")}
-              size="sm"
-              value={look.keepWhole ? "keep" : "skip"}
-              onChange={(v) => patch({ keepWhole: v === "keep" })}
-              options={[
-                { value: "skip", label: t("Skip them") },
-                { value: "keep", label: t("Keep this row whole") },
-              ]}
-            />
-          </Line>
         </>
       ) : null}
     </Section>
@@ -1396,74 +1586,222 @@ function yearlyRange(r: { from: string; to: string; yearly?: boolean }) {
     : { from: r.from, to: r.to };
 }
 
+function PositionField({
+  value,
+  max,
+  onChange,
+}: {
+  value: number;
+  max: number;
+  onChange: (value: number) => void;
+}) {
+  const [text, setText] = useState<string | null>(null);
+  const commit = (raw: string) => {
+    setText(null);
+    if (!raw.trim()) return;
+    const next = Math.min(max, Math.max(1, Math.round(Number(raw))));
+    if (Number.isFinite(next) && next !== value) onChange(next);
+  };
+  return (
+    <Input
+      aria-label={t("Position")}
+      role="spinbutton"
+      aria-valuemin={1}
+      aria-valuemax={max}
+      aria-valuenow={value}
+      inputMode="numeric"
+      className="h-8 w-20"
+      value={text ?? value}
+      onChange={(event) => setText(event.currentTarget.value)}
+      onBlur={() => text !== null && commit(text)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          event.currentTarget.blur();
+        } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+          event.preventDefault();
+          commit(String(value + (event.key === "ArrowUp" ? 1 : -1)));
+        }
+      }}
+    />
+  );
+}
+
 function PlacementSection({
   placement,
-  curated,
+  position,
+  max,
+  visiblePosition,
+  visiblePositions,
+  firstProgressTitle,
+  onChange,
+  onMove,
+}: {
+  placement: RowPlacement;
+  position: number;
+  max: number;
+  visiblePosition?: number;
+  visiblePositions?: number;
+  firstProgressTitle?: string;
+  onChange: (placement: RowPlacement) => void;
+  onMove?: (position: number) => void;
+}) {
+  const current = visiblePosition ?? placement.position ?? position;
+  const bound = Math.max(max, visiblePositions ?? 0);
+  const last = visiblePosition !== undefined && visiblePositions ? visiblePositions : bound;
+  const move = onMove ?? ((next: number) => onChange({ ...placement, position: next }));
+  return (
+    <Section title={t("Where it goes")} hint={t("Changes this page only")}>
+      <p className="text-xs text-fg-muted">
+        {placement.mode === "pinned"
+          ? t("Shows in this spot when it has titles and the viewer can see it.")
+          : t("Ether decides whether and where to show this row for each viewer.")}
+      </p>
+      <Segmented
+        ariaLabel={t("Who sees it and where")}
+        size="sm"
+        value={placement.mode}
+        onChange={(mode) => onChange(withMode(placement, mode, position))}
+        options={[
+          { value: "pinned", label: placementLabel("pinned", current) },
+          { value: "auto", label: placementLabel("auto") },
+        ]}
+      />
+      {visiblePosition !== undefined || placement.mode === "pinned" ? (
+        <p className="text-sm font-medium">
+          {visiblePosition === undefined
+            ? t("Not in this preview")
+            : placement.mode === "pinned"
+              ? t("Currently #{position}", { position: visiblePosition })
+              : t("Now #{position}", { position: visiblePosition })}
+        </p>
+      ) : null}
+      {placement.mode === "pinned" ? (
+        <div className="space-y-2">
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={current <= 1}
+              onClick={() => move(current - 1)}
+            >
+              {t("Move up")}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={current >= last}
+              onClick={() => move(current + 1)}
+            >
+              {t("Move down")}
+            </Button>
+            <Button variant="outline" size="sm" disabled={current <= 1} onClick={() => move(1)}>
+              {firstProgressTitle
+                ? t("Move to the very top (above {row})", { row: firstProgressTitle })
+                : t("Move to the very top")}
+            </Button>
+          </div>
+          <details className="text-sm text-fg-muted">
+            <summary className="cursor-pointer">{t("Exact position")}</summary>
+            <div className="mt-2">
+              <PositionField value={current} max={bound} onChange={move} />
+            </div>
+          </details>
+        </div>
+      ) : null}
+    </Section>
+  );
+}
+
+function AudienceSection({
+  placement,
+
   viewers,
   onChange,
   lockAudience,
+  previewViewer,
 }: {
   placement: RowPlacement;
-  curated: boolean;
+
   viewers: Viewer[];
   onChange: (p: RowPlacement) => void;
   lockAudience?: boolean;
+  previewViewer?: number;
+}) {
+  if (placement.mode === "hide") return null;
+  const audience = placement.audience?.mode ?? "everyone";
+  const set = (patch: Partial<RowPlacement>) => onChange({ ...placement, ...patch });
+  return (
+    <Section title={t("Who sees it")} hint={t("Changes this page only")}>
+      <Line
+        label={t("Viewers")}
+        hint={
+          lockAudience
+            ? t("A row you add while editing for one viewer is just for them.")
+            : undefined
+        }
+      >
+        <Segmented
+          ariaLabel={t("Who sees it")}
+          size="sm"
+          value={audience}
+          onChange={(m) =>
+            set({
+              audience:
+                m === "everyone"
+                  ? { mode: "everyone" }
+                  : {
+                      mode: m,
+                      viewers: placement.audience?.viewers?.length
+                        ? placement.audience.viewers
+                        : previewViewer === undefined
+                          ? []
+                          : [previewViewer],
+                    },
+            })
+          }
+          options={[
+            { value: "everyone", label: t("Everyone"), disabled: lockAudience },
+            { value: "only", label: t("Only…"), disabled: lockAudience },
+            { value: "except", label: t("Everyone except…"), disabled: lockAudience },
+          ]}
+        />
+      </Line>
+      {audienceNeedsViewer(placement) ? (
+        <p role="status" className="text-xs text-fg-muted">
+          {t("Choose at least one viewer for this row.")}
+        </p>
+      ) : null}
+      {audience !== "everyone" ? (
+        <ChipGroup
+          ariaLabel={t("Viewers")}
+          size="sm"
+          value={placement.audience?.viewers ?? []}
+          onChange={(v) => !lockAudience && set({ audience: { mode: audience, viewers: v } })}
+          options={viewers.map((v) => ({ value: v.id, label: viewerName(v) }))}
+        />
+      ) : null}
+    </Section>
+  );
+}
+
+function VisibilitySection({
+  placement,
+
+  onChange,
+}: {
+  placement: RowPlacement;
+
+  onChange: (p: RowPlacement) => void;
 }) {
   const [more, setMore] = useState(
     Boolean(
       placement.notAbove || placement.notBelow || placement.daysPerWeek || placement.priority,
     ),
   );
-  const modes: { value: PlacementMode; label: string }[] = curated
-    ? [
-        { value: "pinned", label: t("Pinned") },
-        { value: "show", label: t("On the page") },
-        { value: "hide", label: t("Hide") },
-      ]
-    : [
-        { value: "pinned", label: t("Pinned") },
-        { value: "show", label: t("Show") },
-        { value: "auto", label: t("Auto") },
-        { value: "hide", label: t("Hide") },
-      ];
-  const audience = placement.audience?.mode ?? "everyone";
   const set = (p: Partial<RowPlacement>) => onChange({ ...placement, ...p });
   return (
-    <Section title={t("Placement")} hint={t("Where, when and for whom.")}>
-      <Line
-        label={t("On this page")}
-        hint={
-          curated
-            ? t(
-                "Curated: pinned rows sit at their number; the others follow in your order. Rows with nothing to show are skipped.",
-              )
-            : t(
-                "Pinned: always at this position. Show: always on the page, Ether picks where. Auto: Ether decides by what each viewer plays.",
-              )
-        }
-      >
-        <Segmented
-          ariaLabel={t("Placement")}
-          size="sm"
-          value={curated && placement.mode === "auto" ? "show" : placement.mode}
-          onChange={(m) => {
-            // On a Curated page an Auto row is "On the page"; it stays Auto
-            // for when the page is Personalized again.
-            if (curated && m === "show" && placement.mode === "auto") return;
-            onChange(withMode(placement, m));
-          }}
-          options={modes}
-        />
-      </Line>
-      {placement.mode === "pinned" ? (
-        <Line label={t("Position")}>
-          <NumberField
-            label={t("Position")}
-            value={placement.position}
-            onChange={(n) => set({ position: n ?? 1 })}
-          />
-        </Line>
-      ) : null}
+    <Section title={t("When it shows")} hint={t("Changes this page only")}>
       {placement.mode !== "hide" ? (
         <>
           <ScheduleEditor when={placement.when} onChange={(when) => set({ when })} />
@@ -1492,45 +1830,9 @@ function PlacementSection({
               />
             </div>
           </div>
-          <Line
-            label={t("Who sees it")}
-            hint={
-              lockAudience
-                ? t("A row you add while editing for one viewer is just for them.")
-                : undefined
-            }
-          >
-            <Segmented
-              ariaLabel={t("Who sees it")}
-              size="sm"
-              value={audience}
-              onChange={(m) =>
-                set({
-                  audience:
-                    m === "everyone"
-                      ? { mode: "everyone" }
-                      : { mode: m, viewers: placement.audience?.viewers ?? [] },
-                })
-              }
-              options={[
-                { value: "everyone", label: t("Everyone"), disabled: lockAudience },
-                { value: "only", label: t("Only…"), disabled: lockAudience },
-                { value: "except", label: t("Everyone except…"), disabled: lockAudience },
-              ]}
-            />
-          </Line>
-          {audience !== "everyone" ? (
-            <ChipGroup
-              ariaLabel={t("Viewers")}
-              size="sm"
-              value={placement.audience?.viewers ?? []}
-              onChange={(v) => !lockAudience && set({ audience: { mode: audience, viewers: v } })}
-              options={viewers.map((v) => ({ value: v.id, label: viewerName(v) }))}
-            />
-          ) : null}
         </>
       ) : null}
-      {placement.mode === "auto" && !curated ? (
+      {placement.mode === "auto" ? (
         <>
           <button
             type="button"
@@ -1656,6 +1958,7 @@ function CollectionPagePreview({ row, ctx }: { row: PageRow; ctx: DrawerContext 
     preview: { viewer, device, at },
   } = ctx;
   useEffect(() => {
+    if (audienceNeedsViewer(row.placement)) return;
     const ctl = new AbortController();
     api
       .previewPageRow(
@@ -1872,6 +2175,7 @@ function ContentTab({
   useEffect(() => {
     const ctl = new AbortController();
     setError(null);
+    setResult(null);
     api
       .previewPageRow(ctx.pageKey, { row, ...ctx.preview, count: CONTENT_LIMIT }, ctl.signal)
       .then((r) => setResult({ rows: r.rows ?? [], total: r.total }))
@@ -1890,40 +2194,53 @@ function ContentTab({
       </div>
     );
   }
-  const fanOut = result.rows.length > 1;
-  const capped = result.rows.some((r) => (r.items?.length ?? 0) >= CONTENT_LIMIT);
-  const shown = result.rows.reduce((n, r) => n + (r.items?.length ?? 0), 0);
+  const rows = result.rows.map((entry) => checkLivePreview(entry, ctx.previewRating));
+  const filteredCount = result.rows.reduce(
+    (count, row, i) => count + (row.items?.length ?? 0) - (rows[i]?.items?.length ?? 0),
+    0,
+  );
+  const total = Math.max(0, result.total - filteredCount);
+  const personalPlaceholder =
+    !ctx.preview.viewer &&
+    rows.length > 0 &&
+    rows.every((entry) => entry.emptyReason === "personal");
+  if (personalPlaceholder) {
+    return <p className="text-sm text-fg-muted">{previewCountReason(rows[0]!)}</p>;
+  }
+  const fanOut = rows.length > 1;
+  const capped = rows.some((r) => (r.items?.length ?? 0) >= CONTENT_LIMIT);
+  const shown = rows.reduce((n, r) => n + (r.items?.length ?? 0), 0);
   return (
     <div className="space-y-5">
       <p className="text-sm text-fg-muted">
-        {result.total > 0 && source?.kind === "collection-cards"
-          ? tn(result.total, "{count} collection", "{count} collections")
-          : result.total === 0
+        {total > 0 && source?.kind === "collection-cards"
+          ? tn(total, "{count} collection", "{count} collections")
+          : total === 0
             ? t("Nothing for this viewer right now.")
             : fanOut
               ? capped
                 ? tn(
-                    result.total,
+                    total,
                     "{count} title across {rows} rows · showing the first {limit} of each",
                     "{count} titles across {rows} rows · showing the first {limit} of each",
-                    { rows: result.rows.length, limit: CONTENT_LIMIT },
+                    { rows: rows.length, limit: CONTENT_LIMIT },
                   )
                 : tn(
-                    result.total,
+                    total,
                     "{count} title across {rows} rows",
                     "{count} titles across {rows} rows",
-                    { rows: result.rows.length },
+                    { rows: rows.length },
                   )
               : capped
                 ? tn(
-                    result.total,
+                    total,
                     "{count} title · showing the first {shown}",
                     "{count} titles · showing the first {shown}",
                     { shown },
                   )
-                : tn(result.total, "{count} title", "{count} titles")}
+                : tn(total, "{count} title", "{count} titles")}
       </p>
-      {result.rows.map((r) => (
+      {rows.map((r) => (
         <section key={r.hubId} className="space-y-2.5" aria-label={r.title}>
           {fanOut ? (
             <h4 className="sticky -top-5 z-10 -mx-1 flex items-baseline justify-between gap-2 bg-bg/95 px-1 py-1.5 text-sm font-semibold text-fg backdrop-blur">
@@ -1933,14 +2250,21 @@ function ContentTab({
               </span>
             </h4>
           ) : null}
-          <RowGrid
-            row={r}
-            showRating={source?.kind !== "collection-cards"}
-            style={row.look.style}
-            card={row.look.card}
-            numbered={row.look.numbered ?? undefined}
-            pluginName={source?.plugin}
-          />
+          {(previewCountReason(r) ?? previewHiddenReason(r)) ? (
+            <p className="break-words text-sm text-fg-muted">
+              {previewCountReason(r) ?? previewHiddenReason(r)}
+            </p>
+          ) : null}
+          {!r.ghost ? (
+            <RowGrid
+              row={r}
+              showRating={source?.kind !== "collection-cards"}
+              style={row.look.style}
+              card={row.look.card}
+              numbered={row.look.numbered ?? undefined}
+              pluginName={source?.plugin}
+            />
+          ) : null}
         </section>
       ))}
     </div>
@@ -1954,14 +2278,19 @@ export function RowDrawer({
   row,
   source,
   isNew,
-  restoring,
+
   ctx,
   onClose,
   onPick,
   onChange,
   onAdd,
+  movingExisting,
+  previewingCopy,
+  onCollectionCreated,
+  onAddCopy,
   onRemove,
   onChangeSource,
+  onMove,
   onTab,
 }: {
   state: DrawerState | null;
@@ -1969,21 +2298,26 @@ export function RowDrawer({
   row: PageRow | null;
   source: PageSource | undefined;
   isNew: boolean;
-  restoring?: boolean;
+
   ctx: DrawerContext;
   onClose: () => void;
   onPick: (s: PageSource, params: Record<string, string>) => void;
   onChange: (r: PageRow) => void;
   onAdd: () => void;
+  movingExisting?: boolean;
+  previewingCopy?: boolean;
+  onCollectionCreated: () => void;
+  onAddCopy?: () => void;
   onRemove?: () => void;
   onChangeSource: () => void;
+  onMove?: (position: number) => void;
   onTab: (tab: "settings" | "content") => void;
 }) {
-  // A row already on the page (stored or not yet) edits like any other row.
   const adding = state?.kind === "add" && isNew;
   const location = useLocation();
   const picking = adding && (state.picking || !row);
-  const viewerOnly = Boolean(ctx.editingFor) && (!isNew || restoring);
+  const replacing = adding && state.replacing;
+  const viewerOnly = Boolean(ctx.editingFor) && !isNew;
   const experience: Experience =
     ctx.library?.experience ??
     ctx.libraries.find((l) => l.id === row?.scope.libraries?.[0])?.experience ??
@@ -1996,45 +2330,104 @@ export function RowDrawer({
     refParam && row?.source.params?.[refParam.key]
       ? source?.refs?.find((r) => r.value === row.source.params?.[refParam.key])?.label
       : undefined;
-  const sourceTitle = refLabel ?? source?.title ?? row?.source.kind ?? "";
-  // A collection row links to its collection in Collection Studio; closing
-  // or saving there comes back to this row, the page draft kept.
+  const shelfCollection = source?.collectionIds?.[row?.source.params?.shelf ?? ""];
+  const builtIn = row?.source.collectionId ?? source?.collectionId ?? shelfCollection;
+  const sourceTitle =
+    (builtIn
+      ? (source?.collectionNames?.[builtIn] ??
+        (source?.collectionId === builtIn ? source?.collectionName : undefined))
+      : undefined) ??
+    refLabel ??
+    source?.title ??
+    row?.source.kind ??
+    "";
   const collectionId =
-    source?.kind === "collection" && state?.kind === "edit" && refParam
-      ? row?.source.params?.[refParam.key]
-      : undefined;
+    builtIn ??
+    (source?.kind === "collection" && refParam ? row?.source.params?.[refParam.key] : undefined);
+  const usage = useCollectionUsage(state ? collectionId : undefined);
+  const page = ctx.library?.name ?? ctx.pageName;
+  const [copying, setCopying] = useState(false);
+  const copyLock = useRef(false);
+  const copyCollection = async () => {
+    if (!collectionId || !row || viewerOnly || copyLock.current) return;
+    copyLock.current = true;
+    setCopying(true);
+    try {
+      const spec = await api.collection(collectionId);
+      const copy = await api.createCollection({
+        ...spec,
+        id: undefined,
+        name: t("{collection} ({page} only)", { collection: spec.name, page }),
+        builtIn: undefined,
+        ownerUserId: undefined,
+        templateId: undefined,
+        browseInApps: false,
+      });
+      if (!copy.id) return;
+      onChange({ ...row, source: { kind: "collection", params: { collection: copy.id } } });
+      onCollectionCreated();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      copyLock.current = false;
+      setCopying(false);
+    }
+  };
+  const surface = source?.kind === "surface" || source?.kind.startsWith("surface:");
+  const resetBuiltIn = async () => {
+    if (!builtIn) return;
+    try {
+      await api.resetEtherCollection(builtIn);
+      toast.success(t("Ether’s default restored"));
+    } catch (error) {
+      toast.error(errorMessage(error));
+    }
+  };
   const editCollection = (() => {
     if (!collectionId || !row) return null;
     const back = new URLSearchParams(location.search);
     back.delete("add");
+    back.set("page", ctx.pageKey);
+    if (ctx.editingFor) back.set("editing", String(ctx.editingFor.id));
+    else back.delete("editing");
     back.set("row", row.id);
     return editCollectionHref(collectionId, `/recommendations?${back}`);
   })();
-  const pinnedAt = row?.placement.mode === "pinned" ? row.placement.position : undefined;
-  const missing = (source?.params ?? []).filter((p) => p.required && !row?.source.params?.[p.key]);
-  const title = adding
-    ? source && !picking
-      ? pinnedAt
-        ? t("New row at #{at} · {source}", { at: pinnedAt, source: sourceTitle })
-        : t("New row · {source}", { source: sourceTitle })
-      : t("New row at #{at}", { at: state.at })
-    : row?.name
-      ? fillLibrary(row.name, libraryNames[0] ?? "")
-      : sourceTitle;
-  /** The add button names its effect. */
-  const addLabel = t("Add to page");
+  const isBanner = row?.source.kind === FEATURED_BANNER;
+  const pinnedAt =
+    row?.placement.mode === "pinned" ? (ctx.visiblePosition ?? row.placement.position) : undefined;
+  const missing = builtIn
+    ? []
+    : (source?.params ?? []).filter((p) => p.required && !row?.source.params?.[p.key]);
+  const title = replacing
+    ? t("Change what this row shows")
+    : adding
+      ? source && !picking
+        ? pinnedAt
+          ? t("New row at #{at} · {source}", { at: pinnedAt, source: sourceTitle })
+          : t("New row · {source}", { source: sourceTitle })
+        : t("New row at #{at}", { at: state.at })
+      : row?.name
+        ? fillLibrary(row.name, libraryNames[0] ?? "")
+        : row?.source.kind === "continue"
+          ? t("Continue Watching")
+          : sourceTitle;
+  const addLabel = replacing
+    ? t("Replace")
+    : movingExisting
+      ? t("Move the existing row here")
+      : t("Add to {page}", { page: ctx.pageName });
   const needsCollection = row != null && !hasCollectionCardSelection(row);
-  const addNote = needsCollection
-    ? t("Add a collection")
-    : missing.length
-      ? t("Choose {param} first", { param: missing[0]!.label.toLowerCase() })
-      : row?.placement.mode === "pinned"
-        ? undefined
-        : row?.placement.mode === "hide"
-          ? t("Adds it hidden")
-          : row?.placement.mode === "auto"
-            ? t("Adds one row; Ether decides whether and where")
-            : t("Adds one row; Ether places it");
+  const incompleteAudience = audienceNeedsViewer(row?.placement);
+  const addNote = incompleteAudience
+    ? t("Choose at least one viewer for this row.")
+    : needsCollection
+      ? t("Add a collection")
+      : missing.length
+        ? t("Choose {param} first", { param: missing[0]!.label.toLowerCase() })
+        : replacing || isBanner || row?.placement.mode === "pinned"
+          ? undefined
+          : t("Adds one row; Ether decides whether and where");
   const facetLibrary =
     ctx.library?.id ?? row?.scope.libraries?.[0] ?? source?.libraries?.[0] ?? null;
   const tab = (state && !picking ? state.tab : undefined) ?? "settings";
@@ -2076,36 +2469,51 @@ export function RowDrawer({
       onClose={onClose}
       title={title}
       description={
-        adding
-          ? pinnedAt
-            ? t("It goes into the draft at this position and shows in the page as you set it up.")
-            : t("It goes into the draft and shows in the page as you set it up.")
-          : viewerOnly
-            ? t("Changes here are just for {viewer}: only the look and placement change.", {
-                viewer: viewerName(ctx.editingFor!),
-              })
-            : t(
-                "Edits go straight into the draft and show in the page. Save the page when you're done.",
-              )
+        replacing
+          ? t("Replace this row in the draft, then save the page.")
+          : adding
+            ? pinnedAt
+              ? t("It goes into the draft at this position and shows in the page as you set it up.")
+              : t("It goes into the draft and shows in the page as you set it up.")
+            : viewerOnly
+              ? t("Changes here are just for {viewer}: only the look and placement change.", {
+                  viewer: viewerName(ctx.editingFor!),
+                })
+              : t(
+                  "Edits go straight into the draft and show in the page. Save the page when you're done.",
+                )
       }
       size="md"
       footer={
         adding ? (
           <div className="flex w-full flex-wrap items-center justify-between gap-2">
             <span className="text-sm text-fg-muted">
-              {row && source
-                ? (addNote ??
-                  (fanOut.length > 1
-                    ? addSummary
-                    : t("Adds one row at #{at}", { at: pinnedAt ?? state.at })))
-                : addSummary}
+              {previewingCopy && !picking
+                ? t("Not added yet. Titles can differ because each title appears once per page.")
+                : row && source
+                  ? (addNote ??
+                    (replacing
+                      ? sourceTitle
+                      : fanOut.length > 1
+                        ? addSummary
+                        : isBanner
+                          ? sourceTitle
+                          : t("Adds one row at #{at}", { at: pinnedAt ?? state.at })))
+                  : addSummary}
             </span>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button variant="ghost" onClick={onClose}>
                 {t("Cancel")}
               </Button>
+              {onAddCopy ? (
+                <Button variant="outline" onClick={onAddCopy}>
+                  {t("Add another copy")}
+                </Button>
+              ) : null}
               <Button
-                disabled={!row || picking || needsCollection || missing.length > 0}
+                disabled={
+                  !row || picking || needsCollection || incompleteAudience || missing.length > 0
+                }
                 onClick={onAdd}
               >
                 {addLabel}
@@ -2116,7 +2524,11 @@ export function RowDrawer({
           <div className="flex w-full items-center justify-between">
             {onRemove ? (
               <Button variant="ghost" className="text-destructive" onClick={onRemove}>
-                {t("Remove from page")}
+                {ctx.editingFor
+                  ? row?.placement.mode === "hide"
+                    ? t("Show again")
+                    : t("Hide for {viewer}", { viewer: viewerName(ctx.editingFor) })
+                  : t("Remove from {page}", { page: ctx.pageName })}
               </Button>
             ) : (
               <span />
@@ -2129,10 +2541,15 @@ export function RowDrawer({
       {picking ? (
         <SourcePicker
           sources={ctx.sources}
+          collections={ctx.collections}
+          specs={ctx.collectionSpecs}
+          position={state.at}
           error={ctx.sourcesError}
           onPick={onPick}
           rows={ctx.rows}
+          rowPositions={ctx.rowPositions}
           pageKey={ctx.pageKey}
+          editingFor={ctx.editingFor}
           libraries={ctx.library ? [ctx.library] : ctx.libraries}
         />
       ) : row ? (
@@ -2147,10 +2564,154 @@ export function RowDrawer({
             ]}
           />
           {tab === "content" ? (
-            <ContentTab ctx={ctx} row={row} source={source} />
+            incompleteAudience ? (
+              <p className="text-sm text-fg-muted">
+                {t("Choose at least one viewer for this row.")}
+              </p>
+            ) : (
+              <div className="space-y-5">
+                {source && source.kind !== "collection-cards" ? (
+                  <Section title={t("Title filters")} hint={t("Changes this page only")}>
+                    <Line
+                      label={hideWatchedLabel(experience)}
+                      hint={t(
+                        "Leave out titles the viewer has finished from this row. Every app honours it.",
+                      )}
+                    >
+                      <Switch
+                        aria-label={hideWatchedLabel(experience)}
+                        checked={Boolean(row.look.hideWatched)}
+                        onChange={(event) =>
+                          onChange({
+                            ...row,
+                            look: {
+                              ...row.look,
+                              hideWatched: event.currentTarget.checked || undefined,
+                            },
+                          })
+                        }
+                      />
+                    </Line>
+                    <Line
+                      label={t("Titles other rows show")}
+                      hint={t(
+                        "Skip titles already shown in a row above, or let them appear here again.",
+                      )}
+                    >
+                      <Segmented
+                        ariaLabel={t("Titles other rows show")}
+                        size="sm"
+                        value={row.look.keepWhole ? "keep" : "skip"}
+                        onChange={(value) =>
+                          onChange({
+                            ...row,
+                            look: { ...row.look, keepWhole: value === "keep" || undefined },
+                          })
+                        }
+                        options={[
+                          { value: "skip", label: t("Skip them") },
+                          { value: "keep", label: t("Keep this row whole") },
+                        ]}
+                      />
+                    </Line>
+                  </Section>
+                ) : null}
+                {ctx.rowPreviews?.some((entry) =>
+                  entry.skippedTitles?.some((item) => item.reason === "earlier_row"),
+                ) ? (
+                  <div className="space-y-1 rounded-lg bg-bg-subtle p-3 text-xs text-fg-muted">
+                    {ctx.rowPreviews.flatMap((entry) =>
+                      (entry.skippedTitles ?? [])
+                        .filter((item) => item.reason === "earlier_row")
+                        .map((item) => {
+                          const position = item.earlierRowHubId
+                            ? ctx.previewPositions?.get(item.earlierRowHubId)
+                            : undefined;
+                          return (
+                            <p key={`${entry.hubId}:${item.ratingKey}`}>
+                              {item.earlierRowTitle
+                                ? t("{title} skipped, already in {row}", {
+                                    title: item.title,
+                                    row: item.earlierRowTitle,
+                                  })
+                                : position
+                                  ? t("{title} skipped, already in row #{position}", {
+                                      title: item.title,
+                                      position,
+                                    })
+                                  : t("{title} skipped, already in an earlier row", {
+                                      title: item.title,
+                                    })}
+                            </p>
+                          );
+                        }),
+                    )}
+                    <button
+                      type="button"
+                      className="font-medium text-primary underline"
+                      onClick={() => {
+                        onChange({ ...row, look: { ...row.look, keepWhole: true } });
+                      }}
+                    >
+                      {t("Keep this row whole")}
+                    </button>
+                  </div>
+                ) : null}
+                <ContentTab
+                  key={`${ctx.pageKey}:${ctx.preview.viewer}:${row.id}`}
+                  ctx={ctx}
+                  row={row}
+                  source={source}
+                />
+              </div>
+            )
           ) : (
             <div className="space-y-5">
-              <Section title={t("What fills it")}>
+              <AudienceSection
+                placement={row.placement}
+                viewers={ctx.viewers}
+                lockAudience={Boolean(ctx.editingFor) && isNew}
+                previewViewer={ctx.preview.viewer}
+                onChange={(placement) => onChange({ ...row, placement })}
+              />
+              {!isBanner ? (
+                <PlacementSection
+                  key={`placement-${row.id}`}
+                  placement={row.placement}
+                  position={ctx.position}
+                  visiblePosition={ctx.visiblePosition}
+                  visiblePositions={ctx.visiblePositions}
+                  firstProgressTitle={ctx.firstProgressTitle}
+                  onMove={onMove}
+                  max={
+                    ctx.editingFor && !isNew
+                      ? Math.max(
+                          50,
+                          ctx.rows?.filter((r) => r.source.kind !== FEATURED_BANNER).length ?? 0,
+                        )
+                      : (ctx.rows?.filter((r) => r.source.kind !== FEATURED_BANNER).length ?? 0) +
+                        Number(isNew && !movingExisting)
+                  }
+                  onChange={(placement) => onChange({ ...row, placement })}
+                />
+              ) : null}
+              <Section title={t("What fills it")} hint={t("Changes this page only")}>
+                {isBanner ? (
+                  <Line label={t("Feature titles from")}>
+                    <Segmented
+                      ariaLabel={t("Feature titles from")}
+                      size="sm"
+                      value={row.look.bannerSource ?? "visible-rows"}
+                      options={[
+                        { value: "visible-rows", label: t("Rows this viewer can see") },
+                        { value: "first-row", label: t("The first row on this page") },
+                      ]}
+                      onChange={(bannerSource) =>
+                        onChange({ ...row, look: { ...row.look, bannerSource } })
+                      }
+                    />
+                  </Line>
+                ) : null}
                 <Line
                   label={
                     <span className="inline-flex items-center gap-2">
@@ -2165,7 +2726,7 @@ export function RowDrawer({
                   hint={source?.description}
                 >
                   <span className="flex items-center gap-2">
-                    {source ? <KindChip personal={source.personal} /> : null}
+                    {source ? <KindChip collection={source.kind === "collection"} /> : null}
                     {viewerOnly ? null : (
                       <Button
                         variant="ghost"
@@ -2184,24 +2745,57 @@ export function RowDrawer({
                         <Pencil size={11} /> {t("Edit collection")}
                       </Link>
                     ) : null}
-                    {source &&
-                    source.group === "plugins" &&
-                    !source.kind.startsWith("surface") &&
-                    !viewerOnly ? (
-                      <Link
-                        to={pluginCollectionHref(source.kind, source.title)}
-                        className="text-xs font-medium text-primary hover:underline"
-                      >
-                        {t("Save as a collection")}
-                      </Link>
-                    ) : null}
                   </span>
                 </Line>
+                {editCollection ? (
+                  <div className="space-y-2 text-xs text-fg-muted">
+                    <p>{t("This row on {page} only", { page })}</p>
+                    <p>
+                      {usage.data?.length
+                        ? t("The collection everywhere it’s used ({pages})", {
+                            pages: [
+                              ...new Set(usage.data.map((entry) => entry.pageName.split(" › ")[0])),
+                            ].join(", "),
+                          })
+                        : t("Changes the collection on every page")}
+                    </p>
+                    {!viewerOnly && !isNew && !isBanner ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={copying}
+                        onClick={() => void copyCollection()}
+                      >
+                        {t("Make a {page}-only copy", { page })}
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null}
+                {surface ? (
+                  <p className="text-xs text-fg-muted">
+                    {t("Drawn by {plugin} in Vela", {
+                      plugin: source?.plugin ?? refLabel?.split(" · ")[0] ?? t("a plugin"),
+                    })}{" "}
+                    {t("This row has no title list.")}
+                  </p>
+                ) : null}
+                {source?.kind === "live" ? (
+                  <p className="text-xs text-fg-muted">{t("This row shows live channels.")}</p>
+                ) : null}
+                {source?.kind === "playlists" || source?.kind === "library-playlists" ? (
+                  <p className="text-xs text-fg-muted">{t("This row shows playlists.")}</p>
+                ) : null}
+                {builtIn && !viewerOnly ? (
+                  <Button variant="ghost" size="sm" onClick={() => void resetBuiltIn()}>
+                    {t("Reset to Ether’s default")}
+                  </Button>
+                ) : null}
                 {source
                   ? visibleParams
                       .filter(
                         (p) =>
                           !p.more &&
+                          !builtIn &&
                           (p.type !== "collectionList" || !row.source.params?.match?.trim()),
                       )
                       .map((p) => (
@@ -2218,7 +2812,7 @@ export function RowDrawer({
                   : null}
                 {source?.kind === "collection" && !viewerOnly ? (
                   <Link
-                    to={newCollectionLink(ctx.pageKey)}
+                    to={newCollectionLink(ctx.pageKey, ctx.editingFor)}
                     className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
                   >
                     <Plus size={12} /> {t("New collection…")}
@@ -2250,7 +2844,7 @@ export function RowDrawer({
                   </details>
                 ) : null}
                 <Line
-                  label={t("Name")}
+                  label={t("Name for this row")}
                   hint={
                     row.scope.perLibrary
                       ? t("{library} becomes each library's name.")
@@ -2258,7 +2852,7 @@ export function RowDrawer({
                   }
                 >
                   <Input
-                    aria-label={t("Name")}
+                    aria-label={t("Name for this row")}
                     className="h-8 w-56"
                     maxLength={80}
                     disabled={viewerOnly}
@@ -2294,11 +2888,9 @@ export function RowDrawer({
                   onChange={(look) => onChange({ ...row, look })}
                 />
               ) : null}
-              <PlacementSection
+              <VisibilitySection
+                key={`visibility-${row.id}`}
                 placement={row.placement}
-                curated={ctx.curated}
-                viewers={ctx.viewers}
-                lockAudience={Boolean(ctx.editingFor) && isNew}
                 onChange={(placement) => onChange({ ...row, placement })}
               />
             </div>

@@ -139,6 +139,15 @@ func TestFailoverPrefersProbedCopyOverEarlierConversion(t *testing.T) {
 	}
 }
 
+type copyOnlySpeedHLS struct{ *copyPreferenceHLS }
+
+func (h *copyOnlySpeedHLS) CheckSwap(info core.MediaInfo) error {
+	if !h.SwapWouldCopyVideo(info) {
+		return core.ErrNotAvailable
+	}
+	return nil
+}
+
 // Speed adaptation must enforce the copy contract on every acquisition path,
 // including a pre-opened standby, and retain the old source on rejection.
 func TestDownFailoverCopyContractAcrossCandidatePaths(t *testing.T) {
@@ -153,7 +162,8 @@ func TestDownFailoverCopyContractAcrossCandidatePaths(t *testing.T) {
 			s := h.m.lookup(ps.ID)
 			old := s.current()
 			f := &copyPreferenceHLS{fakeHLS: h.tr.addHLS(ps.ID), nonCopy: make(chan struct{})}
-			h.m.deps.HLSLookup = func(string) (core.HLSSession, bool) { return f, true }
+			f.swapC = make(chan swapCall, 1)
+			h.m.deps.HLSLookup = func(string) (core.HLSSession, bool) { return &copyOnlySpeedHLS{f}, true }
 			if path == "race" {
 				h.m.deps.FetchNZB = func(ctx context.Context, r core.Release) ([]byte, error) { return []byte("nzb-" + r.ID), nil }
 			}

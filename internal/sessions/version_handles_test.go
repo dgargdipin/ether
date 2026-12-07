@@ -248,7 +248,7 @@ func TestExactVersionHandlePlanOpenAndSessionBinding(t *testing.T) {
 	req.Version = otherHandle
 	playback.wrong = true
 	beforeSessions := len(playback.Sessions())
-	if _, err = broker.Plan(ctx, req); !errors.Is(err, core.ErrNotAvailable) {
+	if _, err = broker.Plan(ctx, req); !errors.Is(err, core.ErrVersionUnavailable) {
 		t.Fatalf("incorrect source accepted: %v", err)
 	}
 	if len(playback.Sessions()) != beforeSessions {
@@ -333,7 +333,7 @@ func (p *sourceChangedPlayback) PrepareSurface(ctx context.Context, v *core.User
 	return ps, nil
 }
 
-func TestReplayFallsBackWhenRememberedReleaseRevisionChanges(t *testing.T) {
+func TestExplicitReplayRefusesWhenReleaseRevisionChanges(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)
 	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
@@ -393,27 +393,14 @@ func TestReplayFallsBackWhenRememberedReleaseRevisionChanges(t *testing.T) {
 		ResolvedRelease: "stale-release",
 		Intent:          frontend.PlayIntent{ExactVersion: true, Options: core.DecideOptions{DirectPlay: true}},
 	}
-	plan, err := broker.Plan(ctx, req)
-	if err != nil {
-		t.Fatalf("replay failed with source revision changed instead of falling back: %v", err)
+	if _, err := broker.Plan(ctx, req); !errors.Is(err, core.ErrVersionUnavailable) {
+		t.Fatalf("replay = %v, want version unavailable", err)
 	}
-	if playback.exactCalls != 1 || playback.fallbackCalls != 1 {
-		t.Fatalf("expected 1 exact call and 1 fallback call, got exact=%d fallback=%d", playback.exactCalls, playback.fallbackCalls)
+	if playback.exactCalls != 1 || playback.fallbackCalls != 0 {
+		t.Fatalf("explicit replay opened a replacement: exact=%d fallback=%d", playback.exactCalls, playback.fallbackCalls)
 	}
-	wantDur := 2*time.Hour + 16*time.Minute + 20*time.Second
-	if plan.Media.Duration != wantDur || plan.Estimated {
-		t.Fatalf("expected probed duration %v (estimated=false), got %v (estimated=%v)", wantDur, plan.Media.Duration, plan.Estimated)
-	}
-	session, err := broker.Open(ctx, frontend.OpenRequest{Protocol: "jellyfin", PlanID: plan.ID, Viewer: viewer, Device: device})
-	if err != nil {
-		t.Fatalf("Open after fallback failed: %v", err)
-	}
-	target, err := service.Resolve(ctx, scope, handle)
-	if err != nil || target.Item != item || target.Release != "fallback-release" {
-		t.Fatalf("Resolve during the fallback session: target=%+v err=%v", target, err)
-	}
-	if err := service.MatchSession(ctx, scope, handle, session.ID); err != nil {
-		t.Fatalf("MatchSession during the fallback session failed (would 404 /Videos/:id/stream): %v", err)
+	if _, err := service.Resolve(ctx, scope, handle); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("withdrawn handle resolved after failed open: %v", err)
 	}
 }
 

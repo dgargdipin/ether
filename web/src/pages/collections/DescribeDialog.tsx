@@ -105,16 +105,22 @@ export function DescribeDialog({
   open,
   onClose,
   onApply,
-  applyLabel = t("Open in editor"),
+  applyLabel = t("Create a new collection"),
+  initialPrompt,
+  initialMedia = "movie",
   onSaved,
+  prepareSave,
   secondary,
 }: {
   open: boolean;
   onClose: () => void;
   onApply: (spec: CollectionSpec) => void;
   applyLabel?: string;
+  initialPrompt?: string;
+  initialMedia?: Media;
   /** Offers one-click save; called with the stored collection. */
   onSaved?: (saved: CollectionSpec) => void;
+  prepareSave?: (spec: CollectionSpec) => CollectionSpec;
   /** A second way to use the draft, beside applyLabel. */
   secondary?: { label: string; onApply: (spec: CollectionSpec) => void };
 }) {
@@ -124,6 +130,16 @@ export function DescribeDialog({
   const [spec, setSpec] = useState<CollectionSpec | null>(null);
   const [media, setMedia] = useState<Media>("movie");
   const [streaming, setStreaming] = useState(false);
+  const [stage, setStage] = useState<"read" | "find" | "check" | "build">("read");
+  const [started, setStarted] = useState<number | null>(null);
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!open || started === null) return;
+    const update = () => setElapsed(Math.floor((Date.now() - started) / 1000));
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [open, started]);
   const [rejoined, setRejoined] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -141,6 +157,7 @@ export function DescribeDialog({
     setSpec(null);
     setRejoined(false);
     setStreaming(false);
+    setStarted(null);
     setError("");
   };
 
@@ -155,12 +172,20 @@ export function DescribeDialog({
       setSpec(latestDraft(page.messages));
     }
     setRejoined(page.running);
+    if (page.running) {
+      const last = [...page.messages].reverse().find((message) => message.role === "user");
+      const time = last?.createdAt ? new Date(last.createdAt).getTime() : Date.now();
+      setStarted((existing) => existing ?? (Number.isFinite(time) ? time : Date.now()));
+    } else {
+      setStarted(null);
+    }
   }, []);
 
   // Opening the drawer rejoins the last build, finished or still running.
   useEffect(() => {
     if (!open) return;
     closing.current = false;
+    setMedia(initialMedia);
     let live = true;
     void fetchAgentStatus()
       .then((s) => live && setEnabled(s.enabled))
@@ -194,7 +219,9 @@ export function DescribeDialog({
     try {
       await readAgentStream(new Response(body), (c) => {
         if (c.type === "start" && c.messageId) turn.current = c.messageId;
-        else if (c.type === "tool-input-available" && c.toolCallId && c.toolName)
+        else if (c.type === "data-collection-progress") {
+          if (c.data === "find" || c.data === "check" || c.data === "build") setStage(c.data);
+        } else if (c.type === "tool-input-available" && c.toolCallId && c.toolName)
           calls.set(c.toolCallId, { name: c.toolName, input: c.input ?? {} });
         else if (c.type === "tool-output-available" && c.toolCallId) {
           const call = calls.get(c.toolCallId);
@@ -210,6 +237,9 @@ export function DescribeDialog({
 
   const send = async (prompt: string, signal: AbortSignal): Promise<Response> => {
     setError("");
+    setStage("read");
+    setElapsed(0);
+    setStarted(Date.now());
     const res = await apiStream("/agent/turn", {
       method: "POST",
       signal,
@@ -218,13 +248,19 @@ export function DescribeDialog({
         prompt,
         context: { route: ROUTE, mediaType: media },
       }),
+    }).catch((error) => {
+      setStarted(null);
+      throw error;
     });
     const id = res.headers.get("X-Ether-Thread-Id");
     if (id) {
       thread.current = id;
       sessionStorage.setItem(THREAD_KEY, id);
     }
-    if (!res.ok || !res.body) return res;
+    if (!res.ok || !res.body) {
+      setStarted(null);
+      return res;
+    }
     setStreaming(true);
     // The build is not tied to this request: Stop cancels it on the server,
     // while closing the drawer leaves it running to rejoin.
@@ -237,16 +273,30 @@ export function DescribeDialog({
       signal.removeEventListener("abort", stop);
       turn.current = null;
       setStreaming(false);
+      setStarted(null);
       if (id && !signal.aborted) void sync(id).catch(() => {});
     });
     return new Response(panel, { status: res.status, headers: res.headers });
   };
 
-  const busy = streaming || rejoined;
+  const busy = started !== null || streaming || rejoined;
+  const stageLabel = {
+    read: t("Reading your request"),
+    find: t("Finding matching titles in your library"),
+    check: t("Checking ratings and release dates"),
+    build: t("Building rules"),
+  }[stage];
   const [openTitle, setOpenTitle] = useState<string | null>(null);
   const [browsing, setBrowsing] = useState(false);
   const [browseParams, setBrowseParams] = useState(() => new URLSearchParams());
-  const chat = useRef<HTMLDivElement>(null);
+  const prefillComposer = useCallback(
+    (root: HTMLDivElement | null) => {
+      if (!root || !open || !initialPrompt) return;
+      const frame = requestAnimationFrame(() => fillComposer(root, initialPrompt));
+      return () => cancelAnimationFrame(frame);
+    },
+    [open, initialPrompt],
+  );
   const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
 
   /** Ends the conversation: the collection (or nothing) is the outcome. */
@@ -267,10 +317,10 @@ export function DescribeDialog({
     setSaving(true);
     setError("");
     try {
-      const saved = await api.createCollection(spec);
+      const saved = await api.createCollection(prepareSave?.(spec) ?? spec);
       toast.success(t("Saved “{name}”", { name: saved.name }));
-      onSaved(saved);
       finish(false);
+      onSaved(saved);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -282,6 +332,8 @@ export function DescribeDialog({
     () => ({
       ...agentPanelLabels(),
       title: t("Build with Ether"),
+      welcomeTitle: t("Pick an idea"),
+      welcomeDescription: "",
       disabledDescription: t("Connect a language model to describe collections."),
       placeholder: t("e.g. Feel-good 80s adventure films for a Saturday night"),
     }),
@@ -290,7 +342,7 @@ export function DescribeDialog({
   );
   const toolLabels = useMemo(
     () => ({
-      collection_draft: t("Draft the collection"),
+      collection_draft: t("Put the collection together"),
       catalog_search: t("Search the catalogue"),
       title_details: t("Title details"),
     }),
@@ -311,7 +363,7 @@ export function DescribeDialog({
         </span>
       }
       description={t(
-        "Say what you want in plain English. Ether drafts the sources and rules; you review them before anything is saved.",
+        "Say what you want in plain English. Ether suggests sources and rules for you to review before saving.",
       )}
       footer={
         <div className="flex w-full flex-wrap items-center justify-end gap-2">
@@ -376,8 +428,6 @@ export function DescribeDialog({
             <DescribeWall
               spec={spec}
               building={busy}
-              examples={EXAMPLES}
-              onExample={(text) => fillComposer(chat.current, text)}
               onOpenTitle={setOpenTitle}
               onShowMore={() => {
                 setBrowseParams(new URLSearchParams());
@@ -388,8 +438,9 @@ export function DescribeDialog({
         </>
       }
       error={error}
+      roomyChat
     >
-      <div ref={chat} className="contents">
+      <div ref={prefillComposer} className="describe-collection-chat contents">
         <AgentPanel
           enabled={enabled !== false}
           initialMessages={messages}
@@ -397,11 +448,17 @@ export function DescribeDialog({
           toolLabels={toolLabels}
           working={rejoined && !streaming}
           send={send}
-          emptyContent={
-            <p className="m-auto max-w-md px-6 text-center text-sm text-fg-muted">
-              {t("Describe the collection below, or pick an idea above.")}
-            </p>
+          headerActions={
+            busy ? (
+              <div className="flex items-center gap-2 text-xs text-fg-muted">
+                <span role="status">{stageLabel}</span>
+                <span className="tabular-nums">
+                  {t("{seconds} s elapsed", { seconds: elapsed })}
+                </span>
+              </div>
+            ) : null
           }
+          suggestions={[...EXAMPLES]}
           composerActions={
             // The composer row aligns to its bottom; centre the switch on the input line.
             <div className="flex h-10 shrink-0 items-center">

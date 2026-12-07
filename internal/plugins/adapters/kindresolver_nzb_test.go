@@ -330,6 +330,17 @@ func TestPluginNZBConformance(t *testing.T) {
 			t.Fatal("vault reuse must preserve the original file selection")
 		}
 
+		src.Release = &core.ReleaseHint{NZBRef: "missing"}
+		if err := items.SavePartResolution(ctx, item.Ref, nil, src); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = opener.openItemByteSourceExcluding(ctx, pluginitems.KindRecord{}, core.Library{}, item, nil, []string{"release"}, nil)
+		if !errors.Is(err, core.ErrSourceUnavailable) {
+			t.Fatalf("open with missing vault source and no plugin = %v, want source unavailable", err)
+		}
+		if _, found, _, err := items.GetPartResolutionForOpen(ctx, item.Ref, nil); err != nil || found {
+			t.Fatalf("vault miss left a saved winner: found = %v, err = %v", found, err)
+		}
 	})
 
 }

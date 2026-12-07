@@ -19,6 +19,7 @@ type StreamEventType =
   | "agent.approval"
   | "notice"
   | "sessions.changed"
+  | "livetv.changed"
   | "flows.changed"
   | "flows.run";
 

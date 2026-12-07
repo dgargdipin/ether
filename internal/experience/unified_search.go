@@ -2,10 +2,12 @@ package experience
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
@@ -45,6 +47,47 @@ const (
 	unifiedNamedScore = 0.83
 	pluginNamedScore  = 0.90
 )
+
+// A fixed cutoff keeps the fallback policy the same on subsequent pages.
+const searchFullMatchCutoff = 10
+
+func mergeKeywordSearch(query string, titles, pluginHits []core.Title) []core.Title {
+	items := append(titles, pluginHits...)
+	if len(pluginHits) > 0 {
+		sort.SliceStable(items, func(i, j int) bool {
+			if items[i].SearchScore != items[j].SearchScore {
+				return items[i].SearchScore > items[j].SearchScore
+			}
+			return items[i].Popularity > items[j].Popularity
+		})
+	}
+	matchTitle := catalog.MultiTermTitleMatch(query)
+	if matchTitle == nil || len(items) == 0 {
+		return items
+	}
+
+	// Rank with title coverage before comparing the sources' scores.
+	// Preserve named franchises, aliases and people whose displayed title
+	// need not contain the query. Only matching titles count for the cutoff.
+	matched := make([]core.Title, 0, len(items))
+	var fallback []core.Title
+	full := 0
+	for _, t := range items {
+		if matchTitle(t) {
+			matched = append(matched, t)
+			full++
+		} else if t.Key.IsPluginKey() && t.SearchScore >= unscopedPluginScore(pluginNamedScore) ||
+			!t.Key.IsPluginKey() && t.SearchScore >= unifiedNamedScore {
+			matched = append(matched, t)
+		} else {
+			fallback = append(fallback, t)
+		}
+	}
+	if full >= searchFullMatchCutoff {
+		return matched
+	}
+	return append(matched, fallback...)
+}
 
 // namesTitle reports whether a result shows the viewer naming a title: it
 // scores unifiedNamedScore, or its title holds every word of the query (the

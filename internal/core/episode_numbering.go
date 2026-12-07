@@ -26,6 +26,8 @@ type ReleaseNumbering struct {
 	// Explicit reports an owner-chosen episode ordering ("group" mode) that
 	// should be queried alongside canonical numbering on the initial pass.
 	Explicit bool
+	// CanonicalOnly is the owner's explicit choice of canonical numbering.
+	CanonicalOnly bool
 }
 
 // EpisodeAliases returns distinct additional forms, never the canonical form.

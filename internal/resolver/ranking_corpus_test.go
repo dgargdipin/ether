@@ -166,7 +166,7 @@ func corpusConfig(t *testing.T, profile string) config.Config {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return st.Get()
+	return st.Read()
 }
 
 // corpusPick is what the comparer saw of one ranked release.

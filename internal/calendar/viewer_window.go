@@ -18,7 +18,7 @@ func (s *Service) ViewerWindow(ctx context.Context, q frontend.ReleaseCalendarQu
 		return nil, nil
 	}
 	mirror, ok := s.o.Catalog.(interface {
-		CalendarWindow(context.Context, time.Time, time.Time, int, bool) ([]catalog.ScheduleEntry, error)
+		CalendarWindow(context.Context, time.Time, time.Time, int, bool, func([]core.Title) ([]core.Title, error)) ([]catalog.ScheduleEntry, error)
 		CalendarTrendingKeys(context.Context) []core.RatingKey
 	})
 	if !ok {
@@ -37,46 +37,75 @@ func (s *Service) ViewerWindow(ctx context.Context, q frontend.ReleaseCalendarQu
 	if localEnd.After(end) {
 		end = localEnd
 	}
-	entries, err := mirror.CalendarWindow(ctx, start, end, maxEntries, q.Personal)
-	if err != nil {
-		return nil, err
-	}
-	var titles []core.Title
-	var keys, roots []core.RatingKey
-	seen := map[core.RatingKey]bool{}
-	for _, e := range entries {
-		titles = append(titles, e.Title)
-		keys = append(keys, e.Title.Key)
-		root := calendarRoot(e.Title)
-		if !seen[root] {
-			seen[root] = true
-			roots = append(roots, root)
-			if root != e.Title.Key {
-				keys = append(keys, root)
-			}
-		}
-	}
-	visible, err := allowed(titles)
-	if err != nil {
-		return nil, err
-	}
-	watch, err := userData(keys)
-	if err != nil {
-		return nil, err
-	}
+	var watch map[core.RatingKey]core.WatchStatus
 	var activity map[core.RatingKey]bool
-	if q.Personal || q.Filter == "following" {
-		activity, err = followed(roots)
+	entries, err := mirror.CalendarWindow(ctx, start, end, maxEntries, q.Personal, func(candidates []core.Title) ([]core.Title, error) {
+		if len(candidates) == 0 {
+			return nil, nil
+		}
+		done := core.MeasureSearch(ctx, "interest")
+		defer done()
+		keys, roots := calendarKeys(candidates)
+		var err error
+		watch, err = userData(keys)
 		if err != nil {
 			return nil, err
 		}
-	}
-	trending := map[core.RatingKey]bool{}
-	if q.Filter == "trending" || q.Filter == "popular" {
-		for _, key := range mirror.CalendarTrendingKeys(ctx) {
-			trending[key] = true
+		if q.Personal || q.Filter == "following" {
+			activity, err = followed(roots)
+			if err != nil {
+				return nil, err
+			}
 		}
+		trending := map[core.RatingKey]bool{}
+		if q.Filter == "trending" || q.Filter == "popular" {
+			for _, key := range mirror.CalendarTrendingKeys(ctx) {
+				trending[key] = true
+			}
+		}
+		return slices.DeleteFunc(candidates, func(t core.Title) bool {
+			root := calendarRoot(t)
+			st := watch[root]
+			if q.Personal {
+				// Layout projection can change season and episode numbers.
+				// Keep picked roots until the premiere check can use the projected coordinates.
+				reason := personalReason(t, st, activity[root], false, q.ExcludeFavorites)
+				if q.Filter == "picks" && reason != "" {
+					return true
+				}
+				return reason == "" && (q.Filter == "mine" || !picks[root])
+			}
+			switch q.Filter {
+			case "following":
+				return !st.IsFavorite && !st.InWatchlist && !activity[root]
+			case "favorites":
+				return !st.IsFavorite
+			case "watchlist":
+				return !st.InWatchlist
+			case "trending", "popular":
+				return !trending[root]
+			}
+			return false
+		}), nil
+	})
+	if err != nil {
+		return nil, err
 	}
+	if len(entries) == 0 && q.LibraryID == "" {
+		return nil, nil
+	}
+	titles := make([]core.Title, 0, len(entries))
+	for _, entry := range entries {
+		titles = append(titles, entry.Title)
+	}
+	visibilityDone := core.MeasureSearch(ctx, "visibility")
+	visible, err := allowed(titles)
+	visibilityDone()
+	if err != nil {
+		return nil, err
+	}
+	eventsDone := core.MeasureSearch(ctx, "events")
+	defer eventsDone()
 	now := s.o.Now()
 	today := now.In(location).Format(time.DateOnly)
 	firstDate, lastDate := q.Start.Format(time.DateOnly), q.End.Format(time.DateOnly)
@@ -92,24 +121,6 @@ func (s *Service) ViewerWindow(ctx context.Context, q frontend.ReleaseCalendarQu
 		if q.Personal {
 			reason = personalReason(t, st, activity[root], picks[root], q.ExcludeFavorites)
 			if reason == "" || q.Filter == "mine" && reason == "pick" || q.Filter == "picks" && reason != "pick" {
-				continue
-			}
-		}
-		switch q.Filter {
-		case "following":
-			if !st.IsFavorite && !st.InWatchlist && !activity[root] {
-				continue
-			}
-		case "favorites":
-			if !st.IsFavorite {
-				continue
-			}
-		case "watchlist":
-			if !st.InWatchlist {
-				continue
-			}
-		case "trending", "popular":
-			if !trending[root] {
 				continue
 			}
 		}
@@ -207,4 +218,22 @@ func calendarRoot(t core.Title) core.RatingKey {
 		return t.ShowKey
 	}
 	return t.Key
+}
+
+// calendarKeys gathers the batch of item and series IDs for watch data and
+// the distinct roots for the follow check.
+func calendarKeys(titles []core.Title) (keys, roots []core.RatingKey) {
+	seen := map[core.RatingKey]bool{}
+	for _, title := range titles {
+		keys = append(keys, title.Key)
+		root := calendarRoot(title)
+		if !seen[root] {
+			seen[root] = true
+			roots = append(roots, root)
+			if root != title.Key {
+				keys = append(keys, root)
+			}
+		}
+	}
+	return keys, roots
 }

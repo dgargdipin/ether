@@ -167,7 +167,7 @@ func (s *Server) reportBrokerTimeline(ctx context.Context, pr *Request, key fron
 			}
 		}
 	}
-	if id == "" {
+	if id == "" && state != "buffering" {
 		id = s.adoptBrokerTimeline(ctx, pr, key)
 	}
 	if id != "" {

@@ -1,3 +1,4 @@
+import { collectionStatus, previewCount, previewScores } from "./collectionStatus";
 import {
   Alert,
   AlertDescription,
@@ -29,6 +30,9 @@ import {
   REFRESH_OPTIONS,
   describeRule,
   describeSource,
+  paramField,
+  paramOptions,
+  sourceDescriptor,
   type SourceDescriptor,
   previewableSpec,
 } from "../../lib/rules";
@@ -68,7 +72,6 @@ export function CollectionDetail({
   );
   const items = preview.data?.items ?? [];
   const usage = useCollectionUsage(template ? undefined : spec.id);
-  const total = preview.data?.total;
   const refresh = REFRESH_OPTIONS.find((r) => r.value === spec.refresh)?.label ?? spec.refresh;
   const sort = SORT_PHRASE[spec.sort] ?? spec.sort;
   // Source order, shuffle and personal fit have no direction to show.
@@ -83,6 +86,85 @@ export function CollectionDetail({
     : spec.rotate.every === "weekly"
       ? tn(spec.rotate.size, "Rotates {count} title weekly", "Rotates {count} titles weekly")
       : tn(spec.rotate.size, "Rotates {count} title daily", "Rotates {count} titles daily");
+  const rules = (
+    <details
+      open={template ? true : undefined}
+      className="group rounded-lg border border-border bg-surface"
+    >
+      <summary className="flex cursor-pointer items-center gap-2 p-3 text-xs font-medium text-fg marker:content-none">
+        <Filter size={13} className="text-fg-muted" /> {t("How titles are selected")}{" "}
+        <span className="ml-auto text-fg-subtle group-open:hidden">{t("View rules ↓")}</span>
+      </summary>
+      <div className="space-y-4 border-t border-border p-4 text-xs text-fg-muted">
+        <div>
+          <h4 className="mb-1.5 font-medium text-fg">{t("Sources")}</h4>
+          <ul className="space-y-1">
+            {spec.sources.map((source, index) => {
+              const descriptors = sourceKinds.descriptors as SourceDescriptor[];
+              const descriptor = sourceDescriptor(descriptors, source.kind);
+              if (
+                source.kind === "tmdbDiscover" &&
+                source.params.with_type === "2" &&
+                Object.keys(source.params).every((key) =>
+                  ["with_type", "vote_count.gte"].includes(key),
+                )
+              ) {
+                const votes = Number(source.params["vote_count.gte"]);
+                return (
+                  <li key={index}>
+                    {t("Limited series")}
+                    {votes > 0
+                      ? ` · ${describeRule({ field: "votes", op: "gte", value: votes })}`
+                      : null}
+                  </li>
+                );
+              }
+              const role =
+                source.kind === "tmdbPerson"
+                  ? paramOptions(paramField(descriptor, "role")).find(
+                      (option) => option.value === source.role,
+                    )?.label
+                  : undefined;
+              return (
+                <li key={index}>
+                  {describeSource(source, descriptors)}
+                  {role ? ` · ${role}` : null}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+        <div>
+          <h4 className="mb-1.5 font-medium text-fg">
+            {spec.match === "any" ? t("Match any rule") : t("Match every rule")}
+          </h4>
+          {spec.rules.length ? (
+            <ul className="space-y-1">
+              {spec.rules.map((r, i) => (
+                <li key={i}>{describeRule(r, Boolean(template))}</li>
+              ))}
+            </ul>
+          ) : (
+            <p>{t("No additional rules.")}</p>
+          )}
+        </div>
+        {spec.exclude.length ? (
+          <div>
+            <h4 className="mb-1.5 font-medium text-fg">{t("Exclude")}</h4>
+            <ul className="space-y-1">
+              {spec.exclude.map((r, i) => (
+                <li key={i}>{describeRule(r, Boolean(template))}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        <p>
+          {sorted}
+          {rotation ? ` · ${rotation}` : ""}.
+        </p>
+      </div>
+    </details>
+  );
   return (
     <div className="min-w-0">
       <section
@@ -126,11 +208,6 @@ export function CollectionDetail({
                   ? t("{category} template", { category: t(template.category) })
                   : t("Collection preview")}
               </span>
-              {!template ? (
-                <Badge variant={spec.enabled ? "success" : "secondary"}>
-                  {spec.enabled ? t("Published") : t("Draft")}
-                </Badge>
-              ) : null}
               {!template && spec.folder ? (
                 <Badge variant="secondary">
                   <Folder size={10} className="mr-1" aria-hidden />
@@ -155,31 +232,72 @@ export function CollectionDetail({
             >
               {spec.name}
             </h2>
+            {spec.builtIn && spec.id === "ether-row-newly-available-episodes" ? (
+              <p className="mt-2 text-sm text-fg-muted">{t("Available as a row on Home only.")}</p>
+            ) : null}
             {spec.description ? (
               <p className="mt-2 max-w-xl text-sm leading-relaxed text-fg-muted">
-                {spec.description}
+                {spec.updates ? t(spec.description) : spec.description}
               </p>
             ) : null}
             <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-fg-subtle">
-              <span>
-                {spec.mediaType === "show"
-                  ? t("TV shows")
-                  : spec.mediaType === "mixed"
-                    ? t("Movies & TV shows")
-                    : t("Movies")}
-              </span>
-              <span aria-hidden>·</span>
-              <span>
-                {spec.rules.length
-                  ? tn(spec.rules.length, "{count} rule", "{count} rules")
-                  : t("Whole source")}
-              </span>
-              {spec.limit > 0 ? (
-                <>
-                  <span aria-hidden>·</span>
-                  <span>{tn(spec.limit, "Up to {count} title", "Up to {count} titles")}</span>
-                </>
-              ) : null}
+              {spec.updates ? (
+                <span>{collectionStatus(spec)}</span>
+              ) : (
+                <span>
+                  {spec.mediaType === "show"
+                    ? t("TV shows")
+                    : spec.mediaType === "mixed"
+                      ? t("Movies & TV shows")
+                      : t("Movies")}
+                </span>
+              )}
+              {(() => {
+                const pickedOnly =
+                  spec.sources.length > 0 && spec.sources.every((s) => s.kind === "titles");
+                const pickedCount = spec.sources.reduce(
+                  (n, s) => n + (s.kind === "titles" && Array.isArray(s.keys) ? s.keys.length : 0),
+                  0,
+                );
+                const loneCatalog =
+                  spec.sources.length === 0 ||
+                  (spec.sources.length === 1 && spec.sources[0]?.kind === "catalog");
+                return (
+                  <>
+                    {!spec.updates || spec.rules.length ? (
+                      <>
+                        <span aria-hidden>·</span>
+                        <span>
+                          {spec.rules.length
+                            ? tn(spec.rules.length, "{count} rule", "{count} rules")
+                            : pickedOnly
+                              ? tn(
+                                  pickedCount,
+                                  "{count} hand-picked title",
+                                  "{count} hand-picked titles",
+                                )
+                              : loneCatalog
+                                ? t("Everything in your catalogue")
+                                : spec.sources
+                                    .map((s) =>
+                                      describeSource(
+                                        s,
+                                        sourceKinds.descriptors as SourceDescriptor[],
+                                      ),
+                                    )
+                                    .join(" · ")}
+                        </span>
+                      </>
+                    ) : null}
+                    {spec.limit > 0 && !(pickedOnly && pickedCount <= spec.limit) ? (
+                      <>
+                        <span aria-hidden>·</span>
+                        <span>{tn(spec.limit, "Up to {count} title", "Up to {count} titles")}</span>
+                      </>
+                    ) : null}
+                  </>
+                );
+              })()}
             </div>
             <div className="mt-5 flex flex-wrap items-center gap-1.5">{actions}</div>
           </div>
@@ -192,34 +310,30 @@ export function CollectionDetail({
             detail={
               template
                 ? t("Add it to a page once it's saved")
-                : t("Rows are placed in Recommendations")
+                : t("Rows are placed in Home screens")
             }
           />
           <Readout
             icon={<Layers size={13} />}
-            label={t("Browse in apps")}
+            label={t("Show in Collections")}
             value={spec.browseInApps ? t("On") : t("Off")}
-            detail={
-              template
-                ? t("Customise before publishing")
-                : spec.enabled
-                  ? t("Available in apps")
-                  : t("Publish to make it visible")
-            }
           />
           <Readout
             icon={<CalendarClock size={13} />}
-            label={t("Refresh")}
-            value={refresh}
+            label={t("Updates")}
+            value={spec.updates ? collectionStatus(spec) : refresh}
             detail={
-              spec.lastBuiltAt
-                ? t("Built {when}", { when: relativeTime(spec.lastBuiltAt) })
-                : t("Not built yet")
+              spec.updates
+                ? undefined
+                : spec.lastBuiltAt
+                  ? t("Built {when}", { when: relativeTime(spec.lastBuiltAt) })
+                  : t("Not built yet")
             }
           />
         </dl>
       </section>
       <div className="space-y-6 p-5 sm:p-6">
+        {template ? rules : null}
         {!template && spec.addonSync?.removed ? (
           <Alert variant="warning">
             <AlertDescription>
@@ -237,7 +351,7 @@ export function CollectionDetail({
                 {template ? t("A taste of this template") : t("In this collection")}
               </h3>
               <span aria-live="polite" className="text-xs tabular-nums text-fg-muted">
-                {total === undefined ? "" : tn(total, "{count} title", "{count} titles")}
+                {preview.data ? previewCount(preview.data) : ""}
               </span>
               {preview.loading ? <Spinner size={12} label={t("Loading title preview")} /> : null}
             </div>
@@ -262,15 +376,9 @@ export function CollectionDetail({
             <PosterSkeletons count={12} />
           ) : items.length ? (
             <>
-              <PosterGrid items={items} />
+              <PosterGrid items={items} caption={(item) => previewScores(item, spec)} />
               <p className="mt-4 text-[11px] text-fg-subtle">
-                {items.length < (total ?? 0)
-                  ? tn(
-                      items.length,
-                      "Showing the first {count} matching title. Preview of current catalogue matches.",
-                      "Showing the first {count} matching titles. Preview of current catalogue matches.",
-                    )
-                  : t("Preview of current catalogue matches.")}
+                {t("Preview of current catalogue matches.")}
               </p>
             </>
           ) : (
@@ -286,52 +394,7 @@ export function CollectionDetail({
             />
           )}
         </section>
-        <details className="group rounded-lg border border-border bg-surface">
-          <summary className="flex cursor-pointer items-center gap-2 p-3 text-xs font-medium text-fg marker:content-none">
-            <Filter size={13} className="text-fg-muted" /> {t("How titles are selected")}{" "}
-            <span className="ml-auto text-fg-subtle group-open:hidden">{t("View rules ↓")}</span>
-          </summary>
-          <div className="space-y-4 border-t border-border p-4 text-xs text-fg-muted">
-            <div>
-              <h4 className="mb-1.5 font-medium text-fg">{t("Sources")}</h4>
-              <ul className="space-y-1">
-                {spec.sources.map((s, i) => (
-                  <li key={i}>
-                    {describeSource(s, sourceKinds.descriptors as SourceDescriptor[])}
-                  </li>
-                ))}
-              </ul>
-            </div>
-            <div>
-              <h4 className="mb-1.5 font-medium text-fg">
-                {spec.match === "any" ? t("Match any rule") : t("Match every rule")}
-              </h4>
-              {spec.rules.length ? (
-                <ul className="space-y-1">
-                  {spec.rules.map((r, i) => (
-                    <li key={i}>{describeRule(r)}</li>
-                  ))}
-                </ul>
-              ) : (
-                <p>{t("No additional rules.")}</p>
-              )}
-            </div>
-            {spec.exclude.length ? (
-              <div>
-                <h4 className="mb-1.5 font-medium text-fg">{t("Exclude")}</h4>
-                <ul className="space-y-1">
-                  {spec.exclude.map((r, i) => (
-                    <li key={i}>{describeRule(r)}</li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-            <p>
-              {sorted}
-              {rotation ? ` · ${rotation}` : ""}.
-            </p>
-          </div>
-        </details>
+        {template ? null : rules}
       </div>
     </div>
   );
@@ -346,7 +409,7 @@ function Readout({
   icon: ReactNode;
   label: string;
   value: string;
-  detail: string;
+  detail?: string;
 }) {
   return (
     <div className="min-w-0 border-l border-border px-3 first:border-l-0 first:pl-0 sm:px-5">
@@ -355,7 +418,9 @@ function Readout({
         {label}
       </dt>
       <dd className="mt-1 break-words text-xs font-medium leading-relaxed text-fg">{value}</dd>
-      <dd className="mt-0.5 text-[11px] leading-relaxed text-fg-muted">{detail}</dd>
+      {detail ? (
+        <dd className="mt-0.5 text-[11px] leading-relaxed text-fg-muted">{detail}</dd>
+      ) : null}
     </div>
   );
 }

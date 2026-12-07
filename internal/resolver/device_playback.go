@@ -6,8 +6,10 @@ import (
 	"sort"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 	"github.com/braedonsaunders/ether/internal/transcode"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 type versionMenuKey struct{}
@@ -99,7 +101,8 @@ func releaseDevicePenalties(rel core.Release, title *core.Title, caps core.Clien
 			videoPenalty = 2 + oversizedVideo(rel.Info.Height, caps.MaxHeight, bitrateForRelease(rel, title), caps.MaxBitrateKbps)
 		}
 		// Missing video facts leave the release eligible for probing.
-		checkVideo = checkVideo && videoPenalty == 0 && rel.Info.VideoCodec != "" && rel.Info.Container != ""
+		checkVideo = checkVideo && videoPenalty == 0 && (rel.Info.VideoCodec != "" || rel.Info.DolbyVision || rel.Info.HDR10) &&
+			(rel.Info.Container != "" || caps.Protocol == "vela")
 		if !checkVideo && (!weighAudio || rel.Info.AudioCodec == "") {
 			return videoPenalty, audioUnknown
 		}
@@ -177,7 +180,8 @@ func oversizedVideo(height, maxHeight, bitrate, maxBitrate int) int {
 // number of positions. Only keeps audio conversion behind copy candidates
 // so it can still recover when the compatible releases fail health checks.
 // Video keeps its existing copy filter, with exceptions for pins and menus.
-func rankDevicePlayback(cands []candidate, mode, preferred string, menu bool, trace *Trace) []candidate {
+// For mobile, soft copy preferences stay within the quality group and height.
+func rankDevicePlayback(cands []candidate, mode, preferred string, menu bool, trace *Trace, preserveQuality bool) []candidate {
 	if len(cands) == 0 || mode == "off" {
 		return cands
 	}
@@ -206,6 +210,9 @@ func rankDevicePlayback(cands []candidate, mode, preferred string, menu bool, tr
 	for start := 0; start < len(cands); {
 		end := start + 1
 		for end < len(cands) && sameDevicePreferenceBand(cands[start], cands[end], mode == "only") {
+			if preserveQuality && (cands[start].keys.position != cands[end].keys.position || cands[start].keys.height != cands[end].keys.height) {
+				break
+			}
 			end++
 		}
 		group := cands[start:end]
@@ -244,12 +251,10 @@ func sameDevicePreferenceBand(a, b candidate, only bool) bool {
 }
 
 func (s *Service) autoVersionCandidates(caps core.ClientCaps, candidates []candidate) []candidate {
-	if videoOff, _ := s.transcodeSettingsFor(caps); !videoOff {
-		return candidates
-	}
+	videoOff, _ := s.transcodeSettingsFor(caps)
 	var eligible []candidate
 	for _, c := range candidates {
-		if c.videoPenalty == 0 {
+		if !releaseparse.IsStereo(c.rel.Info.Stereo3D) && (!videoOff || c.videoPenalty == 0) {
 			eligible = append(eligible, c)
 		}
 	}
@@ -300,7 +305,7 @@ func (s *Service) includeVideoCopyVersion(ctx context.Context, req core.ResolveR
 			if !ok {
 				info = estimateVariantInfo(req.Title, sizedForEpisode(r), wanted)
 			}
-			availability, note := s.classifyVariantAvailability(ctx, req.Title.Key, r, info, false, true)
+			availability, note := s.classifyVariantAvailability(ctx, req.Title.Key, r, false, true)
 			v := core.ReleaseVariant{ID: r.ID, Release: r, Info: info, Edition: r.Info.Edition, Label: variantLabel(r, "alt"), Availability: availability, AvailabilityNote: note}
 			plays[v.ID] = true
 			if len(versions) < limit || len(versions) == 1 {
@@ -317,4 +322,49 @@ func (s *Service) includeVideoCopyVersion(ctx context.Context, req core.ResolveR
 		sort.SliceStable(explicit, func(i, j int) bool { return plays[explicit[i].ID] && !plays[explicit[j].ID] })
 	}
 	return versions
+}
+
+// preferReadyVelaVideoCopy uses the device video penalty before attempting
+// source opens. A compatible, ready release can avoid a video encode, but
+// must still satisfy the owner's rules, language, edition and delivery fit.
+// Keep the higher resolution when video conversion is available.
+func (s *Service) preferReadyVelaVideoCopy(ctx context.Context, req core.ResolveRequest, cands []candidate, trace *Trace) bool {
+	if len(cands) < 2 || cands[0].videoPenalty == 0 || req.Client.Protocol != "vela" ||
+		s.resolverCfg().PreferDirectVersions == "off" || !playbackSearch(ctx) ||
+		!core.IsAutoVersionSelector(req.Prefer) || req.PreferredOnly || req.Client.Download ||
+		req.Client.BroadcastBitrateKbps > 0 || core.DiscNavigation(ctx) || channelAvailabilityCheck(ctx) ||
+		req.PreferVideoCodec != "" || cands[0].keys.addonOrder > 0 {
+		return false
+	}
+	if selection, ok := core.PlaybackSourceDecision(ctx); ok && (selection.Options.AudioStream >= 0 ||
+		selection.Options.SubtitleStream >= 0 || !selection.Options.DirectPlay && !selection.Options.DirectStream) {
+		return false
+	}
+	lead := cands[0]
+	videoOff, _ := s.transcodeSettingsFor(req.Client)
+	var ready []candidate
+	var rest []candidate
+	for _, c := range cands {
+		if c.knownVideoCopy() && c.rel.Info.Edition == lead.rel.Info.Edition && c.bandwidth >= lead.bandwidth &&
+			(c.rel.Info.Height >= 720 || c.rel.Info.Height == lead.rel.Info.Height) &&
+			(videoOff || c.rel.Info.Height >= lead.rel.Info.Height) &&
+			sameDevicePreferenceBand(c, lead, true) && c.policy.Fallback <= lead.policy.Fallback &&
+			(!lead.localFirst || c.localFirst) && (!lead.subtitlePriority || c.subtitlePriority) &&
+			c.keys.sourceBand <= lead.keys.sourceBand &&
+			(!lead.langOK || c.langOK) && !c.identityConflict && !c.belowScore && !c.fallback && !c.starved &&
+			c.keys.addonOrder == 0 && !c.rel.OpensOnDemand() && (c.localFirst || c.verified || s.candidateKnownCached(c) || vault.KeyOf(c.rel) != "") {
+			ready = append(ready, c)
+		} else {
+			rest = append(rest, c)
+		}
+	}
+	if len(ready) == 0 {
+		return false
+	}
+	if trace != nil {
+		trace.Candidates[ready[0].trace].DevicePreference = "device can play this version without a video encode"
+	}
+	copy(cands, ready)
+	copy(cands[len(ready):], rest)
+	return true
 }

@@ -181,7 +181,7 @@ func (c *Catalog) searchIndex(ctx context.Context, wait bool) *titleIndex {
 	gen := c.writeGen.Load()
 	st.mu.Lock()
 	stale := ix == nil || (gen != st.gen && now.Sub(st.at) >= searchIndexRefresh) || now.Sub(st.at) >= searchIndexMaxAge
-	if stale && st.building == nil && !now.Before(st.next) {
+	if stale && st.building == nil && !now.Before(st.next) && c.beginBackground() {
 		done := make(chan struct{})
 		st.building = done
 		go c.rebuildSearchIndex(gen, done)
@@ -210,6 +210,7 @@ func (c *Catalog) searchIndexBuilding() bool {
 }
 
 func (c *Catalog) rebuildSearchIndex(gen uint64, done chan struct{}) {
+	defer c.background.Done()
 	st := &c.searchIx
 	defer close(done)
 	ctx, cancel := context.WithTimeout(context.Background(), searchIndexBuildTimeout)
@@ -740,7 +741,8 @@ type searchQuery struct {
 	// relaxed: the retry of a query of two or more words that found
 	// nothing ("fight clb", "the walking ded"): a three-letter word may be
 	// corrected once too, and each word reads more corrections.
-	relaxed bool
+	relaxed      bool
+	correctShort bool
 }
 
 // searchRelaxedNear is the corrections a relaxed query reads per word.
@@ -758,7 +760,7 @@ const searchRelaxedMax = searchConfident - 0.02
 // spell is how many edits q's word w may be corrected by.
 func (q *searchQuery) spell(w string) int {
 	d := spellDistance(w)
-	if d == 0 && q.relaxed && utf8.RuneCountInString(w) == 3 && strings.IndexFunc(w, func(r rune) bool { return !unicode.IsDigit(r) }) >= 0 {
+	if d == 0 && q.correctShort && utf8.RuneCountInString(w) == 3 && strings.IndexFunc(w, func(r rune) bool { return !unicode.IsDigit(r) }) >= 0 {
 		return 1
 	}
 	return d
@@ -773,9 +775,11 @@ func (q searchQuery) relax() *searchQuery {
 	}
 	r := q
 	r.relaxed = true
+	r.correctShort = true
 	if q.yearless != nil {
 		yl := *q.yearless
 		yl.relaxed = true
+		yl.correctShort = true
 		r.yearless = &yl
 	}
 	return &r
@@ -1178,6 +1182,31 @@ func scoreSearchText(q searchQuery, t *core.Title) float64 {
 		return 0
 	}
 	return s + popularityPrior(t.Popularity, t.VoteCount)
+}
+
+// MultiTermTitleMatch returns the catalogue's title matcher for a multi-word
+// query. It uses the same spelling, prefix, article and year handling as
+// the index, without its relaxed fallback for an unmatched last word.
+func MultiTermTitleMatch(query string) func(core.Title) bool {
+	q := parseSearchQuery(query)
+	if len(q.words) < 2 {
+		return nil
+	}
+	q.correctShort = true
+	if q.yearless != nil {
+		q.yearless.correctShort = true
+	}
+	var scratch []int
+	return func(t core.Title) bool {
+		for _, name := range [...]string{t.Title, t.OriginalTitle} {
+			words := searchWords(name)
+			if scoreName(q, words, &scratch) > 0 ||
+				(q.yearless != nil && t.Year == q.year && scoreName(*q.yearless, words, &scratch) > 0) {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 // scoreName scores q against one name's word folds (see the table above).

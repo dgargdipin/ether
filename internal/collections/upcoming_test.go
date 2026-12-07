@@ -153,7 +153,7 @@ func TestUpcomingPreviewPublishedAndScopedMembership(t *testing.T) {
 		}
 	}
 	sp.ReleaseMode = "upcoming"
-	sp.Enabled = false
+	sp.BrowseInApps = false
 	if _, err := e.svc.UpdateSpec(e.ctx, saved.ID, sp); err != nil {
 		t.Fatal(err)
 	}

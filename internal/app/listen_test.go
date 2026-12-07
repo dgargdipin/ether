@@ -26,7 +26,7 @@ func TestListenMovesOffBusyDefaultPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &App{cfg: cfg, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	ln, err := a.listen(cfg.Get())
+	ln, err := a.listen(cfg.Read())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestListenMovesOffBusyDefaultPort(t *testing.T) {
 	if err := cfg.Update(func(c *config.Config) error { c.Server.Port = port; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.listen(cfg.Get()); err == nil || cfg.Get().Server.Port != port {
+	if _, err := a.listen(cfg.Read()); err == nil || cfg.Read().Server.Port != port {
 		t.Fatalf("explicit busy port: err %v, saved %d", err, cfg.Get().Server.Port)
 	}
 }

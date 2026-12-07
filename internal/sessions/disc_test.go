@@ -18,9 +18,75 @@ import (
 	"github.com/braedonsaunders/ether/internal/disc"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/iso"
+	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
+
+func TestDiscTimelinePreservesResumeBeforeThreshold(t *testing.T) {
+	const duration = 5543360 * time.Millisecond
+	const bookmark = 561277 * time.Millisecond
+	for _, tc := range []struct {
+		name     string
+		authored bool
+		position time.Duration
+		want     time.Duration
+	}{
+		{"disc at zero", true, 0, bookmark},
+		{"disc chapter below threshold", true, 153791 * time.Millisecond, bookmark},
+		{"disc chapter above threshold", true, 6 * time.Minute, 6 * time.Minute},
+		{"viewer start from beginning", false, 0, 0},
+		{"ordinary early progress", false, 153791 * time.Millisecond, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			watch := state.New(store.OpenTest(t), state.Options{})
+			b, _ := newTestDiscBroker(t, core.MediaInfo{
+				Duration: duration, Container: "mp4",
+				Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Width: 1280, Height: 720}},
+			}, false)
+			b.deps.Progress = watch
+			req := frontend.PlanRequest{
+				Protocol: "vela", Viewer: &core.Viewer{ID: 1}, Device: core.Device{ID: "tv"},
+				Item: core.MovieKey(1), Caps: testDiscClientCaps(),
+				Intent: frontend.PlayIntent{ViewerPlay: true, Options: core.DecideOptions{DirectPlay: true}},
+			}
+			if err := watch.Progress(ctx, req.Viewer.ID, req.Item, bookmark, duration, "stopped"); err != nil {
+				t.Fatal(err)
+			}
+			var plan frontend.PlayPlan
+			var err error
+			if tc.authored {
+				opened, openErr := b.OpenDisc(ctx, ctx, req, "topMenu")
+				if openErr != nil {
+					t.Fatal(openErr)
+				}
+				t.Cleanup(opened.Close)
+				playlist := 100
+				intent := req.Intent
+				intent.Position = tc.position
+				plan, err = opened.Plan(ctx, disc.PlaybackTarget{Playlist: &playlist, StartSeconds: tc.position.Seconds()}, intent)
+			} else {
+				plan, err = b.Plan(ctx, req)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			session, err := b.Open(ctx, frontend.OpenRequest{Protocol: req.Protocol, Viewer: req.Viewer, Device: req.Device, PlanID: plan.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			access := frontend.SessionAccess{Protocol: req.Protocol, Viewer: req.Viewer, Device: req.Device}
+			if err := b.Report(ctx, access, session.ID, frontend.Timeline{Position: tc.position, State: "stopped"}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := watch.Get(ctx, req.Viewer.ID, req.Item)
+			if err != nil || got.ViewOffset != tc.want || got.ViewCount != 0 {
+				t.Fatalf("watch state = %+v, err = %v, want resume %s and no completed views", got, err, tc.want)
+			}
+		})
+	}
+}
 
 type fakeDiscMediaSource struct {
 	menus   iso.Menus
@@ -151,13 +217,21 @@ type fakeDiscPlayback struct {
 	info        core.MediaInfo
 }
 
-func (f *fakeDiscPlayback) PrepareSurface(_ context.Context, _ *core.User, _ core.RatingKey, _ core.ClientCaps, _ string, _ bool) (*core.PlaySession, error) {
-	return f.openSession, nil
+func (f *fakeDiscPlayback) PrepareSurface(_ context.Context, user *core.User, key core.RatingKey, caps core.ClientCaps, _ string, _ bool) (*core.PlaySession, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ps := *f.openSession
+	ps.UserID, ps.ClientID, ps.Key = user.ID, caps.ClientID, key
+	f.sessions[ps.ID] = &ps
+	return &ps, nil
 }
 
-func (f *fakeDiscPlayback) PrepareKind(_ context.Context, _ *core.User, in core.KindInput, _ core.ClientCaps) (*core.PlaySession, error) {
+func (f *fakeDiscPlayback) PrepareKind(_ context.Context, user *core.User, in core.KindInput, caps core.ClientCaps) (*core.PlaySession, error) {
 	ps := &core.PlaySession{
 		ID:         in.SourceID,
+		UserID:     user.ID,
+		ClientID:   caps.ClientID,
+		Key:        in.Title.Key,
 		Info:       f.info,
 		Resolution: &core.Resolution{Release: core.Release{ID: in.SourceID, Protocol: core.ProtocolHTTP}},
 	}

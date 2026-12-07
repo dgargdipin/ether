@@ -126,7 +126,9 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			s.log.Debug("play queue uri", "uri", uri, "err", err)
-			if errors.Is(err, frontend.ErrNotFound) {
+			if errors.Is(err, frontend.ErrNotAvailable) {
+				s.writeErr(w, r, err)
+			} else if errors.Is(err, frontend.ErrNotFound) {
 				writeHTTPError(w, http.StatusNotFound)
 			} else {
 				writeHTTPError(w, http.StatusBadRequest)
@@ -146,7 +148,8 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 			path, _, _ = strings.Cut(path, "?")
 			if m := reMetadataPath.FindStringSubmatch(path); len(m) > 0 {
 				if k, err := frontend.ParseRatingKey(m[1]); err == nil && k.Kind() == frontend.KindShow {
-					eps, _ := s.metadataGrandchildren(ctx, pr, k)
+					episodeCtx := frontend.WithCompleteEpisodeList(frontend.WithColdDetail(s.exp().NoProviderWait(ctx), k), k)
+					eps, _ := s.metadataGrandchildren(episodeCtx, pr, k)
 					byKey := make(map[frontend.RatingKey]*frontend.Title, len(eps))
 					for n := range eps {
 						byKey[eps[n].Key] = &eps[n]

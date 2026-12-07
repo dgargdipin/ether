@@ -155,19 +155,26 @@ func (m *Manager) releaseNamesakeRejected(ctx context.Context, s *session, r cor
 // releaseRuntimeMismatch checks actual container facts independently of catalogue
 // namesake coverage. Only explicit multi-episode filenames scale the runtime;
 // a season pack's selected file is normally a single episode.
-func releaseRuntimeMismatch(t *core.Title, r core.Release, probed time.Duration) bool {
+func releaseRuntimeMismatch(t *core.Title, r core.Release, filename string, probed time.Duration) bool {
 	if t == nil || t.KindLevel != "" || t.Runtime <= 0 || probed <= 0 {
 		return false
 	}
 	expected := t.Runtime
 	if t.Type == core.TypeEpisode {
-		info := releaseparse.Parse(r.Name)
-		if len(info.Episodes) > 1 {
-			expected *= time.Duration(len(info.Episodes))
+		if episodes := fileEpisodes(filename, r.Name); len(episodes) > 1 {
+			expected *= time.Duration(len(episodes))
 		}
 	}
 	slack := math.Max((8 * time.Minute).Seconds(), 0.35*expected.Seconds())
 	return math.Abs(probed.Seconds()-expected.Seconds()) > slack
+}
+
+func fileEpisodes(filename, releaseName string) []int {
+	episodes := releaseparse.Parse(filename).Episodes
+	if len(episodes) == 0 {
+		episodes = releaseparse.Parse(releaseName).Episodes
+	}
+	return episodes
 }
 
 // segmentStart is where the requested episode begins inside a combined
@@ -181,13 +188,19 @@ func releaseRuntimeMismatch(t *core.Title, r core.Release, probed time.Duration)
 // all — acceptance of such a release is the resolver's decision, never
 // widened here. A season pack's selected file is normally a single
 // episode, so packs never offset.
-func segmentStart(t *core.Title, r core.Release, probed time.Duration) time.Duration {
+func segmentStart(t *core.Title, r core.Release, src core.MediaSource, probed time.Duration) time.Duration {
 	if t == nil || t.KindLevel != "" || t.Type != core.TypeEpisode || r.Info.FullSeason {
 		return 0
 	}
-	episodes := r.Info.Episodes
-	if len(episodes) < 2 {
-		episodes = releaseparse.Parse(r.Name).Episodes
+	var episodes []int
+	if src != nil {
+		episodes = releaseparse.Parse(src.Name()).Episodes
+	}
+	if len(episodes) == 0 {
+		episodes = r.Info.Episodes
+		if len(episodes) < 2 {
+			episodes = releaseparse.Parse(r.Name).Episodes
+		}
 	}
 	if len(episodes) < 2 {
 		return 0
@@ -296,17 +309,15 @@ func durationsAgree(a, b time.Duration) bool {
 
 // runtimeConsensusEligible guards against trailers, samples, multi-episode
 // files, or full-season rips ever forming a consensus runtime.
-func runtimeConsensusEligible(t *core.Title, r core.Release, probed time.Duration) bool {
+func runtimeConsensusEligible(t *core.Title, r core.Release, filename string, probed time.Duration) bool {
 	if t == nil || t.KindLevel != "" || t.Key == 0 || t.Runtime <= 0 || probed <= 0 {
 		return false
 	}
 	if namesakeTitleConflict(t, r) {
 		return false
 	}
-	if t.Type == core.TypeEpisode {
-		if len(releaseparse.Parse(r.Name).Episodes) > 1 {
-			return false
-		}
+	if t.Type == core.TypeEpisode && len(fileEpisodes(filename, r.Name)) > 1 {
+		return false
 	}
 	minDur := max(5*time.Minute, time.Duration(0.40*float64(t.Runtime)))
 	if t.Type == core.TypeMovie && t.Runtime >= 30*time.Minute && minDur < 15*time.Minute {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,7 +52,8 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 	}
 	wctx, cancel := context.WithTimeout(ctx, previewWait)
 	defer cancel()
-	p := e.home(wctx, user, hc, section, limit, true)
+	_, pagePreview := previewKey(ctx)
+	p := e.home(wctx, user, hc, section, limit, !pagePreview)
 	if limit <= 0 {
 		limit = 12
 	}
@@ -70,34 +72,20 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 		if !hasCW {
 			items := e.continueItems(ctx, user, limit)
 			p.Rows = append([]core.HomeRow{legacyRow("home.continue", "Continue Watching", KindContinue,
-				"Titles you're part-way through (Plex's own row).", items)}, p.Rows...)
+				"Titles you're part-way through (Plex's own row).", oneResumePerShow(items))}, p.Rows...)
 		}
 		if row, ok := e.playlistsRow(ctx, user); ok {
 			p.Rows = insertBeforeHidden(p.Rows, row)
 		}
 	} else {
-		prefix := sectionPrefix(section)
-		sidStr := fmt.Sprint(hc.SectionID)
-		var cw []candItem
-		for _, it := range e.continueItems(ctx, user, 50) {
-			if (section == core.TypeMovie) == (it.t.Type == core.TypeMovie) {
-				cw = append(cw, it)
-			}
-		}
-		cw = e.filterLibraryCandItems(ctx, hc.SectionID, cw)
-		if len(cw) > limit {
-			cw = cw[:limit]
-		}
-		head := []core.HomeRow{legacyRow(prefix+".inprogress."+sidStr, "Continue Watching", KindContinue,
-			"Titles you're part-way through in this library (Plex's own row).", cw)}
-		ra := e.recentlyAddedForSection(ctx, user, section, hc.SectionID, limit)
-		head = append(head, legacyRow(prefix+".recentlyadded."+sidStr, "Recently Added", KindRecentlyAdded,
-			"The newest additions to this library (Plex's own row).", ra))
-		p.Rows = append(head, p.Rows...)
+		p.Rows = append(e.libraryUtilityRows(ctx, user, section, hc.SectionID, limit, nil), p.Rows...)
+		p.Rows = append(p.Rows, rowsFromHubs(e.tvDiscoveryHubs(ctx, user, section, hc, limit))...)
+
 	}
 	if e.extraHomeRows != nil {
 		p.Rows = append(p.Rows, rowsFromHubs(e.extraHomeRows(ctx, user, hc, sectionName(section), limit))...)
 	}
+	observe := core.ObserveSkippedRowTitles(ctx)
 	emptiedByRestrictions := map[string]bool{}
 	if e.opts.Allowed != nil {
 		kept := p.Rows[:0]
@@ -112,12 +100,14 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 					if reason, ok := row.ItemReasons[title.Key]; ok {
 						reasons[title.Key] = reason
 					}
+				} else if observe != nil {
+					observe(row.HubID, title, "restriction", "")
 				}
 			}
 			row.Items = items
 			row.Hub.Items = items
 			row.ItemReasons = reasons
-			if before > 0 && len(items) == 0 && row.Kind != KindContinue && row.Kind != KindPlaylists {
+			if before > 0 && len(items) == 0 && (section != "" || row.Kind != KindContinue) && row.Kind != KindPlaylists {
 				if row.Kind != "" {
 					emptiedByRestrictions[row.Kind] = true
 				}
@@ -137,7 +127,7 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 		def = e.opts.MaxSectionRows
 	}
 	pl := e.planFor(ctx, user.ID, e.sectionFor(section, hc))
-	p.Rows = arrangePage(p.Rows, pl, user.ID, hc, pl.maxRows(hc.Device, def))
+	p.Rows = arrangePageWithSkips(e.applyEtherCollections(ctx, pl, user, hc, slices.Clone(p.Rows)), pl, user.ID, hc, pl.maxRows(hc.Device, def), observe)
 	p.Rows = e.appendAbsentPageRows(ctx, p.Rows, pl, user, hc, section, emptiedByRestrictions)
 	return &p, nil
 }
@@ -287,13 +277,20 @@ func (e *Engine) appendAbsentPageRows(ctx context.Context, rows []core.HomeRow, 
 	modelLoaded := false
 	getModel := func() *userModel {
 		if !modelLoaded {
-			model = e.modelFor(ctx, user, false)
+			if hc.Product == "Vela" && user.ID > 0 {
+				_, signature, err := e.exclusions(ctx, user)
+				if err == nil {
+					model = e.velaModelFor(user, hc.Now, signature)
+				}
+			} else {
+				model = e.modelFor(ctx, user, false)
+			}
 			modelLoaded = true
 		}
 		return model
 	}
 	for _, r := range pl.rules {
-		if present[r.RowID] || r.Source == SourceSurface {
+		if present[r.RowID] || r.Source == SourceSurface || r.Source == KindFeaturedBanner {
 			continue
 		}
 		var spec *core.CollectionSpec
@@ -305,7 +302,7 @@ func (e *Engine) appendAbsentPageRows(ctx context.Context, rows []core.HomeRow, 
 		rows = append(rows, core.HomeRow{
 			HubID: hubID, RowID: r.RowID, Title: title, Kind: kind, Source: source,
 			Items: []core.Title{}, Hub: core.Hub{ID: hubID, Title: title},
-			Hidden: true, HiddenCode: code, HiddenReason: reason,
+			Hidden: true, HiddenCode: code, HiddenReason: reason, Reason: reason,
 			Layer: r.Layer, Mode: r.Mode, Look: r.Look, Personal: personalBadge(kind), Why: r.why(r.Slot),
 		})
 	}
@@ -320,9 +317,6 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 	if collID := strings.TrimPrefix(kind, KindCollectionPrefix); collID != kind && collID != "" {
 		cr, hasCR := e.cachedOwnerCollection(user, hc, pl, collID)
 		if spec != nil {
-			if !spec.Enabled {
-				return "collection_disabled", "Collection is disabled in Collection Studio"
-			}
 			var targetUser *core.User
 			if user != nil && user.ID > 0 {
 				targetUser = user
@@ -468,7 +462,7 @@ func (e *Engine) absentReason(ctx context.Context, pol *rule, hubID, kind string
 	case kind == KindFavorites:
 		return "no_favorites", "Viewer has no favorites"
 	case kind == KindUpNext:
-		return "no_in_progress", "No next episodes in progress for this viewer"
+		return "no_in_progress", "No next episodes are ready for this viewer"
 	case kind == KindFinishShow:
 		return "no_in_progress", "No stalled series in progress for this viewer"
 	case kind == KindTop10 && conf < top10Confidence:
@@ -542,6 +536,31 @@ func (e *Engine) filterLibraryCandItems(ctx context.Context, sectionID int, item
 		}
 	}
 	return out
+}
+
+// libraryUtilityRows supplies the same catalogue feeds to the console and
+// the shared app candidate path.
+func (e *Engine) libraryUtilityRows(ctx context.Context, user *core.User, section core.MediaType, id, limit int, allow func(context.Context, *core.User, *core.Title) bool) []core.HomeRow {
+	ctx = core.WithCatalogViewer(ctx, user)
+	prefix := sectionPrefix(section)
+	suffix := fmt.Sprint(id)
+	var progress []candItem
+	for _, it := range e.continueItems(ctx, user, max(50, limit)) {
+		if (section == core.TypeMovie) == (it.t.Type == core.TypeMovie) && (allow == nil || allow(ctx, user, &it.t)) {
+			progress = append(progress, it)
+		}
+	}
+	progress = oneResumePerShow(e.filterLibraryCandItems(ctx, id, progress))
+	var rows []core.HomeRow
+	if len(progress) > 0 {
+		rows = append(rows, legacyRow(prefix+".inprogress."+suffix, "Continue Watching", KindContinue,
+			"Titles you're part-way through in this library.", progress[:min(len(progress), limit)]))
+	}
+	if recent := e.recentlyAddedForSection(ctx, user, section, id, limit); len(recent) > 0 {
+		rows = append(rows, legacyRow(prefix+".recentlyadded."+suffix, "Recently Added", KindRecentlyAdded,
+			"The newest additions to this library.", recent))
+	}
+	return rows
 }
 
 func legacyRow(hubID, title, kind, reason string, items []candItem) core.HomeRow {
@@ -628,6 +647,7 @@ func (e *Engine) Refresh(ctx context.Context, user *core.User) error {
 	if err := e.Rebuild(ctx, user); err != nil {
 		return err
 	}
+	e.clearVelaPageModel(user.ID)
 	e.clearPresentation(user.ID)
 	return nil
 }
@@ -693,7 +713,7 @@ func (e *Engine) SetTasteOverrides(ctx context.Context, user *core.User, os []co
 	if err := ve.orNil(); err != nil {
 		return nil, err
 	}
-	if err := e.store.setOverrides(ctx, user.ID, clean, e.now()); err != nil {
+	if err := e.store.replaceOverrides(ctx, user.ID, clean, e.now(), false); err != nil {
 		return nil, err
 	}
 	e.notify("overrides:" + strconv.FormatInt(user.ID, 10))
@@ -716,6 +736,7 @@ func (e *Engine) SetTasteOverrides(ctx context.Context, user *core.User, os []co
 	if err := e.Rebuild(ctx, user); err != nil {
 		return nil, err
 	}
+	e.clearVelaPageModel(user.ID)
 	return e.Taste(ctx, user)
 }
 

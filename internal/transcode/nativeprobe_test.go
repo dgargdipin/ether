@@ -518,6 +518,41 @@ func seekHeadFor(tracksPos, infoPos uint64) []byte {
 		el(mkvSeek, el(mkvSeekID, ebmlID(mkvInfo)), elU(mkvSeekPosition, infoPos)))
 }
 
+func TestProbeSourceSkipsLargeUnneededMP4Boxes(t *testing.T) {
+	data, err := os.ReadFile("testdata/nativeprobe/h264_aac_movtext_faststart.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxes, err := readBoxes(data, 0, len(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var padded []byte
+	for _, box := range boxes {
+		if box.typ == "moov" {
+			padded = append(padded, mkBox("moov", mkBox("free", make([]byte, nativeReadBudget)), box.payload(data))...)
+		} else {
+			padded = append(padded, data[box.start:box.end]...)
+		}
+	}
+	started := time.Now()
+	want, err := ProbeSource(t.Context(), bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ProbeHeader(t.Context(), bytes.NewReader(padded), int64(len(padded)), DefaultHeaderProbeBudget)
+	if err != nil {
+		t.Fatalf("probe of large moov: %v", err)
+	}
+	want.Size, want.BitrateKbps = got.Size, got.BitrateKbps
+	wantJSON, _ := json.Marshal(want)
+	gotJSON, _ := json.Marshal(got)
+	if !bytes.Equal(wantJSON, gotJSON) {
+		t.Fatalf("large MP4 changed probe facts\nwant: %s\n got: %s", wantJSON, gotJSON)
+	}
+	t.Logf("container facts with %d bytes of padding took %s including the control probe", nativeReadBudget, time.Since(started))
+}
+
 func TestProbeSourceDefersToFFprobe(t *testing.T) {
 	avcc := fixturePrivate(t, "h264_aac_srt_chapters.mkv", "V_MPEG4/ISO/AVC")
 	video := func(extra ...[]byte) []byte {
@@ -559,6 +594,24 @@ func TestProbeSourceDefersToFFprobe(t *testing.T) {
 	if _, err := ProbeSource(context.Background(), bytes.NewReader(ok), int64(len(ok))); err != nil {
 		t.Fatalf("control: %v", err)
 	}
+}
+
+type coldMKVTail struct {
+	*bytes.Reader
+	t       *testing.T
+	coldOff int64
+	timeout bool
+}
+
+func (r *coldMKVTail) ReadMetadataAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if off >= r.coldOff && core.IsPlaybackProbe(ctx) {
+		if _, ok := ctx.Deadline(); !ok {
+			r.t.Error("optional tail read has no deadline")
+		}
+		r.timeout = true
+		return 0, context.DeadlineExceeded
+	}
+	return r.ReadAt(p, off)
 }
 
 func TestProbeTrailerFillsTailChaptersAndTrackBitrates(t *testing.T) {
@@ -603,6 +656,19 @@ func TestProbeTrailerFillsTailChaptersAndTrackBitrates(t *testing.T) {
 	}
 	if m.Streams[0].BitrateKbps != 4800 || m.Streams[1].BitrateKbps != 640 {
 		t.Errorf("bitrates = %d/%d", m.Streams[0].BitrateKbps, m.Streams[1].BitrateKbps)
+	}
+
+	cold := &coldMKVTail{Reader: bytes.NewReader(data), t: t, coldOff: int64(len(data) - len(tags))}
+	startup, err := ProbeSource(core.WithPlaybackProbe(t.Context()), cold, int64(len(data)))
+	if err != nil || startup == nil || startup.Video() == nil || !cold.timeout {
+		t.Fatalf("cold tail prevented usable startup headers: info=%+v err=%v", startup, err)
+	}
+	if startup.Streams[0].BitrateKbps != 0 || startup.ChaptersProbed {
+		t.Fatalf("startup published unmeasured trailer facts: %+v", startup)
+	}
+	if !ProbeTrailer(t.Context(), cold, int64(len(data)), startup) ||
+		startup.Streams[0].BitrateKbps != 4800 || startup.Streams[1].BitrateKbps != 640 || !startup.ChaptersProbed {
+		t.Fatalf("trailer did not finish deferred facts: %+v", startup)
 	}
 }
 

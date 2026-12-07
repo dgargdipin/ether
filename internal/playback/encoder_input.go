@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -18,6 +20,8 @@ var encoderInputSlots = make(chan struct{}, maxEncoderInputs)
 type encoderInputKey struct{}
 
 type encoderInputScope struct {
+	lastWrite                atomic.Int64
+	pendingWrites            atomic.Int32
 	manager                  *Manager
 	session                  *session
 	source                   *sourceLifetime
@@ -101,6 +105,13 @@ func (s *encoderInputScope) ClaimInput(callback func(error)) error {
 	s.readCtx, s.cancelReads = context.WithCancel(context.Background())
 	return nil
 }
+
+// EncoderInputFlowingSince also counts a source write held by socket
+// backpressure: bytes are available even if FFmpeg has stopped reading.
+func (s *encoderInputScope) EncoderInputFlowingSince(since time.Time) bool {
+	return s.pendingWrites.Load() > 0 || s.lastWrite.Load() > since.UnixNano()
+}
+
 func (s *encoderInputScope) InputDone() <-chan struct{} { return s.done }
 func (s *encoderInputScope) InputErr() error {
 	s.mu.Lock()
@@ -121,6 +132,29 @@ func (s *encoderInputScope) sourceActive() bool {
 	return !s.source.sealed
 }
 func (s *encoderInputScope) HeadersForInput(input string) (map[string]string, error) {
+	if _, err := s.inputGeneration(input); err != nil {
+		return nil, err
+	}
+	return map[string]string{core.EncoderInputScopeHeader: s.id}, nil
+}
+
+func (s *encoderInputScope) AwaitInputKeyframes(ctx context.Context, input string) []core.KeyframePoint {
+	g, err := s.inputGeneration(input)
+	if err != nil {
+		return nil
+	}
+	if points := g.infoSnapshot().Keyframes; len(points) > 0 {
+		return points
+	}
+	select {
+	case <-ctx.Done():
+	case <-s.done:
+	case <-g.indexReady:
+	}
+	return g.infoSnapshot().Keyframes
+}
+
+func (s *encoderInputScope) inputGeneration(input string) (*generation, error) {
 	u, err := url.Parse(input)
 	origin, originErr := url.Parse(s.manager.baseURL)
 	if err != nil || originErr != nil || u.Scheme != "http" || u.Scheme != origin.Scheme || u.Host != origin.Host || u.User != nil || u.Fragment != "" || u.RawPath != "" || u.Opaque != "" || u.ForceQuery {
@@ -147,7 +181,7 @@ func (s *encoderInputScope) HeadersForInput(input string) (map[string]string, er
 	if !valid {
 		return nil, core.ErrNotAvailable
 	}
-	return map[string]string{core.EncoderInputScopeHeader: s.id}, nil
+	return g, nil
 }
 func (s *encoderInputScope) begin(g *generation) (context.Context, func(), bool) {
 	s.mu.Lock()

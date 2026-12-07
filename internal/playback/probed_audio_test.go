@@ -2,12 +2,40 @@ package playback
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+// A per-language version slot leads the session's audio preference
+// order, so a dual-audio file defaults to the picked language (#1148).
+func TestWantedAudioLanguagesLanguageSlotFirst(t *testing.T) {
+	m := &Manager{ctx: context.Background()}
+	slot := struct {
+		Kind     string `json:"k"`
+		Language string `json:"l,omitempty"`
+	}{Kind: "language", Language: "italian"}
+	raw, _ := json.Marshal(slot)
+	s := &session{
+		title:  &core.Title{Language: "ja"},
+		user:   core.User{AudioLanguages: []string{"en", "it"}},
+		prefer: core.VersionSelectorPrefix + base64.RawURLEncoding.EncodeToString(raw),
+	}
+	wanted, original := m.wantedAudioLanguages(s, core.QualityProfile{})
+	if original || len(wanted) == 0 || wanted[0] != "italian" {
+		t.Fatalf("wanted = %v original=%v, want italian first", wanted, original)
+	}
+	// Auto keeps the viewer's general order.
+	s.prefer = ""
+	wanted, _ = m.wantedAudioLanguages(s, core.QualityProfile{})
+	if len(wanted) == 0 || wanted[0] != "en" {
+		t.Fatalf("auto wanted = %v, want en first", wanted)
+	}
+}
 
 func TestAudioProbedAcceptable(t *testing.T) {
 	m := &Manager{}

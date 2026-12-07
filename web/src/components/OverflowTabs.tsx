@@ -60,8 +60,14 @@ export function OverflowTabs({
   const hidden = tabs.filter((tab) => !visible.includes(tab.key));
   return (
     <div ref={container} className="relative flex min-w-0 items-center gap-2">
-      <div ref={measure} aria-hidden inert className="pointer-events-none invisible absolute w-max">
-        <SubtabNav tabs={[...tabs]} active={active} />
+      <div
+        aria-hidden
+        inert
+        className="pointer-events-none invisible absolute inset-0 overflow-hidden"
+      >
+        <div ref={measure} className="w-max">
+          <SubtabNav tabs={[...tabs]} active={active} />
+        </div>
       </div>
       <div className="min-w-0 flex-1">
         <SubtabNav

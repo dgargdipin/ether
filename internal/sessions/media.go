@@ -19,17 +19,31 @@ import (
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
-func waitReadRetirement(reads []*core.ReadRetirement) {
+func interruptMediaReads(reads []*core.ReadRetirement) {
 	for _, tracker := range reads {
 		if tracker != nil {
 			tracker.Interrupt()
 		}
 	}
+}
+
+func waitReadRetirement(reads []*core.ReadRetirement) {
+	interruptMediaReads(reads)
 	for _, tracker := range reads {
 		if tracker != nil {
 			<-tracker.Seal()
 		}
 	}
+}
+
+func (b *Broker) stopBeforeStream(ctx context.Context, id string, req frontend.StreamRequest) error {
+	if !req.NoEncoderWait {
+		b.transcodeStop(id)
+		return nil
+	}
+	wait, cancel := context.WithTimeout(ctx, versionSwitchRetireWait)
+	defer cancel()
+	return b.retireVersionPrimary(wait, id)
 }
 
 func (b *Broker) mintEncoderInput(ctx context.Context, playID string) (core.EncoderInputLease, error) {
@@ -165,7 +179,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			return "", core.ErrNotAvailable
 		}
 		if b.deps.Transcoder != nil {
-			b.transcodeStop(id)
+			if err := b.stopBeforeStream(ctx, id, req); err != nil {
+				return "", err
+			}
 		}
 		if entry, ok := b.bindings.Get(id); ok {
 			entry.Started = false
@@ -241,6 +257,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 				}
 				if entry, ok := b.bindings.Get(id); ok && entry.Started && !req.PrepareOnly {
 					b.recordPlaybackDecision(s.playID, entry.Decision)
+					if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
+						mediaPath = primeOpening(req, s, hs, entry.Decision.EncodesVideo(ps.Info), adaptive, mediaPath)
+					}
 				}
 				return mediaPath, nil
 			}
@@ -401,17 +420,16 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	if proto != core.ProtocolDASH && !s.live {
 		startAt = ps.SourcePosition(startAt)
 	}
-	request := core.HLSRequest{WaitForEncoder: !req.PrepareOnly, EncoderViewer: viewer.Username, FirstSegmentAt: firstSegmentAt, LazyStart: req.LazyStart, Diagnostics: req.Continuous, Continuous: req.Continuous, RequireIndependentProof: b.policy(s.public.Protocol).DistributedBindings, SessionID: id, ReleaseID: ps.SourceReleaseID(), InputURL: b.deps.Playback.InputURL(s.playID), NoVideoTranscode: !s.live && b.videoOff(s.caps), Info: ps.Info, Decision: dec, StartOffset: startAt, SegmentDuration: req.SegmentDuration, Protocol: proto}
+	if proto == core.ProtocolHLS && s.public.Protocol == "stremio" && s.caps.Platform == "Web" && !s.live && ps.Info.Duration <= startAt {
+		// A growing playlist would present this on-demand title as live.
+		return "", &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{
+			{Path: "hls", Reasons: []string{"source duration unavailable for seekable HLS"}},
+		}}
+	}
+	request := core.HLSRequest{WaitForEncoder: !req.PrepareOnly && !req.NoEncoderWait, EncoderViewer: viewer.Username, FirstSegmentAt: firstSegmentAt, LazyStart: req.LazyStart, Diagnostics: req.Continuous, Continuous: req.Continuous, RequireIndependentProof: b.policy(s.public.Protocol).DistributedBindings, SessionID: id, ReleaseID: ps.SourceReleaseID(), InputURL: b.deps.Playback.InputURL(s.playID), NoVideoTranscode: !s.live && b.videoOff(s.caps), Info: ps.Info, Decision: dec, StartOffset: startAt, SegmentDuration: req.SegmentDuration, Protocol: proto}
 	if req.Continuous && s.public.Protocol == "vela" && !adaptive {
-		variants, _, e := b.qualityPlan(ctx, s, viewer)
-		if e != nil {
-			return "", e
-		}
-		request.QualityRungs = true
-		request.QualityVariants = make([]core.QualityVariant, 0, len(variants))
-		for _, variant := range variants {
-			request.QualityVariants = append(request.QualityVariants, variant)
-			request.QualityRungIDs = append(request.QualityRungIDs, variant.Rung.ID)
+		if err := b.addVelaQualityRungs(ctx, &request, s, viewer); err != nil {
+			return "", err
 		}
 		b.addSDRFallback(&request, ps.Info, dec, s, b.qualityBitrateCap(ctx, s, viewer, ps.Info.BitrateKbps))
 	}
@@ -433,6 +451,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		switch {
 		case s.allowTranscoding != nil && !*s.allowTranscoding || b.videoOff(s.caps):
 			request.AdaptiveUnavailable = "transcoding_disabled"
+		case prefersVelaLocalCopy(s, dec, request.AdaptiveMaxKbps):
+			request.AdaptiveUnavailable = "local_video_copy"
+			if err := b.addVelaQualityRungs(ctx, &request, s, viewer); err != nil {
+				return "", err
+			}
 		default:
 			base := b.adaptiveVideoDecision(ps, s, dec)
 			base, shared := transcode.AdaptiveAudio(ps.Info, base, s.caps)
@@ -500,11 +523,20 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	if len(request.TextSubtitleStreams) > 0 {
 		request.TextSubtitleSource = sourceRevision(ps)
 	}
-	b.transcodeStop(id)
+	if err := b.stopBeforeStream(ctx, id, req); err != nil {
+		return "", err
+	}
 	var hs core.HLSSession
 	var lease core.EncoderInputLease
+	if req.NoEncoderWait && b.deps.Logger != nil {
+		b.deps.Logger.Debug("starting version switch delivery", "session", id, "playback", s.playID, "format", req.Format, "decision", dec.Kind)
+	}
 	if remote := b.deps.DistributedHLS; remote != nil && !request.QualityRungs && len(request.TextSubtitleStreams) == 0 && remote.Supports(request) {
-		hs, err = remote.StartDistributedHLS(context.WithoutCancel(ctx), viewer.ID, s.playID, sourceRevision(ps), request)
+		startCtx := ctx
+		if !req.NoEncoderWait {
+			startCtx = context.WithoutCancel(ctx)
+		}
+		hs, err = remote.StartDistributedHLS(startCtx, viewer.ID, s.playID, sourceRevision(ps), request)
 	} else {
 		if remote := b.deps.DistributedHLS; remote != nil && remote.Allocated(id) {
 			return "", core.ErrNotAvailable
@@ -515,7 +547,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			return "", leaseErr
 		}
 		request.InputLease = lease
-		hs, err = b.deps.Transcoder.StartHLS(ctx, request)
+		if owned, ok := b.deps.Transcoder.(core.OwnedTranscoder); ok && req.NoEncoderWait {
+			hs, _, err = owned.StartHLSOwned(ctx, request)
+		} else {
+			hs, err = b.deps.Transcoder.StartHLS(ctx, request)
+		}
 	}
 
 	if err != nil || hs == nil {
@@ -535,7 +571,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	closed := b.closed
 	b.mu.Unlock()
 	if err := ctx.Err(); err != nil || closed {
-		b.transcodeStop(id)
+		if owned, ok := hs.(core.OwnedEncoderSession); ok && req.NoEncoderWait {
+			_ = owned.RetireEncoder()
+		} else {
+			b.transcodeStop(id)
+		}
 		if err != nil {
 			return "", err
 		}
@@ -631,12 +671,20 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		b.transcodeStop(id)
 		return "", err
 	}
-	if req.PrimeOpening && !req.PrepareOnly && proto == core.ProtocolHLS {
-		if opening, ok := hs.(interface{ PrimeOpening() }); ok {
-			go opening.PrimeOpening()
+	return primeOpening(req, s, hs, request.Decision.EncodesVideo(request.Info), request.AdaptiveHLS, mediaPath), nil
+}
+
+func primeOpening(req frontend.StreamRequest, s *brokerSession, hs core.HLSSession, videoEncode, adaptive bool, path string) string {
+	if !req.PrimeOpening || req.PrepareOnly || req.Format != frontend.StreamHLS || (!s.discAuthored && !videoEncode) {
+		return path
+	}
+	if opening, ok := hs.(interface{ PrimeOpening() }); ok {
+		go opening.PrimeOpening()
+		if s.public.Protocol == "vela" && adaptive && videoEncode {
+			return path + "?start=low"
 		}
 	}
-	return mediaPath, nil
+	return path
 }
 
 func httpStreamExt(container, audioCodec string) string {
@@ -1055,7 +1103,7 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	if serveAudioRendition(w, r, s, tail) {
+	if b.serveAudioRendition(w, r, s, tail) {
 		return
 	}
 	if s.live && len(tail) >= 2 && tail[0] == "live" && b.deps.Live != nil {
@@ -1077,14 +1125,8 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		b.deps.Live.Serve(w, r, viewer, s.playID, strings.Join(tail[1:], "/"), liveBase)
 		return
 	}
-	beginMediaRead := func() func() {
-		if r.Method == http.MethodHead || s.live || s.playID == "" {
-			return func() {}
-		}
-		if reader, ok := b.deps.Playback.(interface{ BeginMediaRead(string) func() }); ok {
-			return reader.BeginMediaRead(s.playID)
-		}
-		return func() {}
+	trackMedia := func() (http.ResponseWriter, func()) {
+		return frontend.TrackEncodedResponse(w, r, b.Playback(), s.playID)
 	}
 	if len(tail) == 2 && tail[0] == "subtitles" {
 		b.serveSubtitle(w, r, s, tail[1])
@@ -1124,6 +1166,9 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		return
 	}
 	hs, ok := b.transcodeSession(s.public.ID)
+	if r.Context().Err() != nil {
+		return
+	}
 	if !ok || hs == nil {
 		b.logMasterFailure(r, s.public.ID, "encoder session unavailable")
 		http.NotFound(w, r)
@@ -1140,15 +1185,8 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 					return
 				}
 			}
-			if tracker, ok := b.deps.Playback.(interface {
-				TrackProgressiveDelivery(string) (func(int), func())
-			}); ok {
-				record, finish := tracker.TrackProgressiveDelivery(s.playID)
-				if r.Method == http.MethodGet {
-					defer finish()
-					w = &progressiveDeliveryWriter{ResponseWriter: w, record: record}
-				}
-			}
+			w, finish := trackMedia()
+			defer finish()
 			httpSess.ServeHTTP(w, r)
 			return
 		}
@@ -1168,7 +1206,8 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 				return
 			}
 			if n, ok := transcode.ParseSegmentName(tail[0]); ok {
-				defer beginMediaRead()()
+				w, finish := trackMedia()
+				defer finish()
 				hs.ServeSegment(w, r, n)
 				return
 			}
@@ -1186,7 +1225,8 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 							return
 						}
 						if n, ok := transcode.ParseSegmentName(name); ok {
-							defer beginMediaRead()()
+							w, finish := trackMedia()
+							defer finish()
 							ls.ServeRungSegment(w, r, rung, n)
 							return
 						}
@@ -1198,7 +1238,8 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 					return
 				}
 				if n, ok := transcode.ParseSegmentName(name); ok {
-					defer beginMediaRead()()
+					w, finish := trackMedia()
+					defer finish()
 					hs.ServeSegment(w, r, n)
 					return
 				}
@@ -1219,12 +1260,14 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 			rep, err := strconv.Atoi(tail[2])
 			if err == nil && rep >= 0 {
 				if tail[3] == "header" {
-					defer beginMediaRead()()
+					w, finish := trackMedia()
+					defer finish()
 					ds.ServeInit(w, r, rep)
 					return
 				}
 				if n, ok := transcode.ParseSegmentName(tail[3]); ok && n >= 0 {
-					defer beginMediaRead()()
+					w, finish := trackMedia()
+					defer finish()
 					ds.ServeMedia(w, r, rep, n)
 					return
 				}
@@ -1232,44 +1275,6 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		}
 	}
 	http.NotFound(w, r)
-}
-
-// progressiveDeliveryWriter counts media accepted by the HTTP response,
-// excluding error bodies and redirects. Unwrap preserves response control
-// (including flush and write deadlines) for streaming encoders.
-type progressiveDeliveryWriter struct {
-	http.ResponseWriter
-	record func(int)
-	status int
-}
-
-func (w *progressiveDeliveryWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-func (w *progressiveDeliveryWriter) Flush() { _ = w.FlushError() }
-
-func (w *progressiveDeliveryWriter) FlushError() error {
-	if w.status == 0 {
-		w.status = http.StatusOK
-	}
-	return http.NewResponseController(w.ResponseWriter).Flush()
-}
-
-func (w *progressiveDeliveryWriter) WriteHeader(status int) {
-	if w.status == 0 && status >= 200 {
-		w.status = status
-	}
-	w.ResponseWriter.WriteHeader(status)
-}
-
-func (w *progressiveDeliveryWriter) Write(p []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-	}
-	n, err := w.ResponseWriter.Write(p)
-	if n > 0 && (w.status == http.StatusOK || w.status == http.StatusPartialContent) {
-		w.record(n)
-	}
-	return n, err
 }
 
 // writeRungVariant writes one EXT-X-STREAM-INF entry for a ladder rung.
@@ -1322,6 +1327,9 @@ func (b *Broker) serveMaster(w http.ResponseWriter, r *http.Request, s *brokerSe
 		http.NotFound(w, r)
 		return
 	}
+	if t, ok := hs.(core.HLSPlaylistToucher); ok {
+		t.TouchPlaylist()
+	}
 	var body strings.Builder
 	body.WriteString("#EXTM3U\n")
 	var rungs []core.HLSRung
@@ -1332,9 +1340,9 @@ func (b *Broker) serveMaster(w http.ResponseWriter, r *http.Request, s *brokerSe
 			http.Error(w, "no playable rendition", http.StatusServiceUnavailable)
 			return
 		}
-	} else if ls, ok := hs.(core.HLSLadderSession); ok && s.public.Protocol != "vela" {
-		if all := ls.Rungs(); len(all) > 1 {
-			rungs = all
+	} else if s.public.Protocol != "vela" {
+		if switchable := core.HLSMasterRungs(hs); len(switchable) > 1 {
+			rungs = switchable
 		}
 	}
 	if s.public.Protocol == "vela" {

@@ -154,9 +154,19 @@ it("saves a custom override for one viewer", async () => {
   expect(screen.getByRole("button", { name: "Show subtitles" })).toHaveTextContent(
     "Off unless I turn them on",
   );
+  expect(
+    screen.getByText(
+      "Stays off for audio you understand, and shows forced subtitles when the audio is in another language.",
+    ),
+  ).toBeInTheDocument();
   await pickLanguage("Subtitle languages", "Spanish");
   fireEvent.click(screen.getByRole("button", { name: "Show subtitles" }));
   fireEvent.click(await screen.findByRole("option", { name: "Only for foreign audio" }));
+  expect(
+    screen.getByText(
+      "Shows full subtitles when the audio is in another language, and forced subtitles for foreign-language parts otherwise.",
+    ),
+  ).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "More options: Subtitle appearance" }));
   fireEvent.click(screen.getByRole("button", { name: "Size" }));
   fireEvent.click(await screen.findByRole("option", { name: "Small" }));

@@ -238,7 +238,11 @@ func TestKindVersionsCachingOpenSourceAndRememberedChoice(t *testing.T) {
 	}
 
 	// OpenKindSource opens ONLY the picked 720p release and does NOT clobber Auto winner.
-	km720, err := krFresh.OpenKindSource(ctx, viewer1, key, "kind:"+nzb720p, nil)
+	prepared, err := krFresh.AwaitKindSource(ctx, viewer1, key, nil)
+	if err != nil {
+		t.Fatalf("await explicit source: %v", err)
+	}
+	km720, err := krFresh.OpenKindSource(prepared, viewer1, key, "kind:"+nzb720p, nil)
 	if err != nil {
 		t.Fatalf("OpenKindSource(720p): %v", err)
 	}
@@ -273,7 +277,11 @@ func TestKindVersionsCachingOpenSourceAndRememberedChoice(t *testing.T) {
 		t.Fatalf("viewer1 rows = %+v, want explicit 4K then 1080p", v1List[1:])
 	}
 	// Auto playback for viewer1 opens remembered 1080p; viewer2 still gets 4K default.
-	kmV1, err := krFresh.OpenKindExcluding(ctx, viewer1, key, nil, nil)
+	prepared, err = krFresh.AwaitKindSource(ctx, viewer1, key, nil)
+	if err != nil {
+		t.Fatalf("await remembered source: %v", err)
+	}
+	kmV1, err := krFresh.OpenKindExcluding(prepared, viewer1, key, nil, nil)
 	if err != nil {
 		t.Fatalf("viewer1 Auto open: %v", err)
 	}

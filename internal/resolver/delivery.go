@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
@@ -176,6 +177,9 @@ func mbps(bitsPerSecond float64) string {
 func (s *Service) ChannelSourceAllowed(r core.Release, caps core.ClientCaps, title *core.Title) bool {
 	if caps.BroadcastBitrateKbps <= 0 {
 		return true
+	}
+	if probe, ok := s.probedMediaFor(r); ok {
+		r.Info.Stereo3D = releaseparse.StereoLayout(r, "", probe)
 	}
 	if title == nil || title.Runtime <= 0 || !releasepolicy.ChannelSourceAllowed(r, title.Runtime, caps.BroadcastBitrateKbps) {
 		return false

@@ -134,6 +134,40 @@ func (a *App) buildAdmin() http.Handler {
 			}
 			return newznab.TestCaps(ctx, ix, policy)
 		},
+		TestIndexerDetailed: func(ctx context.Context, ix config.Indexer) (admin.IndexerTestReport, error) {
+			if ix.IsStremio() {
+				return admin.IndexerTestReport{}, a.addons.Test(ctx, ix)
+			}
+			if ix.IsBuiltin() {
+				if res := a.sites.Test(ctx, ix, false); !res.OK {
+					return admin.IndexerTestReport{}, errors.New(res.Error)
+				}
+				return admin.IndexerTestReport{}, nil
+			}
+			if a.indexers != nil {
+				cfg := a.cfg.Read()
+				rep, err := a.indexers.TestIndexerDetailed(ctx, cfg.IndexerWithProwlarrKey(ix), cfg.ClientIdentity)
+				return toAdminTestReport(rep), err
+			}
+			cfg := a.cfg.Get()
+			rep, err := newznab.TestDetailedWithOptions(ctx, ix, newznab.Options{
+				ClientIdentity: cfg.ClientIdentity,
+				ProwlarrURL:    cfg.Prowlarr.URL,
+			})
+			return toAdminTestReport(rep), err
+		},
+		TestIndexerIdentityDetailed: func(ctx context.Context, ix config.Indexer, policy config.ClientIdentity) (admin.IndexerTestReport, error) {
+			if a.indexers != nil {
+				rep, err := a.indexers.TestIndexerCapsDetailed(ctx, a.cfg.Read().IndexerWithProwlarrKey(ix), policy)
+				return toAdminTestReport(rep), err
+			}
+			cfg := a.cfg.Get()
+			rep, err := newznab.TestCapsDetailedWithOptions(ctx, ix, newznab.Options{
+				ClientIdentity: policy,
+				ProwlarrURL:    cfg.Prowlarr.URL,
+			})
+			return toAdminTestReport(rep), err
+		},
 		IndexerPreview: func(req admin.IndexerPreviewRequest) (any, error) {
 			cfg := a.cfg.Get()
 			return newznab.PreviewRequestIdentity(newznab.PreviewInput{
@@ -206,6 +240,9 @@ func (a *App) buildAdmin() http.Handler {
 		},
 		RemoteStatus: func(context.Context) any { return a.registrar.Status() },
 		SystemLoad:   func(context.Context) any { return a.load.Snapshot() },
+		RetestHardware: func() {
+			a.transcoder.RetestHardware()
+		},
 		HWAccelStatus: func(context.Context) any {
 			if a.transcoder == nil {
 				return map[string]string{"error": "ffmpeg not found"}
@@ -236,10 +273,13 @@ func (a *App) buildAdmin() http.Handler {
 				hw["colour"] = cap.Colour
 			}
 			hw["filtersProbed"] = cap.FiltersProbed
+			hw["hardwareVerdicts"] = a.transcoder.HardwareVerdicts()
 			return hw
 		},
 		DatabaseCheck:         a.checkDatabase,
 		DatabaseCompactStatus: a.compactionStatus,
+		MaintenanceStatus:     a.maintenanceStatus,
+		RunMaintenance:        a.requestMaintenance,
 		DatabaseCompact:       a.startCompaction,
 		ExtraStatus: map[string]admin.StatusFunc{
 			"catalog-jobs":  a.catalog.JobsStatus,
@@ -260,6 +300,12 @@ func (a *App) buildAdmin() http.Handler {
 		ViewerDirectory: a.viewerDirectory,
 		Personalization: a.personalize,
 		Collections:     a.collections,
+		CollectionViewerCount: func(ctx context.Context, viewer *core.User, library core.LibraryID, sp core.CollectionSpec) (int, error) {
+			if a.frontends == nil || a.frontends.velaExperience == nil {
+				return 0, core.ErrNotAvailable
+			}
+			return a.frontends.velaExperience.Service.CollectionViewerCount(ctx, viewer, library, sp)
+		},
 		AddonCatalogImports: func() admin.AddonCatalogImporter {
 			if a.pluginsRT == nil || a.pluginsRT.catalogImports == nil {
 				return nil
@@ -288,7 +334,7 @@ func (a *App) buildAdmin() http.Handler {
 					if a.pluginsRT == nil || a.pluginsRT.pluginitems == nil {
 						return nil, core.ErrNotFound
 					}
-					return a.pluginsRT.pluginitems.PreviewVisibility(ctx, lib.ID, specs, fallback)
+					return a.pluginsRT.pluginitems.PreviewVisibility(ctx, lib, specs, fallback)
 				}
 				sf := libraryScopeFilter(lib, core.Filter{RuleVisibility: "all"})
 				return a.catalog.PreviewVisibilityScoped(ctx, specs, fallback, &sf)
@@ -332,6 +378,7 @@ func (a *App) buildAdmin() http.Handler {
 	}
 	if a.indexers == nil {
 		deps.TestIndexer = nil
+		deps.TestIndexerDetailed = nil
 		deps.IndexersStatus = nil
 	}
 	if a.debrid == nil {
@@ -923,4 +970,14 @@ func pluginItemArtwork(piv experience.PluginItemView) (poster, backdrop string) 
 		}
 	}
 	return poster, backdrop
+}
+
+func toAdminTestReport(rep newznab.TestReport) admin.IndexerTestReport {
+	return admin.IndexerTestReport{
+		Profile:     rep.Profile,
+		RuleID:      rep.RuleID,
+		UserAgent:   rep.UserAgent,
+		RequestType: rep.RequestType,
+		Route:       rep.Route,
+	}
 }

@@ -8,7 +8,43 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
+
+func TestVelaVersionSlotsIncludeHealthyUsenetVaultSourcesWithoutSearch(t *testing.T) {
+	title := &core.Title{Key: core.MovieKey(9799), Type: core.TypeMovie, Title: "The Fast and the Furious", Year: 2001}
+	const discID = "stored-disc-id"
+	library := &replayVault{entries: []vault.Entry{
+		{Key: "healthy", CacheID: discID, Kind: vault.KindUsenet, Health: vault.HealthOK, HealthAt: time.Now(),
+			Name: "The.Fast.and.the.Furious.2001.Multi.Complete.UHD.BluRay-MAMA", Size: 58 << 30},
+		{Key: "unknown", CacheID: "unknown-disc-id", Kind: vault.KindUsenet,
+			Name: "The.Fast.and.the.Furious.2001.Multi.Complete.UHD.BluRay-UNKNOWN", Size: 57 << 30},
+	}}
+	idx := &fakeIndexer{}
+	cfg := testCfg()
+	cfg.Quality.Default = "4K"
+	svc := New(idx, fakeHealth{}, nil, cfg, Options{Vault: library})
+	defer svc.Close()
+	req := core.ResolveRequest{Title: title, Client: webCaps()}
+	req.Client.Protocol = "vela"
+	req.Client.MaxHeight = 2160
+	for _, ctx := range []context.Context{t.Context(), core.WithLocalResponse(t.Context())} {
+		versions, err := svc.VersionSlots(ctx, req, core.MaxVariants, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		disc := firstDiscVariant(versions)
+		if disc == nil || disc.Release.ID != discID || disc.Availability == core.VersionUnavailable {
+			t.Fatalf("expected healthy Usenet disc in %d versions, got %v", len(versions), disc)
+		}
+		if slices.ContainsFunc(versions, func(v core.ReleaseVariant) bool { return v.Release.ID == "unknown-disc-id" }) {
+			t.Fatalf("vault-only release with unknown health was offered: %+v", versions)
+		}
+	}
+	if n := idx.searches.Load(); n != 0 {
+		t.Fatalf("version slots made %d indexer searches", n)
+	}
+}
 
 func TestDiscReleaseOfferMarkers(t *testing.T) {
 	for name, want := range map[string]string{

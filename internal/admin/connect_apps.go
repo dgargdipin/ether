@@ -273,7 +273,7 @@ func (h *Handler) resolveAppAddress(ctx context.Context, r *http.Request, surfac
 		return u, nil
 	}
 	if h.deps.Config != nil {
-		for _, raw := range frontendPublishedURLs(h.deps.Config.Get(), surface) {
+		for _, raw := range frontendPublishedURLs(h.deps.Config.Read(), surface) {
 			parsed, err := url.Parse(raw)
 			if err != nil || parsed == nil || parsed.Host == "" {
 				continue

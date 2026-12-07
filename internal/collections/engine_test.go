@@ -46,7 +46,8 @@ func TestTemplatesAreCompleteAndPreviewNonEmpty(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"Franchises & universes", "Directors", "Actors", "Decades", "Critically acclaimed", "Moods",
-		"Streaming services", "Seasonal", "World cinema", "Family", "TV", "New releases"} {
+		"Streaming services", "Seasonal", "World cinema", "Family", "TV", "New releases",
+		"Movie genres", "TV genres", "TV networks", "Movie studios"} {
 		if cats[want] == 0 {
 			t.Errorf("no templates in category %q", want)
 		}

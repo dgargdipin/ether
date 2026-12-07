@@ -294,6 +294,24 @@ const SUBTITLE_MODES = localized(() => [
   { value: "foreign-only", label: t("Only for foreign audio") },
   { value: "always", label: t("Always on") },
 ]);
+
+function subtitleModeHelp(mode: string): string {
+  switch (mode) {
+    case "foreign-only":
+      return t(
+        "Shows full subtitles when the audio is in another language, and forced subtitles for foreign-language parts otherwise.",
+      );
+    case "forced-only":
+      return t("Shows only forced subtitles for foreign-language parts and signs.");
+    case "always":
+      return t("Shows subtitles whenever a track in your language is available.");
+    default:
+      return t(
+        "Stays off for audio you understand, and shows forced subtitles when the audio is in another language.",
+      );
+  }
+}
+
 const SUBTITLE_SIZES = localized(() => [
   { value: "small", label: t("Small") },
   { value: "medium", label: t("Medium") },
@@ -394,6 +412,7 @@ export function StreamRulesFields({
             <SettingsRow
               setting="show-subtitles"
               title={t("Show subtitles")}
+              description={subtitleModeHelp(value.subtitleMode)}
               control={
                 <div className="w-64">
                   <Select

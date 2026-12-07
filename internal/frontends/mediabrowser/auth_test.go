@@ -399,6 +399,61 @@ func (r *replayIdentity) Resolve(context.Context, string) (*frontend.Viewer, err
 	return &frontend.Viewer{ID: 1, Username: "ada"}, nil
 }
 
+type signInWorkerIdentity struct {
+	replayIdentity
+	started  chan context.Context
+	finished chan struct{}
+	stop     <-chan struct{}
+}
+
+func (i *signInWorkerIdentity) NoteSignIn(ctx context.Context, _ int64) error {
+	defer close(i.finished)
+	i.started <- ctx
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-i.stop:
+		return nil
+	}
+}
+
+func TestQuickConnectCloseDrainsSignIn(t *testing.T) {
+	stop := make(chan struct{})
+	defer close(stop)
+	ident := &signInWorkerIdentity{
+		started: make(chan context.Context, 1), finished: make(chan struct{}), stop: stop,
+	}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, "POST", "/Users/AuthenticateWithQuickConnect", strings.NewReader(`{"Secret":"secret"}`))
+	w := httptest.NewRecorder()
+	inst.Handler().ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	workerCtx := <-ident.started
+	cancel()
+	if err := workerCtx.Err(); err != nil {
+		t.Fatalf("request cancellation stopped sign-in bookkeeping: %v", err)
+	}
+	if err := inst.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ident.finished:
+	default:
+		t.Fatal("Close returned before sign-in bookkeeping finished")
+	}
+	if err := workerCtx.Err(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Close did not cancel sign-in bookkeeping: %v", err)
+	}
+}
+
 func TestSignInSkipsCatalogueWork(t *testing.T) {
 	ident := &replayIdentity{Identity: frontendtest.Identity{SignInFunc: func(context.Context, string, string, frontend.Device) (string, error) {
 		return "pw-token", nil

@@ -1759,6 +1759,17 @@ func (b *builder) checkCachedRAR(ctx context.Context, c candidate) error {
 // largest file without a known non-video type if it dominates the archive.
 func chooseMember(members []archive.Member) *archive.Member {
 	var best, disc, anon *archive.Member
+	better := func(candidate, current *archive.Member) bool {
+		if current == nil {
+			return true
+		}
+		candidateStereo := releaseparse.IsStereo(releaseparse.StereoName(candidate.Name))
+		currentStereo := releaseparse.IsStereo(releaseparse.StereoName(current.Name))
+		if candidateStereo != currentStereo {
+			return !candidateStereo
+		}
+		return candidate.Size > current.Size
+	}
 	var total int64
 	for i := range members {
 		m := &members[i]
@@ -1769,11 +1780,11 @@ func chooseMember(members []archive.Member) *archive.Member {
 		info := nzb.Classify(m.Name)
 		switch {
 		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra:
-			if best == nil || m.Size > best.Size {
+			if better(m, best) {
 				best = m
 			}
 		case info.Kind == nzb.KindISO:
-			if disc == nil || m.Size > disc.Size {
+			if better(m, disc) {
 				disc = m
 			}
 		case info.Kind == nzb.KindUnknown:
@@ -1800,13 +1811,16 @@ func (b *builder) shouldProbe(cands []candidate) bool {
 	defer b.rel.infoMu.RUnlock()
 	var unknown int64
 	for _, pf := range b.rel.files {
-		if pf.file.Info.Kind == nzb.KindUnknown {
+		if pf.file.Info.Kind == nzb.KindUnknown && (b.rel.targetFiles == nil || b.rel.targetFiles[pf]) {
 			unknown += pf.file.Bytes()
 		}
 	}
 	var best int64
-	if len(cands) > 0 {
-		best = cands[0].bytes
+	for _, c := range cands {
+		if !b.runtimeExcluded(c.files) {
+			best = c.bytes
+			break
+		}
 	}
 	return unknown > best
 }
@@ -1835,7 +1849,7 @@ func (b *builder) unknownFilesExcept(skip map[*postedFile]bool, limit int) []*po
 	defer b.rel.infoMu.RUnlock()
 	var unknown []*postedFile
 	for _, pf := range b.rel.files {
-		if pf.file.Info.Kind == nzb.KindUnknown && !skip[pf] {
+		if pf.file.Info.Kind == nzb.KindUnknown && !skip[pf] && (b.rel.targetFiles == nil || b.rel.targetFiles[pf]) {
 			unknown = append(unknown, pf)
 		}
 	}

@@ -26,7 +26,23 @@ func DiscSourceLabel(release core.Release, format string) string {
 
 func VersionEditionLabel(edition string) string      { return releaseparse.VersionEditionLabel(edition) }
 func VersionAudioLabel(info core.ReleaseInfo) string { return core.VersionAudioLabel(info) }
-func VersionSizeLabel(size int64) string             { return core.VersionSizeLabel(size) }
+
+// VersionLanguageLabel lists the audio language codes a release declares
+// ("ENG/JPN"), or "" when it declares none reliably.
+func VersionLanguageLabel(info core.ReleaseInfo) string {
+	return releaseparse.LanguageCodesLabel(info.Languages)
+}
+func VersionSizeLabel(size int64) string { return core.VersionSizeLabel(size) }
 func DistinctVersionLabel(label string, used map[string]bool) string {
 	return core.DistinctVersionLabel(label, used)
+}
+
+// StereoLayout reports the layout from cached media or the release metadata.
+func StereoLayout(release core.Release, media core.MediaInfo) string {
+	return releaseparse.StereoLayout(release, "", media)
+}
+
+// WithStereoLabel includes the detected layout in a version label.
+func WithStereoLabel(label, layout string) string {
+	return releaseparse.WithStereoLabel(label, layout)
 }

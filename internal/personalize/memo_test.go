@@ -114,7 +114,7 @@ func TestAssembledScreensAreMemoised(t *testing.T) {
 	}
 	// So does a layout change.
 	gets = h.cat.callCount("get")
-	mustSavePage(t, h.e, rpage(core.PageHome, prow(KindTop10, core.PlacementHide, 0)))
+	mustSavePage(t, h.e, rpage(core.PageHome))
 	hubs, _ := h.e.HomeHubsFor(ctx, &u, hc, 12)
 	for _, hb := range hubs {
 		if hb.ID == "home.top10" {

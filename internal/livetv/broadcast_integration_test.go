@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http/httptest"
 	"os"
@@ -27,6 +26,8 @@ type dippingContinuousRunner struct {
 	transcode.ContinuousRunner
 	starts atomic.Int64
 	dipped atomic.Bool
+	dip    <-chan struct{}
+	resume <-chan struct{}
 }
 
 func (r *dippingContinuousRunner) StartEncoder(ctx context.Context, request transcode.EncoderRequest) (transcode.ContinuousEncoder, error) {
@@ -35,29 +36,76 @@ func (r *dippingContinuousRunner) StartEncoder(ctx context.Context, request tran
 		return nil, err
 	}
 	r.starts.Add(1)
-	return &dippingContinuousEncoder{ContinuousEncoder: encoder, origin: time.Now(), dipped: &r.dipped}, nil
+	return &dippingContinuousEncoder{ContinuousEncoder: encoder, dip: r.dip, resume: r.resume, dipped: &r.dipped}, nil
 }
 
 type dippingContinuousEncoder struct {
 	transcode.ContinuousEncoder
-	origin time.Time
+	dip    <-chan struct{}
 	once   sync.Once
+	resume <-chan struct{}
 	dipped *atomic.Bool
 }
 
 func (e *dippingContinuousEncoder) Write(ctx context.Context, frame transcode.RawFrame) error {
-	if time.Since(e.origin) >= 15*time.Second {
+	select {
+	case <-e.dip:
 		e.once.Do(func() {
 			e.dipped.Store(true)
-			timer := time.NewTimer(3 * time.Second)
-			defer timer.Stop()
 			select {
-			case <-timer.C:
+			case <-e.resume:
 			case <-ctx.Done():
 			}
 		})
+	default:
 	}
 	return e.ContinuousEncoder.Write(ctx, frame)
+}
+
+// Continuity releases the fixtures as the broadcast emits media time,
+// independently of how quickly the host schedules FFmpeg and the test.
+type continuityPlanner struct {
+	broadcastFakePlanner
+	viewerJoined   <-chan struct{}
+	joinedAt       time.Time
+	dipEncoder     func()
+	releaseEncoder func()
+	releaseDecoder func()
+}
+
+func (p *continuityPlanner) plans(now time.Time) (broadcastPlan, *broadcastPlan) {
+	if p.joinedAt.IsZero() {
+		select {
+		case <-p.viewerJoined:
+			p.joinedAt = now
+		default:
+			return p.broadcastFakePlanner.plans(now)
+		}
+	}
+	elapsed := now.Sub(p.joinedAt)
+	if elapsed >= 3*time.Second {
+		p.dipEncoder()
+	}
+	if elapsed >= 6*time.Second {
+		p.releaseEncoder()
+	}
+	if elapsed >= 12*time.Second {
+		p.releaseDecoder()
+	}
+	return p.broadcastFakePlanner.plans(now)
+}
+
+type continuityResponse struct {
+	*httptest.ResponseRecorder
+	joined func()
+}
+
+func (w continuityResponse) Write(p []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(p)
+	if n > 0 {
+		w.joined()
+	}
+	return n, err
 }
 
 // The broadcast clock, not a hand-fed encoder, owns this outage and recovery.
@@ -74,29 +122,48 @@ func TestBroadcastRealContinuity(t *testing.T) {
 	if err != nil {
 		t.Skip("ffprobe absent")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	dir := t.TempDir()
-	manager, err := transcode.New(config.Transcode{FFmpegPath: ff, FFprobePath: fp, TempDir: filepath.Join(dir, "outputs")}, slog.New(slog.NewTextHandler(io.Discard, nil)), transcode.WithoutHWDetection())
+	manager, err := transcode.New(config.Transcode{FFmpegPath: ff, FFprobePath: fp, TempDir: filepath.Join(dir, "outputs")}, slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug})), transcode.WithoutHWDetection())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer manager.Close()
+	s := testService(t, Options{Transcoder: manager})
+	channel := testChannel()
+	channel.Items = []Item{{Key: 1, Title: "Long programme", DurationMS: 3600000}}
+	if _, err := s.SaveChannel(ctx, channel); err != nil {
+		t.Fatal(err)
+	}
 	format := transcode.RawFormat{Width: 320, Height: 180, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
-	origin := time.Now()
+	viewerJoined, dip := make(chan struct{}), make(chan struct{})
+	encoderReady, decoderReady := make(chan struct{}), make(chan struct{})
+	noteViewer := sync.OnceFunc(func() { close(viewerJoined) })
+	dipEncoder := sync.OnceFunc(func() { close(dip) })
+	releaseEncoder := sync.OnceFunc(func() { close(encoderReady) })
+	releaseDecoder := sync.OnceFunc(func() { close(decoderReady) })
 	attempts := 0
 	plan := broadcastPlan{id: "outage", open: func(context.Context) (transcode.Decoder, func(), error) {
 		attempts++
-		return &broadcastFakeDecoder{origin: origin, format: format, closed: make(chan struct{}), stall: true}, nil, nil
+		decoder := &broadcastFakeDecoder{format: format, closed: make(chan struct{})}
+		if attempts == 1 {
+			return &frameGateDecoder{broadcastFakeDecoder: decoder, hold: viewerJoined}, nil, nil
+		}
+		return &frameGateDecoder{broadcastFakeDecoder: decoder, ready: decoderReady}, nil, nil
 	}}
-	// A sleeping encoder represents a scheduling dip after viewers have joined.
-	// It must not drop audio ticks, restart the rendition, or break either mux.
-	runner := &dippingContinuousRunner{ContinuousRunner: manager}
-	b, err := newBroadcast(ctx, runner, broadcastFakePlanner{plan: plan}, format)
+	// Stall writes across three seconds of output ticks. The broadcast must
+	// preserve the audio ticks and both viewer muxes through the backlog.
+	runner := &dippingContinuousRunner{ContinuousRunner: manager, dip: dip, resume: encoderReady}
+	planner := &continuityPlanner{
+		broadcastFakePlanner: broadcastFakePlanner{plan: plan},
+		viewerJoined:         viewerJoined, dipEncoder: dipEncoder, releaseEncoder: releaseEncoder, releaseDecoder: releaseDecoder,
+	}
+	b, err := newBroadcast(ctx, runner, planner, format)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer b.close()
+	b.logger = slog.New(slog.NewTextHandler(t.Output(), &slog.HandlerOptions{Level: slog.LevelDebug}))
 	index, err := b.addRendition(ctx, "main", core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264", AudioCodec: "aac", MaxHeight: 180, BitrateKbps: 500, AudioChannels: 2, AudioSampleRate: 48000})
 	if err != nil {
 		t.Fatal(err)
@@ -108,12 +175,6 @@ func TestBroadcastRealContinuity(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("cold first finished segment: %s", time.Since(cold))
-	s := testService(t, Options{Transcoder: manager})
-	channel := testChannel()
-	channel.Items = []Item{{Key: 1, Title: "Long programme", DurationMS: 3600000}}
-	if _, err := s.SaveChannel(ctx, channel); err != nil {
-		t.Fatal(err)
-	}
 	user := core.User{ID: 1, IsOwner: true}
 	ssctx, sscancel := context.WithCancel(ctx)
 	ss := &session{ctx: ssctx, cancel: sscancel, ready: true, user: user, streamGrant: "test-grant", info: SessionInfo{ID: "continuous-test", Channel: channel, UserID: 1, MediaInfo: &core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264", Width: 320, Height: 180, FrameRate: 30}, {Index: 1, Type: "audio", Codec: "aac", Channels: 2, SampleRate: 48000}}}}, broadcast: &broadcastLease{broadcast: b, rendition: "main"}}
@@ -121,20 +182,37 @@ func TestBroadcastRealContinuity(t *testing.T) {
 	s.sessions[ss.info.ID] = ss
 	s.mu.Unlock()
 	httpCtx, httpCancel := context.WithCancel(ctx)
-	defer httpCancel()
 	httpCapture := httptest.NewRecorder()
-	httpDone := make(chan error, 1)
+	httpDone := make(chan struct{})
+	var httpErr error
 	go func() {
+		defer close(httpDone)
 		request := httptest.NewRequest("GET", "/start?protocol=http", nil).WithContext(httpCtx)
-		httpDone <- s.ServeHTTP(httpCapture, request, ss.info.ID, &user)
+		httpErr = s.ServeHTTP(continuityResponse{ResponseRecorder: httpCapture, joined: noteViewer}, request, ss.info.ID, &user)
 	}()
-	timeLeft := time.Until(origin.Add(40 * time.Second))
-	if timeLeft > 0 {
-		select {
-		case <-time.After(timeLeft):
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
+	defer func() {
+		httpCancel()
+		<-httpDone
+	}()
+	select {
+	case <-decoderReady:
+	case <-httpDone:
+		t.Fatalf("HTTP viewer left before decoder recovery: %v", httpErr)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// Observe several complete publications past the release, so both muxes
+	// include the resumed programme after the encoder drains its backlog.
+	latest, ok := index.Latest()
+	if !ok {
+		t.Fatal("no segments published at decoder recovery")
+	}
+	for after := latest.Seq; after < max(10, latest.Seq+4); {
+		next, err := index.Wait(ctx, after)
+		if err != nil {
+			t.Fatalf("wait for segment after %d: %v", after, err)
 		}
+		after = next.Seq
 	}
 	segments := index.Since(-1, 100)
 	if runner.starts.Load() != 1 || !runner.dipped.Load() {
@@ -160,9 +238,9 @@ func TestBroadcastRealContinuity(t *testing.T) {
 	}
 	httpCancel()
 	select {
-	case err := <-httpDone:
-		if err != nil {
-			t.Fatal("Matroska attach", err)
+	case <-httpDone:
+		if httpErr != nil {
+			t.Fatal("Matroska attach", httpErr)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())

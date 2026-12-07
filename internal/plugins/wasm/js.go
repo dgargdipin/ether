@@ -280,7 +280,7 @@ globalThis.ether = (() => {
             fetchToCache: (req) => call("http.fetchToCache", [req]) },
     catalog: { search: (q) => call("catalog.search", [q]), get: (id) => call("catalog.get", [id]) },
     addon: { get: (route) => call("addon.get", [route]) },
-    viewers: { granted: () => call("viewers.granted", []), history: (id, page) => call("viewers.history", [id, page == null ? 0 : page]),
+    viewers: { granted: () => call("viewers.granted", []), history: (id, limit, offset) => call("viewers.history", [id, limit == null ? 0 : limit, offset == null ? 0 : offset]),
                setWatchState: (v, titleId, watched) => call("viewers.setWatchState",
                  typeof v === "object" && v !== null ? [v.viewerId, v.titleId, v.watched] : [v, titleId, watched]) },
     collections: { upsert: (c) => call("collections.upsert", [c]) },

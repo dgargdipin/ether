@@ -13,9 +13,10 @@ import (
 // items the list read and the most it was allowed to read. Listed reaching
 // Limit means the list may hold more than this sync took.
 type CatalogueSync struct {
-	Titles []core.Title
-	Listed int
-	Limit  int
+	ArrItems []ArrItem
+	Titles   []core.Title
+	Listed   int
+	Limit    int
 }
 
 // Capped reports whether the sync stopped at its limit.

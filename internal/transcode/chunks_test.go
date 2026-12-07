@@ -453,7 +453,7 @@ func TestChunkedSessionAliasesSegmentsInsideAGOP(t *testing.T) {
 	}
 }
 
-// Matroska without a keyframe index, GOPs longer than a segment: in order,
+// Matroska with only the first keyframe indexed and long GOPs: in order,
 // a segment inside a GOP is an empty Cluster (the joined stream must not
 // repeat the GOP); asked for out of order (a seek), it is the GOP.
 func TestChunkedMatroskaAliasServedForSeeks(t *testing.T) {
@@ -463,6 +463,7 @@ func TestChunkedMatroskaAliasServedForSeeks(t *testing.T) {
 	m := newTestManager(t, fr, config.Transcode{}, WithBuffering(60*time.Second, 0, 0))
 	info := mustParse(t, "mp4_h264_aac.json")
 	info.Duration = time.Minute
+	info.Keyframes = everyKeyframe(info.Duration, fr.chunkGOP)[:1]
 	d := core.Decision{Kind: core.DecisionRemux, Container: ContainerMatroska, VideoCopy: true, AudioCopy: true, AudioStream: 1}
 	hs, err := m.StartHLS(t.Context(), core.HLSRequest{SessionID: "mkv-alias", InputURL: "http://127.0.0.1:1/source", Info: info, Decision: d})
 	if err != nil {
@@ -545,6 +546,9 @@ func TestChunkedRestartInsidePublishedGOPKeepsPlan(t *testing.T) {
 			m := newTestManager(t, fr, config.Transcode{}, WithBuffering(60*time.Second, 0, 0))
 			info := mustParse(t, "mp4_h264_aac.json")
 			info.Duration = time.Minute
+			if container == ContainerMatroska {
+				info.Keyframes = everyKeyframe(info.Duration, fr.chunkGOP)[:1]
+			}
 			d := core.Decision{Kind: core.DecisionRemux, Container: container, VideoCopy: true, AudioCopy: true, AudioStream: 1}
 			hs, err := m.StartHLS(t.Context(), core.HLSRequest{SessionID: "restart-in-gop-" + container, InputURL: "http://127.0.0.1:1/source", Info: info, Decision: d})
 			if err != nil {
@@ -621,6 +625,7 @@ func TestChunkedMatroskaTailAudioOutlastsVideo(t *testing.T) {
 	m := newTestManager(t, fr, config.Transcode{}, WithBuffering(8*time.Second, 16*time.Second, 3*time.Minute))
 	info := mustParse(t, "mp4_h264_aac.json")
 	info.Duration = 60 * time.Second
+	info.Keyframes = everyKeyframe(fr.chunkEnd, fr.chunkGOP)
 	d := core.Decision{Kind: core.DecisionRemux, Container: ContainerMatroska, VideoCopy: true, AudioCopy: true, AudioStream: 1}
 	hs, err := m.StartHLS(t.Context(), core.HLSRequest{SessionID: "mkv-tail-audio", InputURL: "http://127.0.0.1:1/source", Info: info, Decision: d})
 	if err != nil {
@@ -662,6 +667,7 @@ func TestChunkedPauseMidBatchPublishesConsumedSegments(t *testing.T) {
 	m := newTestManager(t, fr, config.Transcode{}, WithBuffering(4*time.Second, 16*time.Second, 3*time.Minute), withPollInterval(time.Hour))
 	info := mustParse(t, "mp4_h264_aac.json")
 	info.Duration = 80 * time.Second
+	info.Keyframes = everyKeyframe(info.Duration, fr.chunkGOP)
 	d := core.Decision{Kind: core.DecisionRemux, Container: ContainerMatroska, VideoCopy: true, AudioCopy: true, AudioStream: 1}
 	hs, err := m.StartHLS(t.Context(), core.HLSRequest{SessionID: "mkv-pause-batch", InputURL: "http://127.0.0.1:1/source", Info: info, Decision: d})
 	if err != nil {

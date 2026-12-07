@@ -58,8 +58,9 @@ type authenticated struct {
 // authenticator resolves the viewer for one adapter from the host identity
 // surface, then filters the adapter's libraries to those the viewer sees.
 type authenticator struct {
-	decl Declaration
-	host frontend.Host
+	decl           Declaration
+	host           frontend.Host
+	libraryVisible func(context.Context, frontend.Protocol, core.LibraryID) bool
 }
 
 func newAuthenticator(decl Declaration, host frontend.Host) (*authenticator, error) {
@@ -159,7 +160,7 @@ func (a *authenticator) authenticateQuery(ctx context.Context, r *http.Request) 
 	if err != nil || viewer == nil {
 		return authenticated{}, errUnauthenticated
 	}
-	return a.visible(viewer)
+	return a.visible(ctx, viewer)
 }
 
 // queryPasswordValue decodes a p parameter: plain text, or "enc:" followed by
@@ -204,7 +205,7 @@ func (a *authenticator) authenticateLAN(ctx context.Context, r *http.Request) (a
 	if err != nil || viewer == nil {
 		return authenticated{}, errUnauthenticated
 	}
-	return a.visible(viewer)
+	return a.visible(ctx, viewer)
 }
 
 // resolve resolves a credential for the adapter's protocol and filters the
@@ -219,15 +220,16 @@ func (a *authenticator) resolve(ctx context.Context, r *http.Request, credential
 	if err != nil || viewer == nil {
 		return authenticated{}, errUnauthenticated
 	}
-	return a.visible(viewer)
+	return a.visible(ctx, viewer)
 }
 
 // visible intersects the adapter's declared libraries with the viewer's
 // visible libraries. A viewer who can see none of them is answered 404.
-func (a *authenticator) visible(viewer *core.Viewer) (authenticated, error) {
+func (a *authenticator) visible(ctx context.Context, viewer *core.Viewer) (authenticated, error) {
 	allowed := make([]core.LibraryID, 0, len(a.decl.Libraries))
 	for _, id := range a.decl.Libraries {
-		if viewer.AllowsLibrary(id) {
+		if viewer.AllowsLibrary(id) &&
+			(a.libraryVisible == nil || a.libraryVisible(ctx, AdapterID(a.decl.PluginID, a.decl.Meta.Key), id)) {
 			allowed = append(allowed, id)
 		}
 	}

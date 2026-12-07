@@ -53,7 +53,7 @@ func (m *Manager) acquirePrioritySlotForGroup(ctx context.Context, p SlotPriorit
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if p == SlotViewer {
-		if err := m.waitViewerSlotLocked(ctx, nil, multiviewGroup, wait); err != nil {
+		if err := m.waitViewerSlotLocked(ctx, nil, multiviewGroup, wait, false); err != nil {
 			return nil, nil, nil, err
 		}
 	} else if err := m.waitBackgroundSlotLocked(ctx, p, wait); err != nil {
@@ -131,12 +131,13 @@ func (m *Manager) waitSlotChangeLocked(ctx context.Context, retired <-chan struc
 
 // Only the first viewer can claim a slot or preempt a background holder.
 // Keep m.mu held on success so the caller can immediately charge the budget.
-func (m *Manager) waitViewerSlotLocked(ctx context.Context, retired <-chan struct{}, group string, wait bool) error {
+func (m *Manager) waitViewerSlotLocked(ctx context.Context, retired <-chan struct{}, group string, wait, reclaimLive bool) error {
 	turn := m.slotViewers.PushBack(struct{}{})
 	defer func() {
 		m.slotViewers.Remove(turn)
 		m.notifySlotsLocked()
 	}()
+	reclaimed := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -149,8 +150,15 @@ func (m *Manager) waitViewerSlotLocked(ctx context.Context, retired <-chan struc
 			return context.Canceled
 		default:
 		}
-		if m.slotViewers.Front() == turn && m.viewerSlotAvailableLocked(group, "") {
-			return nil
+		if m.slotViewers.Front() == turn {
+			if m.viewerSlotAvailableLocked(group, "") {
+				return nil
+			}
+			if !reclaimed {
+				reclaimed = true
+				m.reclaimAbandonedLocked(ctx, group, "", reclaimLive)
+				continue
+			}
 		}
 		if !wait {
 			return m.encoderCapacityErrorLocked()
@@ -240,16 +248,17 @@ func (m *Manager) VideoEncoderBusy(group string) bool {
 	return m.transcodeFullLocked(group, "") || m.slotViewers.Len() > 0
 }
 
-// reserveAdaptiveRunLocked charges an adaptive encode at first media demand.
+// reserveMediaRunLocked charges an adaptive or resumed encode at first media demand.
 // It lets in-flight slot releases complete without blocking session retirement
 // or letting the pending start outlive the request.
-func (s *Session) reserveAdaptiveRunLocked(ctx context.Context, sequence, segment int, wait bool) error {
+func (s *Session) reserveMediaRunLocked(ctx context.Context, sequence, segment int, wait bool) error {
 	const mediaSlotWait = 2 * time.Second
 	bounded, cancel := context.WithTimeout(ctx, mediaSlotWait)
 	defer cancel()
 	m := s.m
 	group := s.encoder.multiviewGroup
 	waited := false
+	reclaimed := false
 	started := time.Now()
 	for {
 		if err := s.startOwnershipLocked(sequence, segment); err != nil {
@@ -270,6 +279,14 @@ func (s *Session) reserveAdaptiveRunLocked(ctx context.Context, sequence, segmen
 				s.log.Debug("adaptive encoder slot acquired", "segment", segment, "wait", time.Since(started))
 			}
 			return nil
+		}
+		if !reclaimed && m.slotViewers.Len() == 0 {
+			reclaimed = true
+			s.mu.Unlock()
+			m.reclaimAbandonedLocked(bounded, group, s.id, true)
+			m.mu.Unlock()
+			s.mu.Lock()
+			continue
 		}
 		if !wait || bounded.Err() != nil {
 			err := fmt.Errorf("adaptive encoder admission (limit=%d, queued viewers=%d): %w",
@@ -335,13 +352,13 @@ func (m *Manager) admitStartEncoding(ctx context.Context, req core.HLSRequest, l
 	if req.WaitForEncoder {
 		bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		if err := m.waitViewerSlotLocked(bounded, life.cancel, req.MultiviewGroup, true); err != nil {
+		if err := m.waitViewerSlotLocked(bounded, life.cancel, req.MultiviewGroup, true, true); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				return m.encoderCapacityErrorLocked()
 			}
 			return err
 		}
-	} else if err := m.waitViewerSlotLocked(ctx, life.cancel, req.MultiviewGroup, false); err != nil {
+	} else if err := m.waitViewerSlotLocked(ctx, life.cancel, req.MultiviewGroup, false, true); err != nil {
 		return err
 	}
 	if videoOff() {

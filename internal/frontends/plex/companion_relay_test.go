@@ -64,6 +64,29 @@ func waitForClient(t *testing.T, f *fixture, token string) {
 	t.Fatalf("player %s never listed in /clients", companionTV)
 }
 
+func TestCompanionClientsAdvertisesServerRelay(t *testing.T) {
+	f := companionFixture(t)
+	startPoll(t, f, ownerToken)
+	waitForClient(t, f, ownerToken)
+
+	xml := f.request(t, http.MethodGet, "/clients", map[string]string{"Accept": "application/xml"})
+	for _, want := range []string{`host="127.0.0.1"`, `address="192.168.1.50"`, `port="32400"`} {
+		if !strings.Contains(xml.Body.String(), want) {
+			t.Errorf("XML /clients missing %s: %s", want, xml.Body.String())
+		}
+	}
+
+	json := decodeJSON(t, f.request(t, http.MethodGet, "/clients", map[string]string{"Accept": "application/json"}))
+	servers, ok := json["Server"].([]any)
+	if !ok || len(servers) != 1 {
+		t.Fatalf("JSON /clients Server = %v, want one player", json["Server"])
+	}
+	server, ok := servers[0].(map[string]any)
+	if !ok || server["host"] != "127.0.0.1" || server["address"] != "192.168.1.50" || server["port"] != float64(32400) {
+		t.Errorf("JSON /clients has wrong relay endpoint: %v", servers[0])
+	}
+}
+
 func TestCompanionRelayDeliversCommandAndReturnsPlayerAnswer(t *testing.T) {
 	f := companionFixture(t)
 	const controllerToken = "other-owner-credential"

@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 var _ core.VariantResolver = (*Service)(nil)
@@ -65,7 +66,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	}
 	if !ok || len(results) == 0 {
 		playedRel, hasPlayed := s.playedReleaseForSlots(req)
-		if titleVC == nil && !hasPlayed {
+		if titleVC == nil && !hasPlayed && !hasOwnerPin {
 			return nil, nil
 		}
 		if titleVC != nil {
@@ -114,10 +115,20 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 			}
 		}
 	}
-	strict = acceptableVariantAudio(clearIdentityVariants(strict))
-	pool = acceptableVariantAudio(clearIdentityVariants(pool))
+	langVersions := s.languageVersionLanguages(profile, req.User)
+	strict = s.menuAudioCandidates(clearIdentityVariants(strict), langVersions, req.Title)
+	pool = s.menuAudioCandidates(clearIdentityVariants(pool), langVersions, req.Title)
+	stereo, pool := splitStereoCandidates(pool)
+	_, strict = splitStereoCandidates(strict)
+	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
 	if len(strict) == 0 {
-		return nil, nil
+		if len(stereo) == 0 {
+			return nil, nil
+		}
+		slot := versionSlot{Kind: "auto"}
+		placeholder := core.Release{ID: slot.id(), Name: slotLabel(slot)}
+		auto := core.ReleaseVariant{ID: placeholder.ID, Label: placeholder.Name, Auto: true, Release: placeholder, Availability: core.VersionUnavailable}
+		return s.appendStereoVersions(ctx, req, []core.ReleaseVariant{auto}, stereo, wanted, ok), nil
 	}
 	autoStrict := s.autoVersionCandidates(req.Client, strict)
 	autoRel := strict[0].rel
@@ -133,10 +144,12 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	}
 
 	var vs []core.ReleaseVariant
+	pickLangs := map[string]string{}
 	rcfg := s.resolverCfg()
-	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
-	if _, perSource := rcfg.SourceVersionPlan(); perSource || rcfg.AlternativesPerResolution {
-		vs = slotPlanVariants(req.Title, s.configuredSlots(profile, req.Client, max), pool, autoRel, req, titleVC, wanted)
+	_, perSource := rcfg.SourceVersionPlan()
+	configured := perSource || rcfg.AlternativesPerResolution
+	if configured {
+		vs = s.slotPlanVariants(req, profile, max, langVersions, pool, autoRel, titleVC, wanted, pickLangs)
 	} else {
 		vs = pickVariants(req.Title, req.Client, profile, autoRel, pool, strict, s.sameQualityAlternatives(), max, allowTaller, wanted)
 	}
@@ -166,7 +179,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 		}
 		if found {
 			identity := s.localEpisodeIdentity(ctx, req.Title, sreq, results)
-			if identity.reject(r, req.Title, sreq) != "" || (identity.ambiguous(r, req.Title, sreq) && !strict[0].identityWeak) {
+			if s.stereoRelease(r) || identity.reject(r, req.Title, sreq) != "" || (identity.ambiguous(r, req.Title, sreq) && !strict[0].identityWeak) {
 				played = ""
 			}
 		}
@@ -176,14 +189,20 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 		labelPlayedAuto(req.Title, vs, played, results, s.LookupRelease, wanted)
 	}
 	// Every client version picker gets the same honest preference shortfall.
+	if !configured {
+		vs = s.insertLanguageVersions(req, vs, pool, langVersions, profile, allowTaller, wanted, max, pickLangs)
+	}
 	for i := range vs {
 		if info, ok := s.probedMediaFor(vs[i].Release); ok {
+			if lang, isPick := pickLangs[vs[i].Release.ID]; isPick {
+				info = releasepolicy.MarkDefaultAudioLanguage(info, lang)
+			}
 			vs[i].Info = info
 		}
 		vs[i].Remembered = i == 0 && autoRemembered
 		// A preferred pin is marked only as the eligible Auto winner.
 		vs[i].Pinned = hasOwnerPin && vs[i].Release.ID == ownerPin.Release.ID && (!ownerPin.Fallback || (i == 0 && vs[i].Auto))
-		vs[i].Availability, vs[i].AvailabilityNote = s.classifyVariantAvailability(ctx, req.Title.Key, vs[i].Release, vs[i].Info, false, ok)
+		vs[i].Availability, vs[i].AvailabilityNote = s.classifyVariantAvailability(ctx, req.Title.Key, vs[i].Release, false, ok)
 		for _, c := range pool {
 			if c.rel.ID != vs[i].Release.ID {
 				continue
@@ -196,7 +215,8 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 			break
 		}
 	}
-	return s.includeVideoCopyVersion(ctx, req, pool, vs, wanted, max), nil
+	vs = s.includeVideoCopyVersion(ctx, req, pool, vs, wanted, max)
+	return s.appendStereoVersions(ctx, req, vs, stereo, wanted, ok), nil
 }
 
 // acceptableVariantAudio keeps unwanted single-language dubs as a last resort,
@@ -561,24 +581,28 @@ func bestCompat(pool []candidate, caps core.ClientCaps, used map[string]bool) (c
 
 // variantLabel describes the edition and playback facts for a viewer.
 func variantLabel(rel core.Release, kind string) string {
-	quality := releaseparse.VersionQualityLabel(rel)
+	quality := releaseparse.VersionQualityLabel(rel, core.MediaInfo{})
 	edition := releaseparse.VersionEditionLabel(rel.Info.Edition)
+	languages := ""
+	if codes := releaseparse.LanguageCodesLabel(rel.Info.Languages); codes != "" {
+		languages = " · " + codes
+	}
 	switch kind {
 	case "auto":
 		return autoLabel(rel)
 	case "compat":
-		return quality + " (High Compatibility)"
+		return quality + " (High Compatibility)" + languages
 	case "edition":
 		if edition != "" {
-			return edition + " — " + quality
+			return edition + " — " + quality + languages
 		}
 	case "alt":
 		return releaseparse.VersionLabel(rel, rel.Size)
 	}
 	if edition != "" {
-		return quality + " · " + edition
+		return quality + " · " + edition + languages
 	}
-	return quality
+	return quality + languages
 }
 
 func autoLabel(rel core.Release) string {
@@ -635,7 +659,9 @@ func estimateVariantInfo(t *core.Title, rel core.Release, wanted []string) core.
 		switch {
 		case info.Source == core.SourceRemux || info.Source == core.SourceBluRay:
 			video.DolbyVisionProfile = 7
-			video.DolbyVisionCompatibilityID = 6
+			if info.HDR10 {
+				video.DolbyVisionCompatibilityID = 6
+			}
 		case !info.HDR10:
 			video.DolbyVisionProfile = 5
 		default:

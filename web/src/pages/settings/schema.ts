@@ -135,7 +135,9 @@ export const STREAM_LIMITS: FieldGroup[] = localized(() => [
         kind: "number",
         min: 0,
         step: 1,
-        help: t("0 derives the limit from your Usenet connections."),
+        help: t(
+          "With 0, only Usenet playback is limited. Ether allows one stream per eight connections from enabled primary providers, rounded up.",
+        ),
       },
     ],
   },
@@ -430,6 +432,14 @@ export const PLAY_VERSIONS: FieldGroup[] = localized(() => [
         kind: "bool",
         help: t(
           "Apply the alternatives count to each available resolution, up to seven versions total. Auto stays first; profile and device limits still apply.",
+        ),
+      },
+      {
+        key: "languageVersions",
+        label: t("Offer a version in each audio language"),
+        kind: "bool",
+        help: t(
+          "After Auto, the version menu adds the best copy it can find in each of the viewer's other audio languages, up to three. Auto does not change.",
         ),
       },
       {
@@ -792,6 +802,56 @@ export const SUBSOURCE: FieldGroup[] = localized(() => [
   },
 ]);
 
+export const REMUXDB: FieldGroup[] = localized(() => [
+  {
+    title: "RemuxDB",
+    description: t(
+      "Fills in real video, audio and subtitle tracks before Play, sending only the IMDb ID (with season and episode) and a random ID per start.",
+    ),
+    fields: [],
+  },
+  {
+    id: "remuxdb-advanced",
+    title: t("Advanced"),
+    advanced: true,
+    fields: [
+      {
+        key: "baseUrl",
+        label: t("Base URL"),
+        kind: "url",
+        wide: true,
+        placeholder: "https://remuxdb.1632022.xyz",
+        help: t("Leave empty to use the public RemuxDB service."),
+      },
+    ],
+  },
+]);
+
+export const MAINTENANCE_WINDOW: FieldGroup[] = localized(() => [
+  {
+    title: t("Maintenance window"),
+    description: t(
+      "Ether schedules routine upkeep and automatic updates during these hours. Times use the server’s local clock.",
+    ),
+    fields: [
+      {
+        key: "maintenanceStart",
+        label: t("Maintenance window starts"),
+        kind: "text",
+        placeholder: "03:00",
+        help: t("24-hour local time."),
+      },
+      {
+        key: "maintenanceEnd",
+        label: t("Maintenance window ends"),
+        kind: "text",
+        placeholder: "06:00",
+        help: t("May wrap past midnight."),
+      },
+    ],
+  },
+]);
+
 export const UPDATES: FieldGroup[] = localized(() => [
   {
     title: t("Release channel"),
@@ -819,20 +879,6 @@ export const UPDATES: FieldGroup[] = localized(() => [
       },
     ],
     more: [
-      {
-        key: "maintenanceStart",
-        label: t("Maintenance window starts"),
-        kind: "text",
-        placeholder: "03:00",
-        help: t("24-hour local time."),
-      },
-      {
-        key: "maintenanceEnd",
-        label: t("Maintenance window ends"),
-        kind: "text",
-        placeholder: "06:00",
-        help: t("May wrap past midnight."),
-      },
       {
         key: "feedUrl",
         label: t("Update feed"),

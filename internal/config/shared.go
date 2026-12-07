@@ -266,7 +266,7 @@ func (s *Store) attachShared(ctx context.Context, b SharedBackend, o SharedOptio
 	}
 	s.mu.Lock()
 	s.setConfigs(next)
-	effective := s.cfg
+	effective := s.Read()
 	s.sharedVer = doc.Version
 	s.generation++
 	s.shared, s.sharedOpts = b, o
@@ -414,7 +414,7 @@ func (s *Store) refreshShared(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	s.setConfigs(next)
-	effective := s.cfg
+	effective := s.Read()
 	s.sharedVer = doc.Version
 	s.generation++
 	changed := !sameConfig(before, next)
@@ -488,7 +488,7 @@ func (s *Store) updateClustered(fn func(*Config) error) error {
 	}
 	s.mu.Lock()
 	s.setConfigs(next)
-	effective := s.cfg
+	effective := s.Read()
 	s.sharedVer = ver
 	s.generation++
 	saveErr := s.save()

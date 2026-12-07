@@ -26,6 +26,7 @@ type NavigationEntry struct {
 	ID       string      `json:"id"`
 	Title    string      `json:"title"`
 	Icon     string      `json:"icon,omitempty"`
+	Library  string      `json:"library,omitempty"`
 	Page     string      `json:"page"`
 	Document DocumentRef `json:"document"`
 }
@@ -119,12 +120,17 @@ func (r *DocRegistry) Navigation(ctx context.Context, viewer *core.User, c Clien
 		if d == nil {
 			continue
 		}
+		var library string
+		if c.Frontend == "vela" && t.Meta.LibraryKind != "" && r.opts.NavigationLibrary != nil {
+			library = r.opts.NavigationLibrary(ctx, viewer, t.PluginID, t.Meta.LibraryKind)
+		}
 		out = append(out, NavigationEntry{
-			Kind:  "screen",
-			ID:    t.WireID,
-			Title: t.plugin.localise(c.Locale, t.Meta.Title),
-			Icon:  t.Meta.Icon,
-			Page:  "index",
+			Kind:    "screen",
+			ID:      t.WireID,
+			Title:   t.plugin.localise(c.Locale, t.Meta.Title),
+			Icon:    t.Meta.Icon,
+			Library: library,
+			Page:    "index",
 			Document: DocumentRef{
 				Href:     documentHref("/vela/v0/screens/"+url.PathEscape(t.WireID)+"/pages/index/document", t.plugin, d, c.Locale),
 				Renderer: d.Renderer,

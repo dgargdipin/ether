@@ -66,6 +66,7 @@ func (i *instance) newDiscSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dev := requestDevice(r)
+	req.ClientID = dev.ID
 	// Reuse the inline or negotiated Vela client profile when available so disc
 	// playback inherits HEVC/HDR/resolution/bitrate capabilities and adaptive
 	// HLS support, falling back to the shared Vela HLS baseline when cold.
@@ -437,10 +438,23 @@ func (i *instance) discAsset(w http.ResponseWriter, r *http.Request) {
 
 func (i *instance) discProblem(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, err error) {
 	var stale frontend.DiscStaleRevision
+	var notReady frontend.DiscNavigationNotReady
+	var warmMenuUnavailable frontend.DiscWarmMenuUnavailable
 	var wireErr *discWireError
 	switch {
 	case errors.As(err, &stale):
 		send(w, 409, object{"error": object{"class": "conflict", "code": "stale_revision", "message": "stale disc revision", "detail": object{"session": stale.Session}}})
+	case errors.As(err, &notReady):
+		w.Header().Set("Retry-After", "1")
+		send(w, http.StatusTooEarly, object{"error": object{
+			"class": "conflict", "code": "navigation_not_ready", "message": "Disc navigation is still starting.",
+			"retry": object{"allowed": true},
+		}})
+	case errors.As(err, &warmMenuUnavailable):
+		send(w, http.StatusConflict, object{"error": object{
+			"class": "conflict", "code": "warm_menu_unavailable",
+			"message": "The disc menu did not open during playback. Reopen the disc menu.",
+		}})
 	case errors.Is(err, frontend.ErrDiscNotFound):
 		problem(w, 404, "not-found", "not_found")
 	case errors.Is(err, frontend.ErrDiscMenuResourcesMissing):
@@ -456,6 +470,14 @@ func (i *instance) discProblem(w http.ResponseWriter, r *http.Request, v *fronte
 		i.unavailable(w, r)
 	case errors.Is(err, frontend.ErrDiscInvalid):
 		problem(w, 400, "request", "invalid_request")
+	case errors.Is(err, frontend.ErrDiscViewerCapacity):
+		// Not a server limit: this viewer already has its disc menus open on
+		// other devices. Closing one frees the slot immediately.
+		send(w, http.StatusConflict, object{"error": object{
+			"class": "capacity", "code": "disc_session_viewer_limit",
+			"message": "You already have the maximum number of disc menus open on other devices. Close one to open this disc.",
+			"retry":   object{"allowed": false},
+		}})
 	case errors.Is(err, frontend.ErrDiscCapacity):
 		w.Header().Set("Retry-After", "5")
 		problem(w, 503, "capacity", "disc_session_capacity")
@@ -575,17 +597,18 @@ func isDiscTVPlatform(platform string) bool {
 	}
 }
 
-func (i *instance) serveDiscMedia(w http.ResponseWriter, r *http.Request, id, grant string) {
+func (i *instance) serveDiscMedia(w http.ResponseWriter, r *http.Request, id, grant string) (string, bool) {
 	if i.discs == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 		http.NotFound(w, r)
-		return
+		return "", false
 	}
-	h, err := i.discs.Stream(r.Context(), id, grant)
+	h, clientID, err := i.discs.Stream(r.Context(), id, grant)
 	if err != nil {
 		http.NotFound(w, r)
-		return
+		return "", false
 	}
 	http.StripPrefix("/sessions/media/"+id+"/"+grant+"/disc", h).ServeHTTP(w, r)
+	return clientID, true
 }
 
 func (i *instance) projectDisc(result object, viewer int64, item frontend.RatingKey) {
@@ -636,7 +659,7 @@ func (i *instance) projectDiscVersion(r *http.Request, result object, viewer *fr
 	caps.Protocol = "vela"
 	caps.ClientID = frontend.PlaybackClientID("vela", dev.ID)
 	scope := frontend.VersionScope{Viewer: viewer, Device: dev, Protocol: "vela", Caps: caps}
-	variants, err := slots.VersionSlots(r.Context(), frontend.ResolveRequest{Title: &title, User: viewer, Client: caps}, frontend.MaxVariants, true)
+	variants, err := slots.VersionSlots(frontend.WithLocalResponse(r.Context()), frontend.ResolveRequest{Title: &title, User: viewer, Client: caps}, frontend.MaxVariants, true)
 	if err != nil {
 		return
 	}
@@ -652,66 +675,8 @@ func (i *instance) projectDiscVersion(r *http.Request, result object, viewer *fr
 		}
 		meta.VersionID = id
 		result["disc"] = meta
-		i.queueDiscPrewarm(viewer, dev, title.Key, caps, id)
 		return
 	}
-	// Cold catalogue projections often do not yet know that an otherwise
-	// ordinary release is a full disc. Let the broker's disc-only resolver do
-	// that bounded discovery in the background; a later detail projection uses
-	// CachedDisc without repeating it.
-	i.queueDiscPrewarm(viewer, dev, title.Key, caps, "")
-}
-
-func (i *instance) queueDiscPrewarm(viewer *frontend.Viewer, dev frontend.Device, item frontend.RatingKey, caps frontend.ClientCaps, version string) {
-	warmer, ok := i.discSources.(interface {
-		PrewarmDisc(frontend.PlanRequest, string)
-	})
-	if !ok || viewer == nil {
-		return
-	}
-	warmer.PrewarmDisc(frontend.PlanRequest{
-		Protocol: "vela", Viewer: viewer, Device: dev, Item: item, Version: version, Caps: caps,
-		Intent: frontend.PlayIntent{ExactVersion: true, DeclaredCaps: true, Options: frontend.DecideOptions{
-			DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1,
-		}},
-	}, "topMenu")
-}
-
-// prewarmDiscVersion is used by the standalone versions document, which does
-// not otherwise pass through projectDiscVersion. VersionSlots is a cached,
-// bounded projection; the broker independently suppresses work under load.
-func (i *instance) prewarmDiscVersion(r *http.Request, viewer *frontend.Viewer, title frontend.Title) {
-	if !i.discMenusOn() || i.discSources == nil || !i.versionsAvailable() || viewer == nil || title.Key.IsPluginKey() {
-		return
-	}
-	slots, ok := i.host.Editions.(frontend.VersionSlots)
-	if !ok {
-		return
-	}
-	dev := requestDevice(r)
-	c, _ := i.discClientFor(r)
-	declared, err := i.clientCapabilities(r, viewer, c)
-	if err != nil {
-		return
-	}
-	caps := declared.Client
-	caps.Protocol = "vela"
-	caps.ClientID = frontend.PlaybackClientID("vela", dev.ID)
-	variants, err := slots.VersionSlots(r.Context(), frontend.ResolveRequest{Title: &title, User: viewer, Client: caps}, frontend.MaxVariants, true)
-	if err != nil {
-		return
-	}
-	scope := frontend.VersionScope{Viewer: viewer, Device: dev, Protocol: "vela", Caps: caps}
-	for _, variant := range variants {
-		if _, ok := i.discVersionMeta(viewer.ID, title.Key, variant); !ok {
-			continue
-		}
-		selector := variantSelectorID(variant)
-		id := i.issueVersionHandles(r.Context(), scope, title.Key, []frontend.ReleaseVariant{variant})[selector]
-		i.queueDiscPrewarm(viewer, dev, title.Key, caps, id)
-		return
-	}
-	i.queueDiscPrewarm(viewer, dev, title.Key, caps, "")
 }
 
 func (i *instance) discVersionMeta(viewer int64, item frontend.RatingKey, variant frontend.ReleaseVariant) (frontend.TitleDisc, bool) {

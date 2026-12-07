@@ -3,11 +3,13 @@ package bdj
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -55,8 +57,9 @@ func Factory(cfg Config) stream.SidecarFactory {
 
 // Sidecar is a single-use stream.Sidecar.
 type Sidecar struct {
-	config Config
-	proc   *process
+	config  Config
+	proc    *process
+	pointer bool
 }
 
 var _ stream.Sidecar = (*Sidecar)(nil)
@@ -64,9 +67,11 @@ var _ stream.Sidecar = (*Sidecar)(nil)
 type event struct {
 	overlay *stream.OverlayUpdate
 	media   *stream.MediaEvent
+	touch   *stream.TouchUpdate
 }
 
 type process struct {
+	lifetime   context.Context
 	ctx        context.Context
 	cancel     context.CancelFunc
 	in         *os.File
@@ -152,9 +157,10 @@ func (s *Sidecar) Start(ctx context.Context, d disc.Disc, feed stream.Feed) erro
 	if session == nil {
 		session = context.Background()
 	}
-	session, cancel := context.WithCancel(session)
+	lifetime := session
+	session, cancel := context.WithCancel(lifetime)
 	p := &process{
-		ctx: session, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}),
+		lifetime: lifetime, ctx: session, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}),
 		pong: make(chan struct{}, 1), closing: make(chan struct{}), events: make(chan event, 8),
 	}
 	var temp string
@@ -210,7 +216,11 @@ func (s *Sidecar) Start(ctx context.Context, d disc.Disc, feed stream.Feed) erro
 	if err != nil {
 		return err
 	}
-	if err := p.start(run, s.config.Stderr, feed, temp); err != nil {
+	stderr := s.config.Stderr
+	if stderr == nil && d.Logger != nil && d.Logger.Enabled(ctx, slog.LevelDebug) {
+		stderr = &touchTreeLog{ctx: ctx, log: d.Logger}
+	}
+	if err := p.start(run, stderr, feed, temp); err != nil {
 		return err
 	}
 	started, s.proc = true, p
@@ -229,6 +239,13 @@ func (s *Sidecar) Start(ctx context.Context, d disc.Disc, feed stream.Feed) erro
 	if err == nil {
 		select {
 		case <-p.ready:
+			_, markerErr := os.Stat(filepath.Join(bundle, "pointer-input-v1"))
+			s.pointer = markerErr == nil
+			if _, touchErr := os.Stat(filepath.Join(bundle, "touch-state-v1")); touchErr == nil && d.Request.Pointer && s.pointer {
+				if err = p.send(startup, touchEnableCommand, nil); err != nil {
+					break
+				}
+			}
 			go p.watch()
 			return nil
 		case <-startup.Done():
@@ -335,10 +352,15 @@ func (p *process) watch() {
 func (p *process) dispatch(feed stream.Feed) {
 	for e := range p.events {
 		var err error
-		if e.overlay != nil {
+		switch {
+		case e.overlay != nil:
 			err = feed.PushOverlay(p.ctx, *e.overlay)
-		} else {
+		case e.media != nil:
 			err = feed.PushMediaEvent(p.ctx, *e.media)
+		case e.touch != nil:
+			if touchFeed, ok := feed.(stream.TouchFeed); ok {
+				err = touchFeed.PushTouch(p.ctx, *e.touch)
+			}
 		}
 		if err != nil {
 			p.cancel()
@@ -346,6 +368,9 @@ func (p *process) dispatch(feed stream.Feed) {
 		}
 	}
 	<-p.done
+	if p.lifetime.Err() != nil {
+		return
+	}
 	select {
 	case <-p.closing:
 		return
@@ -432,6 +457,9 @@ func (s *Sidecar) SendKey(ctx context.Context, ev stream.KeyEvent) error {
 	return nil
 }
 
+// SupportsPointer reports whether the started runtime delivers BD-J mouse events.
+func (s *Sidecar) SupportsPointer() bool { return s.pointer }
+
 func (s *Sidecar) SendPointer(ctx context.Context, ev stream.PointerEvent) error {
 	if ev.X < 0 || ev.X >= maxWidth || ev.Y < 0 || ev.Y >= maxHeight {
 		return errors.New("BD-J pointer outside canvas")
@@ -465,4 +493,36 @@ func (s *Sidecar) NotifyPlayback(ctx context.Context, ev stream.PlaybackEvent) e
 	var buf [8]byte
 	le.PutUint64(buf[:], tick)
 	return s.send(ctx, clockCommand, buf[:])
+}
+
+// touchTreeLog forwards one bounded diagnostic line. Other Xlet stderr is discarded.
+type touchTreeLog struct {
+	ctx      context.Context
+	log      *slog.Logger
+	line     []byte
+	overflow bool
+	reported bool
+}
+
+func (l *touchTreeLog) Write(data []byte) (int, error) {
+	size := len(data)
+	for len(data) != 0 && !l.reported {
+		line, rest, complete := bytes.Cut(data, []byte{'\n'})
+		if len(l.line)+len(line) > 8192 {
+			l.overflow = true
+		}
+		if !l.overflow {
+			l.line = append(l.line, line...)
+		}
+		if complete {
+			if tree, ok := bytes.CutPrefix(l.line, []byte("ETHER_BDJ_TOUCH_TREE ")); ok && !l.overflow {
+				l.log.DebugContext(l.ctx, "BD-J touch component tree", "tree", string(tree))
+				l.reported = true
+			}
+			l.line = l.line[:0]
+			l.overflow = false
+		}
+		data = rest
+	}
+	return size, nil
 }

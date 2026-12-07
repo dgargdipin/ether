@@ -712,7 +712,8 @@ func (t *Thumbnails) generate(ctx context.Context, src core.TrickplaySource) {
 		delete(t.running, src.ReleaseID)
 		// Restart only after the canceled extraction has exited. Keep the waitgroup
 		// reservation across the handoff so Close cannot return before the restart.
-		if job.pending != nil && !t.closed && !t.disabled {
+		entry := t.entries[src.ReleaseID]
+		if job.pending != nil && !t.closed && !t.disabled && (entry == nil || !time.Now().Before(entry.retryAt)) {
 			next := *job.pending
 			jobCtx, cancel := context.WithCancel(t.ctx)
 			t.running[src.ReleaseID] = &thumbJob{cancel: cancel, source: next}

@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -12,11 +14,89 @@ const ArrIntegrationsEnv = "ETHER_ARR_INTEGRATIONS"
 
 // ArrIntegration supplies membership to one or more catalogue libraries.
 type ArrIntegration struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	Name   string `json:"name"`
-	URL    string `json:"url"`
-	APIKey string `json:"apiKey"`
+	ArrSyncSettings
+	ID       string `json:"id"`
+	Kind     string `json:"kind"`
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	APIKey   string `json:"apiKey"`
+	Disabled bool   `json:"disabled,omitempty"`
+	Mode     string `json:"mode,omitempty"`
+
+	HandleDownloads *bool             `json:"handleDownloads,omitempty"`
+	DownloadClient  ArrDownloadClient `json:"downloadClient,omitzero"`
+}
+
+// ArrSyncSettings are the live sync, local playback and add defaults for a connection.
+type ArrSyncSettings struct {
+	WebhookBaseURL   string `json:"webhookBaseUrl,omitempty"`
+	ArrPath          string `json:"arrPath,omitempty"`
+	EtherPath        string `json:"etherPath,omitempty"`
+	ArrMountPath     string `json:"arrMountPath,omitempty"`
+	EtherMountPath   string `json:"etherMountPath,omitempty"`
+	RootFolder       string `json:"rootFolder,omitempty"`
+	QualityProfileID int    `json:"qualityProfileId,omitempty"`
+	TagIDs           []int  `json:"tagIds,omitempty"`
+	Monitor          string `json:"monitor,omitempty"`
+	SeasonFolder     bool   `json:"seasonFolder,omitempty"`
+}
+
+func (a *ArrSyncSettings) normalizeTagIDs() {
+	if len(a.TagIDs) == 0 {
+		a.TagIDs = nil
+	}
+}
+
+func (a *ArrSyncSettings) normalize() error {
+	a.normalizeTagIDs()
+	a.WebhookBaseURL = strings.TrimRight(strings.TrimSpace(a.WebhookBaseURL), "/")
+	if a.WebhookBaseURL != "" {
+		u, err := url.Parse(a.WebhookBaseURL)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+			u.User != nil || u.ForceQuery || u.RawQuery != "" || strings.Contains(a.WebhookBaseURL, "#") {
+			return errors.New("Enter an HTTP or HTTPS Ether address for live updates")
+		}
+	}
+	if (a.ArrPath == "") != (a.EtherPath == "") || (a.EtherPath != "" && !filepath.IsAbs(a.EtherPath)) {
+		return errors.New("Enter both path mapping folders and use an absolute Ether path")
+	}
+	if (a.ArrMountPath == "") != (a.EtherMountPath == "") ||
+		(a.EtherMountPath != "" && (a.EtherPath == "" || !filepath.IsAbs(a.EtherMountPath))) {
+		return errors.New("Enter both mount mapping folders, with an absolute Ether mount path")
+	}
+	if a.Monitor != "" && !slices.Contains([]string{"all", "future", "missing", "existing", "firstSeason", "latestSeason", "none"}, a.Monitor) {
+		return errors.New("Choose a supported Sonarr monitoring option")
+	}
+	return nil
+}
+
+// ArrDownloadClient configures the import folder and how Servarr reaches Ether.
+type ArrDownloadClient struct {
+	EtherURL      string `json:"etherUrl"`
+	CompletedPath string `json:"completedPath"`
+	RemotePath    string `json:"remotePath,omitempty"`
+}
+
+func (a ArrIntegration) HandlesDownloads() bool {
+	return a.Mode == "full" && (a.HandleDownloads == nil || *a.HandleDownloads)
+}
+
+func (d *ArrDownloadClient) normalize(enabled bool) error {
+	d.EtherURL = strings.TrimRight(strings.TrimSpace(d.EtherURL), "/")
+	d.CompletedPath = strings.TrimSpace(d.CompletedPath)
+	d.RemotePath = strings.TrimSpace(d.RemotePath)
+	if !enabled {
+		return nil
+	}
+	u, err := url.Parse(d.EtherURL)
+	if d.EtherURL != "" && (err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.User != nil || u.ForceQuery || u.RawQuery != "" || strings.Contains(d.EtherURL, "#")) {
+		return errors.New("Enter the HTTP or HTTPS address the download client uses to reach Ether")
+	}
+	if d.CompletedPath != "" && (!filepath.IsAbs(d.CompletedPath) || filepath.Dir(filepath.Clean(d.CompletedPath)) == filepath.Clean(d.CompletedPath)) {
+		return errors.New("Use an absolute, dedicated completed folder for Ether")
+	}
+	return nil
 }
 
 func (a ArrIntegration) Brand() string {
@@ -57,15 +137,28 @@ func (a *ArrIntegration) Normalize() error {
 	if a.APIKey == "" || strings.IndexFunc(a.APIKey, func(c rune) bool { return c < 33 || c > 126 }) >= 0 || a.APIKey == "••••" {
 		return fmt.Errorf("Enter a valid %s API key", a.Brand())
 	}
-	return nil
+	if a.Mode == "" {
+		a.Mode = "readonly"
+	}
+	if a.Mode != "readonly" && a.Mode != "full" {
+		return errors.New("Choose Read only or Full integration")
+	}
+	if err := a.ArrSyncSettings.normalize(); err != nil {
+		return err
+	}
+	return a.DownloadClient.normalize(a.HandlesDownloads())
 }
 
-func (a ArrIntegration) ListURL() string {
+func (a ArrIntegration) Resource() string {
 	resource := "movie"
 	if a.Kind == "sonarr" {
 		resource = "series"
 	}
-	return a.URL + "/api/v3/" + resource
+	return resource
+}
+
+func (a ArrIntegration) ListURL() string {
+	return a.URL + "/api/v3/" + a.Resource()
 }
 
 func normalizeArrIntegrations(rows []ArrIntegration) error {

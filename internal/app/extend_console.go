@@ -91,7 +91,7 @@ func consolePages() []consolePage {
 			Route: "/collections", NavGroup: extend.NavGroupLibrary, InNav: true, Mobile: true,
 			Keywords: T("studio templates rows"),
 		}},
-		{id: "recommendations", label: T("Recommendations"), icon: "LayoutTemplate", order: 30, meta: extend.PageMeta{
+		{id: "recommendations", label: T("Home screens"), icon: "LayoutTemplate", order: 30, meta: extend.PageMeta{
 			Route: "/recommendations", NavGroup: extend.NavGroupLibrary, InNav: true,
 			Keywords: T("home rows pages designer layout personalized curated library recommended plex"),
 		}},
@@ -192,6 +192,7 @@ func consolePages() []consolePage {
 				section("opensubtitles", T("OpenSubtitles"), T("subtitles")),
 				section("subdl", T("SubDL"), T("subtitles")),
 				section("subsource", T("SubSource"), T("subtitles")),
+				section("remuxdb", T("RemuxDB"), T("remuxdb tracks audio subtitles versions")),
 			},
 		}},
 		{id: "plugins", label: T("Plugins"), icon: "Puzzle", order: 30, meta: extend.PageMeta{
@@ -368,6 +369,14 @@ func consoleIntegrations() []extend.Descriptor {
 				Tab: "introdb", ConfigKey: "markers", Endpoint: "markers", Test: "introdb",
 				Flag: "theIntroDb", ReadyField: "apiKey", PublicFallback: true,
 				Adds: []extend.Text{T("Skip buttons")},
+			}},
+		{id: "remuxdb", label: T("RemuxDB"), order: 30,
+			hint: T("Fills in real video, audio and subtitle tracks before Play, sending only the IMDb ID (with season and episode) and a random ID per start."),
+			meta: extend.IntegrationMeta{
+				Category: "playback-extras", Logo: "remuxdb", Connect: "fields",
+				Tab: "remuxdb", ConfigKey: "remuxdb", Endpoint: "remuxdb",
+				Flag: "enabled", PublicFallback: true,
+				Adds: []extend.Text{extend.T("Track details")},
 			}},
 		{id: "llm", label: T("Language model"), order: 10,
 			hint: T("Describe-it collections, themed Home rows, natural-language search and recaps."),

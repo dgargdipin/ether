@@ -131,12 +131,6 @@ type HomeRowLayoutGate interface {
 	HomeRowEnabled(context.Context, *User, HubContext, string) bool
 }
 
-// SavedHomePageReporter reports whether the owner has saved a Home page layout,
-// which frontends then apply across pinned libraries as one page.
-type SavedHomePageReporter interface {
-	HasSavedHomePage() bool
-}
-
 // HomeRowBudgetSource reports the effective Home row budget for a viewer and context.
 type HomeRowBudgetSource interface {
 	HomeRowBudget(context.Context, *User, HubContext) int

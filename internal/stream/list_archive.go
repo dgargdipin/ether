@@ -28,6 +28,18 @@ const (
 	archiveListMaxMembers = 4096
 )
 
+// archiveListParallelVolumes parses a RAR set's volumes concurrently when
+// listing members. The serial scan stays reachable (tests compare the two).
+var archiveListParallelVolumes = true
+
+// archiveListParallelCeilingFactor caps the bytes a parallel scan reads in
+// total at this multiple of the budget left when it starts. Volumes reading
+// together each count against their own copy of the budget, so without it a
+// hostile set could make the scan read volumes x budget. When the cap is hit
+// the parallel attempt is dropped and the serial scan runs once instead, so the
+// listing is the serial one and at most (factor + 1) x budget is read.
+const archiveListParallelCeilingFactor = 2
+
 var errArchiveListBudget = errors.New("stream: archive member listing byte budget exceeded")
 
 type archiveListCacheEntry struct {
@@ -35,6 +47,9 @@ type archiveListCacheEntry struct {
 	expiresAt time.Time
 	lastUsed  time.Time
 }
+
+// An archive scan owns its canceled segment flights until they exit.
+type archiveListWorkKey struct{}
 
 type archiveListFlight struct {
 	done    chan struct{}
@@ -45,13 +60,25 @@ type archiveListFlight struct {
 type budgetReaderAt struct {
 	r         io.ReaderAt
 	remaining *atomic.Int64
+	// speculative limits header reads across all parallel attempts in one listing.
+	speculative *atomic.Int64
+	ctx         context.Context
+	trip        func()
 }
 
 func (b budgetReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	if b.ctx != nil && b.ctx.Err() != nil {
+		return 0, b.ctx.Err()
+	}
 	if b.remaining.Add(-int64(len(p))) < 0 {
+		return 0, errArchiveListBudget
+	}
+	if b.speculative != nil && b.speculative.Add(-int64(len(p))) < 0 {
+		b.speculative.Add(int64(len(p)))
+		b.trip()
 		return 0, errArchiveListBudget
 	}
 	return b.r.ReadAt(p, off)
@@ -216,6 +243,7 @@ func (e *Engine) scanArchiveMembers(ctx context.Context, nzbData []byte) (map[in
 	listCtx, cancel := context.WithTimeout(ctx, archiveListTimeout)
 	defer cancel()
 	listCtx = core.WithStreamKey(listCtx, rel)
+	listCtx = context.WithValue(listCtx, archiveListWorkKey{}, true)
 
 	b := &builder{e: e, rel: rel, prio: core.PriorityLive}
 	var remaining atomic.Int64
@@ -223,6 +251,8 @@ func (e *Engine) scanArchiveMembers(ctx context.Context, nzbData []byte) (map[in
 	wrap := func(r io.ReaderAt) io.ReaderAt {
 		return budgetReaderAt{r: r, remaining: &remaining}
 	}
+	b.budget = &remaining
+	b.rarSpeculativeLeft = archiveListParallelCeilingFactor * archiveListMaxBytes
 
 	out := make(map[int][]core.ReleaseMember)
 	for _, s := range sets {
@@ -279,6 +309,28 @@ func (b *builder) listRARSetMembers(ctx context.Context, vols []*postedFile, wra
 	}
 
 	limit := min(len(vols), archiveListMaxRARVols)
+	var parsed []*archive.RARVolume
+	if archiveListParallelVolumes {
+		parsed = b.readRARVolumesParallel(ctx, vols[:limit], wrap)
+	} else {
+		parsed = b.readRARVolumesSerial(ctx, vols[:limit], wrap)
+	}
+	if len(parsed) == 0 {
+		return nil
+	}
+	b.keepArchiveScan(vols, parsed)
+	if members, err := archive.ComposeRAR(parsed); err == nil {
+		return membersToReleaseMembers(members)
+	}
+	// Partial scan of a large multi-volume archive (stopped by volume or byte
+	// budget): return deduplicated non-directory members seen in scanned volumes.
+	return partialRARMembers(parsed)
+}
+
+// readRARVolumesSerial is the original scan: volume heads are prefetched in
+// parallel, but each volume's headers are read one volume after another.
+func (b *builder) readRARVolumesSerial(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) []*archive.RARVolume {
+	limit := len(vols)
 	// Fetch heads concurrently, but consume them in volume order. A later
 	// fetch failure must leave the already parsed prefix available.
 	heads := make([]chan error, limit-1)
@@ -324,16 +376,111 @@ scan:
 		}
 		parsed = append(parsed, v)
 	}
-	if len(parsed) == 0 {
+	return parsed
+}
+
+// readRARVolumesParallel parses every volume's headers concurrently (bounded by
+// OpenParallel) and keeps the longest prefix of volumes that parsed, exactly the
+// result of the serial scan: a failed volume k ends the prefix at k.
+//
+// Header bytes: every volume reads against its own copy of the budget left when
+// the scan started, and the bytes it read are then charged to the shared budget
+// in volume order. A volume is accepted only while the running total stays
+// within that budget. The boundary volume is replayed with the exact
+// remaining budget if the serial scanner would have stopped earlier.
+//
+// Failure: when volume k fails, the volumes after it are cancelled, as the
+// serial scan cancelled its head prefetch. A volume's error is recorded in its
+// slot and not returned, so a later failure never discards the prefix before it.
+func (b *builder) readRARVolumesParallel(ctx context.Context, vols []*postedFile, wrap func(io.ReaderAt) io.ReaderAt) []*archive.RARVolume {
+	if b.budget == nil || len(vols) == 1 {
+		return b.readRARVolumesSerial(ctx, vols, wrap)
+	}
+	start := b.budget.Load()
+	ceiling := min(archiveListParallelCeilingFactor*start, b.rarSpeculativeLeft)
+	if ceiling <= 0 {
+		return b.readRARVolumesSerial(ctx, vols, wrap)
+	}
+	var speculative atomic.Int64
+	speculative.Store(ceiling)
+	var tripped atomic.Bool
+	slots := make([]*archive.RARVolume, len(vols))
+	used := make([]int64, len(vols))
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
+	ctxs := make([]context.Context, len(vols))
+	cancels := make([]context.CancelFunc, len(vols))
+	for k := range vols {
+		ctxs[k], cancels[k] = context.WithCancel(attemptCtx)
+	}
+	defer func() {
+		for _, c := range cancels {
+			c()
+		}
+	}()
+	trip := func() {
+		tripped.Store(true)
+		cancelAttempt()
+	}
+	fail := func(k int) {
+		for j := k + 1; j < len(vols); j++ {
+			cancels[j]()
+		}
+	}
+	_ = b.parallel(attemptCtx, len(vols), func(_ context.Context, k int) error {
+		vctx := ctxs[k]
+		if vctx.Err() != nil {
+			return nil
+		}
+		if k > 0 {
+			// Learns the volume's size from its first article, as the serial
+			// scan's head prefetch does.
+			if _, err := b.e.segment(vctx, b.rel, vols[k], 0, b.prio, b.fo); err != nil {
+				fail(k)
+				return nil
+			}
+		}
+		if vctx.Err() != nil {
+			return nil
+		}
+		var left atomic.Int64
+		left.Store(start)
+		r := budgetReaderAt{r: b.reader(vctx, vols[k]), remaining: &left, speculative: &speculative, ctx: vctx, trip: trip}
+		v, err := archive.ReadRARVolume(r, vols[k].Size(), b.rarOptionsFor(vctx, vols[k], archiveListMaxMembers))
+		used[k] = start - left.Load()
+		if err != nil {
+			fail(k)
+			return nil
+		}
+		slots[k] = v
 		return nil
+	})
+	// b.parallel has returned: every volume goroutine is joined.
+	b.rarParallelBytes = ceiling - speculative.Load()
+	b.rarSpeculativeLeft -= b.rarParallelBytes
+	if tripped.Load() && ctx.Err() == nil {
+		b.rarFellBack = true
+		return b.readRARVolumesSerial(ctx, vols, wrap)
 	}
-	b.keepArchiveScan(vols, parsed)
-	if members, err := archive.ComposeRAR(parsed); err == nil {
-		return membersToReleaseMembers(members)
+	parsed := make([]*archive.RARVolume, 0, len(vols))
+	for k, v := range slots {
+		left := b.budget.Load()
+		if used[k] > left && left != start {
+			if ctx.Err() != nil {
+				break
+			}
+			// The serial parser would hit its budget at an earlier read.
+			// Replay from this volume with the exact remaining budget so
+			// both the result and the charge match the serial scan.
+			return append(parsed, b.readRARVolumesSerial(ctx, vols[k:], wrap)...)
+		}
+		b.budget.Add(-used[k])
+		if v == nil {
+			break
+		}
+		parsed = append(parsed, v)
 	}
-	// Partial scan of a large multi-volume archive (stopped by volume or byte
-	// budget): return deduplicated non-directory members seen in scanned volumes.
-	return partialRARMembers(parsed)
+	return parsed
 }
 
 // keepArchiveScan hands the headers a listing has just parsed to the open path

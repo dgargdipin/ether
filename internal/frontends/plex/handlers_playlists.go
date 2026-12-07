@@ -125,6 +125,9 @@ func (s *Server) expandKey(ctx context.Context, pr *Request, k frontend.RatingKe
 	}, Grandchildren: func(ctx context.Context, key frontend.RatingKey) ([]frontend.Title, error) {
 		return s.metadataGrandchildren(ctx, pr, key)
 	}})
+	if k.Kind() == frontend.KindShow || k.Kind() == frontend.KindSeason {
+		ctx = s.exp().NoProviderWait(ctx)
+	}
 	return selection.Expand(ctx, pr.User, k)
 }
 

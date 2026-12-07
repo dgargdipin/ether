@@ -1,6 +1,8 @@
 import { DashboardPanel } from "@braedonsaunders/appkit-dashboard/primitives";
-import { Badge } from "@braedonsaunders/appkit-ui";
-import { Clock3, Sparkles, Clapperboard } from "lucide-react";
+import { Badge, Button } from "@braedonsaunders/appkit-ui";
+import { Clock3, Sparkles, Clapperboard, Shield, X } from "lucide-react";
+import { useState } from "react";
+import { Link } from "react-router-dom";
 import { Artwork } from "../../components/Artwork";
 import { HourStrip, DivergingBars, Meter } from "../../components/charts";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
@@ -12,6 +14,64 @@ import { formatNumber, formatPercent } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import { affinityLabel, extractTopPicks } from "./TasteView";
 import { Kpi } from "../../components/Kpi";
+
+function KidSafetyChecklist({ viewer }: { viewer: ViewerDetail }) {
+  const storageKey = `ether.viewer.${viewer.id}.kid-safety-dismissed`;
+  const [dismissed, setDismissed] = useState(() => {
+    try {
+      return localStorage.getItem(storageKey) === "1";
+    } catch {
+      return false;
+    }
+  });
+  if (viewer.isOwner || viewer.ageLimit || dismissed) return null;
+  const limitsHref = `/viewers/${viewer.id}/limits`;
+  const dismiss = () => {
+    setDismissed(true);
+    try {
+      localStorage.setItem(storageKey, "1");
+    } catch {
+      // Dismiss for this visit when storage is unavailable.
+    }
+  };
+  return (
+    <DashboardPanel title={t("Make this account kid-safe")} icon={<Shield size={16} />}>
+      <div className="flex items-start justify-between gap-3">
+        <p className="text-sm text-fg-muted">{t("This viewer has no content rating limit.")}</p>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-7"
+          aria-label={t("Dismiss")}
+          onClick={dismiss}
+        >
+          <X size={15} />
+        </Button>
+      </div>
+      <ol className="mt-2 list-decimal space-y-1.5 ps-5 text-sm">
+        <li>
+          <Link className="text-primary hover:underline" to={limitsHref}>
+            {t("Set a content rating limit")}
+          </Link>
+        </li>
+        <li>
+          <Link className="text-primary hover:underline" to={limitsHref}>
+            {t("Choose which libraries they can open")}
+          </Link>
+        </li>
+        <li>
+          <Link
+            className="text-primary hover:underline"
+            to={`/recommendations?page=${PAGE_HOME}&editing=${viewer.id}`}
+          >
+            {t("Shape their Home page")}
+          </Link>
+        </li>
+      </ol>
+    </DashboardPanel>
+  );
+}
 
 export function ViewerDashboard({
   viewer,
@@ -32,6 +92,7 @@ export function ViewerDashboard({
   const picks = extractTopPicks(home.data, 6).map((pick) => pick.item);
   return (
     <div aria-label={t("Viewer dashboard")} className="flex flex-col gap-4">
+      <KidSafetyChecklist key={viewer.id} viewer={viewer} />
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         {[
           [t("Plays in 30 days"), formatNumber(viewer.plays30d)],

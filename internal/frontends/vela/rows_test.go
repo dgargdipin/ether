@@ -376,7 +376,7 @@ func TestVelaFeaturedBackfillBatchesShelves(t *testing.T) {
 	excluded := []string{ids.RatingKeyGUID(frontend.MovieKey(2)), ids.RatingKeyGUID(frontend.MovieKey(103))}
 	shelves := make([]object, 0, 2)
 	for _, id := range []string{"0", "1"} {
-		row, err := i.rowPage(r, viewer, id, 0, defaultRowItemLimit)
+		row, err := i.rowPage(r, viewer, id, 0, DefaultRowItemLimit)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -386,7 +386,7 @@ func TestVelaFeaturedBackfillBatchesShelves(t *testing.T) {
 		}
 		shelves = append(shelves, shelf)
 	}
-	for _, err := range i.backfillShelves(r, viewer, "token", shelves, defaultRowItemLimit) {
+	for _, err := range i.backfillShelves(r, viewer, "token", shelves, DefaultRowItemLimit) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -395,12 +395,12 @@ func TestVelaFeaturedBackfillBatchesShelves(t *testing.T) {
 		t.Fatalf("expected one batch for both shelves, got %v", source.batches)
 	}
 	for n, q := range source.batches[0] {
-		if q.Offset != defaultRowItemLimit || q.Limit != 1 || q.ID != strconv.Itoa(n) {
+		if q.Offset != DefaultRowItemLimit || q.Limit != 1 || q.ID != strconv.Itoa(n) {
 			t.Fatalf("unexpected backfill request: %+v", q)
 		}
 		items := shelves[n]["items"].([]object)
 		cursor, err := i.readRowToken(r, viewer, shelves[n]["nextCursor"].(string))
-		if len(items) != defaultRowItemLimit || err != nil || cursor.Offset != defaultRowItemLimit+1 ||
+		if len(items) != DefaultRowItemLimit || err != nil || cursor.Offset != DefaultRowItemLimit+1 ||
 			items[len(items)-1]["receiptToken"] != "receipt-20" {
 			t.Fatalf("shelf %d lost its receipt or source offset: %v %v", n, cursor, err)
 		}

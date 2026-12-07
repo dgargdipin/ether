@@ -1,0 +1,59 @@
+package frontend
+
+import "net/http"
+
+// TrackEncodedResponse meters the media response against its source playback ID.
+func TrackEncodedResponse(w http.ResponseWriter, r *http.Request, playback Playback, playID string) (http.ResponseWriter, func()) {
+	if r.Method == http.MethodGet && playID != "" {
+		if tracker, ok := playback.(interface {
+			TrackEncodedDelivery(string) (func(int), func())
+		}); ok {
+			record, finish := tracker.TrackEncodedDelivery(playID)
+			return MeterMediaResponse(w, record), finish
+		}
+	}
+	return w, func() {}
+}
+
+// MeterMediaResponse observes the bytes written in a successful media response.
+func MeterMediaResponse(w http.ResponseWriter, record func(int)) http.ResponseWriter {
+	return &mediaDeliveryWriter{ResponseWriter: w, record: record}
+}
+
+// mediaDeliveryWriter counts media accepted by the HTTP response,
+// excluding error bodies and redirects. Unwrap preserves response control
+// (including flush and write deadlines) for streaming encoders.
+type mediaDeliveryWriter struct {
+	http.ResponseWriter
+	record func(int)
+	status int
+}
+
+func (w *mediaDeliveryWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *mediaDeliveryWriter) Flush() { _ = w.FlushError() }
+
+func (w *mediaDeliveryWriter) FlushError() error {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *mediaDeliveryWriter) WriteHeader(status int) {
+	if w.status == 0 && status >= 200 {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *mediaDeliveryWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(p)
+	if n > 0 && (w.status == http.StatusOK || w.status == http.StatusPartialContent) {
+		w.record(n)
+	}
+	return n, err
+}

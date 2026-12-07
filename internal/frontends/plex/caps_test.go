@@ -336,8 +336,8 @@ func TestAndroidMobileClientRuleOverridesDefault1080pCap(t *testing.T) {
 		t.Fatalf("default Android mobile caps = %+v, want MaxHeight=1080 HDR10=false", base)
 	}
 	prof := resolver.SelectProfile(q, base, nil)
-	if prof.MaxHeight != 2160 || !prof.AllowHDR {
-		t.Fatalf("default Android mobile source profile = %+v, want configured 4K HDR profile", prof)
+	if prof.MaxHeight != 1080 || prof.ConfiguredMaxHeight != 2160 || !prof.AllowHDR {
+		t.Fatalf("default Android mobile source profile = %+v, want 4K HDR profile capped at 1080p", prof)
 	}
 
 	// Rule assigning 4K profile to Plex for Android (Mobile) lifts ceiling to 2160p + HDR10.
@@ -394,7 +394,7 @@ func TestRemote4KProfileClearsDefault8MbpsRemoteBitrateCap(t *testing.T) {
 	}
 }
 
-func TestCapabilityOverrideChangesRegistryAndYieldsToProfile(t *testing.T) {
+func TestCapabilityOverrideChangesRegistryAndDeviceEditsWin(t *testing.T) {
 	pr := &Request{Product: "Plex for Apple TV", Platform: "tvOS", Device: "Apple TV"}
 	base := pr.ClientCaps(0)
 	if !base.SupportsVideo("hevc") || !base.DolbyVision || base.MaxHeight != 2160 || len(base.DVProfiles) != 0 {
@@ -413,8 +413,8 @@ func TestCapabilityOverrideChangesRegistryAndYieldsToProfile(t *testing.T) {
 	}
 	pr.ProfileExtra = "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=hevc&audioCodec=aac)"
 	runtime := pr.ClientCapsWith(0, []core.ClientCapabilityOverride{{ID: "apple-tv", VideoCodecs: []string{"h264"}}})
-	if !runtime.SupportsVideo("h264") || !runtime.SupportsVideo("hevc") {
-		t.Fatalf("profile extra should add hevc on top of the override: %+v", runtime)
+	if !runtime.SupportsVideo("h264") || runtime.SupportsVideo("hevc") {
+		t.Fatalf("registry device edit should take precedence: %+v", runtime)
 	}
 	forced := pr.ClientCapsWith(0, []core.ClientCapabilityOverride{{ID: "apple-tv", Force: true, VideoCodecs: []string{"h264"}}})
 	if forced.SupportsVideo("hevc") || !forced.SupportsVideo("h264") || !forced.ForcedOverrideApplied {
@@ -466,5 +466,34 @@ func TestCapabilityOverrideMatchesDeviceName(t *testing.T) {
 	forced := pr.ClientCapsWith(0, byName)
 	if forced.MaxHeight != 2160 || !forced.ForcedOverrideApplied || !slices.Equal(forced.DVProfiles, []int{5, 7, 8}) {
 		t.Fatalf("forced DeviceName override did not apply: %+v", forced)
+	}
+}
+
+func TestAndroidMobileDecoderDeclarations(t *testing.T) {
+	const direct = "add-direct-play-profile(type=videoProfile&container=mkv&videoCodec=hevc)"
+	const level = "+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.level&value="
+	const height = "+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.height&value="
+	const hdr = "+add-limitation(scope=videoCodec&scopeName=hevc&type=match&name=video.colorTrc&list=smpte2084)"
+	for _, tc := range []struct {
+		name, extra, legacy string
+		height              int
+		hdr                 bool
+	}{
+		{"registry fallback", "", "", 1080, false},
+		{"HLS target alone", "add-transcode-target(type=videoProfile&protocol=hls&videoCodec=hevc)", "", 1080, false},
+		{"unbounded direct play", direct, "", 2160, false},
+		{"UHD level", direct + level + "153)", "", 2160, false},
+		{"HD level", direct + level + "120)", "", 1080, false},
+		{"HD height", direct + level + "153)" + height + "720)", "", 720, false},
+		{"reported HDR", direct + hdr, "", 2160, true},
+		{"legacy decoder", "", "videoDecoders=h264{resolution:1080},h265{level:153}", 2160, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr := &Request{Product: "Plex for Android (Mobile)", Platform: "Android", ProfileName: "Android", ProfileExtra: tc.extra, ClientCapabilities: tc.legacy}
+			got := pr.ClientCaps(0)
+			if got.MaxHeight != tc.height || got.HDR10 != tc.hdr {
+				t.Fatalf("height = %d, HDR = %t", got.MaxHeight, got.HDR10)
+			}
+		})
 	}
 }

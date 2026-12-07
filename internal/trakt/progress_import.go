@@ -441,9 +441,21 @@ func (imp *progressImport) fetchSection(ctx context.Context, section progressSec
 		if section.playback && total >= 0 && count > total || len(batch) == 0 && page < last {
 			return progressSnapshot{}, errors.New("trakt: progress snapshot changed during pagination")
 		}
-		if len(batch) == 0 || last > 0 && page >= last || last == 0 && (len(batch) < progressPageSize || count == total) {
+		// History counts are advisory. Read through a short or empty final
+		// page before treating the plays actually returned as authoritative.
+		complete := len(batch) < progressPageSize && page >= last
+		if section.playback {
+			complete = len(batch) == 0 || last > 0 && page >= last ||
+				last == 0 && (len(batch) < progressPageSize || count == total)
+		}
+		if complete {
 			if total >= 0 && count != total {
-				return progressSnapshot{}, errors.New("trakt: progress snapshot changed during pagination")
+				if section.playback {
+					return progressSnapshot{}, errors.New("trakt: progress snapshot changed during pagination")
+				}
+				imp.client.log.DebugContext(ctx, "trakt history item count differs from pagination header",
+					"user", imp.userID, "section", section.path(), "count", count,
+					"reported_count", total, "reported_count_delta", total-count, "page", page, "reported_pages", last)
 			}
 			snapshot.full, snapshot.total = true, count
 			break

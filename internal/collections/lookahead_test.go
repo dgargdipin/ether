@@ -27,11 +27,11 @@ func TestLookAheadsListEnabledUpcomingCollections(t *testing.T) {
 	off := spec("Switched off", "movie", catalogSource())
 	off.ReleaseMode = "mixed"
 	off.LookaheadDays = 30
-	off.Enabled = false
+	off.BrowseInApps = false
 	if _, err := e.svc.CreateSpec(e.ctx, off); err != nil {
 		t.Fatal(err)
 	}
-	got, err := e.svc.LookAheads(e.ctx)
+	got, err := e.svc.LookAheads(e.ctx, time.Unix(0, 0), time.Now().AddDate(0, 1, 0), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,6 +45,11 @@ func TestLookAheadsListEnabledUpcomingCollections(t *testing.T) {
 	if len(got[0].Members) == 0 || len(got[0].Members) != page.Total {
 		t.Fatalf("members %v, collection lists %d", got[0].Members, page.Total)
 	}
+	seeds, err := e.svc.LookAheads(e.ctx, time.Unix(1, 0), time.Unix(2, 0), 1)
+	if err != nil || len(seeds) != 1 || len(seeds[0].Members) != 1 {
+		t.Fatalf("bounded taste sample outside the date range: %v, %v", seeds, err)
+	}
+
 }
 
 func TestTitleDetailInspectsUnreleasedTitlesForTheOwner(t *testing.T) {

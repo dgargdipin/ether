@@ -8,6 +8,60 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// WithPluginCatalogues restricts the plugin policy to the chosen attached
+// catalogue IDs. A container belongs to the sources of its descendants.
+func (f *Filter) WithPluginCatalogues(field string, sources []string) *Filter {
+	out := &Filter{}
+	if f != nil {
+		*out = *f
+	}
+	out.pluginCatalogueSQL = "(1=0 AND (%s))"
+	out.pluginCatalogueArgs = nil
+	if len(sources) == 0 {
+		return out
+	}
+	out.pluginCatalogueSQL = `EXISTS (
+		WITH RECURSIVE descendants(item_ref, depth) AS (
+			SELECT i.item_ref, 0
+			UNION ALL
+			SELECT child.item_ref, descendants.depth+1
+			FROM descendants JOIN plugin_items child ON child.parent_ref=descendants.item_ref
+			WHERE child.library_id=i.library_id AND descendants.depth<4
+		)
+		SELECT 1 FROM descendants
+		JOIN plugin_items i ON i.item_ref=descendants.item_ref
+		WHERE EXISTS (
+			SELECT 1 FROM plugin_item_fields source_field
+			WHERE source_field.item_ref=i.item_ref AND source_field.field=?
+			AND source_field.v_text IN (` + strings.Repeat("?,", len(sources)-1) + `?)
+		) AND (%s)
+	)`
+	out.pluginCatalogueArgs = make([]any, 1, len(sources)+1)
+	out.pluginCatalogueArgs[0] = field
+	for _, source := range sources {
+		out.pluginCatalogueArgs = append(out.pluginCatalogueArgs, source)
+	}
+	return out
+}
+
+// ForPluginCataloguePreview counts only items in the library's source pool.
+func (f *Filter) ForPluginCataloguePreview() *Filter {
+	if f == nil || f.pluginCatalogueSQL == "" {
+		return f
+	}
+	out := *f
+	out.pluginCataloguePreview = true
+	return &out
+}
+
+// PluginCatalogueScope returns the selected source pool without applying rules.
+func (f *Filter) PluginCatalogueScope() (string, []any) {
+	if f == nil || f.pluginCatalogueSQL == "" {
+		return "1=1", nil
+	}
+	return fmt.Sprintf(f.pluginCatalogueSQL, "1=1"), f.pluginCatalogueArgs
+}
+
 // PluginSQLHidden compiles the same ordered policy against plugin_items AS i.
 // fields maps the rule vocabulary onto declared, indexed plugin field keys.
 func (f *Filter) PluginSQLHidden(typ core.MediaType, fields map[string]string) (string, []any) {
@@ -22,7 +76,17 @@ func (f *Filter) PluginSQLHiddenForViewer(typ core.MediaType, fields map[string]
 	}
 	bound := f.bindPluginViewer(viewerID)
 	q, args := bound.SQLHiddenForType(typ)
-	return pluginSQL(q, typ, fields), args
+	q = pluginSQL(q, typ, fields)
+	if f.pluginCatalogueSQL != "" {
+		q = "NOT (" + fmt.Sprintf(f.pluginCatalogueSQL, "NOT ("+q+")") + ")"
+		args = append(append([]any{}, f.pluginCatalogueArgs...), args...)
+		if f.pluginCataloguePreview {
+			scope, scopeArgs := f.PluginCatalogueScope()
+			q = "(" + q + ") AND (" + scope + ")"
+			args = append(args, scopeArgs...)
+		}
+	}
+	return q, args
 }
 
 // PluginSQLShownForViewer compiles the visible predicate against plugin_items AS i,
@@ -34,7 +98,12 @@ func (f *Filter) PluginSQLShownForViewer(typ core.MediaType, fields map[string]s
 	}
 	bound := f.bindPluginViewer(viewerID)
 	q, args := bound.SQLShownForType(typ)
-	return pluginSQL(q, typ, fields), args
+	q = pluginSQL(q, typ, fields)
+	if f.pluginCatalogueSQL != "" {
+		q = fmt.Sprintf(f.pluginCatalogueSQL, q)
+		args = append(append([]any{}, f.pluginCatalogueArgs...), args...)
+	}
+	return q, args
 }
 
 // HasPositiveViewerFilter reports whether f is a single allow-rule filter whose

@@ -449,6 +449,19 @@ func (s *usenetObservedSource) ReadAtContext(ctx context.Context, p []byte, off 
 	return n, err
 }
 
+func (s *usenetObservedSource) ReadAtProvisional(ctx context.Context, p []byte, off int64) (int, func(context.Context) ([]byte, error), error) {
+	pr, ok := s.MediaSource.(core.ProvisionalReaderAt)
+	if !ok {
+		n, err := s.ReadAtContext(ctx, p, off)
+		return n, nil, err
+	}
+	n, confirm, err := pr.ReadAtProvisional(ctx, p, off)
+	if err != nil {
+		s.record(err)
+	}
+	return n, confirm, err
+}
+
 func (s *usenetObservedSource) ReadMetadataAtContext(ctx context.Context, p []byte, off int64) (int, error) {
 	var (
 		n   int
@@ -605,6 +618,7 @@ func (s *usenetObservedArchiveSource) ArchiveVolumes() ([]core.MediaSource, stri
 // usenetPlaybackFailed reports whether src names a Usenet NZB whose cached
 // verdict records a permanent playback failure.
 func (r *KindResolver) usenetPlaybackFailed(src core.PlayableSource) bool {
+	src = kindstream.NormalizeNZBSource(src)
 	if r == nil || src.Release == nil {
 		return false
 	}

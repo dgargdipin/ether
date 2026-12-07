@@ -49,6 +49,7 @@ var sectionScopes = map[string]Scope{
 	"llm":            Shared,
 	"updates":        Shared, // incl. maxDrain: every node drains the same way
 	"markers":        Shared,
+	"remuxdb":        Shared,
 	"personalize":    Shared,
 	"clients":        Shared,
 	"setupComplete":  Shared,
@@ -92,6 +93,7 @@ var mixedSections = map[string]map[string]Scope{
 		"internalAddress": Local,
 	},
 	"plex": {
+		"lanViewerId":                Shared,
 		"fileCheckTimeout":           Shared,
 		"compatibilityVersion":       Shared,
 		"latestCompatibilityVersion": Shared,
@@ -216,6 +218,9 @@ var mixedSections = map[string]map[string]Scope{
 		"minIdle":       Shared,
 		"loadMode":      Shared,
 		"releaseHealth": Shared,
+		// Whether unchecked article bytes may leave early is the owner's
+		// delivery policy, not a property of the node.
+		"serveArticlePrefix": Shared,
 		// How many articles a stream fetches at once follows this node's
 		// network.
 		"readAheadParallel":    Local,

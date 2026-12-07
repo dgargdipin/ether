@@ -404,6 +404,7 @@ func TestVelaLibraryCollectionsAndBrowseFilter(t *testing.T) {
 	col2 := core.Collection{Key: core.SmartKey(20), Type: core.TypeMovie, Title: "90s Classics", Summary: "Smart.", ChildCount: 5}
 
 	var gotCollectionKey core.RatingKey
+	var gotSort frontend.SortOrder
 	exp := frontendtest.Experience{
 		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
 			return views, nil
@@ -424,7 +425,7 @@ func TestVelaLibraryCollectionsAndBrowseFilter(t *testing.T) {
 			if id != "23" {
 				t.Fatalf("unexpected library %s", id)
 			}
-			gotCollectionKey = q.CollectionKey
+			gotCollectionKey, gotSort = q.CollectionKey, q.Sort
 			return frontend.Page{Items: []frontend.Title{{Key: core.MovieKey(1), Title: "Dune"}}}, nil
 		},
 	}
@@ -505,9 +506,12 @@ func TestVelaLibraryCollectionsAndBrowseFilter(t *testing.T) {
 	for _, key := range []core.RatingKey{col1.Key, col2.Key} {
 		gotCollectionKey = 0
 		code, browse := doGET("/vela/v0/libraries/23/items?collectionId=" + ids.RatingKeyGUID(key))
-		if code != 200 || gotCollectionKey != key || len(browse["items"].([]any)) != 1 {
+		if code != 200 || gotCollectionKey != key || gotSort != "" || len(browse["items"].([]any)) != 1 {
 			t.Fatalf("browse collection %v failed: code=%d gotKey=%v body=%v", key, code, gotCollectionKey, browse)
 		}
+	}
+	if code, _ := doGET("/vela/v0/libraries/23/items?collectionId=" + ids.RatingKeyGUID(col1.Key) + "&sort=title"); code != 200 || gotSort != frontend.SortTitle {
+		t.Fatalf("explicit collection sort override: status=%d sort=%q", code, gotSort)
 	}
 	// Non-collection GUID and plugin library collectionId return 400.
 	if code, _ := doGET("/vela/v0/libraries/23/items?collectionId=" + ids.RatingKeyGUID(core.MovieKey(1))); code != 400 {

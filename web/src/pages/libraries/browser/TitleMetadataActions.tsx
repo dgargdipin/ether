@@ -1,5 +1,13 @@
 import { Badge, Button, Input, Popover, Select, toast } from "@braedonsaunders/appkit-ui";
-import { ArrowUpRight, Ellipsis, ListOrdered, Pencil, RefreshCw, Search } from "lucide-react";
+import {
+  ArrowUpRight,
+  Ellipsis,
+  ListOrdered,
+  Pencil,
+  RefreshCw,
+  Search,
+  Upload,
+} from "lucide-react";
 import { useId, useState, type FormEvent } from "react";
 import { Artwork } from "../../../components/Artwork";
 import { Drawer } from "../../../components/Drawer";
@@ -9,23 +17,28 @@ import { useAsync } from "../../../lib/hooks";
 import { metadataSources, supportsMetadata } from "../../../lib/metadataSources";
 import type { TitleCard, TitleDetail } from "../../../lib/contract";
 
+import type { ArrTitle } from "./arrTitle";
 import { CreateTitleDrawer, type AttachedSource, type ManualTitleSeed } from "./CreateTitleDrawer";
 
 type MatchCandidate = TitleCard & { source: string; providerId: string };
 
 export function TitleMetadataActions({
   title,
+  arr,
   onRefresh,
   onEpisodeOrder,
+  onAddNzb,
   onEdit,
   manualSeed,
   onMatch,
 }: {
   title: TitleDetail;
+  arr?: ArrTitle;
   onRefresh: () => Promise<unknown>;
   onEdit: () => void;
   manualSeed?: ManualTitleSeed;
   onEpisodeOrder?: () => void;
+  onAddNzb?: () => void;
   onMatch: (key: string) => void;
 }) {
   const [create, setCreate] = useState<ManualTitleSeed>();
@@ -101,6 +114,37 @@ export function TitleMetadataActions({
             <Search size={15} />
             {t("Fix match")}
           </Button>
+          {onAddNzb ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="justify-start"
+              onClick={() => {
+                setMenuOpen(false);
+                onAddNzb();
+              }}
+            >
+              <Upload size={15} />
+              {t("Add NZB")}
+            </Button>
+          ) : null}
+          {arr?.facts
+            .filter((fact) => fact.canAdd)
+            .map((fact) => (
+              <Button
+                key={fact.connection}
+                variant="ghost"
+                size="sm"
+                className="justify-start"
+                disabled={arr.busy}
+                onClick={async () => {
+                  setMenuOpen(false);
+                  if (await arr.apply(fact.connection)) await onRefresh();
+                }}
+              >
+                {fact.kind === "radarr" ? t("Add to Radarr") : t("Add to Sonarr")} · {fact.name}
+              </Button>
+            ))}
           {onEpisodeOrder ? (
             <Button
               variant="ghost"

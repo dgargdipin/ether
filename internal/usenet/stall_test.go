@@ -10,6 +10,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -47,35 +48,39 @@ func TestStalledBodyBackfillsAndTripsBreaker(t *testing.T) {
 }
 
 func TestIdleDeadlineRenewsWithProgress(t *testing.T) {
-	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
-	c := &idleReadConn{Conn: a, idle: 80 * time.Millisecond}
-	c.SetDeadline(time.Now().Add(2 * time.Second))
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	// Fake time: the 20 ms progress writes and the 80 ms idle window are
+	// exact, so a slow runner cannot stretch a gap past the idle timeout.
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		defer a.Close()
 		defer b.Close()
-		for i := 0; i < 6; i++ {
-			time.Sleep(20 * time.Millisecond)
-			if _, err := b.Write([]byte{1}); err != nil {
-				return
+		c := &idleReadConn{Conn: a, idle: 80 * time.Millisecond}
+		c.SetDeadline(time.Now().Add(2 * time.Second))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer b.Close()
+			for i := 0; i < 6; i++ {
+				time.Sleep(20 * time.Millisecond)
+				if _, err := b.Write([]byte{1}); err != nil {
+					return
+				}
 			}
+		}()
+		data, err := io.ReadAll(c)
+		// A read timeout can leave the peer blocked in Write. Close this end
+		// before joining the writer, rather than deferring the close past the join.
+		a.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("progress writer did not stop after closing the reader")
 		}
-	}()
-	data, err := io.ReadAll(c)
-	// A read timeout can leave the peer blocked in Write. Close this end
-	// before joining the writer, rather than deferring the close past the join.
-	a.Close()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("progress writer did not stop after closing the reader")
-	}
-	// net.Pipe reports io.ErrClosedPipe when its peer closes, unlike a TCP
-	// socket's EOF. That is a normal end after all six progress bytes; the
-	// regression this test guards against is an idle timeout before them.
-	if (err != nil && !errors.Is(err, io.ErrClosedPipe)) || len(data) != 6 {
-		t.Fatalf("healthy progress timed out: %d %v", len(data), err)
-	}
+		// net.Pipe reports io.ErrClosedPipe when its peer closes, unlike a TCP
+		// socket's EOF. That is a normal end after all six progress bytes; the
+		// regression this test guards against is an idle timeout before them.
+		if (err != nil && !errors.Is(err, io.ErrClosedPipe)) || len(data) != 6 {
+			t.Fatalf("healthy progress timed out: %d %v", len(data), err)
+		}
+	})
 }

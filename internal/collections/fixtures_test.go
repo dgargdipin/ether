@@ -662,7 +662,7 @@ func fixtureTitle(x fx, now time.Time) core.Title {
 // spec builds a minimal valid spec.
 func spec(name, media string, sources []core.CollectionSource, rules ...core.CollectionRule) core.CollectionSpec {
 	return core.CollectionSpec{Name: name, MediaType: media, Sources: sources, Match: "all", Rules: rules,
-		Sort: "popularity", SortDesc: true, Refresh: "daily", Enabled: true,
+		Sort: "popularity", SortDesc: true, Refresh: "daily",
 		BrowseInApps: true}
 }
 

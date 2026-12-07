@@ -3,12 +3,25 @@ package resolver
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+func selectedBelow4K(tr *Trace, winner core.Release, preferred string) bool {
+	if tr.Winner != winner.ID || winner.Info.Height <= 0 || winner.Info.Height >= 2160 || winner.ID == preferred {
+		return false
+	}
+	if slot, ok := parseVersionSlot(preferred); ok && slot.Kind != "auto" {
+		return slot.Height >= 2160
+	}
+	return slices.ContainsFunc(tr.Candidates, func(c CandidateTrace) bool {
+		return c.Height >= 2160 && (!c.Rejected || rejectionBucket(c) != "identity")
+	})
+}
 
 // explainCeiling says why a resolution's winner is below 4K, or "" when it
 // is 4K or nothing won. In order: a profile that stops below 4K (and why

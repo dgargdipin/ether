@@ -50,12 +50,20 @@ func (a *App) buildExtensibility(ctx context.Context, cfg config.Config) error {
 	a.buildLoudness()
 	// Add-ons entered before they had one home move into installed
 	// add-ons; playback never waits on it.
-	go func() {
-		mctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	migrationCtx, stopMigration := context.WithCancel(context.WithoutCancel(ctx))
+	var migration backgroundGroup
+	a.closers = append(a.closers, func() {
+		stopMigration()
+		migration.Wait()
+	})
+	migration.start(func() {
+		mctx, cancel := context.WithTimeout(migrationCtx, 5*time.Minute)
 		defer cancel()
 		a.migrateLegacyStremio(mctx)
-		a.reapplyAddonIndexers()
-	}()
+		if migrationCtx.Err() == nil {
+			a.reapplyAddonIndexers()
+		}
+	})
 	if a.pluginsRT.studio != nil {
 		if err := studio.RegisterTools(a.extendRT.tools, studio.ToolDeps{Studio: a.pluginsRT.studio, Registry: a.extendRT.registry, TextResolver: a.pluginTextResolver(), Manager: a.pluginsRT.mgr}); err != nil {
 			return fmt.Errorf("Studio tools: %w", err)

@@ -178,6 +178,25 @@ func TestSurfacePlansDoNotReplaceOtherPreparedSources(t *testing.T) {
 	h.m.Stop(third.ID)
 }
 
+func TestPrepareVersionSwitchReusesActiveSource(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute), mkv("B", 10000, time.Minute)}, []string{"A", "B"})
+	caps := defaultCaps("version-switch")
+	caps.Protocol = "vela"
+	active, err := h.m.PrepareSurface(ctx, friend, movieKey, caps, "A", true)
+	if err != nil || !h.m.MarkSurfaceOpened(active.ID) {
+		t.Fatalf("open active source: %v", err)
+	}
+	auto, err := h.m.PrepareVersionSwitch(ctx, 0, friend, movieKey, caps, "", false, active.ID)
+	if err != nil || auto.ID != active.ID || len(h.m.Sessions()) != 1 {
+		t.Fatalf("same-release Auto: %+v, %v (sessions=%d)", auto, err, len(h.m.Sessions()))
+	}
+	other, err := h.m.PrepareVersionSwitch(ctx, 0, friend, movieKey, caps, "B", true, active.ID)
+	if err != nil || other.ID == active.ID || other.SourceReleaseID() != "B" {
+		t.Fatalf("different release: %+v, %v", other, err)
+	}
+}
+
 // A playback request without a selected version must resolve the real source;
 // an estimate is only suitable for browse and cannot describe its bytes.
 func TestColdHandlelessBrokerPlaybackUsesOpenedSource(t *testing.T) {
@@ -225,5 +244,94 @@ func TestColdHandlelessBrokerPlaybackUsesOpenedSource(t *testing.T) {
 	}
 	if err := b.Stop(ctx, frontend.SessionAccess{Viewer: friend, Device: device, Protocol: req.Protocol}, session.ID); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWebDAVAdmissionCountsFilesOnOneMount(t *testing.T) {
+	testRangeAdmissionCountsFiles(t, "webdav", false)
+}
+
+func TestMediaBrowserStaticAdmissionCountsFiles(t *testing.T) {
+	testRangeAdmissionCountsFiles(t, "jellyfin", true)
+}
+
+func testRangeAdmissionCountsFiles(t *testing.T, protocol core.Protocol, staticRead bool) {
+	t.Helper()
+	for _, limit := range []struct {
+		name string
+		set  func(*harness, *Options)
+	}{
+		{"viewer", func(h *harness, _ *Options) { h.cfg.Server.DefaultStreamLimit = 2 }},
+		{"server", func(h *harness, _ *Options) { h.cfg.Server.MaxStreams = 2 }},
+	} {
+		t.Run(limit.name, func(t *testing.T) {
+			ctx := context.Background()
+			h := newHarness(t, []*fakeRelease{mkv("A", 10000, time.Minute)}, []string{"A"}, limit.set)
+			caps := defaultCaps("mount")
+			caps.Protocol, caps.StaticRead = protocol, staticRead
+			first, err := h.m.PrepareSurface(ctx, friend, movieKey, caps, "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !h.m.MarkSurfaceOpened(first.ID) {
+				t.Fatal("first source did not open")
+			}
+			// A second file still resolving already holds its own slot.
+			pending := h.m.prepareIdentity(friend.ID, movie2, caps, "", false, true)
+			if err := h.m.reserve(ctx, friend, caps, pending); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.m.PrepareSurface(ctx, friend, movie3, caps, "", false); !errors.Is(err, core.ErrStreamLimit) {
+				t.Fatalf("pending file did not consume a slot: %v", err)
+			}
+			h.m.mu.Lock()
+			h.m.unreserveLocked(pending)
+			h.m.mu.Unlock()
+			second, err := h.m.PrepareSurface(ctx, friend, movie2, caps, "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !h.m.MarkSurfaceOpened(second.ID) {
+				t.Fatal("second source did not open")
+			}
+			if _, err := h.m.PrepareSurface(ctx, friend, movie3, caps, "", false); !errors.Is(err, core.ErrStreamLimit) {
+				t.Fatalf("open file did not consume a slot: %v", err)
+			}
+			again, err := h.m.PrepareSurface(ctx, friend, movieKey, caps, "", false)
+			if err != nil || again.ID != first.ID {
+				t.Fatalf("same file did not reuse its slot at the limit: %v", err)
+			}
+			h.m.Stop(second.ID)
+			if _, err := h.m.PrepareSurface(ctx, friend, movie3, caps, "", false); err != nil {
+				t.Fatalf("closing a file did not release its slot: %v", err)
+			}
+		})
+	}
+}
+
+func TestRemoteWebDAVMountKeepsAllFileSlots(t *testing.T) {
+	mount := identity{userID: 7, surface: "webdav", clientID: "mount", key: movieKey}
+	rows := []unitRow{
+		{id: "file-a", user: mount.userID, client: clusterClientID(mount), kind: unitSession},
+		{id: "file-b", user: mount.userID, client: clusterClientID(mount), kind: unitPending},
+	}
+	if user, total := remoteCounts(rows, mount); user != 2 || total != 2 {
+		t.Fatalf("remote WebDAV mount counted %d viewer slots and %d server slots", user, total)
+	}
+}
+
+func TestRemoteStaticReadsCountAlongsidePlayer(t *testing.T) {
+	player := identity{userID: 7, surface: "jellyfin", clientID: "device", key: movieKey}
+	raw := player
+	raw.staticRead = true
+	rows := []unitRow{
+		{id: "player", user: player.userID, client: clusterClientID(player), kind: unitSession},
+		{id: "file", user: raw.userID, client: clusterClientID(raw), kind: unitSession},
+	}
+	if user, total := remoteCounts(rows, raw); user != 2 || total != 2 {
+		t.Fatalf("raw read saw %d viewer slots and %d server slots", user, total)
+	}
+	if user, total := remoteCounts(rows, player); user != 0 || total != 0 {
+		t.Fatalf("handoff should replace both remote slots, saw %d viewer and %d server slots", user, total)
 	}
 }

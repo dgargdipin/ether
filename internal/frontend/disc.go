@@ -23,7 +23,7 @@ type DiscMenuSessions interface {
 	Input(context.Context, DiscOwner, string, DiscInput) (DiscSession, error)
 	Delete(context.Context, DiscOwner, string)
 	Asset(context.Context, string, string, string) (DiscAsset, error)
-	Stream(context.Context, string, string) (http.Handler, error)
+	Stream(context.Context, string, string) (http.Handler, string, error)
 	Close()
 }
 
@@ -44,6 +44,10 @@ type (
 	TitleDisc          = disc.TitleDisc
 )
 
+type DiscWarmMenuUnavailable = disc.WarmMenuUnavailable
+
+type DiscNavigationNotReady = disc.NavigationNotReady
+
 const (
 	DiscDVD  = disc.DVD
 	DiscHDMV = disc.HDMV
@@ -57,5 +61,6 @@ var (
 	ErrDiscMenuResourcesMissing  = disc.ErrMenuResourcesMissing
 	ErrDiscInvalid               = disc.ErrInvalid
 	ErrDiscCapacity              = disc.ErrCapacity
+	ErrDiscViewerCapacity        = disc.ErrViewerCapacity
 	ErrDiscBackgroundUnavailable = disc.ErrBackgroundUnavailable
 )

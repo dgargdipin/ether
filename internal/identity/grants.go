@@ -66,6 +66,7 @@ type Grants struct {
 	touchPending   map[grantTouchKey]grantTouch
 	touchGen       uint64
 	touchRunning   atomic.Bool
+	background     *backgroundWrites
 	onRevoked      atomic.Pointer[func(viewerID int64, grantKind, reason string)]
 	onDeviceIssued atomic.Pointer[func(viewerID int64, surface string, device core.Device, isFirstSeen bool)]
 }
@@ -123,7 +124,7 @@ func NewGrants(db *sql.DB, viewers ActiveViewer, ttl time.Duration, now func() t
 	if err != nil {
 		return nil, err
 	}
-	g := &Grants{db: db, viewers: viewers, times: times, ttl: ttl, now: now}
+	g := &Grants{db: db, viewers: viewers, times: times, ttl: ttl, now: now, background: times.background}
 	if len(sealers) > 0 {
 		g.sealer = sealers[0]
 	}

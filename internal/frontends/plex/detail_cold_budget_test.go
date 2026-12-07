@@ -2,6 +2,7 @@ package plex
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"sync"
@@ -20,11 +21,12 @@ import (
 
 type coldDetailProvider struct {
 	catalog.TMDB
-	release    chan struct{}
-	foreground atomic.Int64
-	shows      atomic.Int64
-	mu         sync.Mutex
-	seasons    map[int]int
+	release     chan struct{}
+	foreground  atomic.Int64
+	shows       atomic.Int64
+	mu          sync.Mutex
+	seasons     map[int]int
+	seasonCount int
 }
 
 func (p *coldDetailProvider) TVDetails(ctx context.Context, id int64) (*tmdb.TVDetails, error) {
@@ -32,8 +34,8 @@ func (p *coldDetailProvider) TVDetails(ctx context.Context, id int64) (*tmdb.TVD
 		p.foreground.Add(1)
 	}
 	p.shows.Add(1)
-	d := &tmdb.TVDetails{TVShow: tmdb.TVShow{ID: id, Name: "Cold Show", FirstAirDate: "2000-01-01"}, NumberOfSeasons: 30, NumberOfEpisodes: 1200, Status: "Ended"}
-	for n := 1; n <= 30; n++ {
+	d := &tmdb.TVDetails{TVShow: tmdb.TVShow{ID: id, Name: "Cold Show", FirstAirDate: "2000-01-01"}, NumberOfSeasons: p.seasonCount, NumberOfEpisodes: p.seasonCount * 40, Status: "Ended"}
+	for n := 1; n <= p.seasonCount; n++ {
 		d.Seasons = append(d.Seasons, tmdb.SeasonSummary{SeasonNumber: n, Name: fmt.Sprint("Season ", n), AirDate: "2000-01-01", EpisodeCount: 40})
 	}
 	return d, nil
@@ -63,12 +65,21 @@ func TestColdDetailFamilyBudget(t *testing.T) {
 		for _, local := range []bool{false, true} {
 			t.Run(fmt.Sprintf("local=%t%s", local, suffix), func(t *testing.T) {
 				db := store.OpenTest(t)
-				p := &coldDetailProvider{release: make(chan struct{}), seasons: map[int]int{}}
+				explicitLeaves := suffix == "/grandchildren" || suffix == "/allLeaves"
+				seasonCount := 30
+				if explicitLeaves {
+					seasonCount = 2
+				}
+				p := &coldDetailProvider{release: make(chan struct{}), seasons: map[int]int{}, seasonCount: seasonCount}
 				c, err := catalog.New(db, p, config.Catalog{}, nil, catalog.WithNow(func() time.Time { return fixedNow }))
 				if err != nil {
 					t.Fatal(err)
 				}
 				released := false
+				if explicitLeaves {
+					close(p.release)
+					released = true
+				}
 				defer func() {
 					if !released {
 						close(p.release)
@@ -100,11 +111,19 @@ func TestColdDetailFamilyBudget(t *testing.T) {
 					if w.Code != 200 {
 						t.Fatalf("%s: status=%d %s", route, w.Code, w.Body)
 					}
+					if explicitLeaves {
+						var result struct {
+							MediaContainer struct{ Size int }
+						}
+						if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.MediaContainer.Size != seasonCount*40 {
+							t.Fatalf("%s: first response has %d episodes, decode error %v", route, result.MediaContainer.Size, err)
+						}
+					}
 					return stats
 				}
 				path := "/library/metadata/" + show.Key.String() + suffix
 				_ = call(path)
-				if !local {
+				if !local || explicitLeaves {
 					return
 				}
 				if p.foreground.Load() != 1 {

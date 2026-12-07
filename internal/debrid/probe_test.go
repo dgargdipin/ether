@@ -7,6 +7,39 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+func TestKnownCachedReleaseRequiresPreparedFileAndCurrentVerdict(t *testing.T) {
+	h := newHarness(t, 1<<20, config.DebridRealDebrid)
+	rel := torrentRelease("cached-torrent")
+	const provider = "realdebrid-0"
+	h.svc.setKnown(t.Context(), provider, rel.InfoHash, "", true)
+	if h.svc.KnownCachedRelease(rel) {
+		t.Fatal("bulk cache verdict advertised a file the provider has never prepared")
+	}
+	payload := Payload{
+		Key: payloadKey(rel), ReleaseID: rel.ID, Provider: provider,
+		Kind: config.DebridRealDebrid, InfoHash: rel.InfoHash, Path: "movie.mkv",
+		Size: 1024,
+	}
+	h.svc.savePayload(t.Context(), payload)
+	if !h.svc.KnownCachedRelease(rel) {
+		t.Fatal("prepared file with a positive cache verdict was not advertised")
+	}
+	otherFile := rel
+	otherFile.Target = &core.ReleaseTarget{ExactFile: "another.mkv"}
+	if h.svc.KnownCachedRelease(otherFile) {
+		t.Fatal("prepared file was advertised for a different file in the same torrent")
+	}
+	h.svc.setKnown(t.Context(), provider, rel.InfoHash, "", false)
+	if h.svc.KnownCachedRelease(rel) {
+		t.Fatal("old payload overrode the provider's negative cache verdict")
+	}
+	h.svc.setKnown(t.Context(), provider, rel.InfoHash, "", true)
+	h.svc.rememberPayloadMeta(payload, h.svc.now().Add(-h.svc.opts.CachedTTL))
+	if h.svc.KnownCachedRelease(rel) {
+		t.Fatal("a refreshed hash verdict revived expired file evidence")
+	}
+}
+
 func TestProbePayloadAndCachedFileMetadata(t *testing.T) {
 	h := newHarness(t, 1<<20, config.DebridRealDebrid)
 	rd := h.provs["realdebrid-0"]

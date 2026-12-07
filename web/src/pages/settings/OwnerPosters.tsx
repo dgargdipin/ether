@@ -1,6 +1,8 @@
 import { Badge, Button, SettingsSection } from "@braedonsaunders/appkit-ui";
-import { ArrowRight, Image, Clock, Folder, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { Image, Clock, Folder, Trash2 } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { IntegrationTab } from "../../components/IntegrationTab";
+import { IntegrationSetupFooter } from "../../components/IntegrationSetupFooter";
 import { Drawer } from "../../components/Drawer";
 import { IntegrationAppCard } from "../../components/IntegrationAppCard";
 import { Kpi } from "../../components/Kpi";
@@ -18,7 +20,17 @@ type Status = {
   found: number;
   folderLimited: boolean;
 };
-export function OwnerPosters({ locked, onSaved }: { locked: boolean; onSaved?: () => void }) {
+export function OwnerPosters({
+  locked,
+  tab,
+  onEnabled,
+  children,
+}: {
+  locked: boolean;
+  tab: string;
+  onEnabled: (on: boolean) => void;
+  children: (card: ReactNode) => ReactNode;
+}) {
   const [open, setOpen] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -26,10 +38,11 @@ export function OwnerPosters({ locked, onSaved }: { locked: boolean; onSaved?: (
   const [error, setError] = useState<unknown>(null);
   const config = useAsync(async () => normalizePosters((await api.getConfig()).posters), []);
   const status = useAsync(
-    async () => (open ? apiFetch<Status>("/posters/status") : undefined),
-    [open],
+    async () => (tab === "posterflow" ? apiFetch<Status>("/posters/status") : undefined),
+    [tab],
   );
-  const enabled = config.data?.ownerEnabled !== false;
+  const enabled = !!config.data && config.data.ownerEnabled !== false;
+  useEffect(() => onEnabled(enabled), [enabled, onEnabled]);
   async function toggle(on: boolean) {
     setBusy(true);
     setError(null);
@@ -41,7 +54,6 @@ export function OwnerPosters({ locked, onSaved }: { locked: boolean; onSaved?: (
       });
       config.setData(normalizePosters(result.value));
       setSaved(true);
-      onSaved?.();
       return true;
     } catch (e) {
       setError(e);
@@ -60,7 +72,6 @@ export function OwnerPosters({ locked, onSaved }: { locked: boolean; onSaved?: (
       } while (more);
       setConfirm(false);
       setSaved(true);
-      onSaved?.();
       await status.reload();
     } catch (e) {
       setError(e);
@@ -74,116 +85,78 @@ export function OwnerPosters({ locked, onSaved }: { locked: boolean; onSaved?: (
       setConfirm(false);
     }
   };
+  const instructions = (
+    <SettingsSection title={t("How it works")}>
+      <ol className="list-decimal space-y-3 text-pretty py-4 pl-9 pr-5 text-sm leading-relaxed text-fg-muted">
+        <li>{t("Add Ether as a Plex or Jellyfin server in PosterFlow, then use Asset Upload.")}</li>
+        <li>
+          {t("Name folder posters {id}.jpg or Title (Year)/poster.jpg.", { id: "{tmdb_id}" })}
+        </li>
+        <li>{t("Use {app} posters in Metadata › Artwork.", { app: "PosterFlow" })}</li>
+      </ol>
+    </SettingsSection>
+  );
   return (
     <>
-      <IntegrationAppCard
-        identity={{ id: "posterflow", name: "PosterFlow" }}
-        description={t("Upload posters from PosterFlow, or use a poster folder")}
-        status={
-          <Badge variant={enabled ? "success" : "secondary"}>{enabled ? t("On") : t("Off")}</Badge>
-        }
-        enabled={enabled}
-        disabled={locked || busy || !config.data}
-        onToggle={(on) => {
-          if (on) setOpen(true);
-          else void toggle(false);
-        }}
-        action={
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={locked || busy || !config.data}
-            onClick={() => setOpen(true)}
-          >
-            {enabled
-              ? t("Manage {app}", { app: "PosterFlow" })
-              : t("Set up {app}", { app: "PosterFlow" })}
-            <ArrowRight size={14} />
-          </Button>
-        }
-      />
-      {!open && (error || config.error) ? <MutationError error={error || config.error} /> : null}
+      {children(
+        <IntegrationAppCard
+          identity={{ id: "posterflow", name: "PosterFlow" }}
+          description={t("Upload posters from PosterFlow, or use a poster folder")}
+          status={
+            <Badge variant={enabled ? "success" : "secondary"}>
+              {enabled ? t("On") : t("Off")}
+            </Badge>
+          }
+          enabled={enabled}
+          busy={busy || !config.data}
+          disabled={locked}
+          configureDisabled={locked}
+          onToggle={(on) => {
+            if (on && !config.data?.assetFolder) setOpen(true);
+            else void toggle(on);
+          }}
+          onConfigure={() => {
+            if (config.data?.assetFolder) void toggle(true);
+            else setOpen(true);
+          }}
+          configureHref={enabled ? "/services/posterflow" : undefined}
+          configureLabel={t(enabled ? "Manage {app}" : "Set up {app}", { app: "PosterFlow" })}
+        />,
+      )}
+      {tab === "overview" && !open && (error || config.error) ? (
+        <MutationError error={error || config.error} />
+      ) : null}
       <Drawer
         open={open}
         onClose={close}
-        title="PosterFlow"
-        description={t("Upload posters from PosterFlow, or use a poster folder")}
+        title={t("Set up {app}", { app: "PosterFlow" })}
         footer={
-          <div className="flex w-full flex-wrap items-center justify-between gap-3">
-            {confirm ? (
-              <div className="w-full space-y-3">
-                <p className="text-sm text-fg-muted">
-                  {t("Clear uploaded artwork? Folder files stay in place.")}
-                </p>
-                <div className="flex justify-end gap-2">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={busy}
-                    onClick={() => setConfirm(false)}
-                  >
-                    {t("Cancel")}
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="text-danger"
-                    disabled={locked || busy}
-                    onClick={() => void clear()}
-                  >
-                    <Trash2 size={14} />
-                    {t("Clear uploaded artwork")}
-                  </Button>
-                </div>
-              </div>
-            ) : (
-              <>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="text-danger"
-                  disabled={locked || busy || !status.data}
-                  onClick={() => setConfirm(true)}
-                >
-                  <Trash2 size={14} />
-                  {t("Clear uploaded artwork")}
-                </Button>
-                <Button
-                  size="sm"
-                  disabled={locked || busy}
-                  onClick={
-                    enabled
-                      ? close
-                      : async () => {
-                          if (await toggle(true)) {
-                            setOpen(false);
-                            setConfirm(false);
-                          }
-                        }
-                  }
-                >
-                  {enabled ? t("Done") : t("Save and enable")}
-                </Button>
-              </>
-            )}
-          </div>
+          <IntegrationSetupFooter
+            disabled={locked || busy}
+            onCancel={close}
+            onSave={async () => {
+              if (await toggle(true)) setOpen(false);
+            }}
+          />
         }
       >
-        <div className="space-y-6">
+        {error ? <MutationError error={error} /> : null}
+        {instructions}
+      </Drawer>
+      {tab === "posterflow" ? (
+        <IntegrationTab
+          id="posterflow"
+          name="PosterFlow"
+          enabled={enabled}
+          onToggle={(next) => void toggle(next)}
+          disabled={locked || busy}
+          href="/metadata/artwork"
+          usage={t("Use {app} posters in Metadata › Artwork.", { app: "PosterFlow" })}
+        >
           {error || config.error || status.error ? (
             <MutationError error={error || config.error || status.error} />
           ) : null}
-          <SettingsSection title={t("How it works")}>
-            <ol className="list-decimal space-y-3 text-pretty py-4 pl-9 pr-5 text-sm leading-relaxed text-fg-muted">
-              <li>
-                {t("Add Ether as a Plex or Jellyfin server in PosterFlow, then use Asset Upload.")}
-              </li>
-              <li>
-                {t("Name folder posters {id}.jpg or Title (Year)/poster.jpg.", { id: "{tmdb_id}" })}
-              </li>
-              <li>{t("Use {app} posters in Metadata › Artwork.", { app: "PosterFlow" })}</li>
-            </ol>
-          </SettingsSection>
+          {instructions}
           <section className="space-y-3" aria-label={t("Status")}>
             <h3 className="text-sm font-semibold text-fg">{t("Status")}</h3>
             <div className="grid gap-3 sm:grid-cols-2">
@@ -232,13 +205,35 @@ export function OwnerPosters({ locked, onSaved }: { locked: boolean; onSaved?: (
                     });
                     config.setData(normalizePosters(result.value));
                     setSaved(true);
-                    onSaved?.();
                     await status.reload();
                   }}
                 />
               )}
             </div>
           </SettingsSection>
+          {confirm ? (
+            <p className="text-sm text-fg-muted">
+              {t("Clear uploaded artwork? Folder files stay in place.")}
+            </p>
+          ) : null}
+          <div className="flex flex-wrap gap-2">
+            {confirm ? (
+              <Button variant="ghost" disabled={busy} onClick={() => setConfirm(false)}>
+                {t("Cancel")}
+              </Button>
+            ) : null}
+            <Button
+              variant="outline"
+              className="text-danger"
+              disabled={locked || busy || !status.data}
+              onClick={() => {
+                if (confirm) void clear();
+                else setConfirm(true);
+              }}
+            >
+              <Trash2 size={14} /> {t("Clear uploaded artwork")}
+            </Button>
+          </div>
           {saved ? (
             <p className="text-sm text-fg-muted" role="status">
               {t(
@@ -246,8 +241,8 @@ export function OwnerPosters({ locked, onSaved }: { locked: boolean; onSaved?: (
               )}
             </p>
           ) : null}
-        </div>
-      </Drawer>
+        </IntegrationTab>
+      ) : null}
     </>
   );
 }

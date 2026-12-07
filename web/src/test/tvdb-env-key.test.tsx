@@ -11,6 +11,7 @@ function renderTvdb(fromEnvironment: boolean) {
       bundled={false}
       fromEnvironment={fromEnvironment}
       enabled={fromEnvironment}
+      manage={fromEnvironment}
       onSetEnabled={async () => {}}
       locked={false}
       onSave={async () => {}}
@@ -20,8 +21,7 @@ function renderTvdb(fromEnvironment: boolean) {
 
 it("locks the TheTVDB key when ETHER_TVDB_API_KEY sets it", () => {
   renderTvdb(true);
-  expect(screen.getByText("On")).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: /Manage TheTVDB/ }));
+  expect(screen.getByRole("switch", { name: "TheTVDB account enabled" })).toBeDisabled();
   expect(screen.getByText(/Set by the ETHER_TVDB_API_KEY environment variable/)).toBeVisible();
   expect(screen.getByLabelText("TheTVDB API key")).toBeDisabled();
   expect(screen.getByRole("button", { name: /test/i })).toBeEnabled();

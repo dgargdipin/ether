@@ -1064,3 +1064,37 @@ func TestKindResolverUsenetWholeVerdictDoesNotCoverSelectedFile(t *testing.T) {
 		t.Errorf("out-of-range file selector: %v", err)
 	}
 }
+
+type provisionalUsenetMediaSource struct {
+	*richUsenetMediaSource
+	calls int
+}
+
+func (s *provisionalUsenetMediaSource) ReadAtProvisional(_ context.Context, p []byte, _ int64) (int, func(context.Context) ([]byte, error), error) {
+	s.calls++
+	return 1, func(context.Context) ([]byte, error) { return nil, core.ErrArticleCorrupt }, nil
+}
+
+func TestWrapUsenetPlaybackSourceForwardsProvisionalReads(t *testing.T) {
+	kr := NewKindResolver(KindResolverDeps{})
+	defer kr.Close()
+	inner := &provisionalUsenetMediaSource{richUsenetMediaSource: &richUsenetMediaSource{id: "nzb-early"}}
+	wrapped, ok := kr.wrapUsenetPlaybackSource(inner, "rel-early", "hash-early", "cid-early").(core.ProvisionalReaderAt)
+	if !ok {
+		t.Fatal("wrapUsenetPlaybackSource dropped core.ProvisionalReaderAt")
+	}
+	n, confirm, err := wrapped.ReadAtProvisional(context.Background(), make([]byte, 16), 0)
+	if n != 1 || err != nil || confirm == nil || inner.calls != 1 || !errors.Is(confirmErr(confirm), core.ErrArticleCorrupt) {
+		t.Fatalf("forwarded read %d %v, confirm %v, calls %d", n, err, confirm != nil, inner.calls)
+	}
+	// A source without early reads is read in full, with nothing to confirm.
+	plain := kr.wrapUsenetPlaybackSource(&richUsenetMediaSource{id: "nzb-plain"}, "rel-plain", "hash-plain", "cid-plain").(core.ProvisionalReaderAt)
+	if n, confirm, err := plain.ReadAtProvisional(context.Background(), make([]byte, 16), 0); n != 16 || confirm != nil || err != nil {
+		t.Fatalf("plain read %d %v, confirm %v", n, err, confirm != nil)
+	}
+}
+
+func confirmErr(confirm func(context.Context) ([]byte, error)) error {
+	_, err := confirm(context.Background())
+	return err
+}

@@ -160,11 +160,11 @@ func vaapiToneGraph(method vaapiToneMethod, device string, w, h int, decode, ten
 	}
 	switch method {
 	case vaapiToneVPP:
-		chain = append(chain, "tonemap_vaapi=format="+pixel+":t=bt709:m=bt709:p=bt709", vaapiScale(w, h, pixel))
+		chain = append(chain, vaapiScale(w, h, "p010le"), "tonemap_vaapi=format="+pixel+":t=bt709:m=bt709:p=bt709")
 	case vaapiToneOpenCL:
-		chain = append(chain, "hwmap=derive_device=opencl",
+		chain = append(chain, vaapiScale(w, h, "p010le"), "hwmap=derive_device=opencl",
 			"tonemap_opencl=tonemap=hable:desat=0:format=nv12:t=bt709:m=bt709:p=bt709",
-			"hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=16", "format=vaapi", vaapiScale(w, h, pixel))
+			"hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=16", "format=vaapi")
 	case vaapiToneVulkan, vaapiToneVulkanVPP:
 		if method == vaapiToneVulkanVPP {
 			chain = append(chain, vaapiScale(w, h, "p010le"))
@@ -186,7 +186,7 @@ func vaapiToneGraph(method vaapiToneMethod, device string, w, h int, decode, ten
 
 // Register a fixed set of demand-only probes for this manager's device and
 // FFmpeg build. Concurrent sessions requesting the same conversion share it.
-func newVAAPIToneMapper(d hwDetector, f features, hw core.HWAccel, ffprobe, dir string) func(vaapiToneKey) vaapiToneMethod {
+func newVAAPIToneMapper(cache *decodeProbeCache, d hwDetector, f features, hw core.HWAccel, ffprobe, dir string) func(vaapiToneKey) vaapiToneMethod {
 	probes := map[vaapiToneKey]func() vaapiToneMethod{}
 	if hw.Name == AccelVAAPI && !hw.NoGPUTonemap && f.hasEncoder("libx265") && f.hwaccels["vaapi"] {
 		for _, source := range []string{rangeHDR10, rangeHLG} {
@@ -199,9 +199,21 @@ func newVAAPIToneMapper(d hwDetector, f features, hw core.HWAccel, ffprobe, dir 
 						key := vaapiToneKey{source: source, encoder: encoder, tenBit: tenBit, full: full}
 						candidates := vaapiToneCandidates(f, hw, key)
 						if len(candidates) > 0 {
-							probes[key] = sync.OnceValue(func() vaapiToneMethod {
-								return probeVAAPIToneMap(context.Background(), d, hw, ffprobe, dir, key, candidates)
-							})
+							capKey := decodeKey{operation: "hdr-to-sdr", accel: AccelVAAPI, device: vaapiDevice(hw),
+								codec: encoder, profile: source, variant: fmt.Sprintf("%t:%t:%v", tenBit, full, candidates)}
+							probes[key] = func() vaapiToneMethod {
+								ok, reason := cache.request(capKey, func() (bool, string) {
+									method := probeVAAPIToneMap(cache.ctx, d, hw, ffprobe, dir, key, candidates)
+									if method == "" {
+										return false, "synthetic HDR to SDR encode or BT.709 output validation failed"
+									}
+									return true, string(method) + ": synthetic HDR to SDR BT.709 probe passed"
+								}, 3*time.Second)
+								if !ok {
+									return ""
+								}
+								return vaapiToneMethod(capabilityMethod(reason))
+							}
 						}
 					}
 				}

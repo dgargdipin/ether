@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -26,6 +27,9 @@ func (e *Engine) request(userID int64) *flight {
 
 func (e *Engine) requestModel(userID int64, fresh bool) *flight {
 	e.mu.Lock()
+	if fresh && (e.flights[userID] == nil || !e.flights[userID].fresh) {
+		delete(e.velaModels, userID)
+	}
 	if f, ok := e.flights[userID]; ok {
 		f.fresh = f.fresh || fresh
 		if f.started {
@@ -165,10 +169,123 @@ func (e *Engine) buildAndStore(ctx context.Context, userID int64) (*userModel, e
 	e.log.Debug("personalize: model built", "user", userID, "rows", len(m.rows), "took", m.took,
 		"confidence", fmt.Sprintf("%.2f", m.taste.Confidence))
 	if e.opts.OnBuilt != nil && userID != genericID {
-		id := userID
-		go e.opts.OnBuilt(id)
+		e.mu.Lock()
+		if !e.closed {
+			e.wg.Go(func() { e.opts.OnBuilt(userID) })
+		}
+		e.mu.Unlock()
 	}
 	return m, nil
+}
+
+// RecommendationRevision identifies the installed candidate model without
+// requesting a build or consulting the catalog. A cold viewer follows the
+// generic model until their own model is published.
+func (e *Engine) RecommendationRevision(viewerID int64) uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if m := e.models[viewerID]; m != nil && viewerID > 0 {
+		return m.version
+	}
+	if m := e.models[genericID]; m != nil {
+		return m.version
+	}
+	return 0
+}
+
+type velaPageModel struct {
+	minute     int64
+	rules      int64
+	exclusions string
+	model      *userModel
+}
+
+func (e *Engine) clearVelaPageModel(viewer int64) {
+	e.mu.Lock()
+	delete(e.velaModels, viewer)
+	e.mu.Unlock()
+}
+
+type velaFallbackObserverKey struct{}
+
+func (e *Engine) velaModelForPage(ctx context.Context, user *core.User, hc core.HubContext, exclusions string) *userModel {
+	model := e.velaModelFor(user, hc.Now, exclusions)
+	if pending, ok := ctx.Value(velaFallbackObserverKey{}).(*atomic.Bool); ok && pending != nil && (model == nil || model.generic) {
+		pending.Store(true)
+	}
+	return model
+}
+
+// Keep the first model selected for this viewer and minute, including a
+// warm model. A background publication is visible in the next minute.
+// Changes to access or explicit preferences can supersede the selection.
+func (e *Engine) velaModelFor(user *core.User, at time.Time, exclusions string) *userModel {
+	var rules int64
+	if e.opts.CatalogRulesRevision != nil {
+		rules = e.opts.CatalogRulesRevision(user)
+	}
+	minute := at.Unix() / 60
+	now := e.now()
+	e.mu.Lock()
+	e.users[user.ID] = *user
+	if selected, ok := e.velaModels[user.ID]; ok &&
+		selected.minute == minute && selected.rules == rules && selected.exclusions == exclusions {
+		e.mu.Unlock()
+		return selected.model
+	}
+	pending := e.flights[user.ID]
+	m := e.models[user.ID]
+	if pending != nil && pending.fresh || m == nil || m.catalogRulesRevision != rules ||
+		(e.opts.NotInterestedSnapshot != nil && m.preferenceSignature != exclusions) {
+		m = e.models[genericID]
+	}
+	if minute == now.Unix()/60 {
+		if e.velaModels == nil {
+			e.velaModels = make(map[int64]velaPageModel)
+		}
+		e.velaModels[user.ID] = velaPageModel{minute, rules, exclusions, m}
+	}
+	e.mu.Unlock()
+	if pending == nil && (m == nil || m.generic || now.Sub(m.builtAt) > e.opts.ModelTTL) {
+		e.request(user.ID)
+	}
+	if m == nil {
+		e.request(genericID)
+	}
+	return m
+}
+
+// PrepareVelaListing selects the model before a cached listing can bypass
+// row assembly. The manifest is keyed by the model this visit will use.
+func (e *Engine) PrepareVelaListing(ctx context.Context, viewer *core.User, at time.Time) (string, error) {
+	_, exclusions, err := e.exclusions(core.WithCatalogViewer(ctx, viewer), viewer)
+	if err != nil {
+		return "", err
+	}
+	model := e.velaModelFor(viewer, at, exclusions)
+	return e.velaListingRevision(at, model), nil
+}
+
+// VelaListingRevision identifies the selected model and the hourly ranking
+// window for new visits. Existing row cursors keep their original snapshots.
+func (e *Engine) VelaListingRevision(viewer int64, at time.Time) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.models[viewer]
+	if selected, ok := e.velaModels[viewer]; ok && selected.minute == at.Unix()/60 {
+		m = selected.model
+	} else if pending := e.flights[viewer]; m == nil || pending != nil && pending.fresh {
+		m = e.models[genericID]
+	}
+	return e.velaListingRevision(at, m)
+}
+
+func (e *Engine) velaListingRevision(at time.Time, m *userModel) string {
+	var version uint64
+	if m != nil {
+		version = m.version
+	}
+	return at.In(e.loc).Format("2006010215-0700") + "." + strconv.FormatUint(version, 36)
 }
 
 // ModelReady reports whether a request can rank without waiting for a build.
@@ -367,7 +484,7 @@ func (e *Engine) scheduler(ctx context.Context) {
 	lastPurge := time.Time{}
 	tick := func() {
 		e.refreshActive(ctx)
-		if e.now().Round(0).Sub(lastPurge.Round(0)) > 24*time.Hour {
+		if !e.opts.ScheduleMaintenanceExternally && e.now().Round(0).Sub(lastPurge.Round(0)) > 24*time.Hour {
 			lastPurge = e.now()
 			if n, err := e.store.purge(ctx, e.now(), e.opts.Retention); err != nil {
 				e.log.Warn("personalize: retention failed", "err", err)
@@ -910,7 +1027,7 @@ func (e *Engine) cachedOwnerCollection(user *core.User, hc core.HubContext, pl *
 // day's rows while it refreshes in the background, and a page that has
 // never been fetched waits at most OwnerRowsWait (SourceTimeout for
 // previews) for its first fetch.
-func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubContext, section core.MediaType, pl *pagePlan, wait bool) ([]*candRow, int64) {
+func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubContext, section core.MediaType, pl *pagePlan, wait bool, model *userModel) ([]*candRow, int64) {
 	ctx = core.WithCatalogViewer(ctx, user)
 	placed := pl.placedCollections(user.ID, nil)
 	if e.opts.Collections == nil || len(placed) == 0 {
@@ -926,11 +1043,11 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 		e.owner[key] = ent
 	}
 	fresh := !ent.at.IsZero() && now.Sub(ent.at) < ownerRowsTTL
-	if !fresh && !ent.loading {
+	if !e.closed && !fresh && !ent.loading {
 		ent.loading = true
 		ent.done = make(chan struct{})
-		u := *user
-		go e.fetchOwnerRows(key, &u, hc, ent, placed)
+		u, loading := *user, ent
+		e.wg.Go(func() { e.fetchOwnerRows(key, &u, hc, loading, placed) })
 	}
 	done, have := ent.done, !ent.at.IsZero()
 	if !have {
@@ -945,6 +1062,9 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 		if wait {
 			delay = e.opts.SourceTimeout
 		}
+		if _, preview := previewKey(ctx); preview {
+			delay = min(delay, 100*time.Millisecond)
+		}
 		t := time.NewTimer(delay)
 		select {
 		case <-done:
@@ -955,10 +1075,17 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 	}
 	e.mu.Lock()
 	rows, at := ent.rows, ent.at
+	if !strings.EqualFold(hc.Product, "Vela") {
+		model = e.models[user.ID]
+	}
 	e.mu.Unlock()
+	var taste *Taste
+	if model != nil {
+		taste = model.taste
+	}
 	var out []*candRow
 	for _, cr := range rows {
-		if c := e.ownerCandidate(cr, section, user); c != nil {
+		if c := e.ownerCandidate(cr, section, taste); c != nil {
 			out = append(out, c)
 		}
 	}
@@ -1014,8 +1141,9 @@ func (e *Engine) fetchOwnerRows(key string, user *core.User, hc core.HubContext,
 	e.mu.Unlock()
 }
 
-func (e *Engine) ownerCandidate(cr core.CollectionRow, section core.MediaType, user *core.User) *candRow {
-	const collectionMinItems = 3
+const collectionMinItems = 3
+
+func (e *Engine) ownerCandidate(cr core.CollectionRow, section core.MediaType, taste *Taste) *candRow {
 	if len(cr.Hub.Items) == 0 {
 		return nil
 	}
@@ -1043,15 +1171,9 @@ func (e *Engine) ownerCandidate(cr core.CollectionRow, section core.MediaType, u
 	} else if hub.ID == "" {
 		hub.ID = "collection." + cr.CollectionID
 	}
-	e.mu.Lock()
-	var ts *Taste
-	if m := e.models[user.ID]; m != nil {
-		ts = m.taste
-	}
-	e.mu.Unlock()
 	items := make([]candItem, 0, len(hub.Items))
 	for i, t := range hub.Items {
-		fit, why := ts.Fit(&t)
+		fit, why := taste.Fit(&t)
 		if why == "" {
 			why = "In " + hub.Title
 		}

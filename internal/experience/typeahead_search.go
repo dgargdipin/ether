@@ -78,7 +78,8 @@ func (s *Service) SearchTypeAhead(ctx context.Context, v *core.Viewer, d core.De
 					if err != nil || lib.Source != core.LibraryPlugin {
 						return nil, nil
 					}
-					if _, _, published := s.publishedLibrary(work, lib); !published {
+					if _, _, published := s.publishedLibrary(work, lib); !published ||
+						(q.SearchView == "" && !s.PluginInGlobalSearch(work, lib.PluginID)) {
 						return nil, nil
 					}
 				}

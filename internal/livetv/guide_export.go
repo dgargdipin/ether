@@ -121,6 +121,9 @@ func (s *Service) withExportPersonalGuide(ctx context.Context, u *core.User, cs 
 	rows.Close()
 
 	guide := exportPersonalGuide{viewerID: u.ID, channels: make(map[string][]Programme, len(ids))}
+	for id := range shifts {
+		guide.channels[id] = nil
+	}
 	if len(windows) == 0 {
 		return context.WithValue(ctx, exportPersonalGuideKey{}, guide), nil
 	}

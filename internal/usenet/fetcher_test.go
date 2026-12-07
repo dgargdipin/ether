@@ -1050,70 +1050,122 @@ func TestTestProvider(t *testing.T) {
 	}
 }
 
+// greetingGate holds an already received greeting before Dial can process it.
+type greetingGate struct {
+	net.Conn
+	received chan<- struct{}
+	release  <-chan struct{}
+}
+
+func (c *greetingGate) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if c.received != nil {
+		close(c.received)
+		c.received = nil
+		<-c.release
+	}
+	return n, err
+}
+
+// tryPoolDial attempts one additional handshake while callers hold pool sockets.
+func tryPoolDial(ctx context.Context, p *pool) error {
+	if err := p.sem.Acquire(ctx, core.PriorityLive); err != nil {
+		return err
+	}
+	defer p.sem.Release(core.PriorityLive)
+	c, err := p.dialNew(ctx, 0)
+	if err == nil {
+		p.discard(c)
+	}
+	return err
+}
+
 func TestServerConnectionLimitBelowConfigured(t *testing.T) {
-	// The account allows 2 connections but is configured with 4: extra
-	// dials get 502 at greeting, yet the provider stays in rotation and
-	// requests are served on the connections it does get.
-	s := nntptest.Start(t, nntptest.Options{MaxConns: 2, Latency: 10 * time.Millisecond})
-	for i := 0; i < 12; i++ {
-		addSeg(t, s, fmt.Sprintf("s%d@x", i), []byte("x"))
-	}
-	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 4)}, Options{KeepAlive: 20 * time.Millisecond, limits: limitTiming{widen: 400 * time.Millisecond, refusalPause: 20 * time.Millisecond}})
-	var wg sync.WaitGroup
-	for i := 0; i < 2; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			_, _ = f.Body(context.Background(), fmt.Sprintf("s%d@x", i), nil, core.PriorityLive)
-		}(i)
-	}
-	wg.Wait()
-	var failed atomic.Int32
-	for i := 0; i < 12; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			if _, err := f.Body(context.Background(), fmt.Sprintf("s%d@x", i), nil, core.PriorityLive); err != nil {
-				failed.Add(1)
+	s := nntptest.Start(t, nntptest.Options{MaxConns: 2})
+	addSeg(t, s, "a@x", []byte("x"))
+
+	received, releaseGreeting := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseGreeting) })
+	releaseQuit := make(chan struct{})
+	s.SetFault(func(cmd, _ string) nntptest.Fault {
+		if cmd == "QUIT" {
+			<-releaseQuit
+		}
+		return nntptest.Fault{}
+	})
+	var dials atomic.Int32
+	f := newFetcher(t, []config.UsenetProvider{s.Provider("p", 4)}, Options{
+		KeepAlive: -1,
+		limits:    limitTiming{widen: time.Hour},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			hold := dials.Add(1) == 3
+			var d net.Dialer
+			c, err := d.DialContext(ctx, network, addr)
+			if err == nil && hold {
+				c = &greetingGate{Conn: c, received: received, release: releaseGreeting}
 			}
-		}(i)
+			return c, err
+		},
+	})
+	t.Cleanup(func() {
+		release()
+		close(releaseQuit)
+	})
+
+	p := poolFor(t, f, "p")
+	ctx := t.Context()
+	first, err := p.get(ctx, core.PriorityLive)
+	if err != nil {
+		t.Fatal(err)
 	}
-	wg.Wait()
-	if st := statsFor(f, "p"); st.State != StateOK {
-		t.Fatalf("provider taken out of rotation: %+v", st)
+	second, err := p.get(ctx, core.PriorityLive)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if s.Stats().MaxActive > 2 {
-		t.Fatal("server limit exceeded")
+
+	// Deliver the two refusals on opposite sides of a slot return. The
+	// delayed refusal already happened on the server while both sockets held.
+	refused := make(chan error, 1)
+	go func() { refused <- tryPoolDial(ctx, p) }()
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("third dial did not receive its greeting")
 	}
-	if failed.Load() != 0 {
-		t.Fatalf("%d of 12 requests failed", failed.Load())
+	if err := tryPoolDial(ctx, p); !errors.Is(err, errAtLimit) {
+		t.Fatalf("fourth dial = %v, want a capacity refusal", err)
 	}
-	if st := statsFor(f, "p"); st.MaxConnections != 2 || st.ConfiguredConnections != 4 {
-		t.Fatalf("pool did not adapt: %+v", st)
+	if st := p.stats(); st.MaxConnections != 2 || st.LimitRefusals != 1 {
+		t.Fatalf("first refusal did not teach a cap of 2: %+v", st)
 	}
-	if st := statsFor(f, "p"); !st.LimitLearned || st.ServerLimit != 0 || st.LimitRefusals == 0 {
-		t.Fatalf("learned limit not reported: %+v", st)
+	p.put(first, core.PriorityLive)
+	release()
+	if err := <-refused; !errors.Is(err, errAtLimit) {
+		t.Fatalf("third dial = %v, want a capacity refusal", err)
 	}
-	// The account is upgraded: successful requests widen the cap back one
-	// connection at a time instead of jumping after a fixed cool-off.
+	p.put(second, core.PriorityLive)
+	if st := p.stats(); st.State != StateOK || st.MaxConnections != 2 ||
+		st.LiveConnections != 2 || st.ConfiguredConnections != 4 ||
+		!st.LimitLearned || st.ServerLimit != 0 || st.LimitRefusals != 2 {
+		t.Fatalf("pool did not retain both working connections: %+v", st)
+	}
+	if st := s.Stats(); st.MaxActive != 2 || st.Rejected != 2 {
+		t.Fatalf("unexpected server capacity accounting: %+v", st)
+	}
+
+	// A successful request after each widening deadline raises the cap by
+	// one. Set the deadline directly so scheduling cannot change the result.
 	s.SetMaxConns(4)
-	deadline := time.Now().Add(5 * time.Second)
-	seen := map[int]bool{}
-	for i := 0; statsFor(f, "p").MaxConnections != 4; i++ {
-		if time.Now().After(deadline) {
-			t.Fatalf("configured size never restored: %+v", statsFor(f, "p"))
+	for want := 3; want <= 4; want++ {
+		p.mu.Lock()
+		p.limit.widenAt = time.Time{}
+		p.mu.Unlock()
+		if got, err := f.Body(ctx, "a@x", nil, core.PriorityLive); err != nil || string(got) != "x" {
+			t.Fatalf("BODY = %q, %v", got, err)
 		}
-		seen[statsFor(f, "p").MaxConnections] = true
-		if _, err := f.Body(context.Background(), fmt.Sprintf("s%d@x", i%12), nil, core.PriorityLive); err != nil {
-			t.Fatal(err)
+		if st := p.stats(); st.MaxConnections != want || st.LimitLearned != (want < 4) {
+			t.Fatalf("wanted a cap of %d after success: %+v", want, st)
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !seen[3] {
-		t.Fatalf("cap jumped instead of widening by one: saw %v", seen)
-	}
-	if st := statsFor(f, "p"); st.LimitLearned {
-		t.Fatalf("still limited at the configured size: %+v", st)
 	}
 }
 

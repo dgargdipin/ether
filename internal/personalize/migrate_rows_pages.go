@@ -136,7 +136,7 @@ func (e *Engine) MigrateRowsPages(ctx context.Context, placements []LegacyCollec
 		if p := pages[key]; p != nil {
 			return p
 		}
-		p := DefaultPage(key)
+		p := core.RowPage{Key: key}
 		pages[key] = &p
 		order = append(order, key)
 		return &p
@@ -145,6 +145,7 @@ func (e *Engine) MigrateRowsPages(ctx context.Context, placements []LegacyCollec
 		page *core.RowPage
 		id   string
 	}
+	manual := map[core.PageKey]bool{}
 	everyone := map[string]bound{} // page key + source key → the Everyone row
 	for _, lp := range doc.Global {
 		p := pageFor(lp.Section)
@@ -173,12 +174,11 @@ func (e *Engine) MigrateRowsPages(ctx context.Context, placements []LegacyCollec
 		// The old workaround for "exactly these rows": every row anchored
 		// and the length cut to the anchors. That is a Curated page now.
 		if lp.MaxRows > 0 && anchors > 0 && anchors >= lp.MaxRows && anchors == countVisible(p.Rows) {
-			p.Mode = core.PageCurated
-			p.Picks = false
+			manual[p.Key] = true
 			slices.SortStableFunc(p.Rows, func(a, b core.Row) int { return a.Placement.Position - b.Placement.Position })
 			for i := range p.Rows {
 				if p.Rows[i].Placement.Mode != core.PlacementHide {
-					p.Rows[i].Placement.Mode, p.Rows[i].Placement.Position = core.PlacementShow, 0
+					p.Rows[i].Placement.Mode, p.Rows[i].Placement.Position = core.PlacementAuto, 0
 				}
 				p.Rows[i].Placement.NotAbove, p.Rows[i].Placement.NotBelow, p.Rows[i].Placement.Priority = 0, 0, 0
 			}
@@ -200,8 +200,8 @@ func (e *Engine) MigrateRowsPages(ctx context.Context, placements []LegacyCollec
 					continue
 				}
 				if b, ok := everyone[string(p.Key)+"|"+rowSourceKey(row)]; ok {
-					if p.Mode == core.PageCurated && (row.Placement.Mode == core.PlacementPinned || row.Placement.Mode == core.PlacementAuto) {
-						row.Placement.Mode, row.Placement.Position = core.PlacementShow, 0
+					if manual[p.Key] && (row.Placement.Mode == core.PlacementPinned || row.Placement.Mode == core.PlacementAuto) {
+						row.Placement.Mode, row.Placement.Position = core.PlacementAuto, 0
 					}
 					look, place := row.Look, row.Placement
 					variant.Rows = append(variant.Rows, core.RowOverride{Row: b.id, Look: &look, Placement: &place})
@@ -212,8 +212,8 @@ func (e *Engine) MigrateRowsPages(ctx context.Context, placements []LegacyCollec
 				}
 				// A row only this viewer had: a row just for them.
 				row.Placement.Audience = core.Audience{Mode: core.AudienceOnly, Viewers: []int64{v.UserID}}
-				if p.Mode == core.PageCurated {
-					row.Placement.Mode, row.Placement.Position = core.PlacementShow, 0
+				if manual[p.Key] {
+					row.Placement.Mode, row.Placement.Position = core.PlacementAuto, 0
 				}
 				p.Rows = append(p.Rows, row)
 				everyone[string(p.Key)+"|"+rowSourceKey(row)] = bound{p, row.ID}
@@ -244,11 +244,7 @@ func (e *Engine) MigrateRowsPages(ctx context.Context, placements []LegacyCollec
 				}
 				return
 			}
-			mode := core.PlacementAuto
-			if p.Mode == core.PageCurated {
-				mode = core.PlacementShow
-			}
-			row := core.Row{ID: NewRowID(), Source: src, Placement: core.RowPlacement{Mode: mode, When: cp.When, Devices: cp.Devices,
+			row := core.Row{ID: NewRowID(), Source: src, Placement: core.RowPlacement{Mode: core.PlacementAuto, When: cp.When, Devices: cp.Devices,
 				Audience: core.Audience{Mode: core.AudienceEveryone}}}
 			if cp.Viewers != nil {
 				if len(cp.Viewers) == 0 {
@@ -281,6 +277,20 @@ func (e *Engine) MigrateRowsPages(ctx context.Context, placements []LegacyCollec
 		p := pages[key]
 		if len(p.Rows) == 0 && len(p.Variants) == 0 && p.Length.Rows == 0 && len(p.Length.ByDevice) == 0 && p.Tuning == nil && p.SkipHome == nil {
 			continue // nothing the default doesn't already say
+		}
+		var suggested []templateRow
+		if !manual[key] {
+			if key == core.PageHome {
+				suggested = homeTemplate
+			} else if id, _, ok := key.Library(); ok {
+				if lib, found := e.pageLibraryFor(ctx, id); found && lib.Plugin == "" {
+					suggested = libraryTemplate(lib.MediaType)
+				}
+			}
+		}
+		convertPagePlacement(p, manual[key], suggested, nil)
+		if key == core.PageHome {
+			addFeaturedBanner(p)
 		}
 		out = append(out, *p)
 	}
@@ -359,7 +369,7 @@ func (e *Engine) legacyRow(page core.PageKey, pol legacyPolicy) (core.Row, bool)
 	case pol.Status == "always" && pol.Slot > 0:
 		place.Mode, place.Position = core.PlacementPinned, min(pol.Slot, 50)
 	case pol.Status == "always":
-		place.Mode = core.PlacementShow
+		place.Mode = "show"
 	default:
 		place.Mode = core.PlacementAuto
 	}

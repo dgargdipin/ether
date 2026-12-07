@@ -1,19 +1,12 @@
-import { fireEvent, screen, within } from "@testing-library/react";
+import { fireEvent, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { renderApp } from "./harness";
 
 describe("Stremio built-ins", () => {
-  it("adds a subtitle add-on or plugin from Integrations, not from Playback", async () => {
+  it("has no Add subtitle provider entry on Integrations", async () => {
     renderApp("/services/overview");
-    fireEvent.click(await screen.findByRole("button", { name: "Add subtitle provider" }));
-    const choices = await screen.findByRole("dialog", { name: "Add subtitle provider" });
-    expect(within(choices).getByRole("link", { name: /Plugin/ })).toHaveAttribute(
-      "href",
-      "/plugins/marketplace",
-    );
-    fireEvent.click(within(choices).getByRole("button", { name: /Stremio add-on/ }));
-    expect(await screen.findByRole("dialog", { name: "Add a Stremio add-on" })).toBeInTheDocument();
-    expect(screen.queryByLabelText("Plugin URL")).not.toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "Subtitle providers" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Add subtitle provider" })).toBeNull();
   });
 
   it("adds a Live TV plugin through the shared plugin drawer", async () => {

@@ -1,5 +1,3 @@
-import { ConfigSection } from "../../components/ConfigSection";
-import { PERSONAL_TOUCHES } from "../settings/schema";
 import { Badge, Button, cn } from "@braedonsaunders/appkit-ui";
 import { Brain, Compass, Layers3, RotateCcw, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -71,9 +69,7 @@ const word = (words: string[], v: number) =>
   words[Math.min(words.length - 1, Math.floor(v * words.length))] ?? "";
 
 /**
- * Tuning (Personalized pages): the page's three dials, the server-wide
- * personal touches and what the learned model has picked up. With a viewer
- * picked in Editing for, the dials are "changes just for them".
+ * Page tuning controls and a summary of what viewing history has taught Ether.
  */
 export function TuningPanel({
   tuning,
@@ -120,7 +116,7 @@ export function TuningPanel({
                       viewer: viewerName,
                       page,
                     })
-                  : t("How Ether chooses the rows it adds and the titles in them.")}
+                  : t("How Ether chooses rows and the titles in them.")}
               </p>
             </div>
             {tuning && Object.keys(tuning).length ? (
@@ -145,13 +141,6 @@ export function TuningPanel({
           ))}
         </section>
       ) : null}
-      {viewerName ? null : (
-        <ConfigSection
-          configKey="personalize"
-          groups={PERSONAL_TOUCHES}
-          label={t("Personal touches")}
-        />
-      )}
       <LearningCard />
     </div>
   );

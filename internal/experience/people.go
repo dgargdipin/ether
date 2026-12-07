@@ -461,6 +461,9 @@ func (s *Service) people(ctx context.Context, viewer *core.Viewer, device core.D
 	}
 	terms := peopleTerms(q.Query)
 	exact := strings.Join(peopleFoldedWords(q.Query), " ")
+	if q.ItemKeys != nil {
+		return s.libraryPeople(ctx, viewer, q, terms, exact)
+	}
 
 	pluginMatches, pluginErr := s.pluginPeopleForScope(ctx, viewer, q)
 	if pluginErr != nil {
@@ -468,6 +471,14 @@ func (s *Service) people(ctx context.Context, viewer *core.Viewer, device core.D
 	}
 	if q.PluginResultsOnly && len(pluginMatches) == 0 {
 		return nil, nil
+	}
+
+	if q.ViewID != "" {
+		catalogue, err := s.libraryPeople(ctx, viewer, q, terms, exact)
+		if err != nil {
+			return nil, err
+		}
+		return mergePeopleLists(catalogue, pluginMatches, exact, q.Limit), nil
 	}
 
 	var result []frontend.PersonDetail

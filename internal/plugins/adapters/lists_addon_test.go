@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,9 +67,9 @@ func TestAddonCatalogMatchesByIDAndCountsUnmatched(t *testing.T) {
 		t.Fatalf("add-on catalog %s is not a Home row kind", movies)
 	}
 
-	calls := 0
+	var calls atomic.Int32
 	h.rt.routes["/catalog/movie/top/genre=Action.json"] = func(plugins.Request) (plugins.Response, error) {
-		calls++
+		calls.Add(1)
 		// tt0133093 and tmdb:102 are in the catalogue; kitsu:999 has no id
 		// Ether can match (never matched by its title); tt0999999 is not in
 		// the catalogue.
@@ -80,7 +81,7 @@ func TestAddonCatalogMatchesByIDAndCountsUnmatched(t *testing.T) {
 		]}`)}, nil
 	}
 	sp := core.CollectionSpec{
-		Name: "Action picks", MediaType: "movie", Sort: "source", Refresh: "daily", Enabled: true,
+		Name: "Action picks", MediaType: "movie", Sort: "source", Refresh: "daily",
 		Sources:      []core.CollectionSource{{Kind: movies, Params: map[string]string{"genre": "Action"}}},
 		BrowseInApps: true,
 	}
@@ -105,8 +106,8 @@ func TestAddonCatalogMatchesByIDAndCountsUnmatched(t *testing.T) {
 	// The catalog does not declare skip: one page per read. Creating a
 	// remote-source collection starts an initial build, so the explicit
 	// rebuild below can add a third read when that build wins the race.
-	if calls < 2 || calls > 3 {
-		t.Fatalf("catalog reads = %d, want 2 or 3 one-page reads", calls)
+	if count := calls.Load(); count < 2 || count > 3 {
+		t.Fatalf("catalog reads = %d, want 2 or 3 one-page reads", count)
 	}
 
 	// The source's own limit bounds the read.
@@ -151,7 +152,7 @@ func TestAddonCatalogPagesWithSkipUntilTheEnd(t *testing.T) {
 	}
 	// skip=3 is not routed: the fake answers 404, the protocol's end of a
 	// paged catalog, which is not a failure.
-	created, err := h.cols.CreateSpec(ctx, core.CollectionSpec{Name: "Series", MediaType: "show", Refresh: "daily", Enabled: true,
+	created, err := h.cols.CreateSpec(ctx, core.CollectionSpec{Name: "Series", MediaType: "show", Refresh: "daily",
 		Sources: []core.CollectionSource{{Kind: series}}, BrowseInApps: true})
 	if err != nil {
 		t.Fatal(err)
@@ -207,9 +208,9 @@ func TestAddonCatalogForeignIDFallbackPartialSkipAndHomeDesignerRow(t *testing.T
 	}
 
 	// Place the plugin catalog row directly on Home.
-	page := core.RowPage{Key: core.PageHome, Mode: core.PagePersonalized, Picks: true, Rows: []core.Row{{
+	page := core.RowPage{Key: core.PageHome, Rows: []core.Row{{
 		Source:    core.RowSource{Kind: watchlist},
-		Placement: core.RowPlacement{Mode: core.PlacementShow, Audience: core.Audience{Mode: core.AudienceEveryone}},
+		Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: core.Audience{Mode: core.AudienceEveryone}},
 	}}}
 	if _, err := h.pers.SavePage(ctx, page); err != nil {
 		t.Fatal(err)

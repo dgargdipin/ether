@@ -924,7 +924,15 @@ export function AppAddressCard({
         </div>
         <div className="flex flex-wrap items-center gap-3">
           {id === "vela" && info.status.webPlayerReady ? (
-            <WatchButton app="vela" variant="outline" />
+            <>
+              <WatchButton app="vela" variant="outline" />
+              <Link
+                to="/recommendations"
+                className="text-sm font-medium text-primary hover:underline"
+              >
+                {t("Change what viewers see first → Home screens")}
+              </Link>
+            </>
           ) : null}
           {onToggle ? (
             <Switch
@@ -1211,11 +1219,8 @@ function connectInstructions(
       };
     case "emby":
       return {
-        clients: t("Emby for iPhone, iPad, Android, Windows and macOS, Infuse, SenPlayer"),
+        clients: "Infuse",
         steps: [
-          tx("Open the app and choose {action} (skip Emby Connect).", {
-            action: <strong className="font-medium text-fg">{t("Add server")}</strong>,
-          }),
           tx("Enter {address}.", { address: inlineCode(address) }),
           t("Sign in with your Ether viewer username and password."),
         ],

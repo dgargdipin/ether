@@ -30,6 +30,8 @@ type PreparedSource struct {
 	HealthVerified              bool
 	ReleaseProtocol             string
 	RequiresRemux               bool
+	WebDAVSize                  int64  `json:",omitempty"`
+	WebDAVETag                  string `json:",omitempty"`
 }
 type preparation struct {
 	operations       int
@@ -204,6 +206,9 @@ func (r *Runtime) prepare(ctx context.Context, peer nodewire.Identity, q *Prepar
 	}
 	result := PreparedSource{Owner: r.o.Self, PlayID: ps.ID, Revision: revision, ReleaseID: ps.SourceReleaseID(), Info: core.CloneMediaInfo(ps.Info)}
 	result.captureDecisionInputs(ps)
+	if q.Caps.Protocol == "webdav" {
+		result.WebDAVSize, result.WebDAVETag, _ = r.o.Playback.WebDAVFileMetadata(ps.ID)
+	}
 	encoded, e := json.Marshal(sourceResponse{Prepared: result})
 	if e != nil || len(encoded) > remotetranscode.MaxMessage {
 		return sourceResponse{}, ErrDenied

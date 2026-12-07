@@ -344,7 +344,7 @@ func (h *Handler) shareViewerPlexTarget(ctx context.Context, usernameOrEmail str
 	if h.deps.Config == nil {
 		return errors.New("plextv: config dependency not available")
 	}
-	cfg := h.deps.Config.Get()
+	cfg := h.deps.Config.Read()
 	token := cfg.Plex.Token
 	machineID := cfg.Server.MachineIdentifier
 	if token == "" {
@@ -869,7 +869,7 @@ func (h *Handler) handleImportAllPlexViewers(w http.ResponseWriter, r *http.Requ
 		ownerPlexID    int64
 	)
 	if h.deps.Config != nil {
-		cfg := h.deps.Config.Get()
+		cfg := h.deps.Config.Read()
 		etherMachineID = cfg.Server.MachineIdentifier
 		ownerPlexID = cfg.Plex.OwnerPlexID
 	}

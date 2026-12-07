@@ -274,14 +274,16 @@ func overlayPending(ws core.WatchStatus, w pendingWrite, counted bool, watchAt t
 			ws.Duration = w.progress.duration
 		}
 		offset := max(w.progress.offset, 0)
-		if ws.Duration > 0 && offset >= time.Duration(WatchedThreshold*float64(ws.Duration)) {
+		switch {
+		case ws.Duration > 0 && offset >= time.Duration(WatchedThreshold*float64(ws.Duration)):
 			if !counted {
 				ws.ViewCount++
 			}
 			ws.ViewOffset = 0
-		} else if w.progress.skipResume || notStartedWith(offset, ws.Duration, resumeAfter) {
+		case !w.progress.skipResume && w.progress.keepsEarlyResume(offset, ws.Duration, resumeAfter):
+		case w.progress.skipResume || notStartedWith(offset, ws.Duration, resumeAfter):
 			ws.ViewOffset = 0
-		} else {
+		default:
 			ws.ViewOffset = offset
 		}
 	}

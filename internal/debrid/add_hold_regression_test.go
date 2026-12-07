@@ -138,13 +138,19 @@ func TestRDHoldRegressionSharedAcrossNodes(t *testing.T) {
 		_, rd := newRefusingRD(t)
 		db := sharedDB(t)
 		a, b := holdTestProvider(rd, db), holdTestProvider(rd, db)
+		// Spacing long enough that no runner can outlive it, so the second
+		// node is always inside the first node's spacing window.
 		for _, p := range []*realDebrid{a, b} {
-			p.pace.configureRDAdds(300*time.Millisecond, nil)
+			p.pace.configureRDAdds(time.Hour, nil)
 		}
 		acquireHoldRelease(t, t.Context(), a, 1, nil)
 		ctx := core.WithDebridPlaybackDeadline(t.Context(), time.Now())
 		acquireHoldRelease(t, ctx, b, 2, core.ErrDebridAddPaced)
-		ctx = core.WithDebridPlaybackDeadline(t.Context(), time.Now().Add(450*time.Millisecond))
+		// A spacing that fits inside the playback deadline is waited out.
+		for _, p := range []*realDebrid{a, b} {
+			p.pace.configureRDAdds(time.Millisecond, nil)
+		}
+		ctx = core.WithDebridPlaybackDeadline(t.Context(), time.Now().Add(time.Minute))
 		acquireHoldRelease(t, ctx, a, 3, nil)
 	})
 	t.Run("simultaneous admissions", func(t *testing.T) {

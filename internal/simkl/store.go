@@ -48,6 +48,7 @@ func init() {
  PRIMARY KEY(user_id,rating_key,watched_at),
  FOREIGN KEY(user_id) REFERENCES simkl_tokens(user_id) ON DELETE CASCADE
  );`)
+	store.Register("simkl", 2, `ALTER TABLE simkl_tokens ADD COLUMN next_import INTEGER NOT NULL DEFAULT 0;`)
 }
 
 // TokenStore stores a grant per viewer, with both fields bound to their row.
@@ -101,7 +102,7 @@ func (s TokenStore) Save(ctx context.Context, user int64, token Token, now time.
 	if _, err = tx.ExecContext(ctx, `DELETE FROM simkl_outbox WHERE user_id=?`, user); err != nil {
 		return err
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO simkl_tokens(user_id,client_id,access_token,refresh_token,expires_at) VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET client_id=excluded.client_id,access_token=excluded.access_token,refresh_token=excluded.refresh_token,expires_at=excluded.expires_at,snapshot='' WHERE simkl_tokens.lease_until<?`, user, token.ClientID, a, r, now.Add(time.Duration(token.ExpiresIn)*time.Second).Unix(), now.UnixMilli())
+	res, err := tx.ExecContext(ctx, `INSERT INTO simkl_tokens(user_id,client_id,access_token,refresh_token,expires_at) VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET client_id=excluded.client_id,access_token=excluded.access_token,refresh_token=excluded.refresh_token,expires_at=excluded.expires_at,snapshot='',next_import=0,backoff_until=0,next_post=0,last_warning='' WHERE simkl_tokens.lease_until<?`, user, token.ClientID, a, r, now.Add(time.Duration(token.ExpiresIn)*time.Second).Unix(), now.UnixMilli())
 	if err != nil {
 		return err
 	}

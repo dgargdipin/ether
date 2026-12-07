@@ -138,3 +138,42 @@ func TestLibrariesConsoleRulesPreviewAndPluginsSetup(t *testing.T) {
 		t.Fatalf("plugins-setup list = %d %s", w.Code, w.Body)
 	}
 }
+
+func TestChildLibraryChoicesUseRatingAndLibraryMembership(t *testing.T) {
+	a := setupTestApp(t, true)
+	ctx := t.Context()
+	released := time.Date(2015, 3, 1, 0, 0, 0, 0, time.UTC)
+	for _, title := range []core.Title{
+		{Key: core.MovieKey(701), Type: core.TypeMovie, Title: "First title", Language: "en", ContentRating: "PG", Released: released, HomeReleased: released},
+		{Key: core.MovieKey(702), Type: core.TypeMovie, Title: "Second title", Language: "fr", ContentRating: "R", Released: released, HomeReleased: released},
+	} {
+		if err := a.catalog.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := (&librariesConsole{app: a}).handler()
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	lib := call(http.MethodPost, "/", `{"name":"Second shelf","mediaType":"movie"}`)
+	var dto libraryDTO
+	if lib.Code != http.StatusCreated || json.Unmarshal(lib.Body.Bytes(), &dto) != nil {
+		t.Fatalf("create library = %d %s", lib.Code, lib.Body)
+	}
+	rules := call(http.MethodPatch, "/"+strconv.FormatInt(int64(dto.ID), 10),
+		`{"rules":[{"name":"Hide English titles","mediaType":"movie","match":"all","rules":[{"field":"language","op":"is","value":"en"}]}]}`)
+	if rules.Code != http.StatusOK {
+		t.Fatalf("set library membership = %d %s", rules.Code, rules.Body)
+	}
+	for _, tc := range []struct{ rating, want string }{{"PG", "above"}, {"R", "fits"}} {
+		res := call(http.MethodGet, "/child-setup?rating="+tc.rating, "")
+		var choices map[core.LibraryID]string
+		if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &choices) != nil ||
+			choices[dto.ID] != tc.want || choices[1] != "fits" {
+			t.Errorf("choices for %s = %d %s, want %s for library %d", tc.rating, res.Code, res.Body, tc.want, dto.ID)
+		}
+	}
+}

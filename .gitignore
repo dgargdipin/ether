@@ -28,6 +28,7 @@ node_modules/
 !/docs/install.md
 !/docs/indexer-operators.md
 !/docs/performance.md
+!/docs/plugin-screens.md
 !/docs/yenc-simd-validation.md
 !/docs/yenc-backend-benchmarks.md
 !/docs/prism-scorecard.md

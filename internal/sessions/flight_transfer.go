@@ -64,6 +64,13 @@ func prepareFlightTransfer(ctx context.Context, db *sql.DB, source, target capab
 			return transferSides{}, core.ErrNotAvailable
 		}
 	}
+	// Each WebDAV response also holds its own claim. The shared source
+	// claim alone cannot distinguish responses served by different brokers.
+	if source.Namespace == "lazy-stream" && source.Surface == "webdav" {
+		if _, err = capability.ClaimHeaderInTx(ctx, db, tx, source, webDAVFlightClaim(target), nowMillis); err != nil {
+			return transferSides{}, err
+		}
+	}
 	if err = capability.AdmitHeadersInTx(ctx, db, tx, []capability.Header{target}, capability.Limits{PerScope: 256, PerShard: 4096}); err != nil {
 		return transferSides{}, err
 	}
@@ -115,7 +122,32 @@ func releaseRetirementClaim(ctx context.Context, db *sql.DB, h capability.Header
 	if err = capability.LockHeaderScopeInTx(ctx, db, tx, h.HeaderScope); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM capability_claims WHERE namespace=? AND digest=? AND purpose=?`, h.Namespace, h.Digest, capability.RetirementOwnerClaim); err != nil {
+	if h.Namespace == "lazy-stream" && h.Surface == "webdav" {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM capability_claims WHERE namespace=? AND digest=? AND purpose=?
+			AND NOT EXISTS (SELECT 1 FROM capability_claims WHERE namespace=? AND digest=? AND purpose LIKE 'webdav-flight/%')`,
+			h.Namespace, h.Digest, capability.RetirementOwnerClaim, h.Namespace, h.Digest); err != nil {
+			return err
+		}
+	} else if _, err = tx.ExecContext(ctx, `DELETE FROM capability_claims WHERE namespace=? AND digest=? AND purpose=?`, h.Namespace, h.Digest, capability.RetirementOwnerClaim); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func webDAVFlightClaim(target capability.Header) string {
+	return "webdav-flight/" + target.Digest
+}
+
+func releaseWebDAVFlightClaim(ctx context.Context, db *sql.DB, source, target capability.Header) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := capability.LockHeaderScopeInTx(ctx, db, tx, source.HeaderScope); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM capability_claims WHERE namespace=? AND digest=? AND purpose=?`, source.Namespace, source.Digest, webDAVFlightClaim(target)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -352,8 +384,11 @@ func (b *Broker) trackFlight(ctx context.Context, id string, db *sql.DB, source,
 	}
 	b.mu.Unlock()
 	return func() {
-		_ = dropTransferHeader(context.WithoutCancel(ctx), db, target)
-		b.endLazyHold(source.Digest, false)
+		cleanup := context.WithoutCancel(ctx)
+		_ = dropTransferHeader(cleanup, db, target)
+		retain := source.Namespace == "lazy-stream" && source.Surface == "webdav" &&
+			releaseWebDAVFlightClaim(cleanup, db, source, target) != nil
+		b.endLazyHold(source.Digest, retain)
 	}, nil
 }
 

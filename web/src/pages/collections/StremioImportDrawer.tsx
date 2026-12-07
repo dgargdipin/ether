@@ -121,8 +121,6 @@ export function StremioImportDrawer({
   const [followManifest, setFollowManifest] = useState(true);
   const [refresh, setRefresh] = useState<Exclude<Refresh, "live">>("daily");
   const [maxItems, setMaxItems] = useState(500);
-  const [enabled, setEnabled] = useState(true);
-  const [browseInApps, setBrowseInApps] = useState(true);
 
   // Catalogue selection & extra pinning
   const [selected, setSelected] = useState<Record<string, boolean>>({});
@@ -145,8 +143,6 @@ export function StremioImportDrawer({
         : "daily",
     );
     setMaxItems(sub?.maxItems && sub.maxItems > 0 ? sub.maxItems : 500);
-    setEnabled(sub ? sub.enabled : true);
-    setBrowseInApps(sub?.browseInApps ?? true);
 
     const anyImported = p.catalogs.some((c) => c.imported);
     const nextSelected: Record<string, boolean> = {};
@@ -292,8 +288,6 @@ export function StremioImportDrawer({
         followManifest,
         refresh,
         maxItems: Math.max(1, Math.min(2000, Math.round(maxItems || 500))),
-        enabled,
-        browseInApps,
         items: selectedItems.map((c) => {
           const p = paramsByKey[c.key];
           return {
@@ -818,7 +812,7 @@ export function StremioImportDrawer({
                         </span>
                         <span className="block text-xs text-fg-muted">
                           {t(
-                            "Automatically add new catalogues, update unedited names and order, and flag removed ones without changing per-collection viewer targets.",
+                            "Automatically import new catalogues, update names and order you haven’t edited, and mark removed catalogues.",
                           )}
                         </span>
                       </span>
@@ -828,35 +822,6 @@ export function StremioImportDrawer({
                         aria-label={t("Follow manifest updates")}
                       />
                     </label>
-                    <label className="flex items-center justify-between gap-3">
-                      <span className="text-sm font-medium text-fg">
-                        {t("Publish new collections immediately")}
-                      </span>
-                      <Switch
-                        checked={enabled}
-                        onChange={(e) => setEnabled(e.currentTarget.checked)}
-                        aria-label={t("Publish new collections immediately")}
-                      />
-                    </label>
-                  </div>
-
-                  <div className="space-y-1.5 border-t border-border-subtle pt-3">
-                    <label className="inline-flex items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        checked={browseInApps}
-                        onChange={(e) => {
-                          setBrowseInApps(e.currentTarget.checked);
-                        }}
-                        className="accent-primary"
-                      />
-                      <span>{t("Browse in apps")}</span>
-                    </label>
-                    <p className="text-xs text-fg-muted">
-                      {t(
-                        "Each catalogue shows as a collection in its library's Collections view. Add them as rows in Recommendations.",
-                      )}
-                    </p>
                   </div>
                 </section>
 

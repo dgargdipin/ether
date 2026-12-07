@@ -25,7 +25,14 @@ CREATE TABLE state_last_source (
 // BeginSourceSession obtains a shared monotonic epoch before any accepted
 // samples. A late report from an older session cannot replace a newer one.
 func (s *State) BeginSourceSession(ctx context.Context) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Hold the connection until even an automatic rollback on cancellation
+	// has finished. Broker shutdown joins these writes before closing the pool.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -61,7 +68,12 @@ func (s *State) recordLastSource(ctx context.Context, userID int64, key core.Rat
 	if len(source.Revision) > 128 || len(source.ReleaseID) > 512 || len(source.VideoCodec) > 64 || source.Height < 0 || source.Height > 100000 || strings.ContainsRune(source.ReleaseID, '\x00') {
 		return core.ErrNotAvailable
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}

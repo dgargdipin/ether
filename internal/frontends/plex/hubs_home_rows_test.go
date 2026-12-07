@@ -378,3 +378,52 @@ func TestBrokenCollectionCannotStallOrEmptyHubs(t *testing.T) {
 		t.Fatalf("HomeRowsFor called %d times on cached hubs, want %d", got, callsAfterFirst)
 	}
 }
+
+// Supply deterministic producer hubs while exercising the saved Designer layout.
+type designerHomeRecommender struct {
+	*fakeRecommender
+	engine *personalize.Engine
+}
+
+func (r designerHomeRecommender) ViewerHomeLayoutStamp() string {
+	return r.engine.ViewerHomeLayoutStamp()
+}
+
+func (r designerHomeRecommender) FinalizeNeutralHome(ctx context.Context, user *core.User, sit core.HomeSituation, section string, rows []core.NeutralHomeRow) ([]core.NeutralHomeRow, error) {
+	return r.engine.FinalizeNeutralHome(ctx, user, sit, section, rows)
+}
+
+func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	f.state.set(ownerUser.ID, core.WatchStatus{Key: fightClub.Key, ViewOffset: 60_000, LastViewedAt: fixedNow})
+	engine, err := personalize.New(personalize.Options{DB: discoveryDB(t), Catalog: f.catalog, State: f.srv.state(), RefreshEvery: -1, FlushEvery: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	audience := core.Audience{Mode: core.AudienceEveryone}
+	if _, err = engine.SavePage(t.Context(), core.RowPage{Key: core.PageHome, Length: core.PageLength{Rows: 2}, Rows: []core.Row{
+		{Source: core.RowSource{Kind: personalize.KindContinue}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: audience}},
+		{Source: core.RowSource{Kind: personalize.KindTrending}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2, Audience: audience}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	f.srv.setRecommender(designerHomeRecommender{engine: engine, fakeRecommender: &fakeRecommender{home: []core.Hub{
+		{ID: "home.trending", Title: "Trending Today", Promoted: true, Type: core.TypeMovie, Items: []core.Title{alien}},
+		{ID: "home.popular", Title: "Popular", Promoted: true, Type: core.TypeMovie, Items: []core.Title{alien}},
+	}}})
+	for _, test := range []struct {
+		path string
+		want []string
+	}{
+		{"/hubs", []string{"home.continue", "home.trending"}},
+		{"/hubs?excludeContinueWatching=1", []string{"home.trending"}},
+		{"/hubs/promoted?excludeContinueWatching=1", []string{"home.trending"}},
+	} {
+		res := f.get(t, test.path, iosHomeHeaders()...)
+		if got := hubIDs(t, res.Body.Bytes()); !slices.Equal(got, test.want) {
+			t.Errorf("%s = %v, want %v", test.path, got, test.want)
+		}
+	}
+}

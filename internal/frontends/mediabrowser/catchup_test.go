@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -37,9 +38,17 @@ func TestCatchUpViewPlayback(t *testing.T) {
 				t.Fatalf("catch-up views: %d", views.Code)
 			}
 			page := request(http.MethodGet, "/Items?ParentId="+catchUpViewID()+"&IncludeItemTypes=Episode", "")
-			var listed struct{ Items []struct{ ID string } }
+			var listed struct {
+				Items []struct {
+					ID        string
+					ImageTags map[string]string
+				}
+			}
 			if page.Code != 200 || json.Unmarshal(page.Body.Bytes(), &listed) != nil || len(listed.Items) != 1 {
 				t.Fatalf("catch-up list: %d", page.Code)
+			}
+			if protocol == "jellyfin" && listed.Items[0].ImageTags == nil {
+				t.Fatal("Jellyfin catch-up episode without artwork must carry an empty ImageTags object")
 			}
 			path := "/Items/" + listed.Items[0].ID + "/PlaybackInfo"
 			info := request(http.MethodPost, path, `{"IsPlayback":true}`)
@@ -92,6 +101,23 @@ func TestCatchUpViewPlayback(t *testing.T) {
 			// A series: Played marks its airings, and its user data shows
 			// the roll-up (Jellyfin also counts unplayed airings).
 			series := frontend.CatchUpGroupGUID(live.Item.ShowID)
+			if protocol == "jellyfin" {
+				item := "/Items/" + series
+				for _, endpoint := range []struct{ path, body string }{
+					{item + "/Similar?StartIndex=2", `{"Items":[],"StartIndex":2,"TotalRecordCount":0}`},
+					{"/Shows/Upcoming?ParentId=" + series, `{"Items":[],"StartIndex":0,"TotalRecordCount":0}`},
+					{"/Shows/NextUp?SeriesId=" + series, `{"Items":[],"StartIndex":0,"TotalRecordCount":0}`},
+					{item + "/SpecialFeatures", `[]`},
+					{item + "/LocalTrailers", `[]`},
+				} {
+					got := request(http.MethodGet, endpoint.path, "")
+					var actual, expected any
+					if got.Code != http.StatusOK || json.Unmarshal(got.Body.Bytes(), &actual) != nil ||
+						json.Unmarshal([]byte(endpoint.body), &expected) != nil || !reflect.DeepEqual(actual, expected) {
+						t.Errorf("GET %s: %d %s", endpoint.path, got.Code, got.Body.String())
+					}
+				}
+			}
 			var group struct {
 				Played            bool
 				UnplayedItemCount *int

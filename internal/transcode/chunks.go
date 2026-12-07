@@ -28,10 +28,10 @@ import (
 // and drops the keyframe interval a remux restart reads before its seek
 // point. Encoded runs force their keyframes at the plan's boundaries.
 //
-// Copies without a keyframe index are chunked the same way onto their
-// nominal plan: every segment starts on a keyframe, so it decodes on its
+// Unindexed Matroska copies publish measured cuts (mkv_measured.go).
+// Other copies without a keyframe index are chunked onto their nominal plan: every segment starts on a keyframe, so it decodes on its
 // own after a seek; a segment inside a GOP longer than a segment repeats
-// that GOP (an empty fragment for HLS fMP4 or an empty Cluster for Matroska).
+// that GOP (an empty fragment for HLS fMP4).
 
 // chunkCutFor is the chunked muxer segment length for a session segment
 // length: a fraction of a segment, at most half a second.
@@ -65,21 +65,23 @@ const maxReinitChunks = 32
 
 // chunkRun is one chunked run's bookkeeping, owned by its watch goroutine.
 type chunkRun struct {
-	dir        string // ffmpeg writes chunks here
-	container  string
-	initPath   string        // fMP4: the run's init segment
-	startAt    time.Duration // media start of the run's first segment
-	next       int           // playlist entries consumed
-	sl         *slotter
-	fmp4Tracks []trackInit // fMP4 tracks from initPath, once read
-	fmp4Read   bool
-	vTrack     uint32 // fMP4 video track and timescale, once read
-	vScale     uint32
-	vShift     int64  // fMP4 video edit list shift (trackInit.EditShift)
-	vBad       bool   // fMP4 video edit list unreadable
-	mkvVideo   uint64 // Matroska video TrackNumber and NAL length size, once read
-	mkvNALLen  int
-	mkvRead    bool
+	dir                 string // ffmpeg writes chunks here
+	container           string
+	initPath            string        // fMP4: the run's init segment
+	startAt             time.Duration // media start of the run's first segment
+	next                int           // playlist entries consumed
+	sl                  *slotter
+	fmp4Tracks          []trackInit // fMP4 tracks from initPath, once read
+	fmp4Read            bool
+	vTrack              uint32 // fMP4 video track and timescale, once read
+	vScale              uint32
+	vShift              int64 // fMP4 video edit list shift (trackInit.EditShift)
+	vBad                bool  // fMP4 video edit list unreadable
+	audioOnlyChunk      bool  // the current fragment has no samples for the video track
+	requireVideoSamples bool
+	mkvVideo            uint64 // Matroska video TrackNumber and NAL length size, once read
+	mkvNALLen           int
+	mkvRead             bool
 	// The published Matroska segment a player continuing into the run
 	// holds (heldSeg), once read: its last video frame and the stream it
 	// came from (mkvSource).
@@ -146,7 +148,8 @@ func (cr *chunkRun) chunkStartWithEdits(path string, edits *runEdits) (time.Dura
 		}
 		// The edit list is the run's own: a restart starting on an
 		// open-GOP keyframe has a larger first composition offset.
-		ct, err := fmp4ChunkStart(path, cr.vTrack, cr.vScale)
+		ct, err := fmp4TrackStart(path, cr.vTrack, cr.vScale, cr.requireVideoSamples)
+		cr.audioOnlyChunk = errors.Is(err, errNoFMP4Track)
 		if err == nil {
 			return ct - ticksToDuration(cr.vShift, cr.vScale), nil
 		}
@@ -256,6 +259,10 @@ func ptsToMedia(pts int64) time.Duration {
 // it presents after, so its decode time is early by more than the
 // stream's reorder delay.
 func fmp4ChunkStart(path string, track, timescale uint32) (time.Duration, error) {
+	return fmp4TrackStart(path, track, timescale, false)
+}
+
+func fmp4TrackStart(path string, track, timescale uint32, requireSamples bool) (time.Duration, error) {
 	if timescale == 0 {
 		return 0, errors.New("fmp4: no timescale")
 	}
@@ -348,17 +355,24 @@ func fmp4ChunkStart(path string, track, timescale uint32) (time.Duration, error)
 			if badRun {
 				return 0, fmt.Errorf("fmp4: bad trun for track %d in %s", id, filepath.Base(path))
 			}
-			if base >= 0 && (!found || base+cto < best) {
+			if base >= 0 && (!requireSamples || haveRun) && (!found || base+cto < best) {
 				best, found = base+cto, true
 			}
 		}
 		if !found {
+			if requireSamples {
+				off += boxSize
+				continue
+			}
 			if track != 0 && !matchedTrack {
 				return 0, fmt.Errorf("%w %d in %s", errNoFMP4Track, track, filepath.Base(path))
 			}
 			return 0, fmt.Errorf("fmp4: no decode time for track %d in %s", track, filepath.Base(path))
 		}
 		return ticksToDuration(best, timescale), nil
+	}
+	if requireSamples {
+		return 0, fmt.Errorf("%w %d with samples in %s", errNoFMP4Track, track, filepath.Base(path))
 	}
 	return 0, fmt.Errorf("fmp4: no fragment in %s", filepath.Base(path))
 }
@@ -1316,6 +1330,10 @@ func (s *Session) collectChunks(r *run, exited bool) {
 	if cr.failed {
 		return
 	}
+	if s.measuredMKV {
+		s.collectMeasuredMatroska(r, exited, eof)
+		return
+	}
 	var outs []slotOut
 	p, err := readFFmpegPlaylist(filepath.Join(r.spec.Dir, r.spec.Playlist), exited)
 	if err == nil {
@@ -1362,6 +1380,7 @@ func (s *Session) collectChunks(r *run, exited bool) {
 					return
 				}
 			}
+			cr.requireVideoSamples = !cr.sl.started && r.spec.Decision.ToneMap && r.startSeg == s.startupSegment
 			start, err := cr.chunkStartWithEdits(path, r.edits)
 			if err != nil {
 				// A transient read must not consume the playlist entry and
@@ -1400,6 +1419,17 @@ func (s *Session) collectChunks(r *run, exited bool) {
 				}
 			}
 			if !cr.sl.started {
+				// A slow video filter can let fMP4 mux audio before it has
+				// an encoded frame. Include that audio with the first video
+				// chunk rather than advertising an audio-only opening.
+				if cr.container == ContainerFMP4 && cr.audioOnlyChunk && cr.requireVideoSamples {
+					if len(cr.sl.pending) >= maxReinitChunks {
+						s.failChunkRun(r, cr, path, errors.New("transcode: tone-mapped opening contains no video"))
+						return
+					}
+					cr.sl.pending = append(cr.sl.pending, c)
+					continue
+				}
 				pre, held := s.isPreroll(r, cr, c)
 				if pre {
 					// The keyframe interval before the seek point a remux
@@ -1433,6 +1463,10 @@ func (s *Session) collectChunks(r *run, exited bool) {
 	}
 	if exited && !stopped && cr.needReinit && !cr.reinitDone {
 		s.failChunkRun(r, cr, "", errors.New("transcode: fMP4 run ended without a complete init"))
+		return
+	}
+	if eof && !cr.sl.started && len(cr.sl.pending) > 0 {
+		s.failChunkRun(r, cr, "", errors.New("transcode: tone-mapped opening contains no video"))
 		return
 	}
 	if exited {

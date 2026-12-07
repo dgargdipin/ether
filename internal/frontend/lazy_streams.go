@@ -49,6 +49,12 @@ type AuthenticatedLazyStreams interface {
 	ServeAuthenticated(http.ResponseWriter, *http.Request, string, PlanRequest)
 }
 
+// AuthenticatedFileMetadata looks up the representation already opened by
+// ServeAuthenticated. A miss must not open, prepare, or refresh a source.
+type AuthenticatedFileMetadata interface {
+	OpenFileMetadata(context.Context, string, PlanRequest) (size int64, etag string, ok bool)
+}
+
 // LANLazyStreams issues a capability only for the currently selected DLNA
 // viewer and verified network peer. The host derives the viewer and device;
 // callers cannot assert either identity. Every use revalidates both.

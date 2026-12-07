@@ -129,6 +129,89 @@ func TestExternalListSources(t *testing.T) {
 	}
 }
 
+func TestMDBListSourceOrderAcrossPages(t *testing.T) {
+	// A four-title excerpt of the public Oscar Winners JSON feed with list
+	// rank descending. Without the URL's sort, the feed uses ascending rank.
+	items := []string{
+		`{"id":28966,"rank":1343000,"adult":0,"title":"Wings","tvdbid":6875,"imdb_id":"tt0018578","mediatype":"movie","release_year":1927}`,
+		`{"id":42565,"rank":1342000,"adult":0,"title":"Underworld","tvdbid":34231,"imdb_id":"tt0018526","mediatype":"movie","release_year":1927}`,
+		`{"id":82474,"rank":1341000,"adult":0,"title":"7th Heaven","tvdbid":24580,"imdb_id":"tt0018379","mediatype":"movie","release_year":1927}`,
+		`{"id":102384,"rank":1340000,"adult":0,"title":"Two Arabian Knights","tvdbid":79619,"imdb_id":"tt0018515","mediatype":"movie","release_year":1927}`,
+	}
+	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.URL.Path != "/lists/atalante421/oscar-winners/json" || q.Get("limit") != "2" {
+			t.Errorf("unexpected MDBList request %s", r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		page := slices.Clone(items)
+		if q.Get("sort") != "srank" || q.Get("sortorder") != "desc" {
+			slices.Reverse(page)
+		}
+		switch q.Get("offset") {
+		case "0":
+			page = page[:2]
+		case "2":
+			page = page[2:]
+		case "4":
+			page = nil
+		default:
+			t.Errorf("unexpected offset in MDBList request %s", r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, "["+strings.Join(page, ",")+"]")
+	}))
+	t.Cleanup(ext.Close)
+	e := newEnv(t, withOpts(collections.WithExternalBases(collections.ExternalBases{MDBList: ext.URL, MDBListPageSize: 2})))
+	want := []string{"Wings", "Underworld", "7th Heaven", "Two Arabian Knights"}
+	imdb := []string{"tt0018578", "tt0018526", "tt0018379", "tt0018515"}
+	for i, id := range []int64{28966, 42565, 82474, 102384} {
+		title := core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, Title: want[i],
+			IDs: core.IDs{TMDB: id, IMDB: imdb[i]}, Year: 1927, Released: time.Date(1927, 8, 12, 0, 0, 0, 0, time.UTC)}
+		if err := e.cat.UpsertTitle(e.ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sp := spec("Oscar Winners", "movie", []core.CollectionSource{{
+		Kind: "mdblist", URL: "https://mdblist.com/lists/atalante421/oscar-winners?sort=srank&sortorder=desc&limit=1&offset=99",
+	}})
+	sp.Sort = "source"
+	preview, err := e.svc.Preview(e.ctx, sp, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := titlesOf(preview); !slices.Equal(got, want) {
+		t.Fatalf("console preview order = %v, want %v (warnings: %v)", got, want, preview.Warnings)
+	}
+	created, err := e.svc.CreateSpec(e.ctx, sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := core.SmartKey(mustInt(t, created.ID))
+	checkOrder := func(surface string, titles []core.Title) {
+		t.Helper()
+		var got []string
+		for _, title := range titles {
+			got = append(got, title.Title)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s order = %v, want %v", surface, got, want)
+		}
+	}
+	page, err := e.svc.Items(e.ctx, owner, key, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkOrder("collection children", page.Items)
+	row, err := e.svc.LayoutRow(e.ctx, owner, core.HubContext{}, created.ID)
+	if err != nil || row == nil {
+		t.Fatalf("home row = %v, err = %v", row, err)
+	}
+	checkOrder("home row", row.Hub.Items)
+}
+
 func TestMDBListPaginationAndPartialErrors(t *testing.T) {
 	var rateLimitedCalls int
 	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -272,12 +355,12 @@ func TestMDBListPaginationAndPartialErrors(t *testing.T) {
 func TestMDBListDefaultPageSizeOver1000Items(t *testing.T) {
 	var requests []string
 	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		requests = append(requests, q.Get("limit")+":"+q.Get("offset"))
 		if r.URL.Path != "/lists/bob/large/json" {
 			http.NotFound(w, r)
 			return
 		}
+		q := r.URL.Query()
+		requests = append(requests, q.Get("limit")+":"+q.Get("offset"))
 		var off, lim int
 		fmt.Sscanf(q.Get("offset"), "%d", &off)
 		fmt.Sscanf(q.Get("limit"), "%d", &lim)

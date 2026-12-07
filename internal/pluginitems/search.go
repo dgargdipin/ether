@@ -2,6 +2,7 @@ package pluginitems
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -70,6 +71,39 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (BrowsePage, error)
 		return s.searchPostgres(ctx, q, tokens, limit)
 	}
 	return s.searchSQLite(ctx, q, tokens, limit)
+}
+
+// searchItemWindow gives title-only matches first claim on the bounded
+// candidate window. Both passes use the same indexed predicate and policies.
+func (s *Service) searchItemWindow(ctx context.Context, query string, args []any, matchArg int, titleMatch string, limit int) ([]core.KindItem, error) {
+	if titleMatch == "" {
+		return s.queryItems(ctx, query, args, true)
+	}
+	preferredArgs := slices.Clone(args)
+	preferredArgs[matchArg] = titleMatch
+	items, err := s.queryItems(ctx, query, preferredArgs, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) <= limit {
+		fallback, err := s.queryItems(ctx, query, args, false)
+		if err != nil {
+			return nil, err
+		}
+		seen := make(map[core.ItemRef]bool, len(items))
+		for _, item := range items {
+			seen[item.Ref] = true
+		}
+		for _, item := range fallback {
+			if len(items) > limit {
+				break
+			}
+			if !seen[item.Ref] {
+				items = append(items, item)
+			}
+		}
+	}
+	return items, s.hydrateArtSlice(ctx, items)
 }
 
 // searchTokenPrefix reports whether token i of n is matched as a prefix.

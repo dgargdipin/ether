@@ -19,6 +19,7 @@ func TestMatroskaNativeRenditionsCannotReplaceActiveEncoderDuringProbes(t *testi
 	m := newTestManager(t, fr, config.Transcode{ABRLadder: true})
 	req := remuxRequest(t, "native-single-rendition", time.Hour)
 	req.Decision.Container = ContainerMatroska
+	req.Info.Keyframes = everyKeyframe(req.Info.Duration, DefaultSegmentDuration)
 	// Encode primaries still get a ladder; copy/Direct Stream sessions do not.
 	enc := req.Decision
 	enc.VideoCopy, enc.Kind = false, core.DecisionTranscode
@@ -103,6 +104,39 @@ func TestBuildRungsBelowSourceOnly(t *testing.T) {
 	// Ladder off: just the primary.
 	if got := buildRungs(info, primary, adaptiveSettings{}); len(got) != 1 {
 		t.Errorf("ladder off = %d rungs", len(got))
+	}
+}
+
+func TestSDRHEVCLadderRequiresClientAndHardwareSupport(t *testing.T) {
+	req := ladderEncodeRequest(t, "hevc-ladder", time.Minute)
+	req.Decision.VideoCodec = "hevc"
+	req.Decision.Container = ContainerFMP4
+	for _, tc := range []struct {
+		name     string
+		codecs   []string
+		hardware core.HWAccel
+		wantHEVC bool
+	}{
+		{"supported", []string{"h264", "hevc"}, core.HWAccel{Name: AccelVAAPI, Encoders: []string{"hevc_vaapi"}}, true},
+		{"unknown client", nil, core.HWAccel{Name: AccelVAAPI, Encoders: []string{"hevc_vaapi"}}, false},
+		{"software only", []string{"hevc"}, core.HWAccel{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Manager{hw: tc.hardware}
+			req.LadderVideoCodecs = tc.codecs
+			adapt := adaptiveSettings{
+				Ladder:        true,
+				LadderSDRHEVC: m.useSDRHEVCLadder(req, core.ProtocolHLS, req.Decision),
+			}
+			rungs := buildRungs(req.Info, req.Decision, adapt)
+			if len(rungs) < 2 || rungs[1].decision.VideoCodec != "h264" {
+				t.Fatalf("missing original lower H.264 encode: %+v", rungs)
+			}
+			gotHEVC := len(rungs) > 2 && rungs[2].id == rungs[1].id+"-hevc" && rungs[2].decision.VideoCodec == "hevc"
+			if gotHEVC != tc.wantHEVC {
+				t.Fatalf("want HEVC alternative %t, got %+v", tc.wantHEVC, rungs)
+			}
+		})
 	}
 }
 

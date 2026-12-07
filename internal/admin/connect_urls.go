@@ -181,7 +181,7 @@ func (h *Handler) publishedPortalURL() string {
 	if h.deps.Config == nil {
 		return ""
 	}
-	cfg := h.deps.Config.Get()
+	cfg := h.deps.Config.Read()
 	if cfg.Server.ConsolePort > 0 && cfg.Server.DisableConsoleOnMainPort {
 		return ""
 	}

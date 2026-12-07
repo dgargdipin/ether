@@ -51,6 +51,7 @@ func (s *selectionStore) update(userID, partID int64, fn func(*selection)) {
 // Transcode bindings: client transcode session id -> play session/decision
 
 type transcodeEntry struct {
+	localOnly   bool
 	id          string // client "session" param
 	streamToken string // independent random capability; never a client-chosen ID
 	playID      string // frontend.PlaySession.ID
@@ -116,15 +117,15 @@ func newTranscodeTable() *transcodeTable {
 	return &transcodeTable{table: frontend.NewBindingTable[playRequest](), stopped: map[string]stoppedTranscode{}}
 }
 func (e *transcodeEntry) binding() *frontend.Binding[playRequest] {
-	return &frontend.Binding[playRequest]{ID: e.id, StreamToken: e.streamToken, PlayID: e.playID, PlaybackID: e.playbackID, UserID: e.userID, ClientID: e.clientID, Key: e.key, Requested: e.requested, Decision: e.decision, Info: e.info, Subtitle: e.subtitle, Caps: e.caps, Opts: e.opts, Offset: e.offset, Started: e.started, UpdatedAt: e.updatedAt, FailKey: e.failKey, FailErr: e.failErr, FailedAt: e.failedAt, ManifestIP: e.manifestIP, ManifestAt: e.manifestAt}
+	return &frontend.Binding[playRequest]{ID: e.id, LocalOnly: e.localOnly, StreamToken: e.streamToken, PlayID: e.playID, PlaybackID: e.playbackID, UserID: e.userID, ClientID: e.clientID, Key: e.key, Requested: e.requested, Decision: e.decision, Info: e.info, Subtitle: e.subtitle, Caps: e.caps, Opts: e.opts, Offset: e.offset, Started: e.started, UpdatedAt: e.updatedAt, FailKey: e.failKey, FailErr: e.failErr, FailedAt: e.failedAt, ManifestIP: e.manifestIP, ManifestAt: e.manifestAt}
 }
 func plexBinding(b *frontend.Binding[playRequest]) *transcodeEntry {
-	return &transcodeEntry{id: b.ID, streamToken: b.StreamToken, playID: b.PlayID, playbackID: b.PlaybackID, userID: b.UserID, clientID: b.ClientID, key: b.Key, requested: b.Requested, decision: b.Decision, info: b.Info, subtitle: b.Subtitle, caps: b.Caps, opts: b.Opts, offset: b.Offset, started: b.Started, updatedAt: b.UpdatedAt, failKey: b.FailKey, failErr: b.FailErr, failedAt: b.FailedAt, manifestIP: b.ManifestIP, manifestAt: b.ManifestAt}
+	return &transcodeEntry{id: b.ID, localOnly: b.LocalOnly, streamToken: b.StreamToken, playID: b.PlayID, playbackID: b.PlaybackID, userID: b.UserID, clientID: b.ClientID, key: b.Key, requested: b.Requested, decision: b.Decision, info: b.Info, subtitle: b.Subtitle, caps: b.Caps, opts: b.Opts, offset: b.Offset, started: b.Started, updatedAt: b.UpdatedAt, failKey: b.FailKey, failErr: b.FailErr, failedAt: b.FailedAt, manifestIP: b.ManifestIP, manifestAt: b.ManifestAt}
 }
 func (t *transcodeTable) put(e *transcodeEntry) {
 	b := e.binding()
 	t.table.Put(b)
-	e.streamToken = b.StreamToken
+	e.localOnly, e.streamToken = b.LocalOnly, b.StreamToken
 	// Keep retry credentials through the replacement decision/preparation.
 	// bindTranscodeStarted consumes them once the replacement is live.
 	if e.started {

@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
@@ -214,6 +217,7 @@ type davProp struct {
 	Resource    davType `xml:"resourcetype"`
 	Size        *int64  `xml:"getcontentlength,omitempty"`
 	ContentType string  `xml:"getcontenttype,omitempty"`
+	ETag        string  `xml:"getetag,omitempty"`
 }
 type davPropstat struct {
 	Prop   davProp `xml:"prop"`
@@ -229,27 +233,34 @@ type davMulti struct {
 	Responses []davResponse `xml:"response"`
 }
 
-func (i *instance) estimate(r *http.Request, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey) *int64 {
+func (i *instance) fileMetadata(r *http.Request, viewer *frontend.Viewer, device frontend.Device, key frontend.RatingKey, credential string) (*int64, string) {
 	if i.host.Capabilities == nil || i.host.ClientIP == nil {
-		return nil
+		return nil, ""
 	}
 	ip, ok := i.host.ClientIP(r)
 	if !ok {
-		return nil
+		return nil, ""
 	}
 	ctx := frontend.WithClientIP(r.Context(), ip)
 	profile, err := i.host.Capabilities.Build(ctx, frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: "webdav", ClientID: device.ID, Product: device.Product}, UserAgent: r.UserAgent()})
 	if err != nil {
-		return nil
+		return nil, ""
 	}
-	plan, err := i.host.Sessions.Plan(ctx, frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "webdav", Item: key, Caps: profile.Client, Intent: frontend.PlayIntent{Estimate: true, Options: frontend.DecideOptions{DirectPlay: true}}})
+	req := frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "webdav", Item: key, Caps: profile.Client, Intent: frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true}}}
+	if files, ok := i.host.LazyStreams.(frontend.AuthenticatedFileMetadata); ok {
+		if size, tag, found := files.OpenFileMetadata(ctx, credential, req); found {
+			return &size, tag
+		}
+	}
+	req.Intent.Estimate = true
+	plan, err := i.host.Sessions.Plan(ctx, req)
 	if err != nil || !plan.Estimated || plan.Media.Size <= 0 {
-		return nil
+		return nil, ""
 	}
-	return &plan.Media.Size
+	return &plan.Media.Size, ""
 }
 
-func davItem(prefix string, node resource, size *int64) davResponse {
+func davItem(prefix string, node resource, size *int64, etag string) davResponse {
 	u := url.URL{Path: prefix}
 	if node.dir && !strings.HasSuffix(u.Path, "/") {
 		u.Path += "/"
@@ -259,6 +270,7 @@ func davItem(prefix string, node resource, size *int64) davResponse {
 		props.Resource.Collection = &struct{}{}
 	} else {
 		props.ContentType = "application/octet-stream"
+		props.ETag = etag
 	}
 	return davResponse{Href: u.EscapedPath(), Propstat: davPropstat{Prop: props, Status: "HTTP/1.1 200 OK"}}
 }
@@ -285,10 +297,11 @@ func (i *instance) handleFile(w http.ResponseWriter, r *http.Request, viewer *fr
 		}
 		prefix := clientnet.JoinPrefix(fwdPrefix, "/webdav") + r.URL.Path
 		var size *int64
+		var tag string
 		if !node.dir {
-			size = i.estimate(r, viewer, device, node.title.Key)
+			size, tag = i.fileMetadata(r, viewer, device, node.title.Key, credential)
 		}
-		result := davMulti{XMLNS: "DAV:", Responses: []davResponse{davItem(prefix, node, size)}}
+		result := davMulti{XMLNS: "DAV:", Responses: []davResponse{davItem(prefix, node, size, tag)}}
 		if depth == "1" && node.dir {
 			children, err := i.children(r, viewer, device, node)
 			if err != nil {
@@ -297,10 +310,11 @@ func (i *instance) handleFile(w http.ResponseWriter, r *http.Request, viewer *fr
 			}
 			for _, child := range children {
 				var size *int64
+				var tag string
 				if !child.dir {
-					size = i.estimate(r, viewer, device, child.title.Key)
+					size, tag = i.fileMetadata(r, viewer, device, child.title.Key, credential)
 				}
-				result.Responses = append(result.Responses, davItem(strings.TrimRight(prefix, "/")+"/"+child.name, child, size))
+				result.Responses = append(result.Responses, davItem(strings.TrimRight(prefix, "/")+"/"+child.name, child, size, tag))
 			}
 		}
 		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
@@ -315,8 +329,13 @@ func (i *instance) handleFile(w http.ResponseWriter, r *http.Request, viewer *fr
 	}
 	if r.Method == http.MethodHead {
 		w.Header().Set("Content-Type", "application/octet-stream")
-		if size := i.estimate(r, viewer, device, node.title.Key); size != nil {
+		w.Header().Set("Accept-Ranges", "bytes")
+		size, tag := i.fileMetadata(r, viewer, device, node.title.Key, credential)
+		if size != nil {
 			w.Header().Set("Content-Length", fmt.Sprint(*size))
+		}
+		if tag != "" {
+			w.Header().Set("ETag", tag)
 		}
 		w.WriteHeader(http.StatusOK)
 		return
@@ -328,6 +347,7 @@ func (i *instance) handleFile(w http.ResponseWriter, r *http.Request, viewer *fr
 	}
 	ip, ok := i.host.ClientIP(r)
 	if !ok {
+		i.warnClientIP(r)
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -338,4 +358,40 @@ func (i *instance) handleFile(w http.ResponseWriter, r *http.Request, viewer *fr
 		return
 	}
 	lazy.ServeAuthenticated(w, r.WithContext(ctx), credential, frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "webdav", Item: node.title.Key, Caps: profile.Client, Intent: frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true}}})
+}
+
+var proxyWarnings struct {
+	sync.Mutex
+	window time.Time
+	peers  map[netip.Addr]struct{}
+}
+
+func allowProxyWarning(peer netip.Addr, now time.Time) bool {
+	proxyWarnings.Lock()
+	defer proxyWarnings.Unlock()
+	if !now.Before(proxyWarnings.window) {
+		proxyWarnings.window = now.Add(time.Minute)
+		proxyWarnings.peers = make(map[netip.Addr]struct{})
+	}
+	if _, seen := proxyWarnings.peers[peer]; seen || len(proxyWarnings.peers) >= 128 {
+		return false
+	}
+	proxyWarnings.peers[peer] = struct{}{}
+	return true
+}
+
+func (i *instance) warnClientIP(r *http.Request) {
+	if i.host.Log == nil {
+		return
+	}
+	addr := "unknown"
+	var peer netip.Addr
+	if endpoint, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		peer = endpoint.Addr().WithZone("").Unmap()
+		addr = peer.String()
+	}
+	if allowProxyWarning(peer, time.Now()) {
+		i.host.Log.Warn("WebDAV could not resolve the client IP. A reverse proxy may not be trusted yet. Check Away From Home → Trusted reverse proxies (server.trustedProxyCIDRs / ETHER_TRUSTED_PROXIES).",
+			"remote_addr", addr, "path", "/webdav/*")
+	}
 }

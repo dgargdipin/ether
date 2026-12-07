@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -852,7 +853,7 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 	args = append(args, gateArgs...)
 	args = append(args, year, year, n)
 	if deferFacts {
-		return c.querySearchRows(ctx, unfiltered, partial, q, args...)
+		return c.querySearchRows(ctx, unfiltered, partial, false, q, args...)
 	}
 	if unfiltered {
 		return c.queryTitlesUnfiltered(ctx, q, args...)
@@ -1565,14 +1566,19 @@ func (c *Catalog) searchCandidateRows(ctx context.Context, keys []core.RatingKey
 	for i, k := range keys {
 		args[i] = int64(k)
 	}
-	q := `SELECT ` + titleCols + ` FROM catalog_titles WHERE key IN (` + placeholders(len(keys)) + `)`
+	columns := titleCols
+	memoRatings := !unfiltered && reqmemo.Active(ctx)
+	if memoRatings {
+		columns += ", " + storedEnforcementSQL()
+	}
+	q := `SELECT ` + columns + ` FROM catalog_titles WHERE key IN (` + placeholders(len(keys)) + `)`
 	if !unfiltered {
 		if gc, ga := c.searchGateConds(ctx, "catalog_titles"); gc != "" {
 			q += " AND " + gc
 			args = append(args, ga...)
 		}
 	}
-	titles, err := c.querySearchRows(ctx, unfiltered, partial, q, args...)
+	titles, err := c.querySearchRows(ctx, unfiltered, partial, memoRatings, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1589,22 +1595,36 @@ func (c *Catalog) searchCandidateRows(ctx context.Context, keys []core.RatingKey
 	return out, nil
 }
 
-func (c *Catalog) querySearchRows(ctx context.Context, unfiltered, partial bool, query string, args ...any) ([]core.Title, error) {
+func (c *Catalog) querySearchRows(ctx context.Context, unfiltered, partial, memoRatings bool, query string, args ...any) ([]core.Title, error) {
+	gen, minute := c.writeGen.Load(), c.minuteBucket()
 	rows, err := c.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	gen, minute := c.writeGen.Load(), c.minuteBucket()
+	var ratings map[core.RatingKey]storedRatingFacts
+	if memoRatings {
+		ratings = make(map[core.RatingKey]storedRatingFacts)
+	}
 	var out []core.Title
 	for rows.Next() {
-		st, err := scanTitle(rows)
+		var source scanner = rows
+		var enforcement string
+		if memoRatings {
+			source = extraScan{rows, []any{&enforcement}}
+		}
+		st, err := scanTitle(source)
 		if err != nil {
 			return nil, err
 		}
 		t := st.t
 		if t.Adult || (!unfiltered && !t.IsReleased(c.now()) && !c.upcomingMovie(&t)) {
 			continue
+		}
+		if memoRatings {
+			ratings[t.Key] = storedRatingFacts{
+				found: true, content: t.ContentRating, enforcement: enforcement, certifications: t.ContentRatings,
+			}
 		}
 		if !unfiltered && !partial {
 			if cached, ok := c.cachedStored(t.Key, gen, minute); ok {
@@ -1615,6 +1635,14 @@ func (c *Catalog) querySearchRows(ctx context.Context, unfiltered, partial bool,
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if len(ratings) > 0 {
+		// The availability adapter may recheck the ranked results against
+		// summary policy. Reuse the exact stored rating facts already read.
+		memo := c.storedRatingMemo(ctx, gen)
+		memo.mu.Lock()
+		maps.Copy(memo.byKey, ratings)
+		memo.mu.Unlock()
 	}
 	return out, nil
 }

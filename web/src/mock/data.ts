@@ -173,6 +173,17 @@ function esc(s: string): string {
   );
 }
 
+export function collectionPosterFor(key: string, title: string, members: string[]): string {
+  const fallback = decodeURIComponent(posterFor(key, title).split(",")[1] ?? "");
+  if (members.length < 4) return fallback;
+  const tiles = members.slice(0, 4).map((name, index) => {
+    const x = (index % 2) * 100;
+    const y = Math.floor(index / 2) * 90;
+    return `<image x="${x}" y="${y}" width="100" height="90" preserveAspectRatio="xMidYMid slice" href="${posterFor(key + name, name)}"/>`;
+  });
+  return fallback.replace("</svg>", `<g>${tiles.join("")}</g></svg>`);
+}
+
 /** A generated poster: gradient + title, deterministic per key. */
 export function posterFor(key: string, title: string, year?: number): string {
   const h = hash(key) % 360;
@@ -195,7 +206,7 @@ export function posterFor(key: string, title: string, year?: number): string {
   );
 }
 
-function backdropFor(key: string, title: string): string {
+export function backdropFor(key: string, title: string): string {
   const h = hash(key) % 360;
   return svgData(
     `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="0.6"><stop offset="0" stop-color="hsl(${(h + 30) % 360},45%,30%)"/><stop offset="1" stop-color="hsl(${h},55%,10%)"/></linearGradient></defs><rect width="640" height="360" fill="url(#g)"/><circle cx="480" cy="140" r="120" fill="white" fill-opacity="0.08"/><text x="36" y="320" font-family="Georgia,serif" font-size="34" font-weight="700" fill="white" fill-opacity="0.85">${esc(title)}</text></svg>`,
@@ -216,6 +227,16 @@ export function avatarFor(name: string): string {
 
 const RATINGS_MOVIE = ["G", "PG", "PG-13", "R"];
 const RATINGS_TV = ["TV-Y7", "TV-PG", "TV-14", "TV-MA"];
+const TV_ONLY_GENRES = [
+  "Action & Adventure",
+  "Sci-Fi & Fantasy",
+  "War & Politics",
+  "Reality",
+  "Kids",
+  "News",
+  "Soap",
+  "Talk",
+];
 const COUNTRIES = ["US", "GB", "FR", "KR", "JP", "CA", "DE"];
 const LANGS = ["en", "en", "en", "fr", "ko", "ja", "de"];
 
@@ -233,6 +254,10 @@ export function buildCatalog(count = 180, now = new Date("2026-10-19T12:00:00Z")
     const g1 = GENRES[Math.floor(r() * GENRES.length)] as string;
     const g2 = GENRES[Math.floor(r() * GENRES.length)] as string;
     const genres = g1 === g2 ? [g1] : [g1, g2];
+    if (isShow) {
+      const tvGenre = TV_ONLY_GENRES[i % TV_ONLY_GENRES.length]!;
+      if (!genres.includes(tvGenre)) genres.push(tvGenre);
+    }
     const relDate = new Date(Date.UTC(year, Math.floor(r() * 12), 1 + Math.floor(r() * 27)));
     if (relDate > now) relDate.setUTCFullYear(now.getUTCFullYear() - 1);
     const added = new Date(now.getTime() - Math.floor(r() * 400) * 86400000);

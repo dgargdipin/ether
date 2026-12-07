@@ -29,6 +29,7 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		s.ServeManifest(w, r)
 		return
 	}
+	s.TouchPlaylist()
 	if err := s.awaitLiveTarget(r.Context(), 0); err != nil {
 		message := "live playlist unavailable"
 		if s.measuredArchive {
@@ -62,8 +63,7 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 	s.notePlaylistLocked(0, body)
 	if s.androidMatroskaHLS && s.container == ContainerMatroska {
 		// Match PMS 1.42.2's Android segmented-Matroska playlist contract
-		// (rex subtitles_s1422.json). In particular, do not claim the
-		// unindexed copy plan's empty/GOP aliases are independent segments.
+		// (rex subtitles_s1422.json). Its native player keeps a single init.
 		body = bytes.ReplaceAll(body, []byte("#EXT-X-PLAYLIST-TYPE:VOD\n"), nil)
 		body = bytes.ReplaceAll(body, []byte("#EXT-X-INDEPENDENT-SEGMENTS\n"), nil)
 		body = bytes.Replace(body, []byte("#EXT-X-MEDIA-SEQUENCE:"), []byte("#EXT-X-ALLOW-CACHE:NO\n#EXT-X-MEDIA-SEQUENCE:"), 1)
@@ -104,6 +104,9 @@ func (s *Session) scopePlaylistInit(body []byte) []byte {
 }
 
 func (s *Session) renderMediaPlaylistLocked(t int) []byte {
+	if s.measuredMKV {
+		return s.measuredMatroskaPlaylistLocked()
+	}
 	independent := !s.requireIndependentProof || s.segmentsIndependent
 	if s.liveInput && s.total == 0 && !s.isDASH() {
 		return s.livePlaylistLocked(t, func(n int) bool { return s.discontBeforeLocked(t, n) })
@@ -497,7 +500,7 @@ func (s *Session) establishLiveTargetLocked(d time.Duration) {
 func (s *Session) awaitLiveTarget(ctx context.Context, track int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.measuredArchive && (!s.liveInput || s.total != 0 || s.isDASH()) {
+	if !s.measuredArchive && !s.measuredMKV && (!s.liveInput || s.total != 0 || s.isDASH()) {
 		return nil
 	}
 	timeout := s.m.opts.stallTimeout
@@ -506,7 +509,7 @@ func (s *Session) awaitLiveTarget(ctx context.Context, track int) error {
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	for s.liveTarget == 0 || (s.measuredArchive && len(s.archiveEnds) == 0) {
+	for s.liveTarget == 0 || (s.measuredArchive && len(s.archiveEnds) == 0) || s.measuredMatroskaAwaitOpeningLocked() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

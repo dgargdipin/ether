@@ -42,3 +42,45 @@ func TestTranscodeOutputSourceIndependence(t *testing.T) {
 		}
 	}
 }
+
+func TestPhoneRemuxSourceAndRequestedDelivery(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	info := core.MediaInfo{Container: "mkv", BitrateKbps: 45000, Streams: []core.StreamInfo{
+		{Type: "video", Codec: "hevc", Width: 3840, Height: 2160, Level: 153},
+		{Type: "audio", Index: 1, Codec: "aac", Channels: 2},
+	}}
+	for _, pr := range []*Request{
+		{Product: "Plex for Android (Mobile)", Platform: "Android", Device: "Android", ClientID: "pixel", User: &ownerUser,
+			ProfileExtra: "add-direct-play-profile(type=videoProfile&container=mkv&videoCodec=hevc&audioCodec=aac)+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.level&value=153)"},
+		{Product: "Plex for iOS", Platform: "iOS", Device: "iPhone", ClientID: "iphone", User: &ownerUser,
+			ProfileExtra: "add-direct-play-profile(type=videoProfile&container=mkv&videoCodec=hevc&audioCodec=aac)"},
+	} {
+		t.Run(pr.ClientID, func(t *testing.T) {
+			for _, tc := range []struct {
+				query string
+				want  core.DecisionKind
+			}{
+				{"&directPlay=0&directStream=1&videoResolution=1280x720&maxVideoBitrate=2000", core.DecisionTranscode},
+				{"&directPlay=1&directStream=1", core.DecisionDirectPlay},
+			} {
+				r := httptest.NewRequest("GET", "/video/:/transcode/universal/decision?path=/library/metadata/"+fightClub.Key.String()+tc.query, nil)
+				p, err := f.srv.parsePlayRequest(r.WithContext(withRequest(context.Background(), pr)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				caps := p.sourceSelectionCaps()
+				if caps.MaxHeight != 2160 || caps.MaxBitrateKbps != 0 {
+					t.Fatalf("source ceiling %d and bitrate %d for %q", caps.MaxHeight, caps.MaxBitrateKbps, tc.query)
+				}
+				if err := f.srv.applyDeviceProfile(pr, &fightClub, &core.PlaySession{Info: info}, &p); err != nil {
+					t.Fatal(err)
+				}
+				dec := transcode.Decide(info, p.caps, p.opts, transcode.Policy{})
+				if dec.Kind != tc.want || (tc.want == core.DecisionTranscode && (dec.MaxHeight <= 0 || dec.MaxHeight > 720 || dec.BitrateKbps != 2000)) {
+					t.Fatalf("decision for %q = %+v", tc.query, dec)
+				}
+			}
+		})
+	}
+}

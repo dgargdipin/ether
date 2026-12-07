@@ -421,6 +421,12 @@ func (p *Preview) resolve() error {
 	if err := LintSettingsSchema(p.resolvedSettings); err != nil {
 		return err
 	}
+	if err := validateGlobalSearchSetting(man, p.resolvedSettings); err != nil {
+		return &ValidationError{[]FieldError{{"ether.search.globalSetting", err.Error()}}}
+	}
+	if err := validateIntegrationFiles(man, p.resolvedSettings, p.files); err != nil {
+		return err
+	}
 	p.resolvedStrings = map[string]map[string]string{}
 	for loc, raw := range man.Ether.Strings {
 		var path string
@@ -1225,13 +1231,18 @@ func (m *Manager) mergedSettings(ctx context.Context, id string) (map[string]any
 	if err != nil {
 		return nil, err
 	}
-	out := NonSecretSettings(row.Settings, row.Schema, settingsSecrets(rec))
+	out := runtimeContentSettings(rec, row)
 	for name, stored := range row.Secrets {
 		plain, err := m.store.openSecret(id, name, stored)
 		if err != nil {
 			return nil, err
 		}
 		out[name] = plain
+	}
+	for field := range secretFieldNames(row.Schema, settingsSecrets(rec)) {
+		if _, env := contentEnvironment(rec.Manifest, field); env != "" {
+			out[field] = env
+		}
 	}
 	return out, nil
 }
@@ -1266,6 +1277,10 @@ func (s *storage) applySettings(rec Record, row *settingsRow, incoming map[strin
 // (secrets sealed per plugin; a "Saved" value keeps the stored secret),
 // then calls the plugin's /ether/configure and surfaces its field errors.
 func (m *Manager) Configure(ctx context.Context, id string, incoming map[string]any) (map[string]string, error) {
+	return m.configure(ctx, id, incoming, false)
+}
+
+func (m *Manager) configure(ctx context.Context, id string, incoming map[string]any, integrationPatch bool) (map[string]string, error) {
 	lock := m.notificationLock(id)
 	lock.Lock()
 	defer lock.Unlock()
@@ -1277,8 +1292,27 @@ func (m *Manager) Configure(ctx context.Context, id string, incoming map[string]
 	if err != nil {
 		return nil, err
 	}
+	owned := integrationFields(r.Manifest)
+	if integrationPatch {
+		for key, value := range row.Settings {
+			if _, supplied := incoming[key]; !supplied {
+				incoming[key] = value
+			}
+		}
+	} else {
+		for key := range owned {
+			delete(incoming, key)
+			if value, exists := row.Settings[key]; exists {
+				incoming[key] = value
+			}
+		}
+	}
 	withDefaults := NonSecretSettings(nil, row.Schema, settingsSecrets(r))
+	secrets := secretFieldNames(row.Schema, settingsSecrets(r))
 	for key, value := range incoming {
+		if integrationPatch && value == nil && !secrets[key] {
+			continue
+		}
 		withDefaults[key] = value
 	}
 	incoming = withDefaults
@@ -1469,7 +1503,7 @@ func (m *Manager) CheckHealth(ctx context.Context, id string) (Health, error) {
 		return m.liveHealth(rec, h), nil
 	}
 	resp, err := m.Call(ctx, id, Request{Method: "GET", Path: "/ether/health"})
-	if err != nil {
+	if err != nil || resp.Failure.IsRetryable() {
 		h, herr := m.store.health(ctx, id)
 		if herr != nil {
 			return Health{}, herr

@@ -225,7 +225,7 @@ func (b *MarkerBridge) refresh(ctx context.Context, j markerJob) {
 			continue
 		}
 		if resp.Status >= 400 {
-			b.mgr.RecordFailure(ctx, pluginID, fmt.Sprintf("markers HTTP %d", resp.Status))
+			b.mgr.RecordResponseFailure(ctx, pluginID, resp, fmt.Sprintf("markers HTTP %d", resp.Status))
 			continue
 		}
 		var result struct {

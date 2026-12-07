@@ -4,7 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"fmt"
+	"reflect"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -18,6 +19,7 @@ const (
 	versionSwitchWait       = 4 * time.Second
 	versionSwitchFastWait   = 250 * time.Millisecond
 	versionSwitchRetryAfter = 5 * time.Second
+	versionSwitchRetireWait = 500 * time.Millisecond
 )
 
 var _ frontend.VersionSwitcher = (*Broker)(nil)
@@ -41,7 +43,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
 	isPlugin := s.public.Item.IsPluginKey()
-	unlock, err := b.gates.Acquire(ctx, fmt.Sprintf("broker/owner/%d/%s", s.public.ViewerID, s.clientID))
+	unlock, err := b.gates.Acquire(ctx, ownerGateKey(s.public.ViewerID, s.clientID))
 	if err != nil {
 		return frontend.PlayPlan{}, err
 	}
@@ -122,25 +124,19 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 			}
 		}
 	}
-	slotSelector := core.IsExplicitVersionSlotSelector(targetSelector)
-	if chosen != nil && chosen.Availability == core.VersionUnavailable && !slotSelector {
+	selector := targetSelector
+	offered := b.shownVersionOffer(s.public.Protocol, viewer.ID, s.public.Device.ID, normalizeVersionHandle(versionHandle))
+	offered = versionDeliveryFacts(chosen, offered)
+	isAuto := core.IsAutoVersionSelector(selector)
+	exact := !isAuto
+	targetSelector = core.ExactVersionRelease(selector, offered)
+	if exact && (targetSelector == "" || offered.Availability == core.VersionUnavailable) {
 		return frontend.PlayPlan{}, core.ErrVersionUnavailable
-	}
-	isAuto := targetSelector == core.KindAutoVersionID || (chosen != nil && chosen.Auto && chosen.ID == targetSelector)
-	exact := !isAuto && !slotSelector
-	if isAuto {
-		targetSelector = ""
 	}
 
 	entry, ok := b.bindings.Get(sessionID)
 	if !ok {
 		return frontend.PlayPlan{}, core.ErrNotAvailable
-	}
-	if slotSelector {
-		offered := b.shownVersionOffer(s.public.Protocol, viewer.ID, s.public.Device.ID, normalizeVersionHandle(versionHandle))
-		var selection frontend.PlayIntent
-		carryVersionTracks(s, entry.Info, offered.Info, false, &selection)
-		ctx = core.WithVersionVariantOffer(ctx, targetSelector, offered, offeredAudioLanguage(selection, offered.Info))
 	}
 	opts := s.versionAdmission.opts
 	opts.AudioStream, opts.SubtitleStream = -1, -1
@@ -158,6 +154,11 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 			ExactVersion:     !isAuto,
 			OriginalPlayback: entry.Requested.OriginalPlayback,
 		},
+	}
+	if !core.IsAutoVersionSelector(targetSelector) {
+		if _, err := b.checkVersionDelivery(planReq, offered, s.clientCap); err != nil {
+			return frontend.PlayPlan{}, err
+		}
 	}
 	if !isPlugin && isAuto && !entry.Requested.AudioSet && !s.manualSubtitle &&
 		(s.allowTranscoding == nil || *s.allowTranscoding) {
@@ -186,20 +187,28 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		}
 		in.Exact = exact
 		in.DeferSupersession = true
-		ps, err = kp.PrepareKind(ctx, viewer, *in, caps)
+		if switcher, ok := kp.(interface {
+			PrepareKindVersionSwitch(context.Context, *core.User, core.KindInput, core.ClientCaps, string) (*core.PlaySession, error)
+		}); ok {
+			ps, err = switcher.PrepareKindVersionSwitch(ctx, viewer, *in, caps, s.playID)
+		} else {
+			ps, err = kp.PrepareKind(ctx, viewer, *in, caps)
+		}
 	} else {
 		playback, ok := b.deps.Playback.(core.SurfaceScopedPlayback)
 		if !ok {
 			return frontend.PlayPlan{}, core.ErrNotAvailable
 		}
 		previous, existed = playback.SessionForSurface(string(s.public.Protocol), viewer.ID, caps.ClientID, s.public.Item, targetSelector, exact)
-		if within, ok := b.deps.Playback.(interface {
-			PrepareWithin(context.Context, time.Duration, *core.User, core.RatingKey, core.ClientCaps, string, bool) (*core.PlaySession, error)
+		wait := versionSwitchWait
+		if chosen != nil && chosen.Availability == core.VersionFetch && chosen.Release.Protocol == core.ProtocolTorrent {
+			wait = versionSwitchFastWait
+		}
+		if switcher, ok := playback.(interface {
+			PrepareVersionSwitch(context.Context, time.Duration, *core.User, core.RatingKey, core.ClientCaps, string, bool, string) (*core.PlaySession, error)
 		}); ok {
-			wait := versionSwitchWait
-			if chosen != nil && chosen.Availability == core.VersionFetch && chosen.Release.Protocol == core.ProtocolTorrent {
-				wait = versionSwitchFastWait
-			}
+			ps, err = switcher.PrepareVersionSwitch(ctx, wait, viewer, s.public.Item, caps, targetSelector, exact, s.playID)
+		} else if within, ok := playback.(core.PlaybackPrepareWithin); ok {
 			ps, err = within.PrepareWithin(ctx, wait, viewer, s.public.Item, caps, targetSelector, exact)
 		} else {
 			if chosen != nil && chosen.Availability == core.VersionFetch {
@@ -223,10 +232,8 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 			}
 		case errors.As(err, new(*core.RequiredAudioLanguageError)):
 			return frontend.PlayPlan{}, err
-		case errors.Is(err, core.ErrNotAvailable), errors.Is(err, core.ErrReleaseRejected), errors.Is(err, core.ErrArticleMissing), errors.Is(err, core.ErrArchiveUnstreamable):
-			return frontend.PlayPlan{}, core.ErrVersionUnavailable
 		default:
-			return frontend.PlayPlan{}, err
+			return frontend.PlayPlan{}, exactVersionOpenError(err)
 		}
 	}
 	if ps == nil {
@@ -277,6 +284,23 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	if before != nil {
 		manualSubtitle = carryVersionTracks(s, before.Info, ps.Info, sameSource, &planReq.Intent)
 	}
+	// Switching to a per-language version defaults to its language's
+	// track instead of the track carried from the previous version:
+	// choosing the version is the viewer's newest audio choice.
+	{
+		chosenID, fulfilled := "", ""
+		if chosen != nil {
+			chosenID = chosen.ID
+		}
+		if ps.Resolution != nil {
+			fulfilled = ps.Resolution.VersionSelector
+		}
+		carried := planReq.Intent.AudioSet
+		planReq.Intent.AudioSet = false
+		if !applyLanguageSlotAudio(&planReq.Intent, ps.Info, fulfilled, chosenID, selector, targetSelector) {
+			planReq.Intent.AudioSet = carried
+		}
+	}
 	if b.deps.SelectScopedTracks != nil || b.deps.SelectTracks != nil {
 		var selected core.DecideOptions
 		var terr error
@@ -293,13 +317,66 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	// A carried rule choice can still be dropped by normal admission.
 	planReq.Intent.SubtitleSet = manualSubtitle
 	sourceChosenAt := b.deps.Now()
-	dec, originalChoice, err := b.admitWithClientCap(ps, &planReq, s.clientCap, b.admitPlanDecision)
+	dec, originalChoice, err := b.admitWithClientCap(ps, &planReq, s.clientCap, func(source *core.PlaySession, req *frontend.PlanRequest) (core.Decision, error) {
+		return b.admitPlanReplacement(source, req, sessionID)
+	})
 	decisionAt := b.deps.Now()
 	if err != nil {
+		if planReq.Protocol == "vela" && !isAuto {
+			if refusal := versionIneligibility(err); refusal != nil {
+				return frontend.PlayPlan{}, refusal
+			}
+		}
 		return frontend.PlayPlan{}, err
 	}
 	if dec.Reason == "original_runtime" && etag == "" {
 		return frontend.PlayPlan{}, frontend.ErrTrackSourceUnavailable
+	}
+	relID := ps.SourceReleaseID()
+	normHandle := normalizeVersionHandle(versionHandle)
+	// Preparing Auto after an explicit selection can open another playback
+	// ID for the very same file. Compare the active source and admitted
+	// delivery before transferring ownership or retiring the encoder.
+	if before != nil && relID != "" && before.SourceReleaseID() == relID &&
+		(sameSource || (etag != "" && etag == sourceRevision(before))) &&
+		before.SegmentStart == ps.SegmentStart &&
+		s.format != "" && !s.originalFailure && !s.originalReplaced && sameVersionDelivery(s.decision, dec) &&
+		s.opts.SubtitleStream == planReq.Intent.Options.SubtitleStream && b.versionDeliveryActive(s) {
+		current, ok := b.deps.Playback.Session(s.playID)
+		if !ok || current.SourceReleaseID() != relID || sourceRevision(current) != etag {
+			return frontend.PlayPlan{}, frontend.ErrSourceGone
+		}
+		b.mu.Lock()
+		live := b.sessions[sessionID]
+		if live == nil {
+			b.mu.Unlock()
+			return frontend.PlayPlan{}, core.ErrNotFound
+		}
+		live.versionHandle, live.exactRelease, live.autoRelease = normHandle, relID, isAuto
+		b.mu.Unlock()
+		entry.Requested.ExactVersion = exact
+		b.bindings.Put(entry)
+		binding := core.SourceBindingExplicit
+		if isAuto {
+			binding = core.SourceBindingAuto
+		}
+		if binder, ok := b.deps.Playback.(interface {
+			SetVersionSwitchBinding(string, core.SourceBinding)
+		}); ok {
+			binder.SetVersionSwitchBinding(s.playID, binding)
+		} else if binder, ok := b.deps.Playback.(core.SourceBinder); ok {
+			binder.BindSource(s.playID, binding)
+		}
+		var autoReason core.AutoSelectionReason
+		if isAuto {
+			autoReason = admittedAutoReason(ps.Resolution)
+		}
+		return frontend.PlayPlan{
+			DeliveryUnchanged: true,
+			ID:                sessionID, Media: publicMedia(current.Info), Decision: s.decision, ETag: etag,
+			VersionHandle: normHandle, ReleaseID: relID, ReleaseName: frontend.ReleaseDisplayName(current.Resolution.Release),
+			AutoSelectionReason: autoReason,
+		}, nil
 	}
 	if sameSource && s.sourcePinned {
 		current, ok := b.deps.Playback.Session(ps.ID)
@@ -315,12 +392,10 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		}
 	}
 
-	var relID, releaseName string
+	var releaseName string
 	if ps.Resolution != nil {
-		relID = ps.Resolution.Release.ID
 		releaseName = frontend.ReleaseDisplayName(ps.Resolution.Release)
 	}
-	normHandle := normalizeVersionHandle(versionHandle)
 
 	if !sameSource {
 		if scoped, ok := b.deps.Playback.(core.SurfaceScopedPlayback); !ok || !scoped.MarkSurfaceOpened(ps.ID) {
@@ -328,7 +403,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		}
 	}
 
-	if err := b.retireAudio(ctx, s); err != nil {
+	if err := b.retireVersionDelivery(ctx, s); err != nil {
 		return frontend.PlayPlan{}, err
 	}
 	if !sameSource {
@@ -340,9 +415,6 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 			}
 		}
 	}
-	if b.deps.Transcoder != nil {
-		b.transcodeStop(sessionID)
-	}
 
 	b.mu.Lock()
 	live := b.sessions[sessionID]
@@ -351,6 +423,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		return frontend.PlayPlan{}, core.ErrNotFound
 	}
 	oldPlayID := live.playID
+	oldReads := slices.Clone(live.servingReads)
 	oldPinned := live.sourcePinned
 	oldHold := live.trickplay
 	stopOld := false
@@ -359,11 +432,13 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		stopOld = b.releaseSessionSourceLocked(oldPlayID)
 		live.trickplay = nil
 		live.originalSubstituted = false
-		// A previous original grant may already be in the decoder.
-		if oldPinned || s.originalReplaced {
-			live.grant = rand.Text()
-			live.public.MediaPath = "/sessions/media/" + sessionID + "/" + live.grant + "/file"
-		}
+	}
+	// Cached encoder URLs must not resolve to the replacement's segments.
+	// Original file grants also carry the identity of a pinned source.
+	if s.format == frontend.StreamHLS || s.format == frontend.StreamDASH || s.format == frontend.StreamHTTP ||
+		(!sameSource && (oldPinned || s.originalReplaced)) {
+		live.grant = rand.Text()
+		live.public.MediaPath = "/sessions/media/" + sessionID + "/" + live.grant + "/file"
 	}
 	live.format = ""
 	live.qualityCapped = false
@@ -389,13 +464,22 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	live.public.PlayMethod = playMethod(dec.Kind)
 	committed = true
 	b.mu.Unlock()
+	// Interrupt readers that arrived while retirement was in progress,
+	// before another request can start delivery under this session ID.
+	interruptMediaReads(oldReads)
+
+	if exact {
+		if binder, ok := b.deps.Playback.(core.SourceBinder); ok {
+			binder.BindSource(ps.ID, core.SourceBindingExplicit)
+		}
+	}
 
 	planReq.Intent.AudioSet = planReq.Intent.AudioSet && entry.Requested.AudioSet
 	entry.PlayID, entry.Requested, entry.Decision, entry.Info = ps.ID, planReq.Intent, dec, ps.Info
 	entry.Caps, entry.Opts, entry.Offset, entry.Started, entry.UpdatedAt = planReq.Caps, planReq.Intent.Options, position, false, b.deps.Now()
 	b.bindings.Put(entry)
 	if !sameSource {
-		b.owners.BindFor("broker", viewer.ID, s.clientID, s.public.Item, s.playbackID, ps.ID, true, b.deps.Now())
+		b.owners.BindFor(s.ownerSurface(), viewer.ID, s.clientID, s.public.Item, s.playbackID, ps.ID, true, b.deps.Now())
 		if oldHold != nil {
 			oldHold.Close(true)
 		}
@@ -405,7 +489,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 			}
 		}
 		if stopOld && oldPlayID != "" && oldPlayID != ps.ID {
-			b.deps.Playback.Stop(oldPlayID)
+			b.retireVersionSource(oldPlayID)
 		}
 	}
 	if noter, ok := b.deps.Playback.(interface{ NoteStartPosition(string, time.Duration) }); ok {
@@ -416,7 +500,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	hls, hlsContainer := b.hlsPlanOutput(ps, planReq, dec)
 	httpOK, httpContainer := b.httpPlanOutput(ps, planReq, dec)
 	var autoReason core.AutoSelectionReason
-	if a.Protocol == "vela" && isAuto && !pinned && ps.Resolution != nil {
+	if a.Protocol == "vela" && !pinned && ps.Resolution != nil && (isAuto || ps.Resolution.AutoSelectionReason == core.AutoSourceBelow4K) {
 		autoReason = admittedAutoReason(ps.Resolution)
 	}
 	return frontend.PlayPlan{
@@ -441,6 +525,91 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		ReleaseName:           releaseName,
 		OriginalOverClientCap: originalChoice,
 	}, nil
+}
+
+func (b *Broker) versionDeliveryActive(s *brokerSession) bool {
+	if s.format == frontend.StreamDirect {
+		return true
+	}
+	encoder, ok := b.transcodeSession(s.public.ID)
+	return ok && encoder != nil
+}
+
+func sameVersionDelivery(a, b core.Decision) bool {
+	if (a.Reason == "original_runtime") != (b.Reason == "original_runtime") || !slices.Equal(a.AudioFilters, b.AudioFilters) {
+		return false
+	}
+	a.Reason, a.ReasonCode, a.AudioFilters = "", "", nil
+	b.Reason, b.ReasonCode, b.AudioFilters = "", "", nil
+	return reflect.DeepEqual(a, b)
+}
+
+func (b *Broker) retireVersionDelivery(ctx context.Context, s *brokerSession) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	wait, cancel := context.WithTimeout(ctx, versionSwitchRetireWait)
+	defer cancel()
+	if s.format == frontend.StreamHLS || s.format == frontend.StreamDASH || s.format == frontend.StreamHTTP {
+		b.mu.Lock()
+		var reads []*core.ReadRetirement
+		if live := b.sessions[s.public.ID]; live != nil {
+			reads = slices.Clone(live.servingReads)
+		}
+		b.mu.Unlock()
+		// Finished segments can hold encoder work until the socket write
+		// returns. Cancel those responses before waiting on the lifetime.
+		interruptMediaReads(reads)
+	}
+	if err := b.retireAudioWith(wait, s, b.retireVersionEncoder); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return core.ErrEncoderPending
+		}
+		return err
+	}
+	return b.retireVersionPrimary(wait, s.public.ID)
+}
+
+type versionEncoderRetirer interface {
+	RetireForVersionSwitch(context.Context, string) error
+}
+
+func (b *Broker) retireVersionPrimary(ctx context.Context, id string) error {
+	if remote, ok := b.deps.DistributedHLS.(versionEncoderRetirer); ok {
+		if err := remote.RetireForVersionSwitch(ctx, id); err != nil {
+			return err
+		}
+		// Server-only decision transcoders delegate Stop to this same runtime.
+		if local, ok := b.deps.Transcoder.(versionEncoderRetirer); ok {
+			return local.RetireForVersionSwitch(ctx, id)
+		}
+		return nil
+	}
+	if remote := b.deps.DistributedHLS; remote != nil && remote.Allocated(id) {
+		// The coordinator seals delivery with its own bounded control call.
+		remote.Stop(id)
+	}
+	return b.retireVersionEncoder(ctx, id)
+}
+
+func (b *Broker) retireVersionEncoder(ctx context.Context, id string) error {
+	if b.deps.Transcoder == nil {
+		return nil
+	}
+	if encoder, ok := b.deps.Transcoder.(versionEncoderRetirer); ok {
+		return encoder.RetireForVersionSwitch(ctx, id)
+	}
+	b.deps.Transcoder.Stop(id)
+	return ctx.Err()
+}
+
+func (b *Broker) retireVersionSource(id string) {
+	if owned, ok := b.deps.Playback.(core.OwnedSourcePlayback); ok {
+		if life, ok := owned.SourceRetirement(id); ok && owned.RetireSource(id, life) == nil {
+			return
+		}
+	}
+	b.deps.Playback.Stop(id)
 }
 
 // carryVersionTracks translates selections through track metadata. Stream
@@ -485,4 +654,16 @@ func admittedAutoReason(res *core.Resolution) core.AutoSelectionReason {
 		return core.AutoSourceSelection
 	}
 	return ""
+}
+
+func exactVersionOpenError(err error) error {
+	switch {
+	case errors.Is(err, core.ErrPreparing), errors.Is(err, core.ErrPrepareSlow):
+		return err
+	case errors.Is(err, core.ErrNotFound), errors.Is(err, core.ErrNotAvailable), errors.Is(err, core.ErrSourceChanged),
+		errors.Is(err, core.ErrNotCached), errors.Is(err, core.ErrReleaseRejected), errors.Is(err, core.ErrArticleMissing), errors.Is(err, core.ErrArchiveUnstreamable):
+		return core.ErrVersionUnavailable
+	default:
+		return err
+	}
 }

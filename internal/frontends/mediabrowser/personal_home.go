@@ -4,8 +4,8 @@
 // in view order, with no client sort. Swiftfin, Findroid, Streamyfin and
 // JellyCon open a view with SortBy=SortName; these folders still return rank
 // order. Infuse on Jellyfin calls /Items/Latest per view after /UserViews.
-// The Emby SDK sample browses /Items?ParentId. Continue Watching and Up Next
-// stay on their own routes. Home Designer controls membership and order.
+// The Emby SDK sample browses /Items?ParentId. Explicit Designer activity
+// rows also have folders, so they can occupy a position within the shelf list.
 package mediabrowser
 
 import (
@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +51,10 @@ func (i *instance) personalConfig() personalHomeConfig {
 		return personalHomeConfig{layout: i.host.ProfileRowPages.ViewerHomeLayoutStamp()}
 	}
 	return personalHomeConfig{}
+}
+
+func (i *instance) hasDesignerHome() bool {
+	return i.personalConfig().layout != ""
 }
 
 func validatePersonalSettings(s frontend.Settings) error {
@@ -187,13 +192,13 @@ func (i *instance) warmPersonalIdentities(key string, gen int64, cfg personalHom
 	}
 	i.personal.inflight[key] = true
 	i.personal.mu.Unlock()
-	go func() {
+	if !i.startBackground(func(parent context.Context) {
 		defer func() {
 			i.personal.mu.Lock()
 			delete(i.personal.inflight, key)
 			i.personal.mu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(i.life, 15*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 		defer cancel()
 		loaded := i.loadPersonalShelves(ctx, &viewer, dev)
 		if loaded == nil {
@@ -211,7 +216,11 @@ func (i *instance) warmPersonalIdentities(key string, gen int64, cfg personalHom
 			return
 		}
 		i.storePersonalIdentities(key, gen, cfg, &viewer, identities)
-	}()
+	}) {
+		i.personal.mu.Lock()
+		delete(i.personal.inflight, key)
+		i.personal.mu.Unlock()
+	}
 }
 
 func (i *instance) expirePersonalShelves(viewerID int64) {
@@ -458,12 +467,14 @@ func shelvesFromRows(v *frontend.Viewer, rows []frontend.Row, placement frontend
 }
 
 // personalShelfCompatible reports whether a Recommendations row becomes a
-// personal Home folder. Continue, Next Up and Jump back in stay the client's
-// own Resume and Next Up sections, Live stays Live TV, and plugin surface rows
-// have no titles to list.
+// personal Home folder. Explicit activity rows have Designer identities;
+// implicit activity stays on the native endpoints. Live and plugin surfaces
+// use their own client representations.
 func personalShelfCompatible(row frontend.Row) bool {
 	switch row.Purpose {
-	case frontend.RowContinue, frontend.RowNextUp, frontend.RowLive, frontend.RowRecentContexts:
+	case frontend.RowContinue, frontend.RowNextUp:
+		return row.Layout.Present.RowID != ""
+	case frontend.RowLive, frontend.RowRecentContexts:
 		return false
 	}
 	return row.Layout.Present.Surface == nil
@@ -712,8 +723,41 @@ func (i *instance) writePersonalFolder(w http.ResponseWriter, r *http.Request, v
 	http.NotFound(w, r)
 }
 
+// personalShelfTitles is the membership shared by Items and its facets.
+func personalShelfTitles(shelf personalShelf) []frontend.Title {
+	if shelf.row.RankedTop10 {
+		return shelf.titles[:min(10, len(shelf.titles))]
+	}
+	return shelf.titles
+}
+
+func personalShelfKeys(shelf personalShelf) []frontend.RatingKey {
+	titles := personalShelfTitles(shelf)
+	keys := make([]frontend.RatingKey, 0, len(titles))
+	for _, title := range titles {
+		keys = append(keys, title.Key)
+	}
+	return keys
+}
+
 func (i *instance) personalTitlePage(r *http.Request, v *frontend.Viewer, shelf personalShelf, q frontend.ItemQuery) ([]frontend.Title, int, error) {
 	titles := append([]frontend.Title(nil), shelf.titles...)
+	f := q.Filter
+	if f.Person != 0 || len(f.Genres) > 0 || f.Studio != "" || len(f.Tags) > 0 || f.YearFrom != 0 || f.YearTo != 0 || len(f.Years) > 0 || len(f.ContentRatings) > 0 {
+		reader, ok := i.host.Experience.(frontend.TitleSetFilterReader)
+		if !ok {
+			return nil, 0, nil
+		}
+		// Keep the existing order and paginate after intersecting the indexed
+		// matches with the row. Ranked rows expose only their top ten titles.
+		titles = titles[:len(personalShelfTitles(shelf))]
+		matched, err := reader.MatchTitleSet(r.Context(), v, personalShelfKeys(shelf), f)
+		if err != nil {
+			return nil, 0, err
+		}
+		titles = slices.DeleteFunc(titles, func(title frontend.Title) bool { return !matched[title.Key] })
+	}
+
 	if len(q.Types) > 0 || q.Watched != nil || q.Favorite != nil || q.FilterByProviderIDs {
 		keys := make([]frontend.RatingKey, 0, len(titles))
 		for _, title := range titles {
@@ -784,7 +828,7 @@ func (i *instance) personalLibraryRows(ctx context.Context, v *frontend.Viewer, 
 // parameter when present. scoped is false when ParentId is absent or names the
 // root folder; valid is false when duplicate ParentId parameters are supplied.
 func parseLibraryParentView(r *http.Request) (viewID string, scoped bool, valid bool) {
-	values := route.Query(r.URL.Query(), "ParentId")
+	values := libraryParents(r)
 	if len(values) == 0 {
 		return "", false, true
 	}
@@ -844,6 +888,10 @@ func (i *instance) queuePersonalCredit(v *frontend.Viewer, dev frontend.Device, 
 	}
 	credit := personalCredit{viewer: *v, device: dev, placement: placement, viewID: viewID, rowID: rowID, row: row}
 	i.personal.mu.Lock()
+	if i.life.Err() != nil {
+		i.personal.mu.Unlock()
+		return
+	}
 	// Repeated Latest requests for the same shelf share one pending receipt.
 	for n, pending := range i.personal.pending {
 		if pending.viewer.ID == v.ID && pending.device.ID == dev.ID && pending.placement == placement && pending.viewID == viewID && pending.rowID == rowID {
@@ -859,7 +907,9 @@ func (i *instance) queuePersonalCredit(v *frontend.Viewer, dev frontend.Device, 
 	if i.personal.issueTimer != nil {
 		i.personal.issueTimer.Stop()
 	}
-	i.personal.issueTimer = time.AfterFunc(personalHandleDelay, func() { i.flushPersonalCredits() })
+	i.personal.issueTimer = time.AfterFunc(personalHandleDelay, func() {
+		i.startBackground(func(context.Context) { i.flushPersonalCredits() })
+	})
 	i.personal.mu.Unlock()
 }
 
@@ -921,7 +971,7 @@ func (i *instance) flushPersonalCredits() {
 	}
 }
 
-func (i *instance) writePersonalItems(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, number int64) {
+func (i *instance) writePersonalItems(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, number int64, q frontend.ItemQuery) {
 	shelf, ok := i.personalByNumber(r, v, number)
 	if !ok {
 		// A personalised view id read from an earlier /UserViews can rotate out
@@ -933,9 +983,10 @@ func (i *instance) writePersonalItems(w http.ResponseWriter, r *http.Request, v 
 		i.replyItems(w, r, i.queryResult([]any{}, 0, offset))
 		return
 	}
-	q := itemQuery(r)
-	if err := navigationQuery(r, &q, false); err != nil {
-		http.Error(w, "Invalid navigation anchor", http.StatusBadRequest)
+	if err := i.resolveItemFacetFilters(r, &q, func(kind, id string) (frontend.FacetValue, error) {
+		return i.resolvePersonalFacet(r, v, shelf, kind, id)
+	}); err != nil {
+		i.replyItems(w, r, i.queryResult([]any{}, 0, q.Offset))
 		return
 	}
 	if personalCollectionCount(shelf.row) > 0 {
@@ -1007,21 +1058,29 @@ func (i *instance) personalViewOrderWithViews(r *http.Request, v *frontend.Viewe
 	if len(shelves) == 0 || i.host.Experience == nil {
 		return nil
 	}
-	order := make([]string, 0, len(shelves)+len(views))
+	return personalViewOrder(shelves, libraryViewIDs(views))
+}
+
+func personalViewOrder(shelves []personalShelf, libraries []string) []string {
+	order := make([]string, 0, len(shelves)+len(libraries))
 	for _, shelf := range shelves {
 		order = append(order, shelf.wireID)
 	}
+	return append(order, libraries...)
+}
+
+func libraryViewIDs(views []frontend.View) []string {
+	out := make([]string, 0, len(views))
 	for _, view := range views {
 		n, err := ids.ParseDecimal(view.ID)
 		if err != nil || ids.PersonalView(n) {
 			continue
 		}
-		wire, err := ids.GUID(ids.View, n)
-		if err == nil {
-			order = append(order, wire)
+		if wire, err := ids.GUID(ids.View, n); err == nil {
+			out = append(out, wire)
 		}
 	}
-	return order
+	return out
 }
 
 const subsetLatestCompareLimit = 12
@@ -1152,19 +1211,28 @@ func (i *instance) storedUserConfig(r *http.Request, v *frontend.Viewer) (map[st
 }
 
 func (i *instance) applyOrderedViews(r *http.Request, v *frontend.Viewer, configuration map[string]any) {
-	if stored, ok := i.storedUserConfig(r, v); ok {
-		for _, key := range []string{"LatestItemsExcludes", "MyMediaExcludes", "HidePlayedInLatest"} {
-			value, exists := stored[key]
-			if !exists {
-				continue
-			}
-			if list, ok := value.([]any); ok && i.protocol == "jellyfin" {
-				// jellyfin-sdk-kotlin reads these as UUID lists; one id it
-				// cannot parse fails the whole user response.
-				value = uuidStrings(list)
-			}
-			configuration[key] = value
+	stored, hasStored := i.storedUserConfig(r, v)
+	for _, key := range []string{"LatestItemsExcludes", "MyMediaExcludes", "HidePlayedInLatest"} {
+		value, exists := stored[key]
+		if !exists {
+			continue
 		}
+		if list, ok := value.([]any); ok && i.protocol == "jellyfin" {
+			// jellyfin-sdk-kotlin reads these as UUID lists; one id it
+			// cannot parse fails the whole user response.
+			value = uuidStrings(list)
+		}
+		configuration[key] = value
+	}
+	if i.hasDesignerHome() && v != nil && i.host.Experience != nil {
+		views, _ := i.host.Experience.Views(r.Context(), v)
+		libraries := libraryViewIDs(views)
+		shelves := i.personalShelves(r, v)
+		configuration["OrderedViews"] = personalViewOrder(shelves, libraries)
+		configuration["LatestItemsExcludes"] = libraries
+		return
+	}
+	if hasStored {
 		if values, ok := stored["OrderedViews"].([]any); ok {
 			order := make([]string, 0, len(values))
 			for _, shelf := range i.personalShelves(r, v) {
@@ -1309,6 +1377,19 @@ func (i *instance) applyHomeSectionDefaults(r *http.Request, v *frontend.Viewer,
 	if prefs == nil {
 		prefs = map[string]any{}
 		object["CustomPrefs"] = prefs
+	}
+	if i.hasDesignerHome() {
+		for key := range prefs {
+			if strings.HasPrefix(strings.ToLower(key), "homesection") {
+				delete(prefs, key)
+			}
+		}
+		prefs["homesection0"] = "latestmedia"
+		prefs["homesection1"] = "smalllibrarytiles"
+		for index := 2; index < 10; index++ {
+			prefs["homesection"+strconv.Itoa(index)] = "none"
+		}
+		return
 	}
 	for key := range prefs {
 		if strings.HasPrefix(strings.ToLower(key), "homesection") {

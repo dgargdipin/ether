@@ -49,6 +49,11 @@ func (i *instance) catchUpDTO(r *http.Request, item frontend.CatchUpItem, creden
 		m["MediaType"], m["RunTimeTicks"] = "Video", p.End.Sub(p.Start).Nanoseconds()/100
 		m["PremiereDate"], m["ProductionYear"] = p.Start.UTC().Format(time.RFC3339Nano), p.Start.Year()
 	}
+	if i.protocol == "jellyfin" {
+		// Android TV's thumbnail cards call containsKey on ImageTags even
+		// though BaseItemDto permits a nullable map.
+		m["ImageTags"] = map[string]string{}
+	}
 	if i.host.ImageGrants != nil {
 		for _, img := range item.Artwork {
 			if img.Kind != frontend.ImageStill {
@@ -62,6 +67,38 @@ func (i *instance) catchUpDTO(r *http.Request, item frontend.CatchUpItem, creden
 		}
 	}
 	return m
+}
+
+// catchUpNoRelatedItems handles series rows backed only by archived airings.
+// Check visibility the same way as series details before returning an empty row.
+func (i *instance) catchUpNoRelatedItems(w http.ResponseWriter, r *http.Request, id string, result any) bool {
+	if i.protocol != "jellyfin" {
+		return false
+	}
+	id, kind := frontend.CatchUpGUIDGroup(id)
+	if kind != frontend.TypeShow {
+		return false
+	}
+	viewer, _, err := i.viewer(r)
+	if err != nil || viewer == nil {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return true
+	}
+	lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary)
+	if !ok {
+		http.NotFound(w, r)
+		return true
+	}
+	if _, err := lib.CatchUpItem(r.Context(), viewer, id); err != nil {
+		if errors.Is(err, frontend.ErrNotFound) {
+			http.NotFound(w, r)
+		} else {
+			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
+		}
+		return true
+	}
+	jsonReply(w, result)
+	return true
 }
 
 func (i *instance) catchUpBrowse(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, token, parent string, recursive bool) bool {

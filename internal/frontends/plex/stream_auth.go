@@ -101,7 +101,7 @@ func (s *Server) authenticateStreamGrant(r *http.Request, pr *Request) bool {
 		return false
 	}
 	e, ok := s.transcodes.get(id)
-	if !ok {
+	if !ok || e.localOnly {
 		return false
 	}
 	u, ok := frontend.AuthenticateStreamGrant(r.Context(), r.Method, r.URL.Query().Get(streamGrantParam), frontend.StreamGrantBinding{Token: e.streamToken, ViewerID: e.userID, Started: e.started}, s.activeViewer)
@@ -146,7 +146,7 @@ func (s *Server) authenticateSessionRead(r *http.Request, pr *Request) bool {
 		return false
 	}
 	e, ok := s.transcodes.get(cap.sessionID)
-	if !ok || !e.started || e.userID != cap.userID || e.clientID != cap.clientID {
+	if !ok || e.localOnly || !e.started || e.userID != cap.userID || e.clientID != cap.clientID {
 		return false
 	}
 	u := s.activeViewer(r.Context(), cap.userID)
@@ -252,7 +252,7 @@ func manifestRefetchFrom(ctx context.Context) (string, bool) {
 // session id's manifest, and from which client address.
 func (s *Server) noteManifestServed(id string, pr *Request) {
 	e, ok := s.transcodes.get(id)
-	if !ok || pr == nil || !pr.RemoteIP.IsValid() {
+	if !ok || e.localOnly || pr == nil || !pr.RemoteIP.IsValid() {
 		return
 	}
 	e.manifestIP, e.manifestAt = pr.RemoteIP, s.now()
@@ -278,7 +278,7 @@ func (s *Server) authenticateManifestRefetch(r *http.Request, pr *Request) (*htt
 		return nil, false
 	}
 	e, ok := s.transcodes.get(id)
-	if !ok || !e.started || !e.manifestIP.IsValid() || e.manifestIP != pr.RemoteIP {
+	if !ok || e.localOnly || !e.started || !e.manifestIP.IsValid() || e.manifestIP != pr.RemoteIP {
 		return nil, false
 	}
 	if age := s.now().Sub(e.manifestAt); age < 0 || age > manifestRefetchWindow {

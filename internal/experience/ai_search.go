@@ -70,7 +70,9 @@ func (s *Service) describeSearch(ctx context.Context, v *core.Viewer, d core.Dev
 	if err != nil {
 		return frontend.SearchPage{}, err
 	}
-	if q.SearchView != "" && len(allowed) > 0 {
+	if q.SearchView == "" {
+		allowed = s.GlobalSearchTitles(ctx, allowed)
+	} else if len(allowed) > 0 {
 		allowed, err = s.scopeDescribedTitles(ctx, viewer, d, q.SearchView, allowed)
 		if err != nil {
 			return frontend.SearchPage{}, err
@@ -104,6 +106,12 @@ func (s *Service) describeSearch(ctx context.Context, v *core.Viewer, d core.Dev
 // scopeDescribedTitles uses the same library predicates as the lexical
 // search. Probe only these candidate keys, then keep the AI's rank order.
 func (s *Service) scopeDescribedTitles(ctx context.Context, v *core.Viewer, d core.Device, view string, candidates []core.Title) ([]core.Title, error) {
+	if s.d.PluginLibraries != nil {
+		lib, _, err := s.publishedLibraryByViewID(ctx, v, view)
+		if err == nil && lib.Source == core.LibraryPlugin {
+			return slices.DeleteFunc(candidates, func(t core.Title) bool { return t.LibraryID != lib.ID }), nil
+		}
+	}
 	keys := make([]core.RatingKey, len(candidates))
 	for i, title := range candidates {
 		keys[i] = title.Key

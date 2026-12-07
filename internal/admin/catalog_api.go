@@ -248,6 +248,8 @@ type TitleCard struct {
 	Poster        string  `json:"poster,omitempty"`
 	Backdrop      string  `json:"backdrop,omitempty"`
 	Rating        float64 `json:"rating,omitempty"`
+	VoteCount     int     `json:"voteCount,omitempty"`
+	Popularity    float64 `json:"popularity,omitempty"`
 	ContentRating string  `json:"contentRating,omitempty"`
 	// ContentRatingSource is where ContentRating came from ("tmdb:US:6",
 	// "omdb"); see core.Title.
@@ -282,7 +284,7 @@ func pluginImageURL(path string) string {
 func CardFor(t core.Title) TitleCard {
 	c := TitleCard{
 		Key: t.Key.String(), Type: string(t.Type), ManualType: t.ManualType, Title: t.Title, Year: t.Year, Summary: t.Summary,
-		Rating: roundRating(t.Rating), ContentRating: t.ContentRating, ContentRatingSource: t.ContentRatingSource, RuntimeMinutes: int(t.Runtime / time.Minute),
+		Rating: roundRating(t.Rating), VoteCount: t.VoteCount, Popularity: t.Popularity, ContentRating: t.ContentRating, ContentRatingSource: t.ContentRatingSource, RuntimeMinutes: int(t.Runtime / time.Minute),
 		Genres: t.Genres, ShowTitle: t.ShowTitle, Season: t.Season, Episode: t.Episode,
 	}
 	poster := t.PosterPath

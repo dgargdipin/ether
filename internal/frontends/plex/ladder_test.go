@@ -16,7 +16,8 @@ func TestStartHLSLadderMasterAndRungs(t *testing.T) {
 	f.trans.rungs = []core.HLSRung{
 		{ID: "base", Bandwidth: 9120000, AverageBandwidth: 7600000, Width: 1920, Height: 1080, Codecs: "avc1.640028,mp4a.40.2", FrameRate: 23.976},
 		{ID: "720p4m", Bandwidth: 4800000, AverageBandwidth: 4000000, Width: 1280, Height: 720, Codecs: "avc1.64001f,mp4a.40.2", FrameRate: 23.976},
-		{ID: "480p1500k", Bandwidth: 1800000, AverageBandwidth: 1500000, Width: 854, Height: 480, Codecs: "avc1.64001e,mp4a.40.2"},
+		{ID: "480p1500k", Bandwidth: 1800000, AverageBandwidth: 1500000, Width: 854, Height: 480, Codecs: "avc1.64001e,mp4a.40.2", FrameRate: 23.976},
+		{ID: "360p800k", Bandwidth: 960000, Codecs: "hvc1.1.6.L90.B0,mp4a.40.2", FrameRate: 23.976},
 	}
 	f.get(t, decisionPath("/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2F1000000000000550&session=lad-1&protocol=hls&directStream=1"))
 	rec := f.get(t, "/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2F1000000000000550&session=lad-1&protocol=hls&directStream=1")
@@ -36,6 +37,17 @@ func TestStartHLSLadderMasterAndRungs(t *testing.T) {
 	}
 	if n := strings.Count(body, "#EXT-X-STREAM-INF"); n != 3 {
 		t.Errorf("variants = %d", n)
+	}
+	if strings.Contains(body, "360p800k") {
+		t.Errorf("master includes incompatible rung: %s", body)
+	}
+	rec = f.get(t, "/video/:/transcode/universal/session/lad-1/360p800k/index.m3u8")
+	if !strings.Contains(rec.Body.String(), "# rung 360p800k") {
+		t.Errorf("unlisted rung playlist: %s", rec.Body.String())
+	}
+	rec = f.get(t, "/video/:/transcode/universal/session/lad-1/360p800k/00042.ts")
+	if rec.Body.String() != "segment-360p800k-42" {
+		t.Errorf("unlisted rung segment: %s", rec.Body.String())
 	}
 	// Rung playlist and segment routes reach the rung.
 	rec = f.get(t, "/video/:/transcode/universal/session/lad-1/720p4m/index.m3u8")
@@ -71,8 +83,8 @@ func testLadderPlaylistTraversalWithoutPlexHeaders(t *testing.T, container strin
 	defer f.srv.Close()
 	f.trans.decision = core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, Container: container}
 	f.trans.rungs = []core.HLSRung{
-		{ID: "base", Bandwidth: 8_000_000},
-		{ID: "720p4m", Bandwidth: 4_000_000},
+		{ID: "base", Bandwidth: 8_000_000, Codec: "h264"},
+		{ID: "720p4m", Bandwidth: 4_000_000, Codec: "h264"},
 	}
 	startPath := "/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2F1000000000000550&session=ladder-private"
 	f.get(t, decisionPath(startPath))
@@ -158,11 +170,15 @@ func TestStartHLSSingleRungUsesSessionBandwidth(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()
 	f.trans.decision = core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, Container: "mpegts"}
-	f.trans.rungs = []core.HLSRung{{ID: "base", Bandwidth: 421000}}
+	f.trans.rungs = []core.HLSRung{
+		{ID: "base", Bandwidth: 421000, Codec: "hevc"},
+		{ID: "360p800k", Bandwidth: 350000, Codec: "h264"},
+	}
 	path := "/video/:/transcode/universal/start.m3u8?path=%2Flibrary%2Fmetadata%2F1000000000000550&session=single-peak&protocol=hls&directStream=1"
 	f.get(t, decisionPath(path))
 	rec := f.get(t, path)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "PROGRAM-ID=1,BANDWIDTH=421000,") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "PROGRAM-ID=1,BANDWIDTH=421000,") ||
+		strings.Count(rec.Body.String(), "#EXT-X-STREAM-INF:") != 1 || strings.Contains(rec.Body.String(), "360p800k") {
 		t.Fatalf("single-rung master: %d %s", rec.Code, rec.Body.String())
 	}
 }

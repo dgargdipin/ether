@@ -485,6 +485,7 @@ type Images interface {
 	ServeHTTP(http.ResponseWriter, *http.Request)
 }
 type Host struct {
+	ClientLaunch ClientLaunch
 	// Support is an owner-initiated, bounded capture; nil disables recording.
 	Support            *diagnostics.Recorder
 	Experience         Experience
@@ -593,6 +594,9 @@ type Host struct {
 	// stream exists. Nil keeps the caller's own fallback.
 	PickAudio func(MediaInfo, []string) int
 	Log       *slog.Logger
+	// LogEnabled reports whether the configured sink accepts this level.
+	// Diagnostic buffers can accept DEBUG independently of that sink.
+	LogEnabled func(context.Context, slog.Level) bool
 	// ViewerPortalURL returns a reachable owner-selected viewer portal URL for this client.
 	ViewerPortalURL func(context.Context, *http.Request) (string, error)
 	// SecureOrigins returns trusted published HTTPS base origins, preferred first.
@@ -606,8 +610,8 @@ type Host struct {
 	PublicOrigin func() string
 	// RepoFileURL returns an immutable public URL for a committed repository file, or "".
 	RepoFileURL func(path string) string
-	// LANViewer resolves the owner-selected active DLNA viewer only after
-	// trusted-proxy-aware network classification; other surfaces receive nil.
+	// LANViewer resolves the selected viewer under the surface's LAN policy.
+	// Plex uses it for direct, credential-free requests only.
 	LANViewer func(context.Context, *http.Request) (*Viewer, error)
 	// ClientSeen reports an authenticated client's protocol-specific device ID.
 	ClientSeen func(deviceID string)

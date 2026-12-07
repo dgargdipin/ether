@@ -63,6 +63,53 @@ func TestSourceProberExactMetadataAndInputBoundary(t *testing.T) {
 	}
 }
 
+func TestProbeDurationProvenance(t *testing.T) {
+	const warning = "[matroska @ 0x123] [warning] Estimating duration from bitrate, this may be inaccurate"
+	const format = `{"format":{"format_name":"matroska","duration":"%s"}%s}`
+	const streams = `,"streams":[{"codec_type":"video","codec_name":"h264","width":480,"height":270}]`
+	for _, tc := range []struct {
+		name        string
+		first, last string
+		estimate    bool
+		want        time.Duration
+	}{
+		{"estimated", "", "213.04", true, 213040 * time.Millisecond},
+		{"estimated first pass", "213.04", "", true, 213040 * time.Millisecond},
+		{"measured first pass", "60.021", "", false, 60021 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			p := sourceTestProber(t, func(_ context.Context, c Command) error {
+				calls++
+				if !hasArg(c.Args, "level+warning") {
+					t.Error("ffprobe must report labelled duration estimation warnings")
+				}
+				duration, tracks := tc.last, streams
+				if calls == 1 && tc.first != "" {
+					duration, tracks = tc.first, ""
+				}
+				if tc.estimate && duration != "" {
+					if _, err := fmt.Fprintln(c.Stderr, warning); err != nil {
+						return err
+					}
+				}
+				_, err := fmt.Fprintf(c.Stdout, format, duration, tracks)
+				return err
+			}, time.Second)
+			info, err := p.Probe(t.Context(), "http://127.0.0.1:1234/source")
+			if err != nil || info == nil || info.Duration != tc.want || info.DurationEstimated != tc.estimate || info.Estimated || info.Video() == nil {
+				t.Fatalf("want duration %v (estimated=%v) and known video stream, got %+v, %v", tc.want, tc.estimate, info, err)
+			}
+		})
+	}
+	t.Run("failure diagnostics", func(t *testing.T) {
+		stderr := warning + "\n[mp4 @ 0x456] [error] invalid header\n[fatal] could not open input\n"
+		if got, want := probeErrorTail(stderr), "[mp4 @ 0x456] invalid header\ncould not open input"; got != want {
+			t.Fatalf("probe error tail = %q, want %q", got, want)
+		}
+	})
+}
+
 func TestSourceProberCloseJoinsAndSerializesChildren(t *testing.T) {
 	entered, cancelled, join := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32

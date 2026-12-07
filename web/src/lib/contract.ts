@@ -17,6 +17,8 @@ export interface TitleCard {
   poster?: string;
   backdrop?: string;
   rating?: number;
+  voteCount?: number;
+  popularity?: number;
   contentRating?: string;
   /** Where contentRating came from: "tmdb:US:6", "tmdb:CA", "omdb", "mdblist". */
   contentRatingSource?: string;
@@ -145,14 +147,16 @@ type StevenLuList =
   | "movies-rottentomatoes-min70"
   | "movies-rottentomatoes-min80";
 
-type LookupSourceKind = "tmdbKeyword" | "tmdbCompany" | "tmdbNetwork" | "tmdbPerson";
+type LookupSourceKind = "tmdbKeyword" | "tmdbCompany" | "tmdbNetwork";
 
 export type Source =
   | { kind: "catalog" }
+  | { kind: `ether-row:${string}`; list?: string; params?: Record<string, string> }
   | { kind: "tmdbList"; list: TmdbListName; mediaType: "movie" | "show" }
   | { kind: "tmdbCollection"; id: number; label?: string }
   | { kind: "tmdbDiscover"; params: Record<string, string> }
   | { kind: LookupSourceKind; id: number; label?: string }
+  | { kind: "tmdbPerson"; id: number; label?: string; role?: string }
   | { kind: "watchProvider"; id: number; region?: string; label?: string }
   | { kind: "tmdbUserList"; url: string }
   | { kind: "traktList"; url: string }
@@ -179,6 +183,9 @@ export type ArtworkMode = "auto" | "collage" | "backdrop" | "tmdb" | "custom";
 export type DeviceClass = "tv" | "mobile" | "web" | "desktop";
 
 export interface CollectionSpec {
+  updates?: "viewer" | "live";
+  rowPluginId?: string;
+  rowPluginName?: string;
   builtIn?: boolean;
   ownerUserId?: number;
   localOnly?: boolean;
@@ -201,7 +208,6 @@ export interface CollectionSpec {
   /** Where the collection is browseable. Rows that show it live on Recommendations pages. */
   /** Browse in apps: listed in its library's Collections view. */
   browseInApps: boolean;
-  enabled: boolean;
   templateId?: string;
   updatedAt?: string;
   lastBuiltAt?: string;
@@ -288,8 +294,6 @@ export interface AddonCatalogSubscription {
   followManifest: boolean;
   refresh: Refresh;
   maxItems: number;
-  enabled: boolean;
-  browseInApps: boolean;
   catalogCount: number;
   managedCount: number;
   removedCount: number;
@@ -342,8 +346,6 @@ export interface AddonCatalogImportRequest {
   followManifest: boolean;
   refresh?: Refresh;
   maxItems?: number;
-  enabled: boolean;
-  browseInApps: boolean;
   items: AddonCatalogImportItem[];
 }
 
@@ -361,7 +363,7 @@ export interface AddonCatalogImportResult {
 }
 
 /** How a row shows on its page: Pinned to a position, Show, Auto or Hide. */
-export type RowPlacementMode = "pinned" | "show" | "auto" | "hide";
+export type RowPlacementMode = "pinned" | "auto" | "hide";
 
 /** One row on a Recommendations page that draws from a collection. */
 export interface CollectionUse {
@@ -370,6 +372,7 @@ export interface CollectionUse {
   /** The page in words: "Home", "Movies › Recommendations". */
   pageName: string;
   rowId: string;
+  parentRowId?: string;
   rowName: string;
   placement: RowPlacementMode;
   /** 1-based position when the row is pinned. */
@@ -384,9 +387,11 @@ export interface CollectionUsage {
 
 export interface CollectionPreview {
   total: number;
+  matchedTotal?: number;
   items: TitleCard[];
   warnings: string[];
   tookMs: number;
+  popularityRange?: { low: number; high: number };
 }
 
 export interface CollectionTemplate {
@@ -394,6 +399,7 @@ export interface CollectionTemplate {
   name: string;
   description: string;
   category: string;
+  tags?: string[];
   spec: CollectionSpec;
 }
 

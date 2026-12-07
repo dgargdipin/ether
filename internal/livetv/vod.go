@@ -699,6 +699,13 @@ func (v *VODIndexer) hasVOD() bool {
 	sources, err := s.xtreamVODSources(s.serviceContext())
 	return err == nil && len(sources) > 0
 }
+func (v *VODIndexer) ArrFileReleases(ctx context.Context, req core.SearchRequest) []core.Release {
+	if inner, ok := v.Inner.(core.ArrFileIndexer); ok {
+		return inner.ArrFileReleases(ctx, req)
+	}
+	return nil
+}
+
 func (v *VODIndexer) MissingSources() error {
 	if v.hasVOD() {
 		return nil

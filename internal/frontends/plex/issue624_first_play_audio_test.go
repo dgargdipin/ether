@@ -33,6 +33,13 @@ func (c *coldAudioPlayback624) Prepare(ctx context.Context, u *core.User, k core
 	return c.fakePlayback.Prepare(ctx, u, k, caps)
 }
 
+func (c *coldAudioPlayback624) PrepareExactVariant(ctx context.Context, u *core.User, k core.RatingKey, caps core.ClientCaps, release string) (*core.PlaySession, error) {
+	if !c.resolution.MatchesVersion(release) {
+		return nil, core.ErrVersionUnavailable
+	}
+	return c.Prepare(ctx, u, k, caps)
+}
+
 func issue624PlaceholderInfo() core.MediaInfo {
 	return core.MediaInfo{
 		Container:   "mkv",

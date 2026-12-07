@@ -293,7 +293,7 @@ func (e *Engine) checkArchiveHeaders(ctx context.Context, rel *release, releaseI
 // returns any RAR/split archive sets to header-check, and reports any archive
 // volumes missing from the selected archive set(s). For video/archive releases
 // it mirrors CheckRelease's primary candidate (skipping sample clips, PAR2,
-// and NFO); for loose non-video releases (audio albums, books, comics, ROMs)
+// and NFO); for loose non-video releases (audio albums, books, comics, and binary assets)
 // it selects all non-auxiliary payload files.
 func (e *Engine) selectArticleCheckFiles(ctx context.Context, rel *release) ([]*postedFile, []articleCheckSet, int) {
 	var payload []*postedFile

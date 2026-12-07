@@ -31,14 +31,16 @@ func (i *instance) jellyfinViewerStreamDefaults(r *http.Request, v *frontend.Vie
 		return
 	}
 	var selection frontend.PlaybackPreferenceSelection
+	var applied bool
 	var err error
 	type scopedSelector interface {
 		SelectScoped(context.Context, int64, frontend.RatingKey, frontend.MediaInfo, string, frontend.PlaybackPreferenceScope) (frontend.PlaybackPreferenceSelection, bool, error)
 	}
 	if scoped, ok := i.host.TrackPreferences.(scopedSelector); ok {
 		dev := device(r)
-		selection, _, err = scoped.SelectScoped(r.Context(), v.ID, key, media, original, frontend.PlaybackPreferenceScope{Device: dev.ID})
-	} else {
+		selection, applied, err = scoped.SelectScoped(r.Context(), v.ID, key, media, original, frontend.PlaybackPreferenceScope{Device: dev.ID})
+	}
+	if err == nil && !applied {
 		selection, err = i.host.TrackPreferences.Select(r.Context(), v.ID, key, media, original)
 	}
 	if err != nil {
@@ -56,6 +58,23 @@ func (i *instance) jellyfinViewerStreamDefaults(r *http.Request, v *frontend.Vie
 			source["DefaultSubtitleStreamIndex"] = -1
 			return
 		}
+	}
+}
+
+// applyLanguageVersionAudioDefault points a per-language version's
+// DefaultAudioStreamIndex at its own language's track, ahead of the
+// container's flags and the viewer's general rules. Versions whose
+// selector is not a per-language slot are untouched.
+func applyLanguageVersionAudioDefault(source map[string]any, media frontend.MediaInfo, selector string) {
+	if media.Estimated {
+		return
+	}
+	lang := frontend.VersionSlotLanguage(selector)
+	if lang == "" {
+		return
+	}
+	if pos := frontend.AudioPositionForLanguage(media, lang); pos >= 0 {
+		source["DefaultAudioStreamIndex"] = media.Streams[pos].Index
 	}
 }
 

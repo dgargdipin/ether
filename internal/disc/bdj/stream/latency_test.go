@@ -28,7 +28,7 @@ func TestGlassToGlassKeyLatencyHD(t *testing.T) {
 				return NewFakeSidecar(FakeSidecarConfig{
 					Width:        res.w,
 					Height:       res.h,
-					MenuPlaylist: -1,
+					MenuPlaylist: 1,
 					MainPlaylist: 800,
 				})
 			},

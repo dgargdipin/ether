@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -82,6 +83,7 @@ type Config struct {
 	Spike       Spike       `json:"spike"`
 	Downloads   Downloads   `json:"downloads"`
 	Markers     Markers     `json:"markers"`
+	RemuxDB     RemuxDB     `json:"remuxdb"`
 	Personalize Personalize `json:"personalize"`
 	Extras      Extras      `json:"extras"`
 	Debrid      Debrid      `json:"debrid"`
@@ -255,6 +257,7 @@ func (s Server) PausedStreamRetention() time.Duration {
 }
 
 type Plex struct {
+	LANViewerID int64 `json:"lanViewerId,omitempty"`
 	// FileCheckTimeout bounds background availability checks requested by Plex.
 	// Zero uses 2s. This does not change playback preparation deadlines.
 	FileCheckTimeout           Duration `json:"fileCheckTimeout,omitempty"`
@@ -343,6 +346,12 @@ type Usenet struct {
 	// buffer filling and other background downloads may hold at once
 	// (0 = 25, otherwise 5 to 90). The rest stays free for viewers' reads.
 	PrefetchSharePercent int `json:"prefetchSharePercent,omitempty"`
+	// ServeArticlePrefix lets the first read of a direct-play range return
+	// the decoded start of the article it waits on while the rest arrives,
+	// before the article's CRC is checked (off by default). The rest of the
+	// response and anything cached still wait for the check; if the checked
+	// article differs from what was sent, the response is ended.
+	ServeArticlePrefix bool `json:"serveArticlePrefix,omitempty"`
 }
 
 // Streaming parallelism defaults and bounds (Usenet.ReadAheadParallel,
@@ -445,12 +454,17 @@ type Indexer struct {
 	URL        string `json:"url"` // base URL; /api is appended
 	APIKey     string `json:"apiKey"`
 	DailyLimit int    `json:"dailyLimit"` // optional cap on searches, caps and grabs per UTC day; 0 = automatic service limits
-	DailyGrabs int    `json:"dailyGrabs"` // optional personal NZB cap per UTC day; 0 = automatic service limits
-	Priority   int    `json:"priority"`
-	Enabled    bool   `json:"enabled"`
+	// UnlimitedDailyLimit disables local daily API limit and AssumedDailyLimit
+	// background/speculative throttling for this indexer (remote 429 Retry-After
+	// pauses are still respected).
+	UnlimitedDailyLimit bool `json:"unlimitedDailyLimit,omitempty"`
+	DailyGrabs          int  `json:"dailyGrabs"` // optional personal NZB cap per UTC day; 0 = automatic service limits
+	Priority            int  `json:"priority"`
+	Enabled             bool `json:"enabled"`
 	// Categories override; empty uses Newznab defaults (2000 movies, 5000 TV).
-	MovieCategories []int `json:"movieCategories"`
-	TVCategories    []int `json:"tvCategories"`
+	MovieCategories []int            `json:"movieCategories"`
+	TVCategories    []int            `json:"tvCategories"`
+	KindCategories  map[string][]int `json:"kindCategories,omitempty"`
 	// Protocol is "usenet" (Newznab, the default when empty) or "torrent"
 	// (Torznab; results stream through a debrid provider).
 	Protocol string `json:"protocol,omitempty"`
@@ -545,11 +559,12 @@ func IndexerTimeoutProblem(sec int) string {
 type IndexerImport struct {
 	// ConnectionKey means the imported gateway uses the Prowlarr connection
 	// key. The import never copies an environment credential into this row.
-	ConnectionKey bool `json:"connectionKey,omitempty"`
-	DailyLimit    int  `json:"dailyLimit"`
-	DailyGrabs    int  `json:"dailyGrabs"`
-	Priority      int  `json:"priority"`
-	Enabled       bool `json:"enabled"`
+	ConnectionKey       bool `json:"connectionKey,omitempty"`
+	DailyLimit          int  `json:"dailyLimit"`
+	UnlimitedDailyLimit bool `json:"unlimitedDailyLimit,omitempty"`
+	DailyGrabs          int  `json:"dailyGrabs"`
+	Priority            int  `json:"priority"`
+	Enabled             bool `json:"enabled"`
 }
 
 // Indexer kinds (Indexer.Kind).
@@ -660,7 +675,8 @@ type Catalog struct {
 	TVDBKey           string                  `json:"tvdbKey"`
 	TMDBKey           string                  `json:"tmdbKey"`      // owner override
 	TMDBDisabled      bool                    `json:"tmdbDisabled"` // explicit opt-out, including the bundled key
-	Language          string                  `json:"language"`     // TMDB language, e.g. "en-US"
+	TVDBDisabled      bool                    `json:"tvdbDisabled,omitempty"`
+	Language          string                  `json:"language"` // TMDB language, e.g. "en-US"
 	Region            string                  `json:"region"`
 	MinPopularity     float64                 `json:"minPopularity"`
 	MinVotes          int                     `json:"minVotes"`
@@ -722,6 +738,10 @@ type Resolver struct {
 	// Nil falls back to AlternativesPerSource (SourceVersionPlan). Auto is
 	// unchanged either way.
 	SourceVersions *SourceVersions `json:"sourceVersions,omitempty"`
+	// LanguageVersions adds, after Auto, the best release for each of the
+	// viewer's other audio languages (at most three), ranked by the same
+	// profile rules. Off by default; Auto is unchanged either way.
+	LanguageVersions bool `json:"languageVersions,omitempty"`
 	// PreferDirectVersions controls how Auto weighs a device's ability to copy video.
 	PreferDirectVersions string `json:"preferDirectVersions,omitempty"` // off, prefer (default), strong, only
 	// OfferHigherVersions lets Play Version list releases taller than the
@@ -1191,9 +1211,9 @@ type Updates struct {
 	// the key keep updates manual).
 	AutoUpdate bool   `json:"autoUpdate"`
 	FeedURL    string `json:"feedUrl"`
-	// MaintenanceStart/End bound the local-time window ("HH:MM") in which
-	// a downloaded update may be installed automatically. The window may
-	// wrap midnight; equal values mean "any time".
+	// MaintenanceStart/End bound scheduled maintenance and automatic
+	// update installs in local time ("HH:MM"). The window may wrap
+	// midnight; equal values mean "any time".
 	MaintenanceStart string `json:"maintenanceStart"`
 	MaintenanceEnd   string `json:"maintenanceEnd"`
 	// MaxDrain bounds how long a clustered node about to install an update
@@ -1278,7 +1298,7 @@ type Store struct {
 	path           string
 	credentialKey  []byte
 	mu             sync.RWMutex
-	cfg            Config
+	snapshot       atomic.Pointer[Config]
 	rawConfig      Config
 	operatorPolicy operatorpolicy.Policy
 	settingLocks   []settingLock
@@ -1375,7 +1395,8 @@ func openStore(dataDir string, restored bool) (*Store, error) {
 	if err := EnsureDataDir(dataDir); err != nil {
 		return nil, err
 	}
-	s := &Store{sources: sources, path: filepath.Join(dataDir, "config.json"), cfg: Defaults(dataDir), kick: make(chan struct{}, 1), syncDir: syncDirAfterRename, operatorPolicy: policy, settingLocks: locks}
+	s := &Store{sources: sources, path: filepath.Join(dataDir, "config.json"), kick: make(chan struct{}, 1), syncDir: syncDirAfterRename, operatorPolicy: policy, settingLocks: locks}
+	cfg := Defaults(dataDir)
 	b, err := os.ReadFile(s.path)
 	readErr := err
 	_, statErr := os.Lstat(filepath.Join(dataDir, CredentialKeyFile))
@@ -1405,30 +1426,30 @@ func openStore(dataDir string, restored bool) (*Store, error) {
 			s.legacyTVShowsLibraryName = strings.TrimSpace(legacyDoc.Server.TVShowsLibraryName)
 		}
 		var dropped bool
-		if s.cfg, dropped, err = decodeStartupConfig(s.cfg, plain); err != nil {
+		if cfg, dropped, err = decodeStartupConfig(cfg, plain); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", s.path, err)
 		}
-		if err := normalizeArrIntegrations(s.cfg.ArrIntegrations); err != nil {
+		if err := normalizeArrIntegrations(cfg.ArrIntegrations); err != nil {
 			return nil, err
 		}
 		upgraded := false
-		if notes := normalizeQuality(&s.cfg.Quality); len(notes) > 0 {
+		if notes := normalizeQuality(&cfg.Quality); len(notes) > 0 {
 			upgraded = true
 			slog.Info("config: settled quality profiles", "changes", notes)
 		}
 		if restored {
-			if !s.cfg.LLM.OwnerConfigured && !s.cfg.LLM.DefaultApplied && !s.cfg.LLM.HasOwnerChatSettings() {
-				s.cfg.LLM.OwnerConfigured = true
+			if !cfg.LLM.OwnerConfigured && !cfg.LLM.DefaultApplied && !cfg.LLM.HasOwnerChatSettings() {
+				cfg.LLM.OwnerConfigured = true
 				upgraded = true
 			}
-		} else if s.cfg.LLM.applyEnvDefaultOnce() {
+		} else if cfg.LLM.applyEnvDefaultOnce() {
 			upgraded = true
 		}
 		// Seal secrets written in plaintext (by hand, or by a release that
 		// predates sealing). Also rewrite a file that still names a server
 		// per app.
 		if dropped || upgraded || !stats.strict || stats.plaintext > 0 || stats.legacy > 0 {
-			if err := s.saveCfg(s.cfg); err != nil {
+			if err := s.saveCfg(cfg); err != nil {
 				return nil, err
 			}
 			if !stats.strict || stats.legacy > 0 || stats.plaintext > 0 {
@@ -1437,15 +1458,15 @@ func openStore(dataDir string, restored bool) (*Store, error) {
 		}
 	case os.IsNotExist(err):
 		if !restored {
-			s.cfg.LLM.applyEnvDefaultOnce()
+			cfg.LLM.applyEnvDefaultOnce()
 		}
-		if err := s.saveCfg(s.cfg); err != nil {
+		if err := s.saveCfg(cfg); err != nil {
 			return nil, err
 		}
 	default:
 		return nil, err
 	}
-	s.setConfigs(s.cfg)
+	s.setConfigs(cfg)
 	return s, nil
 }
 
@@ -1698,40 +1719,39 @@ func mergeDoc(dst, src map[string]any) {
 
 func (s *Store) Path() string { return s.path }
 
-func (s *Store) Get() Config {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return clone(s.cfg)
+var emptySnapshot Config
+
+// Get returns the current immutable snapshot. Callers must treat it and all
+// nested maps, slices and pointers as read-only. Use Clone for a private copy
+// or Update to save changes.
+func (s *Store) Get() *Config {
+	if s != nil {
+		if snapshot := s.snapshot.Load(); snapshot != nil {
+			return snapshot
+		}
+	}
+	return &emptySnapshot
 }
+
+// Clone returns a private copy of the current config for local editing.
+func (s *Store) Clone() Config { return clone(s.Read()) }
 
 // AllowRemoteConsole reports the owner's opt-in to reach the console from
 // outside the home network.
 func (s *Store) AllowRemoteConsole() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.cfg.Server.AllowRemoteConsole
+	return s.Get().Server.AllowRemoteConsole
 }
 
 // TrustedProxyCIDRs is the live trusted-proxy list, from ETHER_TRUSTED_PROXIES
 // when it is set. The returned slice is a copy, so a caller cannot change the
 // stored configuration.
 func (s *Store) TrustedProxyCIDRs() []string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.cfg.Server.EffectiveTrustedProxyCIDRs()
+	return s.Get().Server.EffectiveTrustedProxyCIDRs()
 }
 
-// Read returns the live config without cloning it. Callers must not mutate
-// the result or anything it points at. Browse paths use it so a page miss
-// does not marshal the whole config.
-func (s *Store) Read() Config {
-	if s == nil {
-		return Config{}
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.cfg
-}
+// Read returns a shallow value of the current snapshot. Nested maps, slices
+// and pointers remain read-only.
+func (s *Store) Read() Config { return *s.Get() }
 
 // Generation changes when the live config is replaced. It does not change
 // when a save is rolled back, so a snapshot taken at this value stays valid.
@@ -1773,7 +1793,7 @@ func (s *Store) update(fn func(*Config) error) error {
 	}
 	s.mu.Lock()
 	s.setConfigs(next)
-	effective := s.cfg
+	effective := s.Read()
 	s.generation++
 	subs := append([]func(Config){}, s.subs...)
 	s.mu.Unlock()

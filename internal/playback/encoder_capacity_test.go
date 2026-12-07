@@ -17,6 +17,8 @@ type copySelectionTranscoder struct {
 	occupiedVideoSlots int
 }
 
+func (t copySelectionTranscoder) VideoEncoderBusy(string) bool { return t.occupiedVideoSlots >= 2 }
+
 func (t copySelectionTranscoder) StartHLS(_ context.Context, req core.HLSRequest) (core.HLSSession, error) {
 	if !req.Decision.VideoCopy && t.occupiedVideoSlots >= 2 {
 		return nil, transcode.ErrTooManyTranscodes
@@ -62,12 +64,12 @@ func TestAutoPlaybackPrefersVideoCopy(t *testing.T) {
 		hdLanguage   string
 		want         string
 	}{
-		{name: "Apple TV HD", height: 1080, want: "HD"},
+		{name: "free encoder keeps higher score", height: 1080, want: "UHD"},
 		{name: "full video slots allow audio conversion", height: 1080, busy: 2, remembered: true, want: "HD"},
 		{name: "Apple TV 4K keeps UHD", height: 2160, want: "UHD"},
-		{name: "copy mode must be enabled", height: 1080, disableRemux: true, want: "UHD"},
-		{name: "probe must meet quality floor", height: 1080, actualHD: 480, want: "UHD"},
-		{name: "preferred English survives an untagged copy alternate", height: 1080, hdLanguage: "und", want: "UHD"},
+		{name: "copy mode must be enabled", height: 1080, busy: 2, disableRemux: true, want: "UHD"},
+		{name: "probe must meet quality floor", height: 1080, busy: 2, actualHD: 480, want: "UHD"},
+		{name: "preferred English survives an untagged copy alternate", height: 1080, busy: 2, hdLanguage: "und", want: "UHD"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -82,6 +84,7 @@ func TestAutoPlaybackPrefersVideoCopy(t *testing.T) {
 			h := newHarness(t, []*fakeRelease{uhd, hd}, []string{"UHD", "HD"}, func(h *harness, _ *Options) {
 				transcoder = copySelectionTranscoder{realDecideTranscoder{fakeTranscoder: h.tr}, tc.busy}
 				h.testTranscode = transcoder
+				h.resolver.candidates[0].Score, h.resolver.candidates[1].Score = 100, 10
 				h.resolver.candidates[0].Info = core.ReleaseInfo{Height: 2160, VideoCodec: "hevc"}
 				h.resolver.candidates[1].Info = core.ReleaseInfo{Height: 1080, VideoCodec: "h264"}
 			})
@@ -142,7 +145,7 @@ func TestAutoPlaybackPrefersVideoCopy(t *testing.T) {
 			if plan.ReleaseID != tc.want {
 				t.Fatalf("selected %q, want %q (decision %+v)", plan.ReleaseID, tc.want, plan.Decision)
 			}
-			if tc.busy == 0 {
+			if tc.want != "HD" {
 				return
 			}
 			if !plan.Decision.VideoCopy || plan.Decision.AudioCopy {
@@ -164,8 +167,7 @@ func TestAutoPlaybackPrefersVideoCopy(t *testing.T) {
 // the disc's 1080p (an iPad sends 1366x1024). The disc would then need a video
 // encode, and the copy preference used to swap in a 720p file: a video with no
 // menus, so the Shrek 2 iPad session ended as feature_unavailable. Disc
-// navigation must keep the authored disc; ordinary playback still prefers the
-// copy.
+// navigation must keep the authored disc; ordinary playback can use a copy under encoder pressure.
 func TestDiscNavigationKeepsDiscAtDeviceViewport(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -173,7 +175,7 @@ func TestDiscNavigationKeepsDiscAtDeviceViewport(t *testing.T) {
 		width, height  int
 		want           string
 	}{
-		{name: "ordinary playback prefers the copy", width: 1366, height: 1024, want: "720p"},
+		{name: "ordinary playback uses a copy when the encoder is busy", width: 1366, height: 1024, want: "720p"},
 		{name: "iPad landscape disc open", discNavigation: true, width: 1366, height: 1024, want: "DISC"},
 		{name: "iPad portrait disc open", discNavigation: true, width: 1024, height: 1366, want: "DISC"},
 		{name: "phone landscape disc open", discNavigation: true, width: 844, height: 390, want: "DISC"},
@@ -190,7 +192,7 @@ func TestDiscNavigationKeepsDiscAtDeviceViewport(t *testing.T) {
 			discRel.AudioLanguages, file.AudioLanguages = []string{"en"}, []string{"en"}
 			var transcoder copySelectionTranscoder
 			h := newHarness(t, []*fakeRelease{discRel, file}, []string{"DISC", "720p"}, func(h *harness, _ *Options) {
-				transcoder = copySelectionTranscoder{realDecideTranscoder: realDecideTranscoder{fakeTranscoder: h.tr}}
+				transcoder = copySelectionTranscoder{realDecideTranscoder: realDecideTranscoder{fakeTranscoder: h.tr}, occupiedVideoSlots: 2}
 				h.testTranscode = transcoder
 				h.resolver.candidates[0].Info = core.ReleaseInfo{Height: 1080, VideoCodec: "h264"}
 				h.resolver.candidates[1].Info = core.ReleaseInfo{Height: 720, VideoCodec: "h264"}

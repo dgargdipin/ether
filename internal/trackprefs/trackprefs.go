@@ -585,17 +585,13 @@ func (s *Service) selectRules(ctx context.Context, user int64, key core.RatingKe
 	if !hasB && r.SubtitleMode == "off" && !foreign {
 		return out, nil
 	}
+	foreignUnderstood := false
 	if !hasB && r.SubtitleMode == "foreign-only" {
-		known := r.SubtitleLanguages
+		known := foreignOnlyLanguages(r, server)
 		if len(known) == 0 {
-			known = r.AudioLanguages
-		}
-		if len(known) == 0 {
-			known = viewerLanguages(nil, server)
-		}
-		if len(known) == 0 || (out.Audio >= 0 && rankStreamLanguage(info.Streams[out.Audio], known) > 0) {
 			return out, nil
 		}
+		foreignUnderstood = out.Audio >= 0 && rankStreamLanguage(info.Streams[out.Audio], known) > 0
 	}
 	var bm *Choice
 	if hasB {
@@ -608,14 +604,15 @@ func (s *Service) selectRules(ctx context.Context, user int64, key core.RatingKe
 		bm = &b
 	}
 	style := r.SubtitleStyle
-	// Subtitles off still shows a forced track for foreign audio, and only
-	// a forced one: a full track the viewer never asked for is not "off",
-	// and an image track would be burned into the video (#313).
-	offForeign := !hasB && r.SubtitleMode == "off" && foreign
-	if offForeign {
+	// Subtitles off still shows a forced track for foreign audio, and
+	// foreign-only shows a forced track when the audio is understood — only a
+	// forced one: a full track the viewer never asked for is not "off" or
+	// "foreign-only", and an image track would be burned into the video (#313, #1156).
+	forcedFallback := !hasB && ((r.SubtitleMode == "off" && foreign) || foreignUnderstood)
+	if forcedFallback {
 		style = "forced"
 	}
-	out.Subtitle = pick(info.Streams, "subtitle", subtitleOrder(r, server, original), style, !hasB && r.SubtitleMode == "forced-only" || offForeign, bm, original)
+	out.Subtitle = pick(info.Streams, "subtitle", subtitleOrder(r, server, original), style, !hasB && r.SubtitleMode == "forced-only" || forcedFallback, bm, original)
 	return out, nil
 }
 
@@ -693,6 +690,19 @@ func subtitleOrder(r Rules, server, original string) []string {
 		return appendLanguageFallback(AudioOrder(r.SubtitleLanguages, server, original, false), original)
 	}
 	return appendLanguageFallback(AudioOrder(r.AudioLanguages, server, original, r.PreferOriginal), original)
+}
+
+// foreignOnlyLanguages returns the languages considered understood in
+// foreign-only mode: the viewer's subtitle languages, else their audio
+// languages, else the catalog language.
+func foreignOnlyLanguages(r Rules, server string) []string {
+	if len(r.SubtitleLanguages) > 0 {
+		return append([]string(nil), r.SubtitleLanguages...)
+	}
+	if len(r.AudioLanguages) > 0 {
+		return append([]string(nil), r.AudioLanguages...)
+	}
+	return viewerLanguages(nil, server)
 }
 
 // viewerLanguages is the language the viewer is assumed to understand.

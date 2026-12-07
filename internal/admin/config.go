@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
 )
@@ -31,13 +32,20 @@ var configSections = map[string]string{
 	"transcode": "transcode", "trakt": "trakt", "simkl": "simkl", "opensubtitles": "openSubtitles",
 	"subtitles": "subtitles", "openSubtitles": "openSubtitles", "subdl": "subdl", "subsource": "subsource", "llm": "llm", "updates": "updates", "spike": "spike",
 	"debrid": "debrid", "indexerSites": "indexerSites", "outbound": "outbound", "clients": "clients",
-	"clientIdentity": "clientIdentity", "livetv": "liveTV", "mdblist": "mdblist",
+	"clientIdentity": "clientIdentity", "livetv": "liveTV", "mdblist": "mdblist", "remuxdb": "remuxdb",
 }
 
 func (h *Handler) handleGetConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"config": effectiveRedacted(h.deps.Config.Get()),
-	})
+	cfg := h.deps.Config.Read()
+	response := map[string]any{"config": effectiveRedacted(cfg)}
+	// The default envelope can be echoed back to PUT /config.
+	if r.URL.Query().Get("include") == "streamLimit" {
+		response["streamLimit"] = map[string]int{
+			"effective":         playback.ServerStreamLimit(cfg, 0),
+			"usenetConnections": playback.PrimaryUsenetConnections(cfg),
+		}
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (h *Handler) environmentLockedSettings() []string {
@@ -217,6 +225,9 @@ func (h *Handler) validateEnvironmentLocks(next, prev config.Config) []FieldErro
 	}
 	if tvdb.EnvKey() != "" && next.Catalog.TVDBKey != prev.Catalog.TVDBKey {
 		errs = append(errs, FieldError{Field: "catalog.tvdbKey", Message: "set by environment (" + tvdb.APIKeyEnv + ")"})
+	}
+	if tvdb.EnvKey() != "" && next.Catalog.TVDBDisabled != prev.Catalog.TVDBDisabled {
+		errs = append(errs, FieldError{Field: "catalog.tvdbDisabled", Message: "set by environment (" + tvdb.APIKeyEnv + ")"})
 	}
 	if env, _ := config.EnvTrustedProxies(); env != nil && !slices.Equal(next.Server.TrustedProxyCIDRs, prev.Server.TrustedProxyCIDRs) {
 		errs = append(errs, FieldError{Field: "server.trustedProxyCIDRs", Message: "set by environment (" + config.TrustedProxiesEnv + ")"})
@@ -434,7 +445,7 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	case len(errs) > 0:
 		writeValidationError(w, errs)
 	default:
-		writeJSON(w, http.StatusOK, map[string]any{"config": effectiveRedacted(h.deps.Config.Get())})
+		writeJSON(w, http.StatusOK, map[string]any{"config": effectiveRedacted(h.deps.Config.Read())})
 	}
 }
 
@@ -457,7 +468,7 @@ func (h *Handler) handleGetSection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown_section", "no such config section")
 		return
 	}
-	cfg := h.deps.Config.Get()
+	cfg := h.deps.Config.Read()
 	raw, err := json.Marshal(effectiveRedacted(cfg))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "could not encode config")
@@ -539,7 +550,7 @@ func (h *Handler) handlePutSection(w http.ResponseWriter, r *http.Request) {
 	case len(errs) > 0:
 		writeValidationError(w, errs)
 	default:
-		raw, _ := json.Marshal(effectiveRedacted(h.deps.Config.Get()))
+		raw, _ := json.Marshal(effectiveRedacted(h.deps.Config.Read()))
 		var out map[string]json.RawMessage
 		_ = json.Unmarshal(raw, &out)
 		writeJSON(w, http.StatusOK, map[string]any{"section": field, "value": json.RawMessage(out[field])})
@@ -556,7 +567,7 @@ func (h *Handler) signOutPlex(w http.ResponseWriter) {
 		writeError(w, http.StatusInternalServerError, "save_failed", "could not save configuration")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"section": "plex", "value": effectiveRedacted(h.deps.Config.Get()).Plex})
+	writeJSON(w, http.StatusOK, map[string]any{"section": "plex", "value": effectiveRedacted(h.deps.Config.Read()).Plex})
 }
 
 type configSectionInputError struct{ error }

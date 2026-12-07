@@ -30,7 +30,9 @@ const (
 // concurrently again. Only a BODY success resets the command ladder, so a
 // provider whose STAT works and whose BODY does not stays tripped. The
 // first open of either ladder stays at minBackoff (1s). A successful login
-// alone does not reset either ladder.
+// alone does not reset either ladder. After a simultaneous-IP refusal,
+// only a completed recovery probe resets the connect ladder. Commands on
+// existing connections can still reset the command ladder.
 type tripCause uint8
 
 const (
@@ -58,6 +60,7 @@ type breaker struct {
 
 	connectFailures int
 	connectUntil    time.Time
+	connectIPLocked bool // only a fresh recovery probe can clear an IP refusal
 	commandFailures int
 	commandUntil    time.Time
 
@@ -204,13 +207,14 @@ func (b *breaker) connectOK(probeID uint64) {
 	}()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if probeID != 0 && b.networkProbe != probeID {
+	if (probeID != 0 && b.networkProbe != probeID) || (probeID == 0 && b.connectIPLocked) {
 		return
 	}
 	var prevErr string
 	prevState, prevErr = b.reportedLocked()
 	b.connectFailures = 0
 	b.connectUntil = time.Time{}
+	b.connectIPLocked = false
 	b.networkProbe = 0
 	if b.cause == tripConnect {
 		b.cause = tripNone
@@ -258,9 +262,10 @@ func (b *breaker) bodyOK(probeID uint64) {
 	prevState, prevErr = b.reportedLocked()
 	b.commandFailures = 0
 	b.commandUntil = time.Time{}
-	if probeID == 0 || b.networkProbe == probeID {
+	if (probeID == 0 && !b.connectIPLocked) || (probeID != 0 && b.networkProbe == probeID) {
 		b.connectFailures = 0
 		b.connectUntil = time.Time{}
+		b.connectIPLocked = false
 		b.networkProbe = 0
 		b.cause = tripNone
 	} else if b.cause == tripCommand {
@@ -360,6 +365,9 @@ func (b *breaker) open(failures *int, until *time.Time, cause tripCause, err err
 	d = min(d, b.maxBackoff)
 	backoff = d
 	*until = b.now().Add(d)
+	if cause == tripConnect && isIPLimitErr(err) {
+		b.connectIPLocked = true
+	}
 	b.cause = cause
 	b.signalLocked()
 	return d

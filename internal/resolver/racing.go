@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 )
 
 type candidate struct {
+	media              core.MediaInfo
 	rangeFit           int
 	sourcePreferred    bool     // source routing deliberately selected this candidate as the leader
 	knownCachedHint    bool     // caller already knows this torrent candidate is cached on debrid
@@ -107,7 +109,7 @@ func (s *Service) optimisticCheck(r core.Release, nzb []byte) {
 		// released. A no-op budget marks the check background without charging
 		// the availability ledger.
 		ctx = core.WithBackgroundBudget(ctx, func(context.Context, string, string, int64) error { return nil })
-		r, extraKeys := s.learnReleaseContent(ctx, r, nzb)
+		r, extraKeys := s.learnReleaseContent(ctx, 0, r, nzb)
 		ok, _, err := s.checkHealthCachedKeys(ctx, r.ID, s.allVerificationKeys(r, extraKeys...), nzb)
 		if ctx.Err() != nil {
 			return
@@ -121,7 +123,7 @@ func (s *Service) optimisticCheck(r core.Release, nzb []byte) {
 func (s *Service) resolution(key core.RatingKey, cands []candidate, winner int, nzb []byte, tr *Trace) *core.Resolution {
 	chosen := make([]candidate, 1, 1+s.maxCandidates())
 	chosen[0] = cands[winner]
-	res := s.resolutionSkipping(key, cands, winner, nzb, func(c candidate) bool {
+	res := s.resolutionSkipping(key, cands, winner, nzb, tr.preferredRelease == cands[winner].rel.ID, func(c candidate) bool {
 		if tr.Candidates[c.trace].Rejected {
 			return true
 		}
@@ -144,7 +146,7 @@ func (s *Service) resolution(key core.RatingKey, cands []candidate, winner int, 
 
 // resolutionSkipping is resolution with the caller deciding which
 // candidates cannot serve as failover alternates.
-func (s *Service) resolutionSkipping(key core.RatingKey, cands []candidate, winner int, nzb []byte, skip func(candidate) bool) *core.Resolution {
+func (s *Service) resolutionSkipping(key core.RatingKey, cands []candidate, winner int, nzb []byte, preferEdition bool, skip func(candidate) bool) *core.Resolution {
 	res := &core.Resolution{Title: key, Release: cands[winner].rel, NZB: nzb, ResolvedAt: s.now(), AutoSelectionReason: cands[winner].autoReason}
 	if cands[winner].keys.addonOrder > 0 {
 		// Failover for an add-on-ordered source follows the ranked order
@@ -160,25 +162,51 @@ func (s *Service) resolutionSkipping(key core.RatingKey, cands []candidate, winn
 		}
 		return res
 	}
-	// Failover stays on the same cut first: alternates of the winner's
-	// edition come before other cuts (ranked order within each group).
-	edition := cands[winner].rel.Info.Edition
-	for _, same := range []bool{true, false} {
-		// Keep a cached equivalent inside the bounded alternate list even
-		// when source preference put many Usenet releases ahead of it.
-		for _, ready := range []bool{true, false} {
-			for i, c := range cands {
-				cachedPeer := s.readyPeer([]candidate{cands[winner], c}) == 1
-				if i == winner || cachedPeer != ready || len(res.Alternates) >= s.maxCandidates() {
-					continue
-				}
-				if (c.rel.Info.Edition == edition) == same {
-					if skip(c) {
-						continue
-					}
-					res.Alternates = append(res.Alternates, c.rel)
-				}
-			}
+	// Auto prefers the profile quality first. An explicitly picked release
+	// keeps its cut ahead of other cuts during recovery.
+	type alternate struct {
+		index     int
+		cutRank   int
+		cacheRank int
+	}
+	alternates := make([]alternate, 0, len(cands)-1)
+	for i, c := range cands {
+		if i == winner {
+			continue
+		}
+		alt := alternate{index: i}
+		if c.rel.Info.Edition != cands[winner].rel.Info.Edition {
+			alt.cutRank = 1
+		}
+		if s.readyPeer([]candidate{cands[winner], c}) != 1 {
+			alt.cacheRank = 1
+		}
+		alternates = append(alternates, alt)
+	}
+	slices.SortStableFunc(alternates, func(a, b alternate) int {
+		if preferEdition && a.cutRank != b.cutRank {
+			return a.cutRank - b.cutRank
+		}
+		x, y := cands[a.index], cands[b.index]
+		if x.keys.position != y.keys.position {
+			return y.keys.position - x.keys.position
+		}
+		if x.keys.position == 0 && x.rel.Info.Height != y.rel.Info.Height {
+			return y.rel.Info.Height - x.rel.Info.Height
+		}
+		if a.cutRank != b.cutRank {
+			return a.cutRank - b.cutRank
+		}
+		return a.cacheRank - b.cacheRank
+	})
+	limit := s.maxCandidates()
+	for _, alt := range alternates {
+		if len(res.Alternates) >= limit {
+			break
+		}
+		c := cands[alt.index]
+		if !skip(c) {
+			res.Alternates = append(res.Alternates, c.rel)
 		}
 	}
 	return res

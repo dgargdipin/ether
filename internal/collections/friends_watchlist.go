@@ -118,7 +118,6 @@ func friendsWatchlistDefaultSpec() core.CollectionSpec {
 		Sort:         "source",
 		Limit:        100,
 		Refresh:      RefreshHourly,
-		Enabled:      true,
 		Artwork:      core.CollectionArtwork{Mode: "auto"},
 		BrowseInApps: true,
 	}
@@ -155,68 +154,68 @@ func (s *Service) SyncFriendsWatchlist(ctx context.Context) error {
 		return err
 	}
 
-	specID, enabled, err := s.ensureFriendsWatchlistRow(ctx, count > 0)
-	if err != nil || specID == "" || !enabled {
+	specID, err := s.ensureFriendsWatchlistRow(ctx, count > 0)
+	if err != nil || specID == "" {
 		return err
 	}
 	_, err = s.Rebuild(ctx, specID)
 	return err
 }
 
-func (s *Service) ensureFriendsWatchlistRow(ctx context.Context, createIfMissing bool) (string, bool, error) {
+func (s *Service) ensureFriendsWatchlistRow(ctx context.Context, createIfMissing bool) (string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	defer tx.Rollback()
 
 	if err := store.LockKey(ctx, store.DialectOf(s.db), tx, "collections:friends-watchlist"); err != nil {
-		return "", false, err
+		return "", err
 	}
 
 	var specID string
 	err = tx.QueryRowContext(ctx, `SELECT v FROM collections_meta WHERE k=?`, friendsWatchlistMetaKey).Scan(&specID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return "", false, err
+		return "", err
 	}
 
 	if specID != "" {
 		if id, parseErr := strconv.ParseInt(specID, 10, 64); parseErr == nil {
-			var enabledInt int
-			rowErr := tx.QueryRowContext(ctx, `SELECT enabled FROM collections_specs WHERE id=?`, id).Scan(&enabledInt)
+			var existingID int64
+			rowErr := tx.QueryRowContext(ctx, `SELECT id FROM collections_specs WHERE id=?`, id).Scan(&existingID)
 			if rowErr == nil {
 				if err := tx.Commit(); err != nil {
-					return "", false, err
+					return "", err
 				}
-				return specID, enabledInt != 0, nil
+				return specID, nil
 			}
 			if !errors.Is(rowErr, sql.ErrNoRows) {
-				return "", false, rowErr
+				return "", rowErr
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM collections_meta WHERE k=?`, friendsWatchlistMetaKey); err != nil {
-			return "", false, err
+			return "", err
 		}
 		specID = ""
 	}
 
 	if !createIfMissing {
 		if err := tx.Commit(); err != nil {
-			return "", false, err
+			return "", err
 		}
-		return "", false, nil
+		return "", nil
 	}
 
 	id, err := s.insertSpecTx(ctx, tx, friendsWatchlistDefaultSpec(), 0)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	specID = strconv.FormatInt(id, 10)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO collections_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, friendsWatchlistMetaKey, specID); err != nil {
-		return "", false, err
+		return "", err
 	}
 	if err := tx.Commit(); err != nil {
-		return "", false, err
+		return "", err
 	}
-	return specID, true, nil
+	return specID, nil
 }

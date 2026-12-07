@@ -19,16 +19,28 @@ import (
 )
 
 var (
-	ErrNotFound    = errors.New("disc session not found")
-	ErrCapacity    = errors.New("disc session capacity reached")
-	ErrUnsupported = errors.New("disc menus unavailable for this source")
-	ErrNeedsBDJ    = fmt.Errorf("%w: this disc needs Blu-ray Java menus", ErrUnsupported)
+	ErrNotFound = errors.New("disc session not found")
+	ErrCapacity = errors.New("disc session capacity reached")
+	// ErrViewerCapacity is the per-viewer cap; it also matches ErrCapacity.
+	ErrViewerCapacity = fmt.Errorf("%w: viewer already has the maximum open disc menus", ErrCapacity)
+	ErrUnsupported    = errors.New("disc menus unavailable for this source")
+	ErrNeedsBDJ       = fmt.Errorf("%w: this disc needs Blu-ray Java menus", ErrUnsupported)
 	// ErrMenuResourcesMissing marks a BD-J disc whose release carries no image
 	// the menu could draw, so opening it would show invisible buttons.
 	ErrMenuResourcesMissing  = fmt.Errorf("%w: this disc's menu graphics are missing", ErrUnsupported)
 	ErrInvalid               = errors.New("invalid disc request")
 	ErrBackgroundUnavailable = errors.New("disc menu background video unavailable")
 )
+
+// WarmMenuUnavailable indicates that the retained runtime could not open an authored menu.
+type WarmMenuUnavailable struct{}
+
+func (WarmMenuUnavailable) Error() string { return "warm disc menu unavailable" }
+
+// NavigationNotReady indicates a retryable input rejection before BD-J navigation starts.
+type NavigationNotReady struct{}
+
+func (NavigationNotReady) Error() string { return "disc navigation is not ready" }
 
 type StaleRevision struct{ Session DiscSession }
 
@@ -169,8 +181,15 @@ func (s *Service) Feature() DiscMenusFeature {
 	return DiscMenusFeature{Available: len(formats) > 0, Version: 1, Formats: formats}
 }
 
+func shutdownState() DiscState {
+	return DiscState{Mode: Ended, Reason: "server_shutdown", Message: "The server is shutting down. Reopen the disc menu when it is available."}
+}
+
 func (s *Service) Close() {
 	s.mu.Lock()
+	for _, ss := range s.sessions {
+		ss.setState(shutdownState())
+	}
 	s.cancel()
 	s.mu.Unlock()
 	s.wg.Wait()
@@ -260,7 +279,11 @@ func (s *Service) reserve(ctx context.Context, owner Owner, req DiscSessionReque
 			}
 		}
 		if len(previous) == 0 {
-			if count >= s.opts.MaxPerViewer || active >= s.opts.MaxSessions {
+			if count >= s.opts.MaxPerViewer {
+				s.mu.Unlock()
+				return nil, nil, ErrViewerCapacity
+			}
+			if active >= s.opts.MaxSessions {
 				s.mu.Unlock()
 				return nil, nil, ErrCapacity
 			}
@@ -313,6 +336,9 @@ func (s *Service) run(ss *session) {
 	defer s.wg.Done()
 	defer close(ss.done)
 	defer func() {
+		if s.ctx.Err() != nil {
+			ss.setState(shutdownState())
+		}
 		ss.cancel()
 		s.releaseResources(ss)
 		s.mu.Lock()
@@ -340,6 +366,7 @@ func (s *Service) run(ss *session) {
 			case <-ss.touch:
 				timer.Reset(s.opts.Idle)
 			default:
+				ss.setState(DiscState{Mode: Ended, Reason: "idle_timeout", Message: "The disc menu session timed out. Reopen the disc menu to continue."})
 				return
 			}
 		case <-ss.touch:
@@ -583,8 +610,19 @@ func (s *Service) releaseResources(ss *session) {
 func (ss *session) setState(state DiscState) {
 	ss.stateMu.Lock()
 	defer ss.stateMu.Unlock()
-	if state.Mode == "" || reflect.DeepEqual(ss.value.State, state) {
+	if state.Mode != "" && state.Mode != Ended && !state.Preparing && ss.value.Format != BDJ {
+		state.NavigationReady = true
+	}
+	if state.Mode == "" || ss.value.State.Mode == Ended || reflect.DeepEqual(ss.value.State, state) {
 		return
+	}
+	if state.Mode == Ended {
+		if state.Reason == "" {
+			state.Reason = "error"
+		}
+		if state.Message == "" {
+			state.Message = "The disc menu session ended. Reopen the disc menu to continue."
+		}
 	}
 	if scene := state.Scene; scene != nil && (scene.Layers == nil || scene.Buttons == nil) {
 		copy := *scene
@@ -603,7 +641,7 @@ func (ss *session) setState(state DiscState) {
 	ss.value.State = state
 	ss.value.Title = state.Title
 	if ss.log != nil {
-		ss.log.Debug("disc state revision published", "format", ss.value.Format, "revision", ss.value.Revision, "mode", state.Mode)
+		ss.log.Debug("disc state revision published", "format", ss.value.Format, "revision", ss.value.Revision, "mode", state.Mode, "reason", state.Reason)
 	}
 	close(ss.changed)
 	ss.changed = make(chan struct{})
@@ -646,13 +684,12 @@ func (s *Service) Poll(ctx context.Context, owner Owner, id string, after *uint6
 	timer := time.NewTimer(s.opts.Poll)
 	defer timer.Stop()
 	for {
+		if s.ctx.Err() != nil {
+			ss.setState(shutdownState())
+		}
+		canceled := ss.ctx.Err() != nil
 		value, changed := ss.snapshot()
-		if ss.ctx.Err() != nil {
-			// A superseded session publishes its terminal state before it is
-			// canceled; deliver that to a subscriber still waiting on it.
-			if after != nil && value.Revision > *after && value.State.Mode == Ended {
-				return value, nil
-			}
+		if canceled && (value.State.Mode != Ended || (after != nil && value.Revision <= *after)) {
 			return DiscSession{}, ErrNotFound
 		}
 		if after == nil || value.Revision > *after {
@@ -689,6 +726,9 @@ func (s *Service) Input(ctx context.Context, owner Owner, id string, input DiscI
 		if input.Revision != value.Revision || !input.valid() {
 			return DiscSession{}, ErrInvalid
 		}
+		if value.Format == BDJ {
+			return DiscSession{}, NavigationNotReady{}
+		}
 		return value, nil
 	}
 	if input.Revision < value.Revision {
@@ -699,6 +739,9 @@ func (s *Service) Input(ctx context.Context, owner Owner, id string, input DiscI
 	}
 	if value.State.Mode == Ended {
 		return value, nil
+	}
+	if value.Format == BDJ && !value.State.NavigationReady {
+		return DiscSession{}, NavigationNotReady{}
 	}
 	if input.Action == "key" {
 		input.PositionSeconds = nil
@@ -732,6 +775,7 @@ func (s *Service) Delete(ctx context.Context, owner Owner, id string) {
 	if ss == nil || ss.owner != owner {
 		return
 	}
+	ss.setState(DiscState{Mode: Ended, Reason: "closed", Message: "The disc menu session was closed."})
 	ss.cancel()
 	select {
 	case <-ss.done:
@@ -816,21 +860,21 @@ func (s *Service) mountStream(ss *session, h http.Handler) (string, error) {
 	return fmt.Sprintf("/sessions/media/%s/%s/disc/", ss.id, s.signature(ss.id, "stream")), nil
 }
 
-func (s *Service) Stream(ctx context.Context, id, sig string) (http.Handler, error) {
+func (s *Service) Stream(ctx context.Context, id, sig string) (http.Handler, string, error) {
 	if !hmac.Equal([]byte(sig), []byte(s.signature(id, "stream"))) {
-		return nil, ErrNotFound
+		return nil, "", ErrNotFound
 	}
 	s.mu.Lock()
 	ss := s.sessions[id]
 	s.mu.Unlock()
 	if ss == nil || ss.ctx.Err() != nil {
-		return nil, ErrNotFound
+		return nil, "", ErrNotFound
 	}
 	ss.assetsMu.Lock()
 	h, check := ss.stream, ss.mediaAccess
 	ss.assetsMu.Unlock()
 	if h == nil || (check != nil && check(ctx) != nil) || ss.ctx.Err() != nil {
-		return nil, ErrNotFound
+		return nil, "", ErrNotFound
 	}
-	return h, nil
+	return h, ss.request.ClientID, nil
 }

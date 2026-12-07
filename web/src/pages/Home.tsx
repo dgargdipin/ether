@@ -718,11 +718,8 @@ function RowsPanel({
       className={className}
       bodyClassName="flex flex-col"
       actions={
-        <Link
-          to="/activity/recommendations"
-          className="text-xs font-medium text-primary hover:underline"
-        >
-          {t("Recommendations")}
+        <Link to="/recommendations" className="text-xs font-medium text-primary hover:underline">
+          {t("Open Home screens")}
         </Link>
       }
     >
@@ -762,7 +759,7 @@ function RowsPanel({
                 <div className="mb-1 flex items-baseline justify-between gap-2 text-sm">
                   <span className="min-w-0 truncate text-fg">
                     <span className="mr-1.5 tabular-nums text-fg-subtle">{i + 1}</span>
-                    {r.title}
+                    {r.title === "other" ? t("Other") : r.title}
                   </span>
                   <span className="shrink-0 tabular-nums text-fg-muted">
                     {rate !== null ? formatPercent(rate, 1) : t("Not enough data yet")}

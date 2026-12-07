@@ -102,11 +102,17 @@ func (c *readCapabilityStore) token(sessionID string) string {
 func (s *Server) bindTranscodeStarted(entry *transcodeEntry, dec frontend.Decision, offset time.Duration) {
 	entry.decision, entry.offset, entry.started, entry.updatedAt = dec, offset, true, s.now()
 	entry.requested.restartEncoder = false
-	if token := s.transcodes.restoreRetryCredentials(entry, s.now()); token != "" {
-		s.readCaps.restore(token, entry.id, entry.clientID, entry.userID)
+	if !entry.localOnly {
+		if token := s.transcodes.restoreRetryCredentials(entry, s.now()); token != "" {
+			s.readCaps.restore(token, entry.id, entry.clientID, entry.userID)
+		}
 	}
 	s.transcodes.put(entry)
-	s.mintReadCapability(entry.id, entry.clientID, entry.userID)
+	if entry.localOnly {
+		s.readCaps.revoke(entry.id)
+	} else {
+		s.mintReadCapability(entry.id, entry.clientID, entry.userID)
+	}
 	s.retireSupersededTranscodes(entry)
 	s.rebindSessionTranscode(entry)
 }

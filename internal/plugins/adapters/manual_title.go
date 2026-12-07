@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -49,6 +50,31 @@ func (s *StreamSources) SetManualSource(fn func(context.Context, core.RatingKey)
 }
 
 func (s *StreamSources) attachedReleases(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+	arr := s.ArrFileReleases(ctx, req)
+	manual, err := s.manualReleases(ctx, req)
+	return append(arr, manual...), err
+}
+
+func (s *StreamSources) ArrFileReleases(ctx context.Context, req core.SearchRequest) []core.Release {
+	if s.arrFiles == nil {
+		return nil
+	}
+	return s.arrFiles(ctx, req)
+}
+
+func (s *StreamSources) SetArrFiles(search func(context.Context, core.SearchRequest) []core.Release,
+	prepare func(context.Context, core.Release) ([]byte, error), open func(context.Context, string) (*os.File, error)) {
+	s.arrFiles, s.arrPrepare, s.arrOpen = search, prepare, open
+}
+
+func (s *StreamSources) openArrFile(ctx context.Context, ref string) (*os.File, error) {
+	if s.arrOpen == nil {
+		return nil, core.ErrNotAvailable
+	}
+	return s.arrOpen(ctx, ref)
+}
+
+func (s *StreamSources) manualReleases(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
 	if req.AttachedKey == 0 || s.manualSource == nil {
 		return nil, nil
 	}

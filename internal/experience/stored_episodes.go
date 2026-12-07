@@ -195,7 +195,13 @@ func (s *Service) visibleEpisodes(ctx context.Context, v *core.User, batch []cor
 			keys = append(keys, t.ShowKey)
 		}
 	}
-	parents, err := s.d.ParentTitles(ctx, keys)
+	var parents map[core.RatingKey]core.Title
+	var err error
+	if core.LocalResponse(ctx) && len(q.Filter.ReleasedFilters) > 0 && s.d.VisibilityRows != nil {
+		parents, err = s.d.VisibilityRows(ctx, keys, core.VisibilityFacts)
+	} else {
+		parents, err = s.d.ParentTitles(ctx, keys)
+	}
 	if err != nil {
 		return nil, err
 	}

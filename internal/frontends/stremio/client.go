@@ -1,12 +1,12 @@
 package stremio
 
-import "strings"
+import (
+	"net/http"
+	"strings"
+)
 
-// Stremio add-on requests carry no device profile. The only identity signal
-// is the User-Agent of whatever fetched the stream list, so this maps it onto
-// a client-registry identity (product, platform). The registry, not this
-// file, decides what each identity can play (records stremio-native-desktop,
-// stremio-native-android, nuvio-ios and quirk native-player-dynamic-range).
+// Stremio add-on requests carry no device profile. Map the requesting
+// User-Agent to the product and platform used by the capability registry.
 //
 // Signals, checked in order:
 //   - "nuvio" anywhere: Nuvio. Platform Android when the agent names Android
@@ -23,10 +23,8 @@ import "strings"
 //   - "libmpv", "mpv/", "VLC/", "LibVLC", "ExoPlayer": a native player that
 //     fetched the list itself.
 //
-// Everything else, including every ordinary browser agent, is Stremio Web:
-// an HTML5 player that keeps generic capabilities. Stremio desktop v5 shells
-// that present a plain browser agent (WebView2, WKWebView) cannot be told
-// apart from Stremio Web and stay generic too.
+// An unrecognized agent leaves the platform unknown. Desktop shells can
+// send ordinary browser agents, so those alone do not identify Web.
 func stremioClient(userAgent string) (product, platform string) {
 	ua := strings.ToLower(userAgent)
 	android := strings.Contains(ua, "android")
@@ -40,7 +38,9 @@ func stremioClient(userAgent string) (product, platform string) {
 		case strings.HasPrefix(strings.TrimSpace(ua), "nuvio/"):
 			return "Nuvio", "Android"
 		}
-		return "Stremio", ""
+		return "Nuvio", ""
+	case strings.Contains(ua, "stremio web"):
+		return "Stremio", "Web"
 	case strings.HasPrefix(ua, "okhttp/"):
 		return "Stremio", "Android"
 	case android && strings.Contains(ua, "; wv)"):
@@ -57,4 +57,12 @@ func stremioClient(userAgent string) (product, platform string) {
 		return "Stremio", "Desktop"
 	}
 	return "Stremio", ""
+}
+
+func streamClient(r *http.Request) (product, platform string) {
+	product, platform = stremioClient(r.UserAgent())
+	if product == "Stremio" && platform == "" && r.Header.Get("Origin") == "https://web.stremio.com" {
+		platform = "Web"
+	}
+	return product, platform
 }

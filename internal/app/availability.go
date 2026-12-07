@@ -10,6 +10,18 @@ import (
 )
 
 func (a *App) buildAvailability() error {
+	const discoveryDemandTopic = "availability.discovery-demand"
+	var reportDiscoveryDemand func(context.Context)
+	if a.clustered() {
+		reportDiscoveryDemand = func(ctx context.Context) {
+			if a.cluster.IsLeader() {
+				return
+			}
+			if err := a.cluster.Publish(ctx, discoveryDemandTopic, nil); err != nil && ctx.Err() == nil {
+				a.log.Debug("availability discovery demand publish failed", "error", err)
+			}
+		}
+	}
 	s, err := availability.New(availability.Deps{Clustered: a.clustered(), DB: a.db, Config: a.cfg.Read, ConfigGeneration: a.cfg.Generation, Feeds: a.indexers, Catalog: a.catalog, Validator: a.resolver,
 		CacheCheck: a.debrid.CheckCached, PackFiles: a.debrid.CachedPackMatcher, Search: func(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
 			if a.indexers == nil {
@@ -46,7 +58,8 @@ func (a *App) buildAvailability() error {
 			b, e := a.cfg.Unseal("availability-release", raw)
 			return string(b), e
 		},
-		Logger: a.log.With("component", "availability"),
+		Logger:                a.log.With("component", "availability"),
+		ReportDiscoveryDemand: reportDiscoveryDemand,
 		// Section and home loads can start policy seeding, then read the
 		// published and provisional evidence while the worker runs.
 		Async: true,
@@ -57,6 +70,13 @@ func (a *App) buildAvailability() error {
 	a.availabilityLive.Store(s)
 	if err == nil {
 		a.closers = append(a.closers, s.Close)
+		if reportDiscoveryDemand != nil {
+			a.closers = append(a.closers, a.cluster.Subscribe(discoveryDemandTopic, func([]byte) {
+				if a.cluster.IsLeader() {
+					s.RequestDiscoverySeed()
+				}
+			}))
+		}
 	}
 	return err
 }

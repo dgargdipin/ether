@@ -202,88 +202,63 @@ func TestPlaybackInfoVariantIdPlansThatRelease(t *testing.T) {
 	}
 }
 
-func TestAutoSkipsVideoTranscodeVariant(t *testing.T) {
+func TestAutoKeepsAcceptedVideoEncode(t *testing.T) {
 	variants := []frontend.ReleaseVariant{
-		{Auto: true, Release: frontend.Release{ID: "auto-rel", Info: frontend.ReleaseInfo{Height: 2160}}, Info: frontend.MediaInfo{Estimated: true, Streams: []frontend.StreamInfo{{Type: "video", Height: 2160}}}},
-		releaseVariant("rel-vt", "transcode", 2160, 18_000_000_000),
+		{Auto: true, Release: frontend.Release{ID: "auto-rel"}},
 		releaseVariant("rel-dp", "direct play", 1080, 4_000_000_000),
 	}
-	editions := &variantEditions{variants: variants}
-	handles := newVariantHandles(5, "rel-vt", "rel-dp")
-	var versions []string
-	var final frontend.PlanRequest
+	var requests []frontend.PlanRequest
 	sessions := frontendtest.Sessions{PlanFunc: func(_ context.Context, req frontend.PlanRequest) (frontend.PlayPlan, error) {
-		versions = append(versions, req.Version)
-		version := req.Version
-		if version == handleFor("rel-dp") {
-			final, version = req, "rel-dp"
-		}
-		switch version {
-		case "rel-vt":
-			return frontend.PlayPlan{Estimated: true, Media: frontend.MediaInfo{Estimated: true, Streams: []frontend.StreamInfo{{Type: "video", Height: 2160}}}, Decision: frontend.Decision{Kind: "transcode", VideoCopy: false}}, nil
-		case "rel-dp":
-			if req.Intent.Estimate {
-				return frontend.PlayPlan{Estimated: true, Media: frontend.MediaInfo{Estimated: true, Streams: []frontend.StreamInfo{{Type: "video", Height: 1080}}}, Decision: frontend.Decision{Kind: "directplay", VideoCopy: true}}, nil
-			}
-			return frontend.PlayPlan{ID: "plan", Media: frontend.MediaInfo{Streams: []frontend.StreamInfo{{Type: "video", Height: 1080}}}, Decision: frontend.Decision{Kind: "directplay", VideoCopy: true}}, nil
-		default:
-			// Auto: a video transcode.
-			return frontend.PlayPlan{ID: "plan", Media: frontend.MediaInfo{Streams: []frontend.StreamInfo{{Type: "video", Height: 2160}}}, Decision: frontend.Decision{Kind: "transcode", VideoCopy: false}}, nil
-		}
+		requests = append(requests, req)
+		return frontend.PlayPlan{
+			ID: "plan", Media: frontend.MediaInfo{Streams: []frontend.StreamInfo{{Type: "video", Height: 2160}}},
+			Decision: frontend.Decision{Kind: "transcode"},
+		}, nil
 	}}
-	inst := mountVariants(t, Jellyfin{MachineID: "test"}, editions, handles, sessions, frontend.ItemDetail{Title: frontend.Title{Key: 5, Type: "movie", Title: "Movie"}})
+	inst := mountVariants(t, Jellyfin{MachineID: "test"}, &variantEditions{variants: variants}, newVariantHandles(5, "rel-dp"), sessions,
+		frontend.ItemDetail{Title: frontend.Title{Key: 5, Type: "movie", Title: "Movie"}})
 	r := httptest.NewRequest("POST", "/Items/"+ids.RatingKeyGUID(5)+"/PlaybackInfo", strings.NewReader(`{"IsPlayback":true}`))
 	r.Header.Set("X-Emby-Token", "grant")
 	w := httptest.NewRecorder()
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != 200 {
-		t.Fatal(w.Code, w.Body.String())
+	if w.Code != 200 || len(requests) != 1 || requests[0].Version != "" || requests[0].Intent.Estimate {
+		t.Fatalf("Auto made extra or exact plans: status=%d requests=%+v body=%s", w.Code, requests, w.Body.String())
 	}
-	// Auto estimated (never opened), rel-vt and rel-dp trialled as
-	// estimates, then rel-dp planned for real through its handle, exactly
-	// like a client pick, so the stream the client opens with that
-	// MediaSource Id matches the session.
-	want := []string{"", "rel-vt", "rel-dp", handleFor("rel-dp")}
-	if strings.Join(versions, ",") != strings.Join(want, ",") {
-		t.Fatalf("trial order wrong: %v", versions)
-	}
-	if final.ResolvedRelease != "rel-dp" || !final.Intent.ExactVersion || final.Intent.Estimate {
-		t.Fatalf("switched plan not an exact handle pick: %+v", final)
-	}
-	// The switched source is identified by its scoped handle, not the raw id.
 	sources := mediaSourcesFrom(t, w.Body.Bytes())
-	if len(sources) != 1 || sources[0]["Id"] != handleFor("rel-dp") {
-		t.Fatalf("switched source id wrong: %v", sources)
-	}
-	if strings.Contains(w.Body.String(), "rel-dp") || strings.Contains(w.Body.String(), "auto-rel") {
-		t.Fatalf("release id leaked: %s", w.Body.String())
+	if len(sources) == 0 || sources[0]["Id"] != ids.RatingKeyGUID(5) {
+		t.Fatalf("Auto source changed: %v", sources)
 	}
 }
 
-func TestAutoGivesUpAfterThreeTrials(t *testing.T) {
+func TestAutoTriesNextReleaseWhenNoPlaybackPath(t *testing.T) {
 	variants := []frontend.ReleaseVariant{
-		{Auto: true, Release: frontend.Release{ID: "auto-rel"}, Info: frontend.MediaInfo{Estimated: true, Streams: []frontend.StreamInfo{{Type: "video", Height: 2160}}}},
-		releaseVariant("r1", "r1", 2160, 1),
-		releaseVariant("r2", "r2", 2160, 2),
-		releaseVariant("r3", "r3", 2160, 3),
-		releaseVariant("r4", "r4", 2160, 4),
+		{Auto: true, Release: frontend.Release{ID: "auto-rel"}},
+		releaseVariant("bad", "Unplayable", 2160, 10),
+		releaseVariant("good", "Playable", 1080, 5),
 	}
-	editions := &variantEditions{variants: variants}
-	handles := newVariantHandles(5, "r1", "r2", "r3", "r4")
-	trials := 0
+	handles := newVariantHandles(5, "bad", "good")
+	var tried []string
 	sessions := frontendtest.Sessions{PlanFunc: func(_ context.Context, req frontend.PlanRequest) (frontend.PlayPlan, error) {
-		if req.Intent.Estimate && req.Version != "" {
-			trials++
+		if !req.Intent.Estimate {
+			tried = append(tried, req.ResolvedRelease)
 		}
-		return frontend.PlayPlan{ID: "plan", Media: frontend.MediaInfo{Streams: []frontend.StreamInfo{{Type: "video", Height: 2160}}}, Decision: frontend.Decision{Kind: "transcode", VideoCopy: false}}, nil
+		if req.ResolvedRelease != "good" || req.Intent.Estimate {
+			return frontend.PlayPlan{}, &frontend.NoCompatiblePathError{}
+		}
+		return frontend.PlayPlan{ID: "fallback", Decision: frontend.Decision{Kind: "transcode"}}, nil
 	}}
-	inst := mountVariants(t, Jellyfin{MachineID: "test"}, editions, handles, sessions, frontend.ItemDetail{Title: frontend.Title{Key: 5, Type: "movie", Title: "Movie"}})
+	inst := mountVariants(t, Jellyfin{MachineID: "test"}, &variantEditions{variants: variants}, handles, sessions,
+		frontend.ItemDetail{Title: frontend.Title{Key: 5, Type: "movie", Title: "Movie"}})
 	r := httptest.NewRequest("POST", "/Items/"+ids.RatingKeyGUID(5)+"/PlaybackInfo", strings.NewReader(`{"IsPlayback":true}`))
 	r.Header.Set("X-Emby-Token", "grant")
 	w := httptest.NewRecorder()
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || trials != maxAutoTranscodeTrials {
-		t.Fatalf("want %d trials, got %d (%d %s)", maxAutoTranscodeTrials, trials, w.Code, w.Body.String())
+	if w.Code != 200 || strings.Join(tried, ",") != ",bad,good" {
+		t.Fatalf("status=%d tried=%v body=%s", w.Code, tried, w.Body.String())
+	}
+	sources := mediaSourcesFrom(t, w.Body.Bytes())
+	if len(sources) != 1 || sources[0]["Id"] != handleFor("good") {
+		t.Fatalf("fallback source = %v", sources)
 	}
 }
 

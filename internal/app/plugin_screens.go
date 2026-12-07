@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"mime"
+	"net/http"
 	"path"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/liveevents"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/screens"
 )
 
@@ -28,6 +30,7 @@ import (
 func (a *App) buildDocRegistry(mgr *plugins.Manager) *screens.DocRegistry {
 	a.screenPublish = screens.NewPublishStore(a.db)
 	reg := screens.NewDocRegistry(screens.DocRegistryOptions{
+		NavigationLibrary: a.screenNavigationLibrary,
 		IsPublished: func(ctx context.Context, pluginID, kind, id, frontendID string, def bool) bool {
 			return a.screenFrontendPublished(frontendID) && a.screenPublish.Published(ctx, pluginID, kind, id, frontendID, def)
 		},
@@ -70,6 +73,33 @@ func (a *App) buildDocRegistry(mgr *plugins.Manager) *screens.DocRegistry {
 	mgr.OnSync(sync)
 	mgr.OnRemove(func(_ context.Context, id string) { reg.Remove(id) })
 	return reg
+}
+
+func (a *App) screenNavigationLibrary(ctx context.Context, viewer *core.User, pluginID, kindKey string) string {
+	if viewer == nil || a.libraries == nil || a.pluginsRT == nil || a.pluginsRT.kindCatalog == nil {
+		return ""
+	}
+	lib, err := a.libraries.ByPluginKind(ctx, pluginID, kindKey)
+	if err != nil || lib.Hidden {
+		return ""
+	}
+	if !a.pluginsRT.kindCatalog.IsPluginLibraryActive(ctx, lib) {
+		return ""
+	}
+	// Vela uses its explicit presentation type to decide publication.
+	if _, _, ok := presentLibraryForProtocol(lib.Present, "vela", ""); !ok {
+		return ""
+	}
+	// Like Experience.Views, check durable library restrictions. The
+	// credential's cached viewer may predate a policy change on another node.
+	current, err := reqmemo.Do(ctx, "screen-navigation-viewer:"+strconv.FormatInt(viewer.ID, 10), func() (*core.User, error) {
+		return a.users.PolicyUser(ctx, viewer.ID)
+	})
+	if err != nil || !current.AllowsLibrary(lib.ID) {
+		return ""
+	}
+	// Vela's /libraries returns the decimal ID from experience.storedViews.
+	return strconv.FormatInt(int64(lib.ID), 10)
 }
 
 // Detail and SpoilerFree make the hub adapter the data reads' LiveDetails.
@@ -393,6 +423,7 @@ func (c screenPluginCaller) CallScreen(ctx context.Context, viewer *core.User, p
 	}
 	req := plugins.Request{PluginID: pluginID, Method: "POST", Path: path, Body: raw, Headers: map[string]string{"Content-Type": "application/json"}}
 	if viewerScoped && viewer != nil && viewer.ID > 0 {
+		ctx = plugins.WithScreenViewer(ctx, pluginID, viewer.ID)
 		req.Headers["X-Ether-Viewer"] = strconv.FormatInt(viewer.ID, 10)
 		req.Headers["X-Ether-Viewer-Name"] = viewerDisplayName(viewer)
 		if viewer.MaxContentRating != "" {
@@ -402,6 +433,10 @@ func (c screenPluginCaller) CallScreen(ctx context.Context, viewer *core.User, p
 	resp, err := c.mgr.Call(ctx, pluginID, req)
 	if err != nil {
 		return 0, nil, err
+	}
+	if resp.Status == http.StatusOK && viewer != nil && viewer.ID > 0 && len(resp.Body) <= 256<<10 &&
+		strings.HasPrefix(path, "/ether/v1/screens/") && strings.Contains(path, "/sources/") {
+		c.mgr.QueueViewJob(pluginID, resp.Body)
 	}
 	return resp.Status, resp.Body, nil
 }

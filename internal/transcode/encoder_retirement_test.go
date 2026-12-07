@@ -131,6 +131,45 @@ func TestEncoderRetirementRetainsStalledStopAndShutdown(t *testing.T) {
 	assertEncoderPending(t, outcome)
 }
 
+func TestVersionSwitchRetirementWaitsForOutstandingSegment(t *testing.T) {
+	m := newTestManager(t, newFakeRunner(), config.Transcode{})
+	s := startSession(t, m, transcodeRequest(t, "switch"))
+	// Keep the same ticket that a segment response holds until its file closes.
+	work, err := s.encoder.reserve(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joinEncoderResources(t, m, work[0].finish)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- m.RetireForVersionSwitch(ctx, s.ID()) }()
+	encoderSignal(t, s.encoder.cancel)
+	assertEncoderPending(t, s.EncoderRetirement())
+	m.mu.Lock()
+	retained := m.encoderIDs[s.ID()] == s.encoder
+	m.mu.Unlock()
+	if !retained {
+		t.Fatal("outgoing encoder lost its ID during retirement")
+	}
+	if _, err := s.encoder.reserve(1); err == nil {
+		t.Fatal("retiring encoder accepted a new segment read")
+	}
+	cancel()
+	if err := <-result; !errors.Is(err, core.ErrEncoderPending) {
+		t.Fatalf("interrupted retirement = %v, want encoder pending", err)
+	}
+	work[0].finish()
+	encoderSignal(t, s.encoder.done)
+	if err := m.RetireForVersionSwitch(context.Background(), s.ID()); err != nil {
+		t.Fatalf("retry after the segment drains: %v", err)
+	}
+	if _, err := m.StartHLS(context.Background(), transcodeRequest(t, s.ID())); err != nil {
+		t.Fatalf("replacement could not claim retired ID: %v", err)
+	}
+}
+
 type fencedRetirementProcess struct {
 	Process
 	done, entered, release chan struct{}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/disc"
+	"github.com/braedonsaunders/ether/internal/disc/bdj/stream"
 	"github.com/braedonsaunders/ether/internal/disc/dvd"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
@@ -101,6 +102,89 @@ func (discTestIdentity) GrantScope(_ context.Context, token string, _ frontend.D
 func testDiscSessions(factories map[disc.DiscFormat]disc.Factory, enabled func() bool) func(context.Context) frontend.DiscMenuSessions {
 	return func(ctx context.Context) frontend.DiscMenuSessions {
 		return disc.NewService(ctx, disc.ServiceOptions{Factories: factories, Enabled: enabled})
+	}
+}
+
+type unreadyDiscSidecar struct{ *stream.FakeSidecar }
+
+func (unreadyDiscSidecar) Start(context.Context, disc.Disc, stream.Feed) error { return nil }
+
+func TestDiscInputNavigationNotReady(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE vela_replays(key TEXT PRIMARY KEY,digest TEXT NOT NULL,response BLOB,expires INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+
+	engine := stream.NewEngine(func() stream.Sidecar {
+		return unreadyDiscSidecar{stream.NewFakeSidecar(stream.FakeSidecarConfig{})}
+	}, stream.WithEncoderDisabled(true))
+	discs := disc.NewService(ctx, disc.ServiceOptions{Factories: map[disc.DiscFormat]disc.Factory{
+		disc.BDJ: func() disc.Engine { return engine },
+	}})
+	t.Cleanup(discs.Close)
+	f := Frontend{DB: db, ReplayKey: make([]byte, 32), NewDiscSessions: func(context.Context) frontend.DiscMenuSessions { return discs }}
+	inst, err := f.Mount(ctx, frontend.Host{
+		Identity: discTestIdentity{}, Experience: frontendtest.Experience{},
+		Sessions: frontendtest.Sessions{}, Capabilities: frontendtest.Capabilities{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inst.Close(context.Background()) })
+
+	owner := disc.Owner{Viewer: 1, Grant: "viewer"}
+	created, err := discs.Create(ctx, owner, disc.DiscSessionRequest{
+		TitleID: ids.RatingKeyGUID(1), Start: "topMenu", FormatHint: disc.BDJ,
+		Viewport: disc.Viewport{Width: 640, Height: 480},
+	}, func(context.Context, context.Context) (disc.Binding, error) {
+		return disc.Binding{Format: disc.BDJ}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := discs.Poll(ctx, owner, created.ID, &created.Revision)
+	if err != nil || state.State.Mode != disc.Stream || state.Revision != 2 || state.State.NavigationReady {
+		t.Fatalf("initial BD-J stream = %+v, %v", state, err)
+	}
+
+	post := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/vela/v0/disc-sessions/"+created.ID+"/input",
+			strings.NewReader(`{"idempotencyKey":"early-key","revision":2,"action":"key","key":"down"}`))
+		req.Header.Set("Authorization", "Bearer viewer")
+		req.Header.Set("X-Vela-Device-Id", "device")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, req)
+		return w
+	}
+	w := post()
+	if w.Code != http.StatusTooEarly || w.Header().Get("Retry-After") != "1" ||
+		!strings.Contains(w.Body.String(), `"code":"navigation_not_ready"`) {
+		t.Fatalf("BD-J input: status=%d retry=%q body=%s", w.Code, w.Header().Get("Retry-After"), w.Body)
+	}
+	if err := engine.Session().PushMediaEvent(ctx, stream.MediaEvent{Kind: stream.MediaEventPlaylist, Playlist: 0}); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := discs.Poll(ctx, owner, created.ID, &state.Revision)
+	if err != nil || !ready.State.NavigationReady {
+		t.Fatalf("authored playlist did not publish readiness: %+v, %v", ready, err)
+	}
+	if w := post(); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"stale_revision"`) {
+		t.Fatalf("retry should see the new revision: status=%d body=%s", w.Code, w.Body)
+	}
+}
+
+func TestDiscWarmMenuUnavailable(t *testing.T) {
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/vela/v0/disc-sessions/test/input", nil)
+	(&instance{}).discProblem(w, r, nil, disc.WarmMenuUnavailable{})
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"warm_menu_unavailable"`) {
+		t.Fatalf("warm menu outcome: status=%d body=%s", w.Code, w.Body)
 	}
 }
 

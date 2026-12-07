@@ -13,49 +13,31 @@ afterEach(() => {
 });
 
 describe("Console labels, search, surface display and stream coalescing", () => {
-  it("distinguishes built-in, plugin and Stremio add-on subtitle providers (M4)", async () => {
-    renderApp("/services", {}, (fake) => {
-      const original = fake.fetch;
-      fake.fetch = async (...args) => {
-        const res = await original(...args);
-        if (!String(args[0]).includes("/extend/registry")) return res;
-        const body = await res.json();
-        body.descriptors.push(
-          {
-            kind: "subtitleProvider",
-            id: "addon.subdl:subtitles",
-            owner: "addon.subdl",
-            label: { resolved: "SubDL" },
-            meta: { languages: ["en"], formats: ["srt"], stremio: true },
-          },
-          {
-            kind: "subtitleProvider",
-            id: "org.example.subs:subtitles",
-            owner: "org.example.subs",
-            label: { resolved: "Custom Subs" },
-            meta: { languages: ["en"], formats: ["srt"] },
-          },
-        );
-        return new Response(JSON.stringify(body), {
-          headers: { "content-type": "application/json" },
-        });
-      };
+  it("shows one SubDL plugin card and switches only its subtitle role", async () => {
+    const { fake } = renderApp("/services", {}, (f) => {
+      void f.fetch("/ether/api/plugins/addons", {
+        method: "POST",
+        body: JSON.stringify({
+          url: "https://SubDL.example/manifest.json",
+          roles: ["subtitles", "stream_source"],
+        }),
+      });
     });
-
-    await settleUi(() => {
-      expect(screen.getAllByRole("article", { name: "SubDL" })).toHaveLength(2);
+    const card = await screen.findByRole("article", { name: /^subdl$/i });
+    await waitFor(() => expect(within(card).getByText("Plugin")).toBeVisible());
+    expect(screen.getAllByRole("article", { name: /^subdl$/i })).toHaveLength(1);
+    fireEvent.click(within(card).getByRole("link", { name: /Manage SubDL/i }));
+    const check = await screen.findByRole("button", { name: "Check subtitles" });
+    fireEvent.click(check);
+    expect(await screen.findByRole("heading", { name: "Check subtitles" })).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByRole("switch", { name: /SubDL account enabled/i }));
+    await waitFor(() => {
+      expect(calls(fake, "PUT", "/plugins/addon.subdlexample/roles")[0]?.body).toEqual({
+        off: ["list_source", "subtitles"],
+      });
+      expect(screen.queryByRole("tab", { name: /^subdl$/i })).toBeNull();
     });
-
-    const subdlCards = screen.getAllByRole("article", { name: "SubDL" });
-    const builtin = subdlCards.find((card) => card.getAttribute("data-app-id") === "subdl")!;
-    const stremio = subdlCards.find(
-      (card) => card.getAttribute("data-app-id") === "addon.subdl:subtitles",
-    )!;
-    const plugin = screen.getByRole("article", { name: "Custom Subs" });
-
-    expect(within(builtin).getByText("Built-in")).toBeVisible();
-    expect(within(stremio).getByText("Stremio add-on")).toBeVisible();
-    expect(within(plugin).getByText("Plugin")).toBeVisible();
   });
 
   it("finds General (not stale Server tab) and clears ⌘K query on Escape and navigation (m1, m2)", async () => {

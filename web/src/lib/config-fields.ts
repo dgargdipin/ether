@@ -20,6 +20,7 @@ const sectionPages: Record<string, string> = {
   plex: "/apps/plex/remote",
   posters: "/metadata/artwork",
   quality: "/releases/profiles",
+  remuxdb: "/services/overview",
   resolver: "/releases/searching",
   server: "/server",
   sharedCache: "/cache",

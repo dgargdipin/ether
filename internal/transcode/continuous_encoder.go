@@ -368,6 +368,13 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 	return enc, nil
 }
 
+func (m *Manager) appendContinuousInputQueue(args []string, size string) []string {
+	if m.feat.inputThreadQueue {
+		return append(args, "-thread_queue_size", size)
+	}
+	return args
+}
+
 func (m *Manager) continuousEncodeArgsAt(r EncoderRequest, s []*rawSocket, base string, startSeq, tsOffsetTick int64, accel core.HWAccel) []string {
 	f := r.Source
 	rate := fmt.Sprintf("%d/%d", f.FPSNum, f.FPSDen)
@@ -385,7 +392,8 @@ func (m *Manager) continuousEncodeArgsAt(r EncoderRequest, s []*rawSocket, base 
 		args = append(args, "-vaapi_device", dev)
 	}
 	for i := range 2 {
-		args = append(args, "-thread_queue_size", "8", "-probesize", "32", "-analyzeduration", "0")
+		args = m.appendContinuousInputQueue(args, "8")
+		args = append(args, "-probesize", "32", "-analyzeduration", "0")
 		if i == 0 {
 			args = append(args, "-f", "matroska")
 		} else {

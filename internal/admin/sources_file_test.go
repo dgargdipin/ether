@@ -126,6 +126,37 @@ func TestSourcesFileConsoleRoundTrip(t *testing.T) {
 	}
 }
 
+func TestEnvironmentProviderConsoleLock(t *testing.T) {
+	t.Setenv(config.DebridProvidersEnv, `[{"id":"environment-account","kind":"torbox","apiKey":"test-account-key"}]`)
+	store, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(func(c *config.Config) error {
+		c.Plex.Token = ownerToken
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store)})
+	bootReq := req(http.MethodGet, "/ether/api/bootstrap", "")
+	bootReq.Header.Set("Authorization", "Bearer "+ownerToken)
+	boot := serve(h, bootReq)
+	if !strings.Contains(boot.Body.String(), `"debridEnvironment":["environment-account"]`) ||
+		strings.Contains(boot.Body.String(), "test-account-key") {
+		t.Fatal("bootstrap did not identify the environment-owned account safely")
+	}
+	target := "/ether/api/config/debrid"
+	response := serve(h, req(http.MethodGet, "/ether/api/config", ""))
+	if !strings.Contains(response.Body.String(), "environment-account") || strings.Contains(response.Body.String(), "test-account-key") {
+		t.Fatal("console did not receive the masked environment-owned account")
+	}
+	rejected := serve(h, req(http.MethodPut, target, `{"providers":[]}`))
+	if rejected.Code != http.StatusBadRequest || !strings.Contains(rejected.Body.String(), config.DebridProvidersEnv) {
+		t.Fatalf("removing an environment-owned row returned %d: %s", rejected.Code, rejected.Body)
+	}
+}
+
 func TestConsoleIndexerTimeoutPersistsAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	store, err := config.Open(dir)
@@ -141,7 +172,7 @@ func TestConsoleIndexerTimeoutPersistsAcrossRestart(t *testing.T) {
 	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store)})
 	put := func(seconds int) *httptest.ResponseRecorder {
 		t.Helper()
-		rows := store.Get().Indexers
+		rows := store.Clone().Indexers
 		rows[0].TimeoutSeconds = seconds
 		body, err := json.Marshal(rows)
 		if err != nil {

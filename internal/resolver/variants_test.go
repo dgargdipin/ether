@@ -711,8 +711,8 @@ func TestResolutionVariantsBalanceAndBounds(t *testing.T) {
 			cfg.Resolver.SameQualityAlternatives = tc.alternatives
 			svc := New(&fakeIndexer{}, fakeHealth{}, nil, cfg, Options{})
 			defer svc.Close()
-			plan := svc.configuredSlots(core.QualityProfile{MaxHeight: tc.ceiling}, appleTVCaps(), tc.cap)
-			got := slotPlanVariants(matrixTitle(), plan, pool, pool[0].rel, core.ResolveRequest{}, nil, nil)
+			req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
+			got := svc.slotPlanVariants(req, core.QualityProfile{MaxHeight: tc.ceiling}, tc.cap, nil, pool, pool[0].rel, nil, nil, nil)
 			var ids []string
 			for i, v := range got {
 				if v.Auto != (i == 0) {

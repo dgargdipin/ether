@@ -40,15 +40,7 @@ func (c adapterCatalog) EnabledAdapters(ctx context.Context) ([]frontendadapter.
 	}
 	var out []frontendadapter.Declaration
 	for _, rec := range recs {
-		if !rec.Enabled || rec.Manifest.Ether == nil {
-			continue
-		}
-		man := rec.Manifest
-		man.Ether = man.EffectiveEther()
-		if man.Ether == nil || !man.HasCapability(plugins.CapFrontendAdapter) {
-			continue
-		}
-		for _, meta := range man.Ether.Contributes.FrontendAdapters {
+		for _, meta := range enabledAdapterMetas(rec) {
 			decl := frontendadapter.Declaration{
 				PluginID:       rec.ID,
 				Meta:           meta,
@@ -63,6 +55,23 @@ func (c adapterCatalog) EnabledAdapters(ctx context.Context) ([]frontendadapter.
 		}
 	}
 	return out, nil
+}
+
+func enabledAdapterMetas(rec plugins.Record) []plugins.FrontendAdapterMeta {
+	if !rec.Enabled || rec.Manifest.Ether == nil {
+		return nil
+	}
+	man := rec.Manifest
+	man.Ether = man.EffectiveEther()
+	if man.Ether == nil || !man.HasCapability(plugins.CapFrontendAdapter) {
+		return nil
+	}
+	return man.Ether.Contributes.FrontendAdapters
+}
+
+func adapterLibraryVisible(ctx context.Context, pluginID string, lib core.Library) bool {
+	key, ok := plugins.AdapterKeyFromContext(ctx)
+	return !lib.Hidden && (!ok || lib.PresentOverrides.AdapterEnabled(string(frontendadapter.AdapterID(pluginID, key))))
 }
 
 // resolveLibraries maps an adapter's declared media-kind keys to the
@@ -133,7 +142,7 @@ func (a *App) syncAdapters(ctx context.Context) {
 	// a.frontends is nil while the runtime is still being constructed; the
 	// runtime's own start/reconcile mounts enabled adapters then.
 	if a.frontends != nil {
-		cfg := a.cfg.Get()
+		cfg := a.cfg.Read()
 		a.frontends.reconcile(cfg)
 		a.frontends.mu.Lock()
 		running := a.frontends.runCtx != nil && !a.frontends.closed
@@ -213,7 +222,7 @@ func (a *App) adapterStreamOrigin(ctx context.Context, pluginID string) string {
 	if a.cfg == nil {
 		return ""
 	}
-	cfg := a.cfg.Get()
+	cfg := a.cfg.Read()
 	if adapterKey, ok := plugins.AdapterKeyFromContext(ctx); ok && adapterKey != "" {
 		if origin, ok := frontendPublishedOrigin(cfg, string(frontendadapter.AdapterID(pluginID, adapterKey)), false); ok {
 			return origin
@@ -269,7 +278,7 @@ func (a *App) adapterItemAccess(ctx context.Context, pluginID string, viewerID i
 		return "", core.KindItem{}, 0, core.ErrNotFound
 	}
 	lib, err := a.libraries.Get(ctx, libID)
-	if err != nil || lib.Hidden || !viewer.AllowsLibrary(lib.ID) {
+	if err != nil || !adapterLibraryVisible(ctx, pluginID, lib) || !viewer.AllowsLibrary(lib.ID) {
 		return "", core.KindItem{}, 0, core.ErrNotFound
 	}
 	if partIndex != nil {
@@ -320,7 +329,7 @@ func (a *App) adapterKindLibrary(ctx context.Context, pluginID string, viewerID 
 		}
 		return nil, core.Library{}, false, err
 	}
-	if lib.Hidden || !viewer.AllowsLibrary(lib.ID) {
+	if !adapterLibraryVisible(ctx, pluginID, lib) || !viewer.AllowsLibrary(lib.ID) {
 		return viewer, lib, false, nil
 	}
 	return viewer, lib, true, nil
@@ -772,6 +781,11 @@ func (r adapterRegistry) Unmount(ctx context.Context, id frontend.Protocol) erro
 type adapterManager struct {
 	*plugins.Manager
 	app *App
+}
+
+func (m adapterManager) AdapterLibraryVisible(ctx context.Context, protocol frontend.Protocol, id core.LibraryID) bool {
+	lib, err := m.app.libraries.Get(ctx, id)
+	return err == nil && lib.PresentOverrides.AdapterEnabled(string(protocol))
 }
 
 func (m adapterManager) OpenFrontendBlob(ctx context.Context, pluginID string, viewerID int64, allowed []core.LibraryID, spec plugins.FrontendBlob) (io.ReadCloser, int64, error) {

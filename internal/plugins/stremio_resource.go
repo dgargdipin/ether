@@ -122,7 +122,11 @@ func (f AddonFetcher) Fetch(ctx context.Context, route string, limit int64) ([]b
 				retry = v
 			}
 		}
-		return nil, &stremio.HTTPError{Status: resp.Status, RetryAfter: retry}
+		httpErr := &stremio.HTTPError{Status: resp.Status, RetryAfter: retry}
+		if resp.Failure.IsRetryable() {
+			httpErr.Cause = resp.Failure
+		}
+		return nil, httpErr
 	}
 	if limit > 0 && int64(len(resp.Body)) > limit {
 		return nil, fmt.Errorf("the add-on answered with more than %d bytes", limit)

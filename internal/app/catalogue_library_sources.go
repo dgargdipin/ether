@@ -88,12 +88,15 @@ func (a *App) runCatalogueSync(ctx context.Context) {
 	}
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
+	a.reconcileArrWebhooks(ctx, true)
 	for ctx.Err() == nil {
+		a.refreshArrDownloadClients(ctx)
 		a.refreshDueCatalogueSources(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+			a.reconcileArrWebhooks(ctx, false)
 		case <-a.catalogueWake:
 		}
 	}
@@ -109,22 +112,30 @@ func (a *App) refreshDueCatalogueSources(ctx context.Context) {
 	}
 	seen := map[string]bool{}
 	var due []string
+	consider := func(id string) {
+		if !scheduledCatalogueSource(id) || seen[id] {
+			return
+		}
+		seen[id] = true
+		if core.IsArrCatalogueSource(id) {
+			if _, ok := a.arrConnection(id); !ok {
+				return
+			}
+		}
+		var refreshed int64
+		_ = a.db.QueryRowContext(ctx, `SELECT refreshed FROM libraries_catalogue_state WHERE source_id=?`, core.CatalogueSourceStorageKey(id)).Scan(&refreshed)
+		if time.Since(time.Unix(refreshed, 0)) >= time.Hour {
+			due = append(due, id)
+		}
+	}
+	for _, row := range a.cfg.Read().ArrIntegrations {
+		if row.Mode == "full" || row.ArrPath != "" {
+			consider(core.ArrCatalogueSourcePrefix + row.ID)
+		}
+	}
 	for _, lib := range libs {
 		for _, id := range lib.Sources {
-			if !scheduledCatalogueSource(id) || seen[id] {
-				continue
-			}
-			seen[id] = true
-			if core.IsArrCatalogueSource(id) {
-				if _, ok := a.arrConnection(id); !ok {
-					continue
-				}
-			}
-			var refreshed int64
-			_ = a.db.QueryRowContext(ctx, `SELECT refreshed FROM libraries_catalogue_state WHERE source_id=?`, core.CatalogueSourceStorageKey(id)).Scan(&refreshed)
-			if time.Since(time.Unix(refreshed, 0)) >= time.Hour {
-				due = append(due, id)
-			}
+			consider(id)
 		}
 	}
 	for batch := range slices.Chunk(due, catalogueSyncSlots) {

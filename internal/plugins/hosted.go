@@ -369,6 +369,10 @@ func (m *Manager) warmAsync(pluginID string) {
 type hostBridge struct{ h Host }
 
 func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessage) (json.RawMessage, error) {
+	if localLaunchPrefetch(ctx) && (strings.HasPrefix(name, "http.") || name == "sources.resolve") {
+		return nil, &wasm.Fault{Code: "play_required", Message: "Network and indexed sources require playback"}
+	}
+
 	if b.h == nil {
 		return nil, wasm.Forbidden("no host services are configured for this plugin")
 	}

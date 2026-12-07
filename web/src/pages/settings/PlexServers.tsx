@@ -9,8 +9,9 @@ import {
   toast,
 } from "@braedonsaunders/appkit-ui";
 import { useEffect, useRef, useState } from "react";
-import { Link, useLocation } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
+import { IntegrationPanel } from "../../components/IntegrationPanel";
 import { ErrorPanel, MutationError } from "../../components/feedback";
 import { Field, SecretInput } from "../../components/fields";
 import { IntegrationAppCard } from "../../components/IntegrationAppCard";
@@ -169,20 +170,26 @@ function stepAsideCauseText(a: PMSStepAsideExplanation): string {
   }
 }
 
+export function usePlexServers() {
+  return useAsync((signal) => listPlexServers(signal), []);
+}
+
 /** Uses the overview persistence queue and global switch lock. */
 export function PlexServersCard({
   enabled,
   busy,
   disabled,
   onToggle,
+  onSetup,
+  servers,
 }: {
   enabled: boolean;
   busy: boolean;
   disabled: boolean;
   onToggle: (next: boolean) => void;
+  onSetup: (configured: boolean) => void;
+  servers: ReturnType<typeof usePlexServers>;
 }) {
-  const { pathname } = useLocation();
-  const servers = useAsync((signal) => listPlexServers(signal), [pathname]);
   const list = servers.data ?? [];
   const attention = list.some((s) => s.problem || s.viewers.some((v) => v.problem));
   return (
@@ -193,23 +200,26 @@ export function PlexServersCard({
       enabled={enabled}
       busy={busy || servers.loading}
       disabled={disabled || !!servers.error}
-      onToggle={onToggle}
+      onToggle={(next) => {
+        if (next) onSetup(list.length > 0);
+        else onToggle(next);
+      }}
       status={
         !enabled ? (
           <Badge variant="secondary">{t("Off")}</Badge>
         ) : servers.error ? (
           <Badge variant="warning">{t("Needs attention")}</Badge>
-        ) : list.length === 0 ? (
-          <Badge variant="secondary">{t("Not set up")}</Badge>
         ) : attention ? (
           <Badge variant="warning">{t("Needs attention")}</Badge>
         ) : (
           <Badge variant="success">{t("On")}</Badge>
         )
       }
-      configureHref="/services/plexservers"
+      configureHref={enabled ? "/services/plexservers" : undefined}
+      configureDisabled={disabled || !!servers.error}
+      onConfigure={() => onSetup(list.length > 0)}
       configureLabel={
-        list.length ? t("Manage Plex Media Server Sync") : t("Set up Plex Media Server Sync")
+        enabled ? t("Manage Plex Media Server Sync") : t("Set up Plex Media Server Sync")
       }
     />
   );
@@ -217,10 +227,25 @@ export function PlexServersCard({
 
 /** Integrations › Plex Media Servers: server-to-server watch sync. */
 export function PlexServers({ enabled }: { enabled: boolean }) {
-  const { pathname } = useLocation();
-  const servers = useAsync((signal) => listPlexServers(signal), [pathname]);
+  const servers = usePlexServers();
+  return <PlexServersManager enabled={enabled} servers={servers} />;
+}
+
+export function PlexServersManager({
+  enabled,
+  inline = false,
+  setup,
+  servers,
+}: {
+  enabled: boolean;
+  inline?: boolean;
+  setup?: { cancel: () => void; enable: () => Promise<void> };
+  servers: ReturnType<typeof usePlexServers>;
+}) {
   const viewers = useAsync(() => api.viewers(), []);
-  const [server, setServer] = useState<ServerDraft | null>(null);
+  const [server, setServer] = useState<ServerDraft | null>(() =>
+    setup ? { name: "", url: "", token: "" } : null,
+  );
   const [mapping, setMapping] = useState<MappingDraft | null>(null);
   const [backfill, setBackfill] = useState<BackfillDraft | null>(null);
   const [accounts, setAccounts] = useState<Record<number, PMSAccount[] | "error">>({});
@@ -277,8 +302,14 @@ export function PlexServers({ enabled }: { enabled: boolean }) {
         : await apiFetch<PMSServer>("/plex-servers", { method: "POST", body });
       if (draft.id) replace(next);
       else servers.setData([...(servers.data ?? []), next]);
-      setServer(null);
-      void loadAccounts(next);
+      if (setup) {
+        // Keep the saved ID if enabling fails so retry edits the same server.
+        setServer({ ...draft, id: next.id, token: "" });
+        await setup.enable();
+      } else {
+        setServer(null);
+        void loadAccounts(next);
+      }
       toast.success(t("Plex Media Server saved"));
     } catch (e) {
       setError(e);
@@ -493,6 +524,100 @@ export function PlexServers({ enabled }: { enabled: boolean }) {
       hasToken: !!m && m.canSend && !account.owner,
     });
   };
+
+  const Panel = inline ? RevealedPanel : Drawer;
+  const ServerEditor = setup ? Drawer : Panel;
+  const closeServer = () => {
+    if (setup) setup.cancel();
+    else setServer(null);
+  };
+  const serverEditor = (
+    <ServerEditor
+      open={!!server}
+      onClose={() => {
+        if (!busy) closeServer();
+      }}
+      title={
+        setup
+          ? t("Set up Plex Media Server Sync")
+          : server?.id
+            ? t("Edit Plex Media Server")
+            : t("Add server")
+      }
+      footer={
+        <div className="flex w-full justify-between gap-2">
+          {server?.id && !setup ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onClick={() => void removeServer(server.id!)}
+            >
+              {t("Remove server")}
+            </Button>
+          ) : (
+            <span />
+          )}
+          <span className="flex gap-2">
+            <Button variant="ghost" size="sm" disabled={busy} onClick={closeServer}>
+              {t("Cancel")}
+            </Button>
+            <Button
+              size="sm"
+              disabled={busy || !server?.url.trim() || (!server?.id && !server?.token.trim())}
+              onClick={() => server && void saveServer(server)}
+            >
+              {busy ? t("Checking the server…") : setup ? t("Save and enable") : t("Save")}
+            </Button>
+          </span>
+        </div>
+      }
+    >
+      {server ? (
+        <div className="space-y-4">
+          {error ? <MutationError error={new Error(errorText(error))} /> : null}
+          <Field label={t("Name")} htmlFor="pms-name">
+            <Input
+              id="pms-name"
+              value={server.name}
+              placeholder={t("Living room server")}
+              onChange={(e) => setServer({ ...server, name: e.target.value })}
+            />
+          </Field>
+          <Field
+            label={t("Address")}
+            htmlFor="pms-url"
+            hint={t("The address you'd use on your network, with its port.")}
+          >
+            <Input
+              id="pms-url"
+              value={server.url}
+              placeholder="http://192.168.1.10:32400"
+              onChange={(e) => setServer({ ...server, url: e.target.value })}
+            />
+          </Field>
+          <Field
+            label={t("Server owner's Plex token")}
+            htmlFor="pms-token"
+            hint={
+              server.id
+                ? t("Leave blank to keep the saved token. Ether never shows it again.")
+                : t(
+                    "In Plex Web, open any title's ⋯ menu, choose Get Info, then View XML. The token is the X-Plex-Token at the end of the address. Ether stores it encrypted and never shows it again.",
+                  )
+            }
+          >
+            <SecretInput
+              id="pms-token"
+              value={server.token}
+              onChange={(token) => setServer({ ...server, token })}
+            />
+          </Field>
+        </div>
+      ) : null}
+    </ServerEditor>
+  );
+  if (setup) return serverEditor;
 
   if (servers.error)
     return (
@@ -755,86 +880,9 @@ export function PlexServers({ enabled }: { enabled: boolean }) {
         );
       })}
 
-      <Drawer
-        open={!!server}
-        onClose={() => {
-          if (!busy) setServer(null);
-        }}
-        title={server?.id ? t("Edit Plex Media Server") : t("Add server")}
-        footer={
-          <div className="flex w-full justify-between gap-2">
-            {server?.id ? (
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={busy}
-                onClick={() => void removeServer(server.id!)}
-              >
-                {t("Remove server")}
-              </Button>
-            ) : (
-              <span />
-            )}
-            <span className="flex gap-2">
-              <Button variant="ghost" size="sm" disabled={busy} onClick={() => setServer(null)}>
-                {t("Cancel")}
-              </Button>
-              <Button
-                size="sm"
-                disabled={busy || !server?.url.trim() || (!server?.id && !server?.token.trim())}
-                onClick={() => server && void saveServer(server)}
-              >
-                {busy ? t("Checking the server…") : t("Save")}
-              </Button>
-            </span>
-          </div>
-        }
-      >
-        {server ? (
-          <div className="space-y-4">
-            {error ? <MutationError error={new Error(errorText(error))} /> : null}
-            <Field label={t("Name")} htmlFor="pms-name">
-              <Input
-                id="pms-name"
-                value={server.name}
-                placeholder={t("Living room server")}
-                onChange={(e) => setServer({ ...server, name: e.target.value })}
-              />
-            </Field>
-            <Field
-              label={t("Address")}
-              htmlFor="pms-url"
-              hint={t("The address you'd use on your network, with its port.")}
-            >
-              <Input
-                id="pms-url"
-                value={server.url}
-                placeholder="http://192.168.1.10:32400"
-                onChange={(e) => setServer({ ...server, url: e.target.value })}
-              />
-            </Field>
-            <Field
-              label={t("Server owner's Plex token")}
-              htmlFor="pms-token"
-              hint={
-                server.id
-                  ? t("Leave blank to keep the saved token. Ether never shows it again.")
-                  : t(
-                      "In Plex Web, open any title's ⋯ menu, choose Get Info, then View XML. The token is the X-Plex-Token at the end of the address. Ether stores it encrypted and never shows it again.",
-                    )
-              }
-            >
-              <SecretInput
-                id="pms-token"
-                value={server.token}
-                onChange={(token) => setServer({ ...server, token })}
-              />
-            </Field>
-          </div>
-        ) : null}
-      </Drawer>
+      {serverEditor}
 
-      <Drawer
+      <Panel
         open={!!mapping}
         onClose={() => {
           if (!busy) setMapping(null);
@@ -947,9 +995,9 @@ export function PlexServers({ enabled }: { enabled: boolean }) {
             ) : null}
           </div>
         ) : null}
-      </Drawer>
+      </Panel>
 
-      <Drawer
+      <Panel
         open={!!backfill}
         onClose={() => {
           if (!busy) closeBackfill();
@@ -1036,9 +1084,9 @@ export function PlexServers({ enabled }: { enabled: boolean }) {
             </div>
           </div>
         ) : null}
-      </Drawer>
+      </Panel>
 
-      <Drawer
+      <Panel
         open={!!unmatched}
         onClose={() => setUnmatched(null)}
         title={t("Unmatched titles")}
@@ -1080,9 +1128,9 @@ export function PlexServers({ enabled }: { enabled: boolean }) {
             ) : null}
           </div>
         ) : null}
-      </Drawer>
+      </Panel>
 
-      <Drawer
+      <Panel
         open={!!explain}
         onClose={() => {
           previewAbort.current?.abort();
@@ -1144,7 +1192,11 @@ export function PlexServers({ enabled }: { enabled: boolean }) {
             )}
           </div>
         ) : null}
-      </Drawer>
+      </Panel>
     </div>
   );
+}
+
+function RevealedPanel(props: React.ComponentProps<typeof Drawer>) {
+  return <IntegrationPanel {...props} reveal />;
 }

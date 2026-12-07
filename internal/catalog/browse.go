@@ -1508,6 +1508,31 @@ func (c *Catalog) readBrowseCount(ctx context.Context, f core.Filter, read brows
 	return total, nil
 }
 
+// MatchTitleKeys intersects an explicit title set with indexed browse filters.
+func (c *Catalog) MatchTitleKeys(ctx context.Context, f core.Filter) (map[core.RatingKey]bool, error) {
+	matched := make(map[core.RatingKey]bool)
+	if len(f.IncludeKeys) == 0 {
+		return matched, nil
+	}
+	where, args, err := c.browseWhere(c.viewerPaging(ctx, f))
+	if err != nil {
+		return nil, err
+	}
+	rows, err := c.db.QueryContext(ctx, `SELECT t.key FROM catalog_titles t WHERE `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		matched[key] = true
+	}
+	return matched, rows.Err()
+}
+
 // Facet returns value counts over the browsable set.
 func (c *Catalog) Facet(ctx context.Context, t core.MediaType, facet string) ([]core.FacetValue, error) {
 	return c.FacetFilter(ctx, core.Filter{Type: t}, facet)

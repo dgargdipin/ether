@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -1069,5 +1070,34 @@ func TestManifestIndexedFieldSorts(t *testing.T) {
 				t.Fatalf("Validate() = %v, want valid=%v", err, tc.valid)
 			}
 		})
+	}
+}
+
+func TestKindLevelPresentationValidation(t *testing.T) {
+	m := contentManifest()
+	p := &core.KindLevelPresentation{
+		CardShape:     "landscape",
+		ViewerActions: &[]string{},
+		DetailFacts:   &[]core.KindDetailFactDecl{{Field: "year", Label: "Year"}, {Field: "genre", Label: "Genre"}},
+	}
+	m.Ether.Contributes.MediaKinds[0].Levels[1].Presentation = p
+	if err := m.Validate(); err != nil {
+		t.Fatalf("valid level presentation rejected: %v", err)
+	}
+	p.CardShape = "panorama"
+	p.ViewerActions = &[]string{"watched", "watched", "unknown"}
+	p.DetailFacts = &[]core.KindDetailFactDecl{{Field: "missing", Label: "Missing"}, {Field: "missing", Label: "Again"}}
+	var invalid *ValidationError
+	if err := m.Validate(); !errors.As(err, &invalid) {
+		t.Fatalf("expected validation errors, got %v", err)
+	}
+	fields := make(map[string]bool)
+	for _, problem := range invalid.Fields {
+		fields[problem.Field] = true
+	}
+	for _, path := range []string{"cardShape", "viewerActions[1]", "viewerActions[2]", "detailFacts[0].field", "detailFacts[1].field"} {
+		if !fields["ether.contributes.mediaKinds[0].levels[1].presentation."+path] {
+			t.Errorf("%s missing from validation errors: %+v", path, invalid.Fields)
+		}
 	}
 }

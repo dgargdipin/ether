@@ -137,7 +137,7 @@ func seedPerfMatrixCollections(ctx context.Context, tx *sql.Tx, now time.Time) e
 		}
 		spec := core.CollectionSpec{
 			Name: fmt.Sprintf("Fixture collection %03d", i), MediaType: kind,
-			Sort: "source", Refresh: "weekly", Enabled: true, BrowseInApps: true,
+			Sort: "source", Refresh: "weekly", BrowseInApps: true,
 			Sources: []core.CollectionSource{{Kind: "titles"}},
 		}
 		if i%3 != 0 {
@@ -251,13 +251,12 @@ func seedPerfMatrixRows(ctx context.Context, a *App) error {
 			return err
 		}
 		page, _ := a.personalize.Page(ctx, key)
-		page.Mode = core.PageCurated
 		page.Rows = nil
 		for _, source := range sources.Sources {
 			if !source.Available {
 				continue
 			}
-			row := core.Row{Source: core.RowSource{Kind: source.Kind, Params: map[string]string{}}, Placement: core.RowPlacement{Mode: core.PlacementShow}}
+			row := core.Row{Source: core.RowSource{Kind: source.Kind, Params: map[string]string{}}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: len(page.Rows) + 1}}
 			if source.Library != 0 {
 				row.Scope.Libraries = []core.LibraryID{source.Library}
 			}
@@ -294,7 +293,7 @@ func seedPerfMatrixCollectionRow(ctx context.Context, a *App) error {
 	row := core.Row{
 		Name:      "Matrix collection cards",
 		Source:    core.RowSource{Kind: personalize.SourceCollectionCards, Params: map[string]string{"match": "Fixture collection 001"}},
-		Placement: core.RowPlacement{Mode: core.PlacementShow},
+		Placement: core.RowPlacement{Mode: core.PlacementAuto},
 	}
 	page.Rows = append([]core.Row{row}, page.Rows...)
 	_, err := a.personalize.SavePage(ctx, page)

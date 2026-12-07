@@ -36,3 +36,14 @@ func (m *Manager) clientDeliveryBudget(s *session) int {
 	}
 	return 0
 }
+
+// AutomaticSourceMatchesPin checks a client-echoed Auto release before the
+// broker turns it into an exact source binding.
+func (m *Manager) AutomaticSourceMatchesPin(title *core.Title, user *core.User, caps core.ClientCaps, releaseID string) bool {
+	req := core.ResolveRequest{Title: title, Client: caps, User: user}
+	id, eligible := m.preferredReleaseRequest(req)
+	if id != "" && m.isReleaseStale(title.Key, id) {
+		eligible = false
+	}
+	return m.ownerPinAllowsRequest(req, releaseID) && (!eligible || id == releaseID) && (eligible || id != releaseID)
+}

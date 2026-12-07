@@ -33,6 +33,7 @@ describe("Release search", () => {
     ).toBeInTheDocument();
     expect(await screen.findByText("above profile max resolution", {}, WAIT)).toBeInTheDocument();
     expect(screen.getByText("cam not allowed")).toBeInTheDocument();
+    expect(screen.getByText("Choose this 3D copy in Play Version.")).toBeInTheDocument();
     expect(screen.getByText("Plays first")).toBeInTheDocument();
     expect(calls(fake, "POST", `/releases/search?key=${movie.key}`)).toHaveLength(1);
 
@@ -80,6 +81,51 @@ describe("Release search", () => {
     await waitFor(
       () => expect(screen.getAllByText("Prefer, with fallback").length).toBeGreaterThanOrEqual(2),
       WAIT,
+    );
+  });
+
+  it("pins a release by info hash and reports when a check cannot find it", async () => {
+    const { fake } = renderApp("/releases/pinned");
+    const movie = fake.catalog.filter((t) => t.type === "movie")[3]!;
+    await pickTitle(movie.title);
+    await screen.findByText("Plays first", {}, WAIT);
+
+    fireEvent.click(screen.getByRole("button", { name: "Pin by info hash" }));
+    const drawer = await screen.findByRole("dialog", { name: "Pin by info hash" });
+    const saveBtn = within(drawer).getByRole("button", { name: "Pin release" });
+    expect(saveBtn).toBeDisabled();
+
+    fireEvent.change(within(drawer).getByLabelText("Info hash"), {
+      target: { value: "https://example.com/bad.torrent" },
+    });
+    expect(saveBtn).toBeDisabled();
+
+    const hash = "deadbeef0123456789abcdef0123456789abcdef";
+    const magnet = `magnet:?dn=${"Long+movie+name+".repeat(6)}&xt=urn%3Abtih%3A${hash}`;
+    fireEvent.change(within(drawer).getByLabelText("Info hash"), { target: { value: magnet } });
+    fireEvent.change(within(drawer).getByLabelText("Release name"), {
+      target: { value: "Held.Movie.2024.2160p.WEB-DL" },
+    });
+    expect(saveBtn).toBeEnabled();
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => expect(calls(fake, "POST", "/releases/pins")).toHaveLength(1));
+    expect(calls(fake, "POST", "/releases/pins")[0]!.body).toMatchObject({
+      key: movie.key,
+      infoHash: magnet,
+      name: "Held.Movie.2024.2160p.WEB-DL",
+    });
+    expect(await screen.findByText("Pinned release", {}, WAIT)).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: `Check health of the pin for ${movie.title} (${movie.year})`,
+      }),
+    );
+    await waitFor(() => expect(calls(fake, "POST", "/releases/health")).toHaveLength(1));
+    expect(await screen.findByText("Check failed", {}, WAIT)).toBeInTheDocument();
+    expect((await screen.findAllByText(/release not available/, {}, WAIT)).length).toBeGreaterThan(
+      0,
     );
   });
 

@@ -69,7 +69,7 @@ func (a *App) indexerOrderHandler() http.Handler {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		httpjson.Write(w, http.StatusOK, indexerOrder(a.cfg.Get(), recs))
+		httpjson.Write(w, http.StatusOK, indexerOrder(a.cfg.Read(), recs))
 	})
 }
 

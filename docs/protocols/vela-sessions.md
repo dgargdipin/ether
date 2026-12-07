@@ -12,6 +12,33 @@ The string describes the source and its media characteristics, such as
 `DVD · SD · 9.4 GB`. The field is available to signed-in viewers and is
 omitted when a source display name is unavailable.
 
+## Version selection
+
+A VOD playback plan with an active release includes `playingVersionId`
+and `playingLabel`. The ID is an opaque version handle for that exact
+release. It can be outside `versions[]`, including when Auto is selected
+or when Auto has failed over. `selectedVersionId` continues to describe
+the selection in the version menu. Video HLS starts can publish the version
+menu in a subsequent plan event. Read the latest plan or session snapshot
+to get the menu and follow changes to the playing release.
+
+Pass `playingVersionId` as `versionId` on `POST /vela/v0/playback` to
+reopen that release, or send it on
+`POST /vela/v0/sessions/{id}/commands` with `kind: "version"` to select it
+on the active session. An explicit selection opens the requested release.
+If it is unavailable, Ether returns HTTP 409 with `version_unavailable`
+and keeps the existing session on its current source. A source still
+being prepared can return HTTP 503 with `version_preparing` and retry
+guidance. Auto can choose another release and reports the release it
+actually opened.
+
+A listed release with a recorded source failure has
+`sourceAvailability: "unavailable"`, `availability: "unavailable"`,
+`deliveryEligibility: "ineligible"`, and
+`unavailableReason: "source_unavailable"`. A fresh title version response
+or session snapshot reflects the recorded health, including for an
+already-open version menu. A subsequent plan event can update that menu.
+
 ## Observations and events
 
 Send an increasing `sequence`, the current `sourceGeneration` and

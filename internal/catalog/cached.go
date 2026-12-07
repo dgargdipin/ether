@@ -762,7 +762,7 @@ func (c *Catalog) PlaylistTitleRows(ctx context.Context, keys []core.RatingKey, 
 	// are still loaded only for the page Plex sends.
 	var items []core.Title
 	for part := range store.Chunks(args, 400) {
-		rows, err := c.readVisibilityRowFacts(ctx, part, facts, episodeAir)
+		rows, err := c.readVisibilityRowFacts(ctx, part, facts, episodeAir, true)
 		if err != nil {
 			return nil, err
 		}
@@ -786,8 +786,21 @@ func (c *Catalog) PlaylistTitleRows(ctx context.Context, keys []core.RatingKey, 
 			}
 		}
 	}
-	if err := c.hydrateShows(ctx, items); err != nil {
+	// Only members without a stored runtime might still need series identity
+	// outside the page, to look up a previously probed playback duration.
+	var durationRows []core.Title
+	for _, item := range items {
+		if item.Type == core.TypeEpisode && item.Runtime <= 0 {
+			durationRows = append(durationRows, item)
+		}
+	}
+	if err := c.hydrateShows(ctx, durationRows); err != nil {
 		return nil, err
+	}
+	for i := range items {
+		if items[i].Type == core.TypeEpisode && items[i].Runtime <= 0 {
+			items[i], durationRows = durationRows[0], durationRows[1:]
+		}
 	}
 	if err := c.ProjectEpisodeTitles(ctx, items); err != nil {
 		return nil, err

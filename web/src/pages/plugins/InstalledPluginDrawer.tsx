@@ -27,6 +27,7 @@ import {
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Drawer } from "../../components/Drawer";
+import { IntegrationPanel } from "../../components/IntegrationPanel";
 import { ErrorPanel, LoadingRows, MutationError } from "../../components/feedback";
 import { StatusDot } from "../../components/status";
 import { t, tn } from "../../i18n";
@@ -65,6 +66,9 @@ type DrawerTab = "overview" | "adds" | "setup" | "activity";
 export function InstalledPluginDrawer({
   pluginId,
   initialTab,
+  inline = false,
+  inlineTitle,
+  enableControl,
   logRevision = 0,
   liveLogLines = [],
   onClose,
@@ -73,6 +77,9 @@ export function InstalledPluginDrawer({
 }: {
   pluginId: string | null;
   initialTab?: DrawerTab;
+  inline?: boolean;
+  inlineTitle?: string;
+  enableControl?: ReactNode;
   logRevision?: number;
   liveLogLines?: string[];
   onClose: () => void;
@@ -351,30 +358,37 @@ export function InstalledPluginDrawer({
 
   if (setupWizard && detail)
     return <SetupWizard pluginId={detail.id} onClose={() => setSetupWizard(false)} />;
+  const Container = inline ? IntegrationPanel : Drawer;
   return (
-    <Drawer
+    <Container
       open={Boolean(pluginId)}
       onClose={onClose}
       size="xl"
-      title={detail?.name ?? t("Plugin")}
+      title={inlineTitle ?? detail?.name ?? t("Plugin")}
       documentTitle={detail?.id === pluginId ? detail.name : t("Plugin")}
       description={detail ? <HeaderLine detail={detail} liveFeeds={liveFeeds} /> : undefined}
       headerActions={
         detail ? (
-          <div className="flex items-center gap-2">
-            <label
-              className="ml-1 hidden text-xs font-medium text-fg-muted sm:inline"
-              htmlFor="drawer-plugin-enabled"
-            >
-              {detail.enabled ? t("On") : t("Off")}
-            </label>
-            <Switch
-              id="drawer-plugin-enabled"
-              checked={detail.enabled}
-              disabled={busy === "enable" || detail.healthDetail.reason === operatorPolicyReason}
-              onChange={(e) => void toggleEnabled(e.currentTarget.checked)}
-              aria-label={t("Enable {name}", { name: detail.name })}
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            {enableControl ?? (
+              <>
+                <label
+                  className="ml-1 hidden text-xs font-medium text-fg-muted sm:inline"
+                  htmlFor="drawer-plugin-enabled"
+                >
+                  {detail.enabled ? t("On") : t("Off")}
+                </label>
+                <Switch
+                  id="drawer-plugin-enabled"
+                  checked={detail.enabled}
+                  disabled={
+                    busy === "enable" || detail.healthDetail.reason === operatorPolicyReason
+                  }
+                  onChange={(e) => void toggleEnabled(e.currentTarget.checked)}
+                  aria-label={t("Enable {name}", { name: detail.name })}
+                />
+              </>
+            )}
             <Popover
               open={menu}
               onOpenChange={setMenu}
@@ -689,7 +703,7 @@ export function InstalledPluginDrawer({
           </Dialog>
         </div>
       ) : null}
-    </Drawer>
+    </Container>
   );
 }
 

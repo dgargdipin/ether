@@ -96,7 +96,7 @@ jobs:
         # Uses the runner's shellcheck for run: scripts.
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color
       - name: zizmor (workflow security)
-        uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           version: 1.32.0
           advanced-security: false
@@ -152,6 +152,8 @@ jobs:
           - os: ubuntu-latest
             shard: app-migrations
           - os: ubuntu-latest
+            shard: app-migrations-2
+          - os: ubuntu-latest
             shard: app-3
           - os: ubuntu-latest
             shard: transcode-matroska
@@ -173,6 +175,8 @@ jobs:
             shard: rest
           - os: windows-latest
             shard: app-transcode-playback
+          - os: windows-latest
+            shard: app-migrations
           - os: windows-latest
             shard: rest
           - os: macos-latest
@@ -357,9 +361,12 @@ jobs:
               go test -race -timeout 20m ./internal/app -run '^TestP' -skip '^TestPrismUpgradeCandidateMigrationFailures$'
               ;;
             app-migrations)
-              # The failure-injection matrix takes about ten minutes alone.
-              # Give it its own budget without dropping cases or raising timeouts.
-              go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$'
+              # The failure-injection matrix outgrew one 20-minute race shard.
+              # Split it by component, without dropping cases or raising timeouts.
+              go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[a-m]'
+              ;;
+            app-migrations-2)
+              go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[n-z]'
               ;;
             app-3)
               go test -race -timeout 20m ./internal/app -run '^Test[^A-P]'
@@ -419,7 +426,11 @@ jobs:
         run: |
           case "$SHARD" in
             app-transcode-playback)
-              go test -timeout 25m ./internal/app/... ./internal/transcode/... ./internal/playback/...
+              # The migration failure-injection matrix has its own shard below.
+              go test -timeout 25m -skip '^TestPrismUpgradeCandidateMigrationFailures$' ./internal/app/... ./internal/transcode/... ./internal/playback/...
+              ;;
+            app-migrations)
+              go test -timeout 25m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$'
               ;;
             rest)
               # shellcheck disable=SC2016 # $ is a regex anchor
@@ -436,7 +447,9 @@ jobs:
         if: runner.os == 'macOS'
         env:
           CGO_ENABLED: "0"
-        run: go test ./...
+        # Same per-package budget as the Windows shards: internal/app alone
+        # runs close to go test's 10m default on hosted macOS runners.
+        run: go test -timeout 25m ./...
       - name: Cross-compile matrix
         if: runner.os == 'Linux' && matrix.shard == 'rest'
         shell: bash

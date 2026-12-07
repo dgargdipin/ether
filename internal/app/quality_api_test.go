@@ -19,7 +19,12 @@ import (
 
 func setupTestAppOwner(t *testing.T) *App {
 	t.Helper()
-	a := setupTestApp(t, true)
+	return setupTestAppOwnerWith(t, Options{})
+}
+
+func setupTestAppOwnerWith(t *testing.T, opts Options) *App {
+	t.Helper()
+	a := setupTestAppWith(t, true, opts)
 	if err := a.users.SetOwner(context.Background(), plextv.Account{ID: 42, Username: "owner"}, "test-owner"); err != nil {
 		t.Fatal(err)
 	}

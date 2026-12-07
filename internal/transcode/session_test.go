@@ -334,6 +334,9 @@ func TestSpikeGovernorCopySessionServesVODWithEndlist(t *testing.T) {
 			req := remuxRequest(t, "gov-"+tc.name, 10*time.Minute)
 			req.Decision.VideoCopy = true
 			req.Decision.Container = tc.container
+			if tc.container == ContainerMatroska {
+				req.Info.Keyframes = everyKeyframe(req.Info.Duration, DefaultSegmentDuration)
+			}
 			s := startSession(t, m, req)
 			if s.governorOn != tc.wantGov {
 				t.Fatalf("governorOn = %v, want %v", s.governorOn, tc.wantGov)
@@ -579,6 +582,16 @@ func TestSessionInputFailure(t *testing.T) {
 	case <-failures:
 	case <-time.After(2 * time.Second):
 		t.Error("failure handler not called")
+	}
+}
+
+func TestPlaybackStartupFailureReturnsBadGateway(t *testing.T) {
+	m := newTestManager(t, newFakeRunner(), config.Transcode{})
+	s := startSession(t, m, remuxRequest(t, "startup-failed", time.Hour))
+	s.FailPlaybackStart()
+	r := get(t, s, 0)
+	if r.Code != http.StatusBadGateway || strings.TrimSpace(r.Body.String()) != errPlaybackStart.Error() {
+		t.Fatalf("segment response = %d %q", r.Code, r.Body.String())
 	}
 }
 

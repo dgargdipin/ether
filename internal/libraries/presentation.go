@@ -32,13 +32,14 @@ type KindPresentationInput struct {
 
 // AppSwitchPatch carries per-app owner publish switch updates from the console.
 type AppSwitchPatch struct {
-	AdapterOnly  *bool `json:"adapterOnly,omitempty"`
-	Vela         *bool `json:"vela,omitempty"`
-	Plex         *bool `json:"plex,omitempty"`
-	MediaBrowser *bool `json:"mediaBrowser,omitempty"`
-	Stremio      *bool `json:"stremio,omitempty"`
-	Xtream       *bool `json:"xtream,omitempty"`
-	Silo         *bool `json:"silo,omitempty"`
+	AdapterOnly  *bool           `json:"adapterOnly,omitempty"`
+	Vela         *bool           `json:"vela,omitempty"`
+	Plex         *bool           `json:"plex,omitempty"`
+	MediaBrowser *bool           `json:"mediaBrowser,omitempty"`
+	Stremio      *bool           `json:"stremio,omitempty"`
+	Xtream       *bool           `json:"xtream,omitempty"`
+	Silo         *bool           `json:"silo,omitempty"`
+	Adapters     map[string]bool `json:"adapters,omitempty"`
 }
 
 const (
@@ -379,6 +380,11 @@ func ApplyAppSwitches(resolved core.ResolvedPresentations, overrides core.Presen
 	}
 
 	nextOv := overrides
+	if len(patch.Adapters) > 0 {
+		nextOv.Adapters = make(map[string]bool, len(overrides.Adapters)+len(patch.Adapters))
+		maps.Copy(nextOv.Adapters, overrides.Adapters)
+		maps.Copy(nextOv.Adapters, patch.Adapters)
+	}
 	if patch.AdapterOnly != nil {
 		nextOv.Set("adapterOnly", patch.AdapterOnly)
 	}

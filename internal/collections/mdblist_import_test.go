@@ -7,8 +7,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -120,7 +122,7 @@ func TestMDBListMatchingDigitalGateAndImportMembership(t *testing.T) {
 	}
 
 	created, err := svc.CreateSpec(ctx, core.CollectionSpec{
-		Name: "Next Up & Picks", MediaType: "mixed", Sort: "source", Refresh: "daily", Enabled: true,
+		Name: "Next Up & Picks", MediaType: "mixed", Sort: "source", Refresh: "daily",
 		Sources:      []core.CollectionSource{{Kind: "mdblist", URL: "https://mdblist.com/lists/alice/next-up"}},
 		BrowseInApps: true,
 	})
@@ -178,4 +180,138 @@ func TestMDBListMatchingDigitalGateAndImportMembership(t *testing.T) {
 	if err != nil || importedPage.Total != 2 {
 		t.Fatalf("expected 2 items in imported collection via svc.Items, got %+v %v", importedPage, err)
 	}
+}
+
+func TestMDBListRebuildReadsSavedOrderAndNewTitles(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// The initial rows come from the public Oscar Winners JSON export.
+	const wings = `{"id":28966,"rank":1343000,"imdb_id":"tt0018578","mediatype":"movie","title":"Wings","release_year":1927}`
+	const underworld = `{"id":42565,"rank":1342000,"imdb_id":"tt0018526","mediatype":"movie","title":"Underworld","release_year":1927}`
+	var mu sync.Mutex
+	updated := false
+	// Model an intermediary that caches by URL and ignores request cache headers.
+	cdn := map[string]string{}
+	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Cache-Control", "max-age=86400, s-maxage=43200")
+		w.Header().Set("ETag", `"list"`)
+		if r.Header.Get("If-None-Match") != "" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if body, ok := cdn[r.URL.String()]; ok {
+			fmt.Fprint(w, body)
+			return
+		}
+		if r.URL.Path == "/lists/atalante421/oscar-winners" {
+			direction := "asc"
+			if updated {
+				direction = "desc"
+			}
+			body := fmt.Sprintf(`<input type="hidden" id="sort" name="sort" value="released">
+				<input type="hidden" id="sortorder" name="sortorder" value="%s">`, direction)
+			cdn[r.URL.String()] = body
+			fmt.Fprint(w, body)
+			return
+		}
+		q := r.URL.Query()
+		offset, err := strconv.Atoi(q.Get("offset"))
+		if err != nil || offset < 0 {
+			t.Errorf("invalid offset in %s", r.URL)
+			http.Error(w, "invalid offset", http.StatusBadRequest)
+			return
+		}
+		items := []string{wings, underworld}
+		if updated {
+			items = append(items,
+				`{"imdb_id":"tt0018379","mediatype":"movie","title":"7th Heaven"}`,
+				`{"tmdb_id":102384,"mediatype":"movie","title":"Two Arabian Knights"}`)
+			if q.Get("sort") == "released" && q.Get("sortorder") == "desc" {
+				items[0], items[1] = items[1], items[0]
+			}
+		}
+		var page []string
+		if offset < len(items) {
+			page = items[offset:min(offset+2, len(items))]
+		}
+		body := "[" + strings.Join(page, ",") + "]"
+		cdn[r.URL.String()] = body
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(ext.Close)
+
+	tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/find/tt0018379":
+			fmt.Fprint(w, `{"movie_results":[{"id":82474,"title":"7th Heaven","release_date":"1927-05-06"}]}`)
+		case "/movie/82474":
+			fmt.Fprint(w, `{"id":82474,"title":"7th Heaven","release_date":"1927-05-06","external_ids":{"imdb_id":"tt0018379"}}`)
+		case "/movie/102384":
+			fmt.Fprint(w, `{"id":102384,"title":"Two Arabian Knights","release_date":"1927-09-23"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(tmdbSrv.Close)
+	client := tmdb.New("test-key", log, tmdb.WithBaseURL(tmdbSrv.URL), tmdb.WithRateLimit(100000, 100000), tmdb.WithMaxRetries(0))
+	t.Cleanup(client.Close)
+	cat, err := catalog.New(db, client, config.Catalog{Language: "en-US", Region: "US"}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, title := range []core.Title{
+		{Key: core.MovieKey(28966), Type: core.TypeMovie, IDs: core.IDs{TMDB: 28966, IMDB: "tt0018578"}, Title: "Wings", Released: time.Date(1927, 8, 12, 0, 0, 0, 0, time.UTC)},
+		{Key: core.MovieKey(42565), Type: core.TypeMovie, IDs: core.IDs{TMDB: 42565, IMDB: "tt0018526"}, Title: "Underworld", Released: time.Date(1927, 8, 20, 0, 0, 0, 0, time.UTC)},
+	} {
+		if err := cat.UpsertDetailedTitle(ctx, title); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc, err := collections.New(db, cat, log, collections.WithTMDB(client),
+		collections.WithExternalBases(collections.ExternalBases{MDBList: ext.URL, MDBListPageSize: 2}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := spec("Oscar Winners", "movie", []core.CollectionSource{
+		{Kind: "mdblist", URL: "https://mdblist.com/lists/atalante421/oscar-winners"},
+	})
+	sp.Sort, sp.Refresh = "source", "daily"
+	saved, err := svc.CreateSpecDeferred(ctx, sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := core.SmartKey(mustInt(t, saved.ID))
+	check := func(want ...core.RatingKey) {
+		t.Helper()
+		page, err := svc.Items(ctx, owner, key, 0, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []core.RatingKey
+		for _, item := range page.Items {
+			got = append(got, item.Key)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("collection keys = %v, want %v", got, want)
+		}
+	}
+	if built := svc.RunDue(ctx); built != 1 {
+		t.Fatalf("initial scheduled build count = %d", built)
+	}
+	check(core.MovieKey(28966), core.MovieKey(42565))
+	mu.Lock()
+	updated = true
+	mu.Unlock()
+	rebuilt, err := svc.Rebuild(ctx, saved.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rebuilt.ItemCount != 4 {
+		t.Fatalf("rebuilt count = %d, warnings = %v", rebuilt.ItemCount, rebuilt.Warnings)
+	}
+	check(core.MovieKey(42565), core.MovieKey(28966), core.MovieKey(82474), core.MovieKey(102384))
 }

@@ -84,7 +84,7 @@ func SetupStatus(cfg config.Config) (steps []SetupStep, complete bool) {
 		{ID: "indexers", Title: "Indexers", Complete: enabledIndexers > 0, Required: true,
 			Detail: fmt.Sprintf("%d enabled", enabledIndexers)},
 		{ID: "cache", Title: "Cache folder and disk budget", Complete: cacheDone, Required: cacheRequired, Detail: cfg.Cache.Dir},
-		{ID: "catalog", Title: "Metadata sources", Complete: tmdb.ResolveKey(cfg.Catalog) != "" || tvdb.ResolveKey(cfg.Catalog.TVDBKey) != ""},
+		{ID: "catalog", Title: "Metadata sources", Complete: tmdb.ResolveKey(cfg.Catalog) != "" || ((!cfg.Catalog.TVDBDisabled || tvdb.EnvKey() != "") && tvdb.ResolveKey(cfg.Catalog.TVDBKey) != "")},
 		{ID: "optional", Title: "Optional integrations", Complete: true, Required: false,
 			Detail: "Trakt, OpenSubtitles, LLM, cam policy"},
 	}
@@ -96,7 +96,7 @@ func SetupStatus(cfg config.Config) (steps []SetupStep, complete bool) {
 // front ends are selected, a Plex-free household instead needs a local owner.
 // A local owner also satisfies the step when Plex stays on but is connected later.
 func (h *Handler) setupStatus(r *http.Request) ([]SetupStep, bool) {
-	cfg := h.deps.Config.Get()
+	cfg := h.deps.Config.Read()
 	steps, complete := SetupStatus(cfg)
 	local := h.deps.LocalOwnerConfigured != nil && h.deps.LocalOwnerConfigured(r.Context())
 	// Account setup is wired to the main listener frontend.
@@ -411,20 +411,58 @@ func withProvider(p config.UsenetProvider) config.Config {
 	return c
 }
 
+type indexerTestResult struct {
+	OK          bool   `json:"ok"`
+	Error       string `json:"error,omitempty"`
+	DurationMs  int64  `json:"durationMs"`
+	Profile     string `json:"profile,omitempty"`
+	RuleID      string `json:"ruleId,omitempty"`
+	RequestType string `json:"requestType,omitempty"`
+	Route       string `json:"route,omitempty"`
+}
+
 func (h *Handler) handleTestIndexer(w http.ResponseWriter, r *http.Request) {
 	var ix config.Indexer
 	if err := decodeJSONLenient(r, &ix); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
-	prev := h.deps.Config.Get()
+	prev := h.deps.Config.Read()
 	var perrs placeholderErrors
 	ix = perrs.unredactIndexer("indexer", ix, prev.IndexerSites.FlareSolverrURL, prev)
 	if len(perrs) > 0 {
 		writeSecretRequired(w, perrs)
 		return
 	}
-	h.runTest(w, r, func(ctx context.Context) error { return h.deps.TestIndexer(ctx, ix) })
+	if h.deps.TestIndexerDetailed == nil {
+		h.runTest(w, r, func(ctx context.Context) error { return h.deps.TestIndexer(ctx, ix) })
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), h.deps.TestTimeout)
+	defer cancel()
+	start := time.Now()
+	var rep IndexerTestReport
+	err := func() (err error) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				err = fmt.Errorf("tester panicked: %v", rec)
+			}
+		}()
+		rep, err = h.deps.TestIndexerDetailed(ctx, ix)
+		return err
+	}()
+	res := indexerTestResult{
+		OK:          err == nil,
+		DurationMs:  time.Since(start).Milliseconds(),
+		Profile:     rep.Profile,
+		RuleID:      rep.RuleID,
+		RequestType: rep.RequestType,
+		Route:       rep.Route,
+	}
+	if err != nil {
+		res.Error = err.Error()
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // IndexerPreviewRequest is the payload accepted by POST /api/indexer/preview.
@@ -479,7 +517,7 @@ func (h *Handler) handleIndexerPreview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleTestIndexerIdentity(w http.ResponseWriter, r *http.Request) {
-	if h.deps.TestIndexerIdentity == nil {
+	if h.deps.TestIndexerIdentity == nil && h.deps.TestIndexerIdentityDetailed == nil {
 		writeError(w, http.StatusNotImplemented, "not_available", "identity test is not available")
 		return
 	}
@@ -538,13 +576,37 @@ func (h *Handler) handleTestIndexerIdentity(w http.ResponseWriter, r *http.Reque
 	ctx, cancel := context.WithTimeout(r.Context(), h.deps.TestTimeout)
 	defer cancel()
 	start := time.Now()
-	id, testErr := h.deps.TestIndexerIdentity(ctx, target, policy)
+	var rep IndexerTestReport
+	var testErr error
+	if h.deps.TestIndexerIdentityDetailed != nil {
+		rep, testErr = h.deps.TestIndexerIdentityDetailed(ctx, target, policy)
+	} else {
+		id, err := h.deps.TestIndexerIdentity(ctx, target, policy)
+		testErr = err
+		route := "direct"
+		if target.ProwlarrImport != nil || strings.HasPrefix(target.ID, "prowlarr-") {
+			route = "prowlarr"
+		}
+		rep = IndexerTestReport{
+			Profile:     id.Profile,
+			RuleID:      id.RuleID,
+			UserAgent:   id.UserAgent,
+			RequestType: "caps",
+			Route:       route,
+		}
+	}
+	ua := rep.UserAgent
+	if target.APIKey != "" {
+		ua = strings.ReplaceAll(ua, target.APIKey, "••••")
+	}
 	res := map[string]any{
-		"ok":         testErr == nil,
-		"durationMs": time.Since(start).Milliseconds(),
-		"profile":    id.Profile,
-		"ruleId":     id.RuleID,
-		"userAgent":  id.UserAgent,
+		"ok":          testErr == nil,
+		"durationMs":  time.Since(start).Milliseconds(),
+		"profile":     rep.Profile,
+		"ruleId":      rep.RuleID,
+		"userAgent":   ua,
+		"requestType": rep.RequestType,
+		"route":       rep.Route,
 	}
 	if testErr != nil {
 		res["error"] = testErr.Error()
@@ -1018,6 +1080,37 @@ func DiskFree(path string) (int64, error) { _, free, err := datafs.Usage(path); 
 // DiskUsage reports the size and free bytes of the volume holding path.
 func DiskUsage(path string) (total, free int64, err error) { return datafs.Usage(path) }
 
+func (h *Handler) handleMaintenance(w http.ResponseWriter, r *http.Request) {
+	access, _ := RequestAccess(r.Context())
+	if !access.Owner {
+		writeError(w, http.StatusForbidden, "owner_required", "sign in as the owner to manage maintenance")
+		return
+	}
+	if h.deps.MaintenanceStatus == nil || h.deps.RunMaintenance == nil {
+		writeError(w, http.StatusNotImplemented, "not_implemented", "maintenance is unavailable")
+		return
+	}
+	var value any
+	var err error
+	if r.Method == http.MethodPost {
+		var input struct {
+			Confirmed bool `json:"confirmed"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid maintenance request")
+			return
+		}
+		value, err = h.deps.RunMaintenance(r.Context(), r.PathValue("task"), input.Confirmed)
+	} else {
+		value, err = h.deps.MaintenanceStatus(r.Context())
+	}
+	if err != nil {
+		writeError(w, http.StatusConflict, "maintenance_unavailable", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+
 // handleDatabaseCompact reports (GET) or starts (POST) the owner's one-time
 // database compaction. POST returns at once; the compaction runs in the
 // background and GET reports it.
@@ -1041,6 +1134,20 @@ func (h *Handler) handleDatabaseCompact(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"value": value})
+}
+
+func (h *Handler) handleHardwareRetest(w http.ResponseWriter, r *http.Request) {
+	access, _ := RequestAccess(r.Context())
+	if !access.Owner {
+		writeError(w, http.StatusForbidden, "owner_required", "sign in as the owner to test transcoding hardware")
+		return
+	}
+	if h.deps.RetestHardware == nil {
+		writeError(w, http.StatusNotImplemented, "not_implemented", "hardware testing is unavailable")
+		return
+	}
+	h.deps.RetestHardware()
+	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
 }
 
 func (h *Handler) handleDatabaseCheck(w http.ResponseWriter, r *http.Request) {

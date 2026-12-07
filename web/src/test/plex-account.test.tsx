@@ -31,6 +31,28 @@ describe("plex claim actions", () => {
     expect(screen.queryByText(/Claimed by Plex account/)).not.toBeInTheDocument();
   });
 
+  it("shows an environment-supplied claim code masked and locked", async () => {
+    renderApp(
+      "/apps/plex",
+      { bootstrap: { environmentLocks: { "plex.claimCode": "ETHER_PLEX_CLAIM" } } },
+      (server) => {
+        server.state.config.plex.claimed = false;
+        server.state.config.plex.token = "";
+        server.state.config.plex.ownerUsername = "";
+      },
+    );
+
+    const lock = await screen.findByRole(
+      "group",
+      { name: "Set by the ETHER_PLEX_CLAIM environment variable." },
+      WAIT,
+    );
+    expect(lock).toBeDisabled();
+    expect(within(lock).getByText("Plex claim code")).toBeVisible();
+    expect(within(lock).getByText("••••••••")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Claim with code" })).toBeNull();
+  });
+
   it("signs in and claims from the account page", async () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     const { fake } = renderApp("/apps/plex", {}, (server) => {

@@ -600,19 +600,21 @@ export function CatalogBrowser({
           ) : null}
           <div className="catalog-results-head">
             <div>
-              <h3>
-                {collection
-                  ? collection.name || t("Untitled collection")
-                  : waiting
-                    ? t("Waiting for a release")
-                    : query
-                      ? t("Results for “{query}”", { query })
-                      : type === "movie"
-                        ? t("Movies")
-                        : type === "show"
-                          ? t("TV shows")
-                          : t("Movies & TV shows")}
-              </h3>
+              {(!libraryScope || waiting || query) && (
+                <h3>
+                  {collection
+                    ? collection.name || t("Untitled collection")
+                    : waiting
+                      ? t("Waiting for a release")
+                      : query
+                        ? t("Results for “{query}”", { query })
+                        : type === "movie"
+                          ? t("Movies")
+                          : type === "show"
+                            ? t("TV shows")
+                            : t("Movies & TV shows")}
+                </h3>
+              )}
               <p role="status" className={aiResult?.busy ? "catalog-search-working" : undefined}>
                 {aiResult?.busy ? (
                   <LoaderCircle size={20} className="animate-spin" aria-hidden />

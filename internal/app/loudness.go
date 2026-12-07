@@ -50,13 +50,18 @@ func (a *App) buildLoudness() {
 		},
 	})
 	ctx, cancel := context.WithCancel(context.Background())
-	go svc.Run(ctx)
+	var worker backgroundGroup
+	worker.start(func() { svc.Run(ctx) })
 	unsub := a.state.Subscribe(func(ev state.Event) {
 		if (ev.Kind == state.EventCompleted || ev.Kind == state.EventScrobble) && !ev.Imported && !ev.Account {
 			svc.Completed(ev.UserID, ev.Key)
 		}
 	})
-	a.closers = append(a.closers, unsub, cancel)
+	a.closers = append(a.closers, func() {
+		unsub()
+		cancel()
+		worker.Wait()
+	})
 	a.loudness = svc
 }
 

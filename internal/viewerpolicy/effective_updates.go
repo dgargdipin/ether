@@ -11,11 +11,13 @@ import (
 
 // Refresh timestamps and build reports can change without changing access
 // or row membership. Compare the fields that affect a viewer's visit.
+const collectionPolicyColumns = "id, slug, builtin, owner_user_id, spec_json, browse_group, browse_anchor, browse_rank, browse_type, browse_mode"
+
 var effectiveUpdates = []struct {
 	table, columns string
 }{
 	{"auth_users", authPolicyColumns},
-	{"collections_specs", "id, slug, builtin, owner_user_id, spec_json, enabled, browse_group, browse_anchor, browse_rank, browse_type, browse_mode"},
+	{"collections_specs", collectionPolicyColumns},
 	{"identity_links", "id, viewer_id, provider, subject, password_hash"},
 	{"auth_plex_defaults", "user_id, plex_id, payload"},
 	{"catalog_home_release", "key, checked, earliest_ts, fallback_admitted"},
@@ -89,4 +91,19 @@ CREATE TRIGGER viewer_policy_catalog_home_release_insert AFTER INSERT ON catalog
 CREATE TRIGGER viewer_policy_catalog_home_release_delete AFTER DELETE ON catalog_home_release FOR EACH ROW
  WHEN (OLD.checked<>0 OR OLD.earliest_ts<>0 OR OLD.fallback_admitted<>0) EXECUTE FUNCTION viewer_policy_bump();`))
 	store.RegisterDialect("viewer_policy", 9, store.Postgres, pg.String())
+
+	// The collection visibility upgrade drops the old effective-update
+	// trigger with its enabled column. Reinstall the trigger for existing DBs.
+	const name = "viewer_policy_collections_specs_update"
+	store.Register("viewer_policy", 10, "SELECT 1;")
+	store.RegisterSQLiteApply("viewer_policy", 10, func(ctx context.Context, tx *sql.Tx) error {
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='collections_specs'`).Scan(&exists); err != nil || exists == 0 {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "DROP TRIGGER IF EXISTS "+name+"; "+effectiveUpdate("collections_specs", collectionPolicyColumns, store.SQLite))
+		return err
+	})
+	store.RegisterDialect("viewer_policy", 10, store.Postgres, pgGuard("collections_specs",
+		"DROP TRIGGER IF EXISTS "+name+" ON collections_specs; "+effectiveUpdate("collections_specs", collectionPolicyColumns, store.Postgres)))
 }

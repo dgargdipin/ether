@@ -15,7 +15,7 @@ import (
 )
 
 const DeliveryPath = "/cluster/playback/delivery"
-const deliveryHop = "X-Ether-Delivery-Hop"
+const deliveryHop = core.DeliveryHopHeader
 const deliveryURI = "X-Ether-Delivery-URI"
 const deliveryProtocol = "X-Ether-Delivery-Protocol"
 

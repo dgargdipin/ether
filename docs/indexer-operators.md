@@ -2,7 +2,7 @@
 
 Ether is a self-hosted personal media server that searches Newznab and Torznab indexers on behalf of its owner. Ether identifies itself honestly by default and is built to stay within per-indexer quotas and rate limits.
 
-## User-Agent
+## User-Agent and Compatibility Profiles
 
 By default, Ether sends:
 
@@ -10,7 +10,9 @@ By default, Ether sends:
 Ether/<version> (+https://github.com/braedonsaunders/ether/blob/main/docs/indexer-operators.md)
 ```
 
-`<version>` is the release version (for example `0.3.17`), or `dev` on unversioned builds. Server owners can optionally configure a compatibility rule for indexers that only accept specific client user agents, but Ether ships with honest identification enabled by default.
+`<version>` is the release version (for example `0.3.17`), or `dev` on unversioned builds. Server owners can optionally configure a compatibility rule for indexers that reject unfamiliar `User-Agent` headers, but Ether ships with honest identification enabled by default.
+
+Compatibility identity profiles (`sonarr`, `radarr`, `prowlarr`, `nzbhydra2`, `sabnzbd`, `nzbget`, `browser`, and `custom`) only set HTTP headers on matching requests. They do not change query parameters, search cadence, TLS/transport fingerprints, or make Ether behave like another client, and any non-`User-Agent` headers are stripped automatically if a request redirects to another origin.
 
 ## Requests Ether Makes and When
 

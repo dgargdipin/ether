@@ -2,10 +2,10 @@ import { Button, cn } from "@braedonsaunders/appkit-ui";
 import { Maximize2, Sparkles } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Artwork } from "../../components/Artwork";
-import { t, tn } from "../../i18n";
+import { t } from "../../i18n";
 import { api } from "../../lib/api";
-import type { CollectionSpec, TitleCard } from "../../lib/contract";
-import { formatNumber } from "../../lib/format";
+import type { CollectionPreview, CollectionSpec } from "../../lib/contract";
+import { previewCount } from "./collectionStatus";
 import "../plugins/stage.css";
 import "./describe.css";
 
@@ -46,15 +46,11 @@ function geometry({ width, height }: Size) {
 export function DescribeWall({
   spec,
   building,
-  examples,
-  onExample,
   onOpenTitle,
   onShowMore,
 }: {
   spec: CollectionSpec | null;
   building: boolean;
-  examples: readonly string[];
-  onExample: (text: string) => void;
   onOpenTitle: (key: string) => void;
   onShowMore: () => void;
 }) {
@@ -72,9 +68,7 @@ export function DescribeWall({
   }, []);
 
   const specKey = spec ? JSON.stringify(spec) : "";
-  const [shown, setShown] = useState<{ key: string; items: TitleCard[]; total: number } | null>(
-    null,
-  );
+  const [shown, setShown] = useState<(CollectionPreview & { key: string }) | null>(null);
   useEffect(() => {
     if (!spec) {
       setShown(null);
@@ -83,7 +77,9 @@ export function DescribeWall({
     const ctl = new AbortController();
     api
       .previewCollection(spec, ctl.signal, WALL_TITLES)
-      .then((r) => setShown({ key: specKey, items: r.items, total: r.total }))
+      .then((r) => {
+        if (!ctl.signal.aborted) setShown({ ...r, key: specKey });
+      })
       .catch(() => undefined);
     return () => ctl.abort();
     // The spec's content, not its identity, decides a reload.
@@ -117,15 +113,21 @@ export function DescribeWall({
               {spec?.name || t("Untitled collection")}
             </h3>
             <span className="shrink-0 text-sm tabular-nums text-fg-muted">
-              {tn(shown.total, "{count} title", "{count} titles", {
-                count: formatNumber(shown.total),
-              })}
+              {shown.key === specKey ? previewCount({ ...shown, items }) : t("Updating preview")}
             </span>
             <Button className="ml-auto shrink-0" variant="outline" size="sm" onClick={onShowMore}>
               <Maximize2 size={14} /> {t("Show more")}
             </Button>
           </div>
-          <div className="grid justify-center" style={grid} aria-label={t("Collection posters")}>
+          <div
+            className={cn(
+              "grid justify-center",
+              shown.key !== specKey && "pointer-events-none opacity-35",
+            )}
+            inert={shown.key !== specKey}
+            style={grid}
+            aria-label={t("Collection posters")}
+          >
             {items.map((it, i) => (
               <button
                 key={`${shown.key}:${it.key}`}
@@ -170,25 +172,11 @@ export function DescribeWall({
               </h3>
               <p className="mt-1.5 text-sm text-fg-muted">
                 {building
-                  ? t("The posters appear here as soon as the first draft is ready.")
+                  ? t("The posters appear here when Ether finds the first matches.")
                   : t(
-                      "Say it in plain words. Ether searches your catalogue, tries a few drafts and shows the posters as it goes. Nothing is saved until you choose.",
+                      "Say it in plain words. Ether searches your catalogue and shows the posters as it goes. Nothing is saved until you choose.",
                     )}
               </p>
-              {building ? null : (
-                <div className="mt-4 flex flex-wrap justify-center gap-1.5">
-                  {examples.map((ex) => (
-                    <button
-                      key={ex}
-                      type="button"
-                      onClick={() => onExample(ex)}
-                      className="rounded-full border border-border px-2.5 py-1 text-xs text-fg-muted transition-colors hover:border-border-strong hover:text-fg"
-                    >
-                      {ex}
-                    </button>
-                  ))}
-                </div>
-              )}
             </div>
           </div>
         </div>

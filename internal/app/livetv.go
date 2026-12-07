@@ -45,11 +45,11 @@ func (a *App) buildLiveTV() error {
 			return
 		}
 		broker := a.frontends.broker
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		a.background.start(func(parent context.Context) {
+			ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 			defer cancel()
 			broker.CleanupStoppedLive(ctx, playID)
-		}()
+		})
 	}, ObserveSession: func(p *core.PlaySession, ended bool, problem string) {
 		if a.stats == nil || p == nil {
 			return
@@ -59,7 +59,14 @@ func (a *App) buildLiveTV() error {
 		if err := a.stats.Record(ctx, p, ended, problem); err != nil {
 			a.log.Warn("record live tv stats", "err", err)
 		}
-	}, RemoteUploadCap: a.remoteUploadCap, SourcesChanged: a.publishDashboard, VODChanged: func() {
+	}, RemoteUploadCap: a.remoteUploadCap, SourcesChanged: func() {
+		a.publishDashboard()
+		if a.streamRT != nil {
+			if err := a.streamRT.Publish(context.Background(), admin.StreamLiveTVChanged, nil); err != nil {
+				a.log.Warn("publish live TV source change", "error", err)
+			}
+		}
+	}, VODChanged: func() {
 		if a.resolver != nil {
 			a.resolver.VODCatalogChanged(context.Background())
 		}

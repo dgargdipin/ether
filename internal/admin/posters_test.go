@@ -137,7 +137,7 @@ func TestSavingPostersSectionRollsGeneration(t *testing.T) {
 	}
 
 	// PUT /api/config with unchanged posters keeps generation = 3 (even if client sent stale 0).
-	full := RedactConfig(store.Get())
+	full := RedactConfig(store.Read())
 	full.Posters.Generation = 0
 	if w := req(http.MethodPut, "/api/config", full); w.Code != http.StatusOK {
 		t.Fatalf("full save unchanged: %d %s", w.Code, w.Body.String())
@@ -147,7 +147,7 @@ func TestSavingPostersSectionRollsGeneration(t *testing.T) {
 	}
 
 	// PUT /api/config with a poster change rolls generation -> 4.
-	full = RedactConfig(store.Get())
+	full = RedactConfig(store.Read())
 	full.Posters.Accounts.BetterPosters.Enabled = true
 	full.Posters.Source = "betterposters"
 	if w := req(http.MethodPut, "/api/config", full); w.Code != http.StatusOK {

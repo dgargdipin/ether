@@ -188,7 +188,7 @@ func Join(ctx context.Context, o JoinOptions) (JoinResult, error) {
 		case err != nil && !o.Force:
 			return res, fmt.Errorf("this data directory holds settings that cannot be read (%v); use --force to move them aside", err)
 		case err == nil:
-			cur := existing.Get()
+			cur := existing.Read()
 			if !sameKey && (cur.SetupComplete || cur.Plex.Token != "") && !o.Force {
 				return res, errors.New("this data directory holds a configured server; joining replaces its settings and identity with the cluster's. Use --force to move them aside, or use a fresh data directory")
 			}

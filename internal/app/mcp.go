@@ -77,7 +77,7 @@ func (a *App) buildMCPPairing() (*mcp.Pairing, error) {
 	}
 	return mcp.NewPairing(mcp.PairingOptions{
 		DB:           a.db,
-		AllowedHosts: mcpAllowedHosts(a.cfg.Get()),
+		AllowedHosts: mcpAllowedHosts(a.cfg.Read()),
 		Grants:       grants,
 		ClientIP:     a.frontendClientIP,
 		Logger:       a.log.With("component", "mcp-pairing"),
@@ -117,7 +117,7 @@ func (a *App) mountMCP(mux *http.ServeMux) {
 	store := agent.NewStore(a.db)
 	srv, err := mcp.New(mcp.Options{
 		Catalogue:    a.extendRT.tools,
-		AllowedHosts: mcpAllowedHosts(a.cfg.Get()),
+		AllowedHosts: mcpAllowedHosts(a.cfg.Read()),
 		Approvals:    store,
 		Authenticate: pairing.Authenticate,
 		Resources:    mcp.DefaultResources(""),

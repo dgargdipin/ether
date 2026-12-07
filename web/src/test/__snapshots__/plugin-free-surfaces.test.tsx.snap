@@ -1,0 +1,54 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`Console surfaces without installed plugins > preserves the Integrations overview 1`] = `
+{
+  "copy": "IntegrationsOverviewRPDBTMDBPlex Media Server SyncPosterFlowRadarrSonarrLanguage modelTheIntroDBOverviewRPDBTMDBPlex Media Server SyncPosterFlowRadarrSonarrLanguage modelTheIntroDBMoreCataloguesTMDBOnMovie and TV details, artwork and people.Manage TMDB TheTVDBOffMovie and TV details, artwork and people.Set up TheTVDB Stremio add-onWatch trackingTraktOffSync watch history and lists with Trakt.Set up Trakt SimklOffConnect a viewer's Simkl account to import watched history and send completed playback.Set up Simkl MDBListOffSync watch history with MDBList. Each viewer pastes their own API key.Set up MDBList Plex Media Server SyncOnKeeps watch state in step with your own Plex Media Servers, per viewer.Manage Plex Media Server Sync MetadataPostersPlusOffAlternate posters from your PostersPlus server.Set up PostersPlus XRDBOffPosters from an XRDB server.Set up XRDB BetterPostersOffStyled posters from BetterPosters.Set up BetterPosters RPDBOnRating posters from Rating Poster Database.Manage RPDB Custom postersOffPosters from a URL template you provide.Set up Custom posters PosterFlowOnUpload posters from PosterFlow, or use a poster folderManage PosterFlow OMDb and MDBListOffIMDb, Rotten Tomatoes and other rating badges.Set up OMDb and MDBList Subtitle providersOpenSubtitlesOffFetch subtitles when a release doesn't include them.Set up OpenSubtitles SubDLOffFetch subtitles from SubDL when a release doesn't include them.Set up SubDL SubSourceOffFetch subtitles from SubSource when a release doesn't include them.Set up SubSource Every provider that is on is searched, and the best match for the file is used.Library sourcesRadarrOnUse Radarr as a library source.Manage Radarr SonarrOnUse Sonarr as a library source.Manage Sonarr Playback extrasTheIntroDBPublic lookupIntro and credits markers so viewers can skip them.Manage TheIntroDB RemuxDBOffFills in real video, audio and subtitle tracks before Play, sending only the IMDb ID (with season and episode) and a random ID per start.Set up RemuxDB Smart featuresLanguage modelOnDescribe-it collections, themed Home rows, natural-language search and recaps.Manage Language model",
+  "groups": [
+    "Catalogues",
+    "Watch tracking",
+    "Metadata",
+    "Subtitle providers",
+    "Library sources",
+    "Playback extras",
+    "Smart features",
+  ],
+  "tabs": [
+    "Overview",
+    "RPDB",
+    "TMDB",
+    "Plex Media Server Sync",
+    "PosterFlow",
+    "Radarr",
+    "Sonarr",
+    "Language model",
+    "TheIntroDB",
+  ],
+}
+`;
+
+exports[`Console surfaces without installed plugins > preserves the New library source picker 1`] = `
+{
+  "copy": "New libraryWhere do titles come from?Included with EtherTMDB MoviesEvery movie on TMDBTMDB TV showsEvery show on TMDBIntegrationsRadarrConnect in IntegrationsSonarrConnect in IntegrationsStremio add-onPaste an add-on's manifest linkCancel",
+  "headings": [
+    "New library",
+    "Included with Ether",
+    "Integrations",
+  ],
+}
+`;
+
+exports[`Console surfaces without installed plugins > preserves the standard indexer category controls 1`] = `
+{
+  "categories": [
+    {
+      "label": "Movie categories",
+      "placeholder": "2000, 2040",
+    },
+    {
+      "label": "TV categories",
+      "placeholder": "5000, 5040",
+    },
+  ],
+  "copy": "Indexer OneNewznab indexerEnabledLast 24 hoursSearches241Downloads8Background72Daily cap 300 · resets soonConnectionProtocolUsenet releases stream from your Usenet providers.Usenet (Newznab)Torrent (Torznab)NameURL/api is added automatically.API keySaved. Leave as is to keep it, or type a new value to replace it.ConnectionDirect · Route: IndexersChange connectionDefaultDirectNew proxy URL…Change connectionRequest identityIdentifies as: Ether (from rule: Default)Managed by your server-wide identity rules.Manage rulesFewer optionsSource IDPriorityLower numbers are tried first.Release languageThe audio language of the releases this indexer returns. It fills the dub a bare DUAL or MULTI release name leaves unnamed; a language named in a release always wins. Sites that declare their own language use it unless you set one here.LanguageAutomatic uses the site's own language, when it declares one.AutomaticOptional daily capsEther follows service limit responses automatically. Add a lower personal cap only if you want one.Daily limitCounts searches, downloads and capability checks each day, and still pauses if the indexer asks Ether to wait.Unknown (Ether assumes 1,000)UnlimitedCustom daily limitCustom daily limitNZB downloads per day0 = automatic. Counts files, not movie data.TimeoutsRequest timeout (seconds)Blank or 0 = automatic (default 30s).CategoriesMovie categoriesNewznab category ids. Empty uses the standard movie categories.TV categoriesEmpty uses the standard TV categories. Test Remove indexerCancelSave indexer",
+}
+`;

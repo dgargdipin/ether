@@ -95,6 +95,12 @@ func TestGapLookKeepsEpochCalendar(t *testing.T) {
 	}
 }
 
+// Exercise media preparation with an unsaved channel fixture.
+func (s *Service) broadcastSchedule(ctx context.Context, c Channel, from, until time.Time, check bool) []Programme {
+	c = s.graphicsChannel(c)
+	return s.prepareBroadcastSchedule(ctx, c, from, Schedule(c, from, until), check)
+}
+
 func TestMissingBroadcastClipPreservesScheduleAndGuide(t *testing.T) {
 	for _, placement := range []string{"gap", "insert"} {
 		t.Run(placement, func(t *testing.T) {

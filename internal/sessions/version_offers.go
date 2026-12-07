@@ -43,26 +43,6 @@ func (b *Broker) shownVersionOffer(protocol frontend.Protocol, viewer int64, dev
 	return offer
 }
 
-func offeredAudioLanguage(intent frontend.PlayIntent, info core.MediaInfo) string {
-	index := intent.Options.AudioStream
-	if !intent.AudioSet {
-		if intent.AudioOrdinal == nil {
-			return ""
-		}
-		var ok bool
-		index, ok = sourceTrackIndex(info, "audio", *intent.AudioOrdinal)
-		if !ok {
-			return ""
-		}
-	}
-	for _, stream := range info.Streams {
-		if stream.Type == "audio" && stream.Index == index {
-			return stream.Language
-		}
-	}
-	return ""
-}
-
 func remapOfferedAudio(intent *frontend.PlayIntent, offered, opened core.MediaInfo) {
 	if !intent.AudioSet && intent.AudioOrdinal == nil {
 		return

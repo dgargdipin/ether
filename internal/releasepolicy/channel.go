@@ -19,6 +19,9 @@ func ChannelSourceAllowed(r core.Release, duration time.Duration, renditionKbps 
 	if renditionKbps <= 0 {
 		return true
 	}
+	if releaseparse.IsStereo(releaseparse.StereoLayout(r, "", core.MediaInfo{})) {
+		return false
+	}
 	parsed := releaseparse.Parse(r.Name)
 	if r.Info.Height > 1080 || parsed.Height > 1080 || r.Info.Source == core.SourceRemux || parsed.Source == core.SourceRemux || channelDisc.MatchString(r.Name) || strings.EqualFold(r.Info.Container, "iso") || strings.EqualFold(r.Info.Container, "bdmv") {
 		return false

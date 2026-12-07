@@ -59,7 +59,7 @@ func TestPluginVisibilityAndEnvelopeFacets(t *testing.T) {
 			t.Fatalf("%s filter: %+v %v", field, filtered, err)
 		}
 	}
-	preview, err := s.PreviewVisibility(ctx, 10, specs, "hide")
+	preview, err := s.PreviewVisibility(ctx, core.Library{ID: 10}, specs, "hide")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func TestDeclaredFacetRules(t *testing.T) {
 	if err != nil || facet.Total != page.Total {
 		t.Fatalf("browse parity: %+v %v", facet, err)
 	}
-	preview, err := s.PreviewVisibility(ctx, 10, specs, "hide")
+	preview, err := s.PreviewVisibility(ctx, core.Library{ID: 10}, specs, "hide")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,4 +207,61 @@ func TestFilterVisibleIDs(t *testing.T) {
 	if err != nil || got == nil || len(got) != 0 {
 		t.Fatalf("empty FilterVisibleIDs = %#v, err = %v", got, err)
 	}
+}
+
+func TestPluginCatalogueSelectionUsesRulesAndPreservesMatchingContainers(t *testing.T) {
+	ctx := t.Context()
+	s, _ := openTestService(t, Options{})
+	const plugin = "community.books"
+	decl := sampleBookDecl()
+	decl.Library.CatalogueField = "catalogue"
+	decl.Fields = append(decl.Fields, plugins.KindField{Key: "catalogue", Label: "Catalogue", Type: "string", Indexed: true})
+	if _, err := s.UpsertKind(ctx, plugin, 10, decl, false); err != nil {
+		t.Fatal(err)
+	}
+	book := func(id, parent, source string, year int) core.KindItem {
+		return core.KindItem{ID: id, Level: "book", ParentID: parent, Title: id, Year: year,
+			Fields: map[string]json.RawMessage{"catalogue": rawJSON(t, source)}}
+	}
+	if _, err := s.UpsertItems(ctx, plugin, "book", []core.KindItem{
+		{ID: "matching", Level: "series", Title: "Matching"},
+		{ID: "other", Level: "series", Title: "Other"},
+		book("included", "matching", "public", 2020),
+		book("older", "matching", "public", 1980),
+		book("different", "matching", "private", 2020),
+		book("other-title", "other", "private", 2020),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lib := core.Library{
+		ID: 10, PluginID: plugin, KindKey: "book",
+		Sources: []string{core.PluginCatalogueSourceID(plugin, "book", "public")},
+		Rules: []core.LibraryExclusion{{
+			Action: "hide", MediaType: "mixed", Match: "all",
+			Rules: []core.CollectionRule{{Field: "year", Op: "between", Value: json.RawMessage(`[1900,1999]`)}},
+		}},
+	}
+	policy, err := s.LibraryPolicy(ctx, lib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct{ level, id string }{{"series", "matching"}, {"book", "included"}} {
+		page, err := s.Browse(ctx, BrowseQuery{LibraryID: 10, Level: want.level, Policy: policy})
+		if err != nil || len(page.Items) != 1 || page.Items[0].ID != want.id {
+			t.Fatalf("%s selection: %+v %v", want.level, page, err)
+		}
+	}
+	visible, err := s.FilterVisibleIDs(core.WithExplicitSearch(ctx), plugin, "book", lib, []string{"included", "different", "older"})
+	if err != nil || len(visible) != 1 || visible[0] != "included" {
+		t.Fatalf("title access: %v %v", visible, err)
+	}
+	preview, err := s.PreviewVisibility(ctx, lib, lib.Rules, lib.VisibilityDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := preview.(map[string]any)
+	if counts["total"] != 2 || counts["visible"] != 1 || counts["hidden"] != 1 {
+		t.Fatalf("preview outside the selected catalogue: %+v", counts)
+	}
+
 }

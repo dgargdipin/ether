@@ -457,9 +457,12 @@ func rdIndex(items []rdListItem) map[string]string {
 // next, and the hash of every other row by id (failed rows and further
 // copies), which says a torrent is still listed.
 func rdListOf(items []rdListItem) rdList {
-	l := rdList{byHash: rdIndex(items)}
+	l := rdList{byHash: rdIndex(items), downloaded: map[string]bool{}}
 	var rest []rdListItem
 	for _, it := range items {
+		if it.Status == "downloaded" && strings.TrimSpace(it.ID) != "" {
+			l.downloaded[it.ID] = true
+		}
 		if it.ID != l.byHash[strings.ToLower(it.Hash)] {
 			rest = append(rest, it)
 		}

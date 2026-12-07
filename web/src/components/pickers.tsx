@@ -3,11 +3,11 @@ import {
   Badge,
   Button,
   Input,
-  MultiSelect,
+  type MultiSelectOption,
   SearchSelect,
   cn,
 } from "@braedonsaunders/appkit-ui";
-import { ArrowUpRight, ChevronRight, Plus, Search, X } from "lucide-react";
+import { ArrowUpRight, ChevronDown, ChevronRight, Plus, Search, X } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { localized, t, tn } from "../i18n";
 import { api, apiFetch, errorMessage, isAbort } from "../lib/api";
@@ -19,13 +19,15 @@ import type {
   TitleCard,
   Viewer,
 } from "../lib/contract";
-import { NOT_RATED, RATING_LEVELS, ratingExamples } from "../lib/contentRatings";
+import { canonicalRating, NOT_RATED, RATING_LEVELS, ratingExamples } from "../lib/contentRatings";
 import { useDebouncedValue } from "../lib/hooks";
 import type { PickedTitle } from "../lib/rules";
 import { useTitle } from "../lib/titles";
 import { Artwork } from "./Artwork";
 import { titleSubtitle } from "./Poster";
 import { useLocale } from "../i18n/react";
+import { createPortal } from "react-dom";
+import { useAnchoredPanel } from "./AnchoredPanel";
 
 // ---- Facets ---------------------------------------------------------------------
 
@@ -74,6 +76,175 @@ function useFacet(type: string, facet: FacetName, libraryId?: number, field?: st
   return { values, error };
 }
 
+function facetOrder<T extends { value: string }>(
+  options: T[],
+  facet: FacetName,
+  kidContext?: boolean,
+): T[] {
+  if (facet !== "contentRating" && !(kidContext && facet === "genre")) return options;
+  const ratings = [...RATING_LEVELS.map((level) => level.value), NOT_RATED];
+  const order = (value: string) => {
+    const rank =
+      facet === "contentRating"
+        ? ratings.indexOf(canonicalRating(value))
+        : ["family", "animation"].indexOf(value.toLowerCase());
+    return rank < 0 ? (facet === "contentRating" ? ratings.length : 2) : rank;
+  };
+  return options.sort((a, b) => order(a.value) - order(b.value));
+}
+
+function FacetMultiSelect({
+  options,
+  value,
+  onChange,
+  ariaLabel,
+  placeholder,
+}: {
+  options: MultiSelectOption[];
+  value: string[];
+  onChange: (value: string[]) => void;
+  ariaLabel: string;
+  placeholder: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const id = useId();
+  const style = useAnchoredPanel(trigger, open, 320, 370);
+  const selected = options.filter((option) => value.includes(option.value));
+  const filtered = options.filter((option) =>
+    [option.label, option.description].some((text) =>
+      text?.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
+    ),
+  );
+  const allSelected = options.length > 0 && options.every((option) => value.includes(option.value));
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: PointerEvent) => {
+      if (
+        !panel.current?.contains(event.target as Node) &&
+        !trigger.current?.contains(event.target as Node)
+      )
+        setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [open]);
+  return (
+    <>
+      <button
+        ref={trigger}
+        type="button"
+        aria-label={ariaLabel}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        className="flex min-h-9 w-full items-center justify-between gap-2 rounded-md border border-border bg-surface px-3 py-1.5 text-start text-sm hover:border-border-strong focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={() => {
+          setQuery("");
+          setOpen(!open);
+        }}
+      >
+        <span className="flex flex-wrap gap-1">
+          {selected.length ? (
+            selected.slice(0, 4).map((option) => (
+              <Badge key={option.value} variant="secondary">
+                {option.label}
+              </Badge>
+            ))
+          ) : (
+            <span className="text-fg-subtle">{placeholder}</span>
+          )}
+          {selected.length > 4 ? <Badge variant="outline">+{selected.length - 4}</Badge> : null}
+        </span>
+        <ChevronDown size={16} className="shrink-0 text-fg-subtle" />
+      </button>
+      {open &&
+        style &&
+        createPortal(
+          <div
+            ref={panel}
+            id={id}
+            role="dialog"
+            aria-label={ariaLabel}
+            style={style}
+            data-ui-overlay
+            className="z-[70] overflow-y-auto rounded-md border border-border bg-elevated p-2 shadow-lg"
+            onKeyDown={(event) => {
+              if (event.key !== "Escape") return;
+              event.stopPropagation();
+              setOpen(false);
+              trigger.current?.focus();
+            }}
+            onBlur={(event) => {
+              if (
+                event.relatedTarget &&
+                !event.currentTarget.contains(event.relatedTarget) &&
+                event.relatedTarget !== trigger.current
+              )
+                setOpen(false);
+            }}
+          >
+            <Input
+              autoFocus
+              value={query}
+              aria-label={t("Search…")}
+              placeholder={t("Search…")}
+              onChange={(event) => setQuery(event.currentTarget.value)}
+            />
+            <div className="flex items-center justify-between">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={!options.length}
+                onClick={() => onChange(allSelected ? [] : options.map((option) => option.value))}
+              >
+                {allSelected ? t("Clear") : t("Select all")}
+              </Button>
+              {value.length > 0 && !allSelected && (
+                <Button type="button" size="sm" variant="ghost" onClick={() => onChange([])}>
+                  {t("Clear")}
+                </Button>
+              )}
+            </div>
+            {filtered.length ? (
+              filtered.map((option) => (
+                <label
+                  key={option.value}
+                  className="flex cursor-pointer items-start gap-2 rounded p-2 text-sm hover:bg-surface-hover"
+                >
+                  <input
+                    type="checkbox"
+                    className="mt-1 accent-primary"
+                    checked={value.includes(option.value)}
+                    onChange={(event) =>
+                      onChange(
+                        event.currentTarget.checked
+                          ? [...value, option.value]
+                          : value.filter((item) => item !== option.value),
+                      )
+                    }
+                  />
+                  <span>
+                    {option.label}
+                    {option.description && (
+                      <span className="block text-xs text-fg-muted">{option.description}</span>
+                    )}
+                  </span>
+                </label>
+              ))
+            ) : (
+              <p className="p-3 text-center text-sm text-fg-muted">{t("No matches")}</p>
+            )}
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}
+
 /** Multi-value picker over a catalogue facet (genres, decades, ratings…). */
 export function FacetPicker({
   type,
@@ -84,6 +255,7 @@ export function FacetPicker({
   onChange,
   ariaLabel,
   placeholder,
+  kidContext,
 }: {
   type: string;
   libraryId?: number;
@@ -93,6 +265,7 @@ export function FacetPicker({
   onChange: (v: string[]) => void;
   ariaLabel: string;
   placeholder?: string;
+  kidContext?: boolean;
 }) {
   const { values, error } = useFacet(type, facet, libraryId, field);
   const { locale } = useLocale();
@@ -112,8 +285,8 @@ export function FacetPicker({
     for (const v of selected)
       if (!opts.some((o) => o.value === v))
         opts.push({ value: v, label: v, description: undefined });
-    return opts;
-  }, [values, selected, facet, locale]);
+    return facetOrder(opts, facet, kidContext);
+  }, [values, selected, facet, locale, kidContext]);
   if (error) {
     return (
       <TextListFallback
@@ -127,18 +300,12 @@ export function FacetPicker({
     );
   }
   return (
-    <MultiSelect
+    <FacetMultiSelect
       value={selected}
       onChange={onChange}
       options={options}
       ariaLabel={ariaLabel}
       placeholder={values === null ? t("Loading…") : (placeholder ?? t("Choose…"))}
-      searchPlaceholder={t("Search…")}
-      noMatchesLabel={t("No matches")}
-      clearLabel={t("Clear")}
-      selectAllLabel={t("Select all")}
-      clearable
-      maxVisibleValues={4}
     />
   );
 }
@@ -185,6 +352,7 @@ export function FacetSelect({
   onChange,
   ariaLabel,
   omit,
+  kidContext,
 }: {
   type: string;
   libraryId?: number;
@@ -195,6 +363,7 @@ export function FacetSelect({
   ariaLabel: string;
   /** Facet keys not offered (e.g. "Not rated" for an "at most" bound). */
   omit?: string[];
+  kidContext?: boolean;
 }) {
   const { values } = useFacet(type, facet, libraryId, field);
   const selected = value ? canonicalFacetValue(value, values) : value;
@@ -207,7 +376,7 @@ export function FacetSelect({
     <SearchSelect
       value={selected}
       onChange={onChange}
-      options={options}
+      options={facetOrder(options, facet, kidContext)}
       ariaLabel={ariaLabel}
       placeholder={values === null ? t("Loading…") : t("Choose…")}
       searchPlaceholder={t("Search…")}
@@ -286,6 +455,11 @@ export function LookupPicker({
   const debounced = useDebouncedValue(q, 250);
   const listId = useId();
   const box = useRef<HTMLDivElement>(null);
+  const lookupInput = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLUListElement>(null);
+  const showList =
+    open && (results.length > 0 || loading || Boolean(error) || debounced.trim().length >= 2);
+  const listPosition = useAnchoredPanel(lookupInput, showList, 240, 288);
 
   useEffect(() => {
     const needle = debounced.trim();
@@ -314,7 +488,8 @@ export function LookupPicker({
   useEffect(() => {
     if (!open) return;
     const onDoc = (e: MouseEvent) => {
-      if (box.current && !box.current.contains(e.target as Node)) setOpen(false);
+      if (!box.current?.contains(e.target as Node) && !list.current?.contains(e.target as Node))
+        setOpen(false);
     };
     document.addEventListener("mousedown", onDoc);
     return () => document.removeEventListener("mousedown", onDoc);
@@ -331,7 +506,17 @@ export function LookupPicker({
   };
 
   return (
-    <div ref={box} className="relative space-y-2">
+    <div
+      ref={box}
+      className="relative space-y-2"
+      onKeyDown={(event) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (list.current?.contains(event.target as Node)) lookupInput.current?.focus();
+        setOpen(false);
+      }}
+    >
       {value.length ? (
         <div className="flex flex-wrap gap-1.5">
           {value.map((v) => (
@@ -362,6 +547,7 @@ export function LookupPicker({
             aria-hidden
           />
           <Input
+            ref={lookupInput}
             role="combobox"
             aria-label={ariaLabel}
             aria-expanded={open && results.length > 0}
@@ -385,7 +571,7 @@ export function LookupPicker({
               } else if (e.key === "Enter" && results[active]) {
                 e.preventDefault();
                 choose(results[active]!);
-              } else if (e.key === "Escape") setOpen(false);
+              }
             }}
           />
         </div>
@@ -394,54 +580,69 @@ export function LookupPicker({
           {t("Change")}
         </Button>
       )}
-      {open && (results.length > 0 || loading || error || debounced.trim().length >= 2) ? (
-        <ul
-          id={listId}
-          role="listbox"
-          className="absolute z-30 mt-1 max-h-72 w-full overflow-auto rounded-lg border border-border bg-elevated p-1 shadow-lg"
-        >
-          {loading && results.length === 0 ? (
-            <li className="px-3 py-2 text-sm text-fg-muted">{t("Searching…")}</li>
-          ) : null}
-          {error ? <li className="px-3 py-2 text-sm text-danger">{error}</li> : null}
-          {!loading && !error && results.length === 0 ? (
-            <li className="px-3 py-2 text-sm text-fg-muted">
-              {t("No matches for “{query}”", { query: debounced })}
-            </li>
-          ) : null}
-          {results.map((r, i) => {
-            const picked = value.some((v) => v.id === r.id);
-            return (
-              <li key={r.id} role="option" aria-selected={i === active}>
-                <button
-                  type="button"
-                  onMouseEnter={() => setActive(i)}
-                  onClick={() => choose(r)}
-                  className={cn(
-                    "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm",
-                    i === active ? "bg-surface-hover" : "",
-                  )}
-                >
-                  {r.image !== undefined || kind === "person" ? (
-                    <Artwork src={r.image} alt="" title="" className="size-8 shrink-0 rounded" />
-                  ) : null}
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-fg">{r.name}</span>
-                    {r.subtitle ? (
-                      <span className="block truncate text-xs text-fg-muted">{r.subtitle}</span>
-                    ) : null}
-                  </span>
-                  {picked ? (
-                    <Badge variant="success">{t("Added")}</Badge>
-                  ) : (
-                    <Plus size={14} className="text-fg-subtle" />
-                  )}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
+      {showList && listPosition
+        ? createPortal(
+            <ul
+              ref={list}
+              style={listPosition}
+              data-ui-overlay
+              id={listId}
+              role="listbox"
+              className="z-[70] overflow-auto rounded-lg border border-border bg-elevated p-1 shadow-lg"
+            >
+              {loading && results.length === 0 ? (
+                <li className="px-3 py-2 text-sm text-fg-muted">{t("Searching…")}</li>
+              ) : null}
+              {error ? <li className="px-3 py-2 text-sm text-danger">{error}</li> : null}
+              {!loading && !error && results.length === 0 ? (
+                <li className="px-3 py-2 text-sm text-fg-muted">
+                  {t("No matches for “{query}”", { query: debounced })}
+                </li>
+              ) : null}
+              {results.map((r, i) => {
+                const picked = value.some((v) => v.id === r.id);
+                return (
+                  <li key={r.id} role="option" aria-selected={i === active}>
+                    <button
+                      type="button"
+                      onMouseEnter={() => setActive(i)}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        lookupInput.current?.focus();
+                        choose(r);
+                      }}
+                      className={cn(
+                        "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm",
+                        i === active ? "bg-surface-hover" : "",
+                      )}
+                    >
+                      {r.image !== undefined || kind === "person" ? (
+                        <Artwork
+                          src={r.image}
+                          alt=""
+                          title=""
+                          className="size-8 shrink-0 rounded"
+                        />
+                      ) : null}
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-fg">{r.name}</span>
+                        {r.subtitle ? (
+                          <span className="block truncate text-xs text-fg-muted">{r.subtitle}</span>
+                        ) : null}
+                      </span>
+                      {picked ? (
+                        <Badge variant="success">{t("Added")}</Badge>
+                      ) : (
+                        <Plus size={14} className="text-fg-subtle" />
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }
@@ -458,6 +659,7 @@ export function TitleSearch({
   action,
   includeUnbrowsable,
   clearOnPick,
+  showMediaType,
   placeholder = t("Search the catalogue…"),
   label,
 }: {
@@ -469,6 +671,7 @@ export function TitleSearch({
   /** Include non-adult titles currently hidden by catalogue rules or release gates. */
   includeUnbrowsable?: boolean;
   clearOnPick?: boolean;
+  showMediaType?: boolean;
   /** Accessible name for the search box. Defaults to "Search titles". */
   label?: string;
   placeholder?: string;
@@ -560,7 +763,18 @@ export function TitleSearch({
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-fg">{item.title}</span>
                     <span className="block truncate text-xs text-fg-muted">
-                      {titleSubtitle(item)}
+                      {showMediaType
+                        ? [
+                            titleSubtitle(item),
+                            item.type === "movie"
+                              ? t("Movie")
+                              : item.type !== "show"
+                                ? t("TV")
+                                : undefined,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")
+                        : titleSubtitle(item)}
                     </span>
                   </span>
                   {added ? (

@@ -3,17 +3,11 @@ package transcode
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -22,12 +16,15 @@ import (
 type qsvToneMapMethod string
 
 const (
-	qsvToneMapNone   qsvToneMapMethod = ""
-	qsvToneMapVPP    qsvToneMapMethod = "vpp"
-	qsvToneMapOpenCL qsvToneMapMethod = "opencl"
+	qsvToneMapNone         qsvToneMapMethod = ""
+	qsvToneMapVPP          qsvToneMapMethod = "vpp"
+	qsvToneMapOpenCL       qsvToneMapMethod = "opencl"
+	qsvToneMapD3D11        qsvToneMapMethod = "d3d11"
+	qsvToneMapOpenCLUpload qsvToneMapMethod = "opencl-upload"
 
 	qsvToneMapAdmissionBudget = 3 * time.Second
 	qsvToneMapProbeTimeout    = 8 * time.Second
+	intelD3D11Device          = "d3d11va=dx:,vendor_id=0x8086"
 )
 
 type qsvToneMapper interface {
@@ -37,10 +34,11 @@ type qsvToneMapper interface {
 
 type qsvToneMapKey struct {
 	device  string
-	driver  string
 	encoder string
 	vpp     bool
 	opencl  bool
+	d3d11   bool
+	upload  bool
 }
 
 // qsvToneMapGraph builds the QSV hardware HDR-to-SDR input and filter arguments
@@ -54,6 +52,22 @@ func qsvToneMapGraph(method qsvToneMapMethod, device string, w, h int) (input, f
 		return []string{"-hwaccel", "qsv", "-hwaccel_output_format", "qsv"},
 			[]string{fmt.Sprintf("vpp_qsv=w=%d:h=%d:format=nv12:tonemap=1", w, h)},
 			true
+	case qsvToneMapOpenCLUpload:
+		// Older Intel drivers may expose OpenCL while lacking the hardware
+		// interop needed for direct sharing. Resize before uploading P010 to
+		// the Intel GPU; QSV consumes the downloaded, mapped NV12 frames.
+		return []string{"-init_hw_device", "opencl=ocl:,device_type=gpu,device_vendor=Intel", "-filter_hw_device", "ocl"},
+			[]string{fmt.Sprintf("scale=%d:%d", w, h), "format=p010le", "hwupload",
+				"tonemap_opencl=tonemap=hable:desat=0:format=nv12:t=bt709:m=bt709:p=bt709",
+				"hwdownload", "format=nv12"}, true
+	case qsvToneMapD3D11:
+		// Select Intel's D3D11 adapter even on a machine with a discrete GPU.
+		// Download the mapped NV12 surfaces for QSV's system-memory input.
+		return []string{"-init_hw_device", intelD3D11Device, "-hwaccel", "d3d11va",
+				"-hwaccel_device", "dx", "-hwaccel_output_format", "d3d11"},
+			[]string{amfScaleFilter("scale_d3d11", w, h, "p010le"),
+				"tonemap_d3d11=tonemap=hable:format=nv12:t=bt709:m=bt709:p=bt709:r=tv",
+				"hwdownload", "format=nv12"}, true
 	case qsvToneMapOpenCL:
 		dev := device
 		if dev == "" {
@@ -97,8 +111,7 @@ func qsvCandidates(hw core.HWAccel, f features) (vpp, opencl bool, encoder strin
 }
 
 func qsvHardwareToneMapAvailable(f features, hw core.HWAccel) bool {
-	vpp, opencl, _ := qsvCandidates(hw, f)
-	if (!vpp && !opencl) || f.qsvToneMap == nil {
+	if _, candidate := sourceQSVToneMapKey(hw, f); !candidate || f.qsvToneMap == nil {
 		return false
 	}
 	avail, known := f.qsvToneMap.status(hw, f)
@@ -106,8 +119,7 @@ func qsvHardwareToneMapAvailable(f features, hw core.HWAccel) bool {
 }
 
 func qsvToneMapPendingCandidate(f features, hw core.HWAccel) bool {
-	vpp, opencl, _ := qsvCandidates(hw, f)
-	if (!vpp && !opencl) || f.qsvToneMap == nil {
+	if _, candidate := sourceQSVToneMapKey(hw, f); !candidate || f.qsvToneMap == nil {
 		return false
 	}
 	_, known := f.qsvToneMap.status(hw, f)
@@ -143,59 +155,30 @@ func qsvDeviceDriverFingerprint(device string) string {
 
 func sourceQSVToneMapKey(hw core.HWAccel, f features) (qsvToneMapKey, bool) {
 	vpp, opencl, enc := qsvCandidates(hw, f)
-	if !vpp && !opencl {
+	windows := enc != "" && f.goos == "windows" && hw.Device == "" && f.hasFilter("hwdownload")
+	d3d11 := windows && f.hwaccels["d3d11va"] && f.hasFilter("scale_d3d11") && f.hasFilter("tonemap_d3d11")
+	upload := windows && f.hwaccels["opencl"] && f.hasFilter("scale") && f.hasFilter("hwupload") && f.hasFilter("tonemap_opencl")
+	if !vpp && !opencl && !d3d11 && !upload {
 		return qsvToneMapKey{}, false
 	}
 	return qsvToneMapKey{
 		device:  hw.Device,
-		driver:  qsvDeviceDriverFingerprint(hw.Device),
 		encoder: enc,
 		vpp:     vpp,
 		opencl:  opencl,
+		d3d11:   d3d11,
+		upload:  upload,
 	}, true
 }
 
-// qsvToneMapCache lazily validates Intel QSV HDR-to-SDR tone-mapping per device
-// and driver on first demand, persisting the winning graph (or software fallback
-// reason) in transcode_decode_caps. No work runs at startup.
+// QSV uses the same background worker and persisted verdicts as decoding.
 type qsvToneMapCache struct {
-	mu                   sync.Mutex
-	results              map[qsvToneMapKey]qsvToneMapMethod
-	pending              map[qsvToneMapKey]chan struct{}
-	reasons              map[qsvToneMapKey]string
-	logged               map[qsvToneMapKey]bool
-	pendingLogged        map[qsvToneMapKey]bool
-	db                   *sql.DB
-	log                  *slog.Logger
-	onChange             func()
-	build                string
-	buildOnce            sync.Once
-	queue                []qsvToneMapKey
-	running              bool
-	ctx                  context.Context
-	cancel               context.CancelFunc
-	wg                   sync.WaitGroup
-	runner               Runner
-	ffmpeg, ffprobe, dir string
-	encoders             map[string]bool
+	*decodeProbeCache
 }
 
-func newQSVToneMapCache(r Runner, ffmpeg, ffprobe, dir string, encoders map[string]bool) *qsvToneMapCache {
-	ctx, cancel := context.WithCancel(context.Background())
-	return &qsvToneMapCache{
-		results:       make(map[qsvToneMapKey]qsvToneMapMethod),
-		pending:       make(map[qsvToneMapKey]chan struct{}),
-		reasons:       make(map[qsvToneMapKey]string),
-		logged:        make(map[qsvToneMapKey]bool),
-		pendingLogged: make(map[qsvToneMapKey]bool),
-		ctx:           ctx,
-		cancel:        cancel,
-		runner:        r,
-		ffmpeg:        ffmpeg,
-		ffprobe:       ffprobe,
-		dir:           dir,
-		encoders:      encoders,
-	}
+func (k qsvToneMapKey) capabilityKey() decodeKey {
+	return decodeKey{operation: "hdr-to-sdr", accel: AccelQSV, device: k.device,
+		codec: k.encoder, variant: fmt.Sprintf("vpp=%t,opencl=%t,d3d11=%t,upload=%t", k.vpp, k.opencl, k.d3d11, k.upload)}
 }
 
 func (c *qsvToneMapCache) status(hw core.HWAccel, f features) (bool, bool) {
@@ -205,34 +188,8 @@ func (c *qsvToneMapCache) status(hw core.HWAccel, f features) (bool, bool) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	m, known := c.results[k]
-	if !known {
-		return false, false
-	}
-	return m != qsvToneMapNone, true
-}
-
-func (c *qsvToneMapCache) enqueue(k qsvToneMapKey) (qsvToneMapMethod, bool, chan struct{}) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if m, known := c.results[k]; known {
-		return m, true, nil
-	}
-	if done := c.pending[k]; done != nil {
-		return qsvToneMapNone, false, done
-	}
-	if c.ctx.Err() != nil || len(c.results)+len(c.pending) >= 32 || len(c.queue) >= 8 {
-		return qsvToneMapNone, false, nil
-	}
-	done := make(chan struct{})
-	c.pending[k] = done
-	c.queue = append(c.queue, k)
-	if !c.running {
-		c.running = true
-		c.wg.Add(1)
-		go c.work()
-	}
-	return qsvToneMapNone, false, done
+	supported, known := c.results[k.capabilityKey()]
+	return supported, known
 }
 
 func (c *qsvToneMapCache) method(hw core.HWAccel, f features, wait bool) qsvToneMapMethod {
@@ -240,175 +197,18 @@ func (c *qsvToneMapCache) method(hw core.HWAccel, f features, wait bool) qsvTone
 	if !ok {
 		return qsvToneMapNone
 	}
-	m, known, done := c.enqueue(k)
-	if known || !wait || done == nil {
-		return m
+	var budget time.Duration
+	if wait {
+		budget = qsvToneMapAdmissionBudget
 	}
-	timer := time.NewTimer(qsvToneMapAdmissionBudget)
-	defer timer.Stop()
-	select {
-	case <-done:
-	case <-timer.C:
-		c.mu.Lock()
-		if !c.pendingLogged[k] && c.log != nil {
-			c.pendingLogged[k] = true
-			c.log.Info("QSV hardware tone-map probe pending", "device", k.device, "reason", "admission deadline exceeded; software tone-map for this run")
-		}
-		c.mu.Unlock()
-		return qsvToneMapNone
-	case <-c.ctx.Done():
+	supported, reason := c.request(k.capabilityKey(), func() (bool, string) {
+		method, reason := c.probe(k)
+		return method != qsvToneMapNone, reason
+	}, budget)
+	if !supported {
 		return qsvToneMapNone
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.results[k]
-}
-
-func (c *qsvToneMapCache) close() {
-	c.mu.Lock()
-	c.cancel()
-	c.mu.Unlock()
-	c.wg.Wait()
-}
-
-func (c *qsvToneMapCache) identifyBuild() {
-	if c.db == nil {
-		return
-	}
-	f, err := os.Open(c.ffmpeg)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err = io.Copy(h, f); err == nil {
-		c.mu.Lock()
-		c.build = hex.EncodeToString(h.Sum(nil))
-		c.mu.Unlock()
-	}
-}
-
-func (c *qsvToneMapCache) storeKey(k qsvToneMapKey) string {
-	host, _ := os.Hostname()
-	b, _ := json.Marshal([]any{host, "qsv_tonemap", k.device, k.driver, k.encoder, k.vpp, k.opencl})
-	return string(b)
-}
-
-func parseStoredQSVToneMap(supported int, reason string) (qsvToneMapMethod, string, bool) {
-	clean := reason
-	for strings.HasPrefix(clean, "stored: ") {
-		clean = strings.TrimPrefix(clean, "stored: ")
-	}
-	if supported == 0 {
-		return qsvToneMapNone, "stored: " + clean, true
-	}
-	switch {
-	case strings.HasPrefix(clean, string(qsvToneMapVPP)+":"):
-		return qsvToneMapVPP, "stored: " + clean, true
-	case strings.HasPrefix(clean, string(qsvToneMapOpenCL)+":"):
-		return qsvToneMapOpenCL, "stored: " + clean, true
-	default:
-		return qsvToneMapNone, "", false
-	}
-}
-
-func (c *qsvToneMapCache) loadResult(k qsvToneMapKey) (qsvToneMapMethod, string, bool) {
-	if c.db == nil || c.build == "" {
-		return qsvToneMapNone, "", false
-	}
-	ctx, cancel := context.WithTimeout(c.ctx, 2*time.Second)
-	defer cancel()
-	var supported int
-	var reason string
-	err := c.db.QueryRowContext(ctx, `SELECT supported, reason FROM transcode_decode_caps WHERE build=? AND source=?`, c.build, c.storeKey(k)).Scan(&supported, &reason)
-	if err != nil {
-		return qsvToneMapNone, "", false
-	}
-	return parseStoredQSVToneMap(supported, reason)
-}
-
-func (c *qsvToneMapCache) saveResult(k qsvToneMapKey, m qsvToneMapMethod, reason string) {
-	if c.db == nil || c.build == "" {
-		return
-	}
-	for strings.HasPrefix(reason, "stored: ") {
-		reason = strings.TrimPrefix(reason, "stored: ")
-	}
-	supported := 0
-	if m != qsvToneMapNone {
-		supported = 1
-		prefix := string(m) + ": "
-		if !strings.HasPrefix(reason, prefix) {
-			reason = prefix + reason
-		}
-	}
-	ctx, cancel := context.WithTimeout(c.ctx, 2*time.Second)
-	defer cancel()
-	_, err := c.db.ExecContext(ctx, `INSERT INTO transcode_decode_caps(build, source, supported, reason) VALUES(?,?,?,?) ON CONFLICT(build, source) DO UPDATE SET supported=excluded.supported, reason=excluded.reason`, c.build, c.storeKey(k), supported, reason)
-	if err != nil && c.log != nil {
-		c.log.Warn("QSV tone-map result persistence failed", "error", err)
-	}
-}
-
-func (c *qsvToneMapCache) logResult(k qsvToneMapKey, m qsvToneMapMethod, reason string) {
-	if c.logged[k] {
-		return
-	}
-	c.logged[k] = true
-	if c.log == nil {
-		return
-	}
-	if m == qsvToneMapNone {
-		c.log.Warn("QSV hardware HDR tone-mapping unavailable; keeping software tone-mapping",
-			"device", k.device, "driver", k.driver, "reason", reason, "ffmpegBuild", c.build)
-		return
-	}
-	c.log.Info("QSV hardware HDR tone-mapping validated",
-		"method", string(m), "device", k.device, "driver", k.driver, "reason", reason, "ffmpegBuild", c.build)
-}
-
-func (c *qsvToneMapCache) work() {
-	defer c.wg.Done()
-	for {
-		c.mu.Lock()
-		if len(c.queue) == 0 || c.ctx.Err() != nil {
-			c.running = false
-			c.mu.Unlock()
-			return
-		}
-		k := c.queue[0]
-		c.queue = c.queue[1:]
-		c.mu.Unlock()
-
-		c.buildOnce.Do(c.identifyBuild)
-
-		m, reason, known := c.loadResult(k)
-		if !known {
-			m, reason = c.probe(k)
-		}
-
-		c.mu.Lock()
-		c.results[k] = m
-		c.reasons[k] = reason
-		c.logResult(k, m, reason)
-		onChange := c.onChange
-		c.mu.Unlock()
-
-		if !known {
-			c.saveResult(k, m, reason)
-		}
-
-		c.mu.Lock()
-		if done := c.pending[k]; done != nil {
-			close(done)
-			delete(c.pending, k)
-		}
-		c.mu.Unlock()
-
-		if onChange != nil {
-			onChange()
-		}
-	}
+	return qsvToneMapMethod(capabilityMethod(reason))
 }
 
 func (c *qsvToneMapCache) probe(k qsvToneMapKey) (qsvToneMapMethod, string) {
@@ -435,7 +235,7 @@ func (c *qsvToneMapCache) probe(k qsvToneMapKey) (qsvToneMapMethod, string) {
 		var stderr bytes.Buffer
 		err := c.runner.Run(ctx, Command{
 			Path:       c.ffmpeg,
-			Args:       append([]string{"-hide_banner", "-nostdin", "-loglevel", "error", "-threads", "1", "-filter_threads", "1"}, args...),
+			Args:       append([]string{"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-abort_on", "empty_output", "-threads", "1", "-filter_threads", "1"}, args...),
 			Stderr:     &stderr,
 			Background: true,
 		})
@@ -492,6 +292,13 @@ func (c *qsvToneMapCache) probe(k qsvToneMapKey) (qsvToneMapMethod, string) {
 		candidates = append(candidates, qsvToneMapOpenCL)
 	}
 
+	if k.upload {
+		candidates = append(candidates, qsvToneMapOpenCLUpload)
+	}
+	if k.d3d11 {
+		candidates = append(candidates, qsvToneMapD3D11)
+	}
+
 	var failures []string
 	for _, candidate := range candidates {
 		input, filters, ok := qsvToneMapGraph(candidate, k.device, 160, 90)
@@ -540,7 +347,7 @@ func (c *qsvToneMapCache) verifySDROutput(ctx context.Context, outPath string) (
 	var stdout bytes.Buffer
 	err := c.runner.Run(ctx, Command{
 		Path:       c.ffprobe,
-		Args:       []string{"-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,pix_fmt,bits_per_raw_sample,color_space,color_transfer,color_primaries", "-of", "json", outPath},
+		Args:       []string{"-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,pix_fmt,bits_per_raw_sample,color_range,color_space,color_transfer,color_primaries", "-of", "json", outPath},
 		Stdout:     &stdout,
 		Background: true,
 	})
@@ -552,6 +359,7 @@ func (c *qsvToneMapCache) verifySDROutput(ctx context.Context, outPath string) (
 			Codec          string `json:"codec_name"`
 			PixFmt         string `json:"pix_fmt"`
 			BitsPerSample  string `json:"bits_per_raw_sample"`
+			ColorRange     string `json:"color_range"`
 			ColorSpace     string `json:"color_space"`
 			ColorTransfer  string `json:"color_transfer"`
 			ColorPrimaries string `json:"color_primaries"`
@@ -566,6 +374,9 @@ func (c *qsvToneMapCache) verifySDROutput(ctx context.Context, outPath string) (
 	}
 	if st.BitsPerSample != "" && st.BitsPerSample != "0" && st.BitsPerSample != "8" {
 		return fmt.Sprintf("unexpected output bit depth %q (want 8)", st.BitsPerSample), false
+	}
+	if st.ColorRange != "tv" {
+		return fmt.Sprintf("unexpected output range %q (want limited range)", st.ColorRange), false
 	}
 	if st.ColorTransfer != "bt709" || st.ColorPrimaries != "bt709" || st.ColorSpace != "bt709" {
 		return fmt.Sprintf("unexpected output colour %s/%s/%s (want bt709/bt709/bt709)", st.ColorPrimaries, st.ColorTransfer, st.ColorSpace), false

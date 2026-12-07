@@ -94,25 +94,10 @@ func (p *metadataProvider) ResolveMetadata(ctx context.Context, req core.Metadat
 func decodeStremioMetadata(body json.RawMessage, req core.MetadataRequest) (*core.Title, error) {
 	var result struct {
 		Meta *struct {
-			ID          string   `json:"id"`
-			Type        string   `json:"type"`
-			Name        string   `json:"name"`
-			Description string   `json:"description"`
-			IMDB        string   `json:"imdb_id"`
-			TMDB        any      `json:"moviedb_id"`
-			TMDBAlt     any      `json:"tmdb_id"`
-			TVDB        any      `json:"tvdb_id"`
-			Poster      string   `json:"poster"`
-			Background  string   `json:"background"`
-			Logo        string   `json:"logo"`
-			Genres      []string `json:"genres"`
-			Cast        []string `json:"cast"`
-			Directors   []string `json:"director"`
-			ReleaseInfo string   `json:"releaseInfo"`
-			Released    string   `json:"released"`
-			Runtime     string   `json:"runtime"`
-			Rating      string   `json:"imdbRating"`
-			Adult       bool     `json:"adult"`
+			stremio.MetaPreview
+			Cast      []string `json:"cast"`
+			Directors []string `json:"director"`
+			Adult     bool     `json:"adult"`
 		} `json:"meta"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
@@ -131,19 +116,19 @@ func decodeStremioMetadata(body json.RawMessage, req core.MetadataRequest) (*cor
 	if m.ID != req.ID || typ != req.Type {
 		return nil, fmt.Errorf("metadata: add-on returned a different identity")
 	}
-	parsedIMDB, parsedTMDB, parsedTVDB := stremio.ParseCatalogRef(m.ID)
-	id := parseAnyInt64(m.TMDB)
+	parsedIMDB, parsedTMDB, parsedTVDB := m.Ref()
+	id := parseAnyInt64(m.MovieDBID)
 	if id == 0 {
-		id = parseAnyInt64(m.TMDBAlt)
+		id = parseAnyInt64(m.TMDBID)
 	}
 	if id == 0 {
 		id = parsedTMDB
 	}
-	imdb := stremio.IMDbID(m.IMDB)
+	imdb := stremio.IMDbID(m.IMDbID)
 	if imdb == "" {
 		imdb = parsedIMDB
 	}
-	tvdb := parseAnyInt64(m.TVDB)
+	tvdb := parseAnyInt64(m.TVDBID)
 	if tvdb == 0 {
 		tvdb = parsedTVDB
 	}
@@ -160,7 +145,7 @@ func decodeStremioMetadata(body json.RawMessage, req core.MetadataRequest) (*cor
 	if n, err := strconv.Atoi(minutes); err == nil && n > 0 {
 		title.Runtime = time.Duration(n) * time.Minute
 	}
-	title.Rating, _ = strconv.ParseFloat(m.Rating, 64)
+	title.Rating, _ = strconv.ParseFloat(m.IMDBRating, 64)
 	for _, name := range m.Cast {
 		title.Cast = append(title.Cast, core.Person{Name: name})
 	}

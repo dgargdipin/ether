@@ -233,6 +233,9 @@ func validateWith(reg *KindRegistry, s *core.CollectionSpec, allowMissing map[st
 		ve.add("sources", "at most 25 sources")
 	}
 	for i, src := range s.Sources {
+		if strings.HasPrefix(src.Kind, etherRowPrefix) && len(s.Sources) != 1 {
+			ve.add("sources", "An Ether row fills this collection on its own")
+		}
 		if allowMissing[src.Kind] {
 			continue
 		}

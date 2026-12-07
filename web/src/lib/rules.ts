@@ -9,7 +9,7 @@ import type {
   Source,
 } from "./contract";
 import { localized, t, tn } from "../i18n";
-import { NOT_RATED, ratingLevelLabel } from "./contentRatings";
+import { canonicalRating, NOT_RATED, ratingLevelLabel } from "./contentRatings";
 import type { Descriptor, ExtendText } from "./extend";
 import { textOf } from "./extend";
 
@@ -92,13 +92,13 @@ export const FIELDS = localized<FieldMeta[]>(() => [
   },
   {
     field: "country",
-    label: t("Country"),
+    label: t("Country or region of origin"),
     group: t("Content"),
     kind: "facet",
     facet: "country",
     ops: SET_OPS,
     defaultOp: "in",
-    hint: t("Production country"),
+    hint: t("Where the title was made"),
   },
   {
     field: "language",
@@ -518,17 +518,46 @@ export function isRuleComplete(rule: Rule): boolean {
   return isNonEmptyScalar(v);
 }
 
-function listText(rule: Rule, values: unknown[]): string {
+function listText(rule: Rule, values: unknown[], all: boolean): string {
   const labels = rule.label ? rule.label.split(", ").filter(Boolean) : [];
   const shown = labels.length === values.length ? labels : values.map(String);
-  if (shown.length <= 3) return shown.join(", ");
+  if (all || shown.length <= 3) return shown.join(", ");
   return tn(shown.length - 2, "{names} and {count} more", "{names} and {count} more", {
     names: shown.slice(0, 2).join(", "),
   });
 }
 
+/** Whether an unrated title matches this content-rating rule. */
+export function matchesUnrated(rule: Rule): boolean {
+  const values = Array.isArray(rule.value) ? rule.value : [rule.value];
+  const unrated = (value: unknown) => canonicalRating(String(value)) === NOT_RATED;
+  switch (rule.op) {
+    case "in":
+      return values.some(unrated);
+    case "is":
+      return values.every(unrated);
+    case "notIn":
+    case "isNot":
+      return !values.some(unrated);
+    default:
+      return false;
+  }
+}
+
+export function excludesUnrated(spec: CollectionSpec): boolean {
+  if (
+    spec.exclude.some(
+      (rule) => rule.field === "contentRating" && isRuleComplete(rule) && matchesUnrated(rule),
+    )
+  )
+    return true;
+  const rules = spec.rules.filter(isRuleComplete);
+  const excludes = (rule: Rule) => rule.field === "contentRating" && !matchesUnrated(rule);
+  return spec.match === "any" ? rules.length > 0 && rules.every(excludes) : rules.some(excludes);
+}
+
 /** One-line human description, e.g. "Genre is any of Horror, Thriller". */
-export function describeRule(rule: Rule): string {
+export function describeRule(rule: Rule, allValues = false): string {
   const meta = fieldMeta(rule.field);
   const label = meta?.label ?? rule.field;
   const v = rule.value;
@@ -568,7 +597,8 @@ export function describeRule(rule: Rule): string {
       min: String(v[0]),
       max: `${String(v[1])}${unit}`,
     });
-  if (Array.isArray(v)) return opPhrase(rule.op, meta?.kind, label, listText(rule, v) || "…");
+  if (Array.isArray(v))
+    return opPhrase(rule.op, meta?.kind, label, listText(rule, v, allValues) || "…");
   const text = rule.label || (v === "" || v === undefined || v === null ? "…" : String(v));
   return opPhrase(rule.op, meta?.kind, label, `${text}${typeof v === "number" ? unit : ""}`);
 }
@@ -679,6 +709,8 @@ export function newSourceFromDescriptor(
  * shape, not kind lists, decides, so plugin kinds work unchanged. */
 export function isSourceComplete(s: Source): boolean {
   const v = s as unknown as Record<string, unknown>;
+  if (s.kind.startsWith("ether-row:")) return true;
+  if (s.kind === "tmdbPerson") return Number(v.id) > 0 || Boolean(String(v.label ?? "").trim());
   if (s.kind === "tmdbUserList" && typeof v.url === "string")
     return (
       v.url === "••••" ||
@@ -776,7 +808,7 @@ export const SORTS = localized<{ value: CollectionSort; label: string; hint: str
 export const REFRESH_OPTIONS = localized<
   { value: CollectionSpec["refresh"]; label: string; hint: string }[]
 >(() => [
-  { value: "live", label: t("Live"), hint: t("Evaluated whenever Plex asks") },
+  { value: "live", label: t("Always up to date"), hint: t("Always up to date") },
   { value: "hourly", label: t("Hourly"), hint: t("Rebuilt every hour") },
   { value: "daily", label: t("Daily"), hint: t("Rebuilt overnight") },
   { value: "weekly", label: t("Weekly"), hint: t("Rebuilt once a week") },
@@ -798,7 +830,6 @@ export function blankSpec(mediaType: CollectionSpec["mediaType"] = "movie"): Col
     rotate: null,
     artwork: { mode: "auto" },
     browseInApps: true,
-    enabled: false,
   };
 }
 
@@ -831,9 +862,8 @@ export function previewableSpec(spec: CollectionSpec): CollectionSpec {
 export function specProblems(spec: CollectionSpec): string[] {
   const out: string[] = [];
   if (spec.releaseMode === "upcoming" || spec.releaseMode === "mixed") {
-    if (!spec.browseInApps) out.push(t("Upcoming collections must be browseable in apps."));
     if (spec.localOnly || spec.sources.length !== 1 || spec.sources[0]?.kind !== "catalog")
-      out.push(t("Upcoming titles require the whole catalogue source and remote TMDB discovery."));
+      out.push(t("Upcoming titles use Everything in your catalogue and online discovery."));
     if (
       !Number.isInteger(spec.lookaheadDays) ||
       (spec.lookaheadDays ?? 0) < 1 ||

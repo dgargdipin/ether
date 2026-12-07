@@ -138,8 +138,19 @@ type Source struct {
 	// Args are the source's arguments as written, templates intact.
 	Args map[string]any
 	Lazy bool
+	// Paging, when set, lets the renderer fetch further pages of a plugin
+	// source by re-running it with the cursor param.
+	Paging *Paging
 	// Deps are the page params and context names the arguments read.
 	Deps []string
+}
+
+// Paging names a plugin source's cursor param and the response keys that
+// hold its items and the next cursor.
+type Paging struct {
+	CursorParam string
+	ItemsKey    string
+	NextKey     string
 }
 
 // Options supply what a document may refer to.

@@ -31,6 +31,7 @@ const DefaultVAAPIDevice = "/dev/dri/renderD128"
 
 // features is what the ffmpeg build offers: encoders, hwaccels, filters.
 type features struct {
+	goos          string
 	decode        decodeCapabilities
 	qsvToneMap    qsvToneMapper
 	vaapiToneMap  func(vaapiToneKey) vaapiToneMethod
@@ -46,6 +47,7 @@ type features struct {
 	vppQSVTonemap bool
 	// Jellyfin patches the segment muxer's origin and first-entry duration.
 	jellyfinSegmentClock bool
+	inputThreadQueue     bool
 	// Optional startup-only inventory. Unknown lists deny distributed admission
 	// without changing standalone encoder behavior.
 	muxers, demuxers, decoders, bsfs, inputProtocols map[string]bool
@@ -193,6 +195,12 @@ func probeFeatures(ctx context.Context, r Runner, ffmpeg string, probeHardware b
 				f.overlayEOF[name] = filterHasOption(help, "eof_action") && filterHasOption(help, "repeatlast")
 			}
 		}
+	}
+	// Newer FFmpeg builds keep thread_queue_size for muxers only. Probe
+	// the input position, since finding the option in help is ambiguous.
+	if probeHardware {
+		_, queueErr := run("-loglevel", "error", "-thread_queue_size", "8", "-f", "lavfi", "-i", "nullsrc=s=16x16", "-frames:v", "1", "-f", "null", "-")
+		f.inputThreadQueue = queueErr == nil
 	}
 	probeDistributedFeatures(ctx, r, ffmpeg, &f)
 	return f, nil

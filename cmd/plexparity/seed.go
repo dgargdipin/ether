@@ -259,7 +259,9 @@ func seed(ctx context.Context, dir string) error {
 			return err
 		}
 	}
-	if _, err = engine.SavePage(ctx, core.RowPage{Key: core.PageHome, Mode: core.PagePersonalized, Picks: true, Length: core.PageLength{Rows: 16}}); err != nil {
+	page, _ := engine.Page(ctx, core.PageHome)
+	page.Length.Rows = 16
+	if _, err = engine.SavePage(ctx, page); err != nil {
 		return err
 	}
 	for _, u := range list {

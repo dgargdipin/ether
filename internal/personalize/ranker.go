@@ -3,6 +3,7 @@ package personalize
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"math"
 	"sort"
 	"strconv"
@@ -288,7 +289,7 @@ func (e *Engine) rankerLoop(ctx context.Context) {
 	}
 	for {
 		now := e.now().Round(0)
-		if now.Sub(lastPurge) > 24*time.Hour {
+		if !e.opts.ScheduleMaintenanceExternally && now.Sub(lastPurge) > 24*time.Hour {
 			lastPurge = now
 			if n, err := purgeServes(ctx, rs.db, now, rs.opts.Retention, rs.opts.MaxItems); err != nil {
 				e.log.Warn("personalize: serve log retention failed", "err", err)
@@ -301,7 +302,7 @@ func (e *Engine) rankerLoop(ctx context.Context) {
 		}
 		e.refreshRankerStats(ctx)
 		labels, err := countLabels(ctx, rs.db)
-		if err == nil {
+		if err == nil && !e.opts.ScheduleMaintenanceExternally {
 			rs.trainMu.Lock()
 			fresh := labels - rs.lastLabels
 			rs.trainMu.Unlock()
@@ -317,6 +318,41 @@ func (e *Engine) rankerLoop(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// Prune removes expired recommendation impressions and serve logs.
+func (e *Engine) Prune(ctx context.Context) (int64, error) {
+	now := e.now()
+	n, err := e.store.purge(ctx, now, e.opts.Retention)
+	if e.rk != nil && ctx.Err() == nil {
+		m, serveErr := purgeServes(ctx, e.rk.db, now, e.rk.opts.Retention, e.rk.opts.MaxItems)
+		return n + m, errors.Join(err, serveErr)
+	}
+	return n, err
+}
+
+// TrainScheduled trains if enough new outcomes are available. The app
+// supplies the maintenance window and the cancellation-on-playback policy.
+func (e *Engine) TrainScheduled(ctx context.Context) error {
+	rs := e.rk
+	if rs == nil {
+		return nil
+	}
+	labels, err := countLabels(ctx, rs.db)
+	if err != nil || labels < rankMinTrain {
+		return err
+	}
+	rs.trainMu.Lock()
+	fresh := labels - rs.lastLabels
+	rs.trainMu.Unlock()
+	if fresh <= 0 {
+		return nil
+	}
+	if m := rs.model.Load(); m != nil && e.now().Sub(m.TrainedAt) < rs.opts.TrainEvery && fresh < rs.opts.RetrainLabels {
+		return nil
+	}
+	_, err = e.TrainRanker(ctx)
+	return err
 }
 
 // quietToTrain reports whether training may start now: never while viewers

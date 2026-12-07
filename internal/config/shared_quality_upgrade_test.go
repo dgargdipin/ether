@@ -14,7 +14,7 @@ func TestAttachSharedUpgradesLegacyProfilesAndRetriesConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := store.Get()
+	legacy := store.Read()
 	legacy.Quality.Profiles = []core.QualityProfile{
 		{Name: "Shared", Import: &core.ProfileImport{Source: "trash", App: "radarr", Profile: "example"}},
 		{Name: "Already TV"},

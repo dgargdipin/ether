@@ -92,9 +92,10 @@ func TestPlayIdentityStableAcrossRefillProbeFailover(t *testing.T) {
 		}
 		return decodeWireMedia(t, stage, rec.Body)
 	}
+	decisionPath := "/video/:/transcode/universal/decision?path=" + urlEsc(path) + "&mediaIndex=1&partIndex=0&session=web267b&hasMDE=1&directPlay=1&directStream=1&protocol=dash"
 	decision := func(stage string) wireMedia {
 		t.Helper()
-		rec := f.get(t, "/video/:/transcode/universal/decision?path="+urlEsc(path)+"&mediaIndex=1&partIndex=0&session=web267b&hasMDE=1&directPlay=1&directStream=1&protocol=dash", web...)
+		rec := f.get(t, decisionPath, web...)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s: decision status %d %s", stage, rec.Code, rec.Body.String())
 		}
@@ -183,10 +184,16 @@ func TestPlayIdentityStableAcrossRefillProbeFailover(t *testing.T) {
 		for _, st := range during[1].Part[0].Stream {
 			held[st.ID] = st.StreamType
 		}
-		for _, src := range []struct {
+		type surfaceMedia struct {
 			name string
 			m    wireMedia
-		}{{"decision", decision(stage)}, {"sessions", sessionMedia(stage)}} {
+		}
+		var sources []surfaceMedia
+		if stage != "after failover" {
+			sources = append(sources, surfaceMedia{"decision", decision(stage)})
+		}
+		sources = append(sources, surfaceMedia{"sessions", sessionMedia(stage)})
+		for _, src := range sources {
 			if src.m.ID != played.ID || src.m.Part[0].ID != played.Part[0].ID {
 				t.Errorf("%s: %s names Media %d part %d, the client plays %d", stage, src.name, src.m.ID, src.m.Part[0].ID, played.ID)
 			}
@@ -245,6 +252,10 @@ func TestPlayIdentityStableAcrossRefillProbeFailover(t *testing.T) {
 	}
 	setSession("rel-failover", failover)
 	check("after failover")
+	reopened := f.get(t, decisionPath, web...)
+	if media := decodeWireMedia(t, "reopen after failover", reopened.Body); len(media) != 1 || media[0].ID != played.ID || media[0].Part[0].ID != played.Part[0].ID {
+		t.Fatalf("reopen changed the issued Media or Part: %+v", media)
+	}
 }
 
 // Issue #389: once a client has been issued a version list, no later

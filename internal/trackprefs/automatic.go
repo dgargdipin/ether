@@ -18,8 +18,11 @@ func (s *Service) AutomaticSubtitleRules(ctx context.Context, user int64, key co
 		return Rules{}, nil, nil, err
 	}
 	r = s.sharedLanguages(ctx, user, r)
+	if len(r.AudioLanguages) == 0 && s.options.ProfileLanguages != nil {
+		r.AudioLanguages = canonicalLanguages(s.options.ProfileLanguages(ctx, user, key))
+	}
 	server := s.serverLanguage()
-	understood := viewerLanguages(r.AudioLanguages, server)
+	understood := foreignOnlyLanguages(r, server)
 	r.SubtitleLanguages = subtitleOrder(r, server, original)
 	if found {
 		return r, understood, &choice, nil

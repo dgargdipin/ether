@@ -179,12 +179,14 @@ func InspectCall(call plugins.CallRecord) []ValidationHint {
 			lazyBlock, _ := st["ether"].(map[string]any)
 			lazyID, _ := lazyBlock["id"].(string)
 			lazy, _ := lazyBlock["lazy"].(bool)
-			if strings.TrimSpace(urlStr) == "" && strings.TrimSpace(infoHash) == "" && !(lazy && lazyID != "") {
+			// An owner-folder file stream names the file inside a granted folder.
+			filePath, _ := lazyBlock["file"].(string)
+			if strings.TrimSpace(urlStr) == "" && strings.TrimSpace(infoHash) == "" && !(lazy && lazyID != "") && strings.TrimSpace(filePath) == "" {
 				add(
 					"error",
 					fmt.Sprintf("streams[%d].url", i),
 					fmt.Sprintf("Stream %d is missing a url, an infoHash or a lazy id.", i+1),
-					"Provide a direct HTTPS url, an infoHash, or ether: { id, lazy: true } with an /ether/open/{id} route.",
+					"Provide a direct HTTPS url, an infoHash, ether: { id, lazy: true } with an /ether/open/{id} route, or ether: { file } inside an owner-granted folder.",
 				)
 			}
 			title, _ := st["title"].(string)

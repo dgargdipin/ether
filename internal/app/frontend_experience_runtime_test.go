@@ -27,9 +27,9 @@ import (
 func TestAppHomeDesignerLayoutUsesRealEngineAndStableSidecars(t *testing.T) {
 	a := setupTestApp(t, true)
 	ctx := context.Background()
-	_, err := a.personalize.SavePage(ctx, core.RowPage{Key: core.PageHome, Mode: core.PagePersonalized, Picks: true, Rows: []core.Row{
+	_, err := a.personalize.SavePage(ctx, core.RowPage{Key: core.PageHome, Rows: []core.Row{
 		{Source: core.RowSource{Kind: "continue-watching"}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: core.Audience{Mode: core.AudienceEveryone}}},
-		{Source: core.RowSource{Kind: "trending"}, Placement: core.RowPlacement{Mode: core.PlacementShow, Audience: core.Audience{Mode: core.AudienceEveryone}}},
+		{Source: core.RowSource{Kind: "trending"}, Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: core.Audience{Mode: core.AudienceEveryone}}},
 	}})
 	if err != nil {
 		t.Fatal(err)

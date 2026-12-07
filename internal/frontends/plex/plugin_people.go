@@ -42,6 +42,17 @@ func (s *Server) pluginKindSections(u *frontend.User, sectionID int) []Section {
 	return out
 }
 
+func (s *Server) pluginSearchSections(ctx context.Context, user *frontend.User, sectionID int) []Section {
+	sections := s.pluginKindSections(user, sectionID)
+	policy, ok := s.exp().(frontend.GlobalSearchPolicy)
+	if sectionID > 0 || !ok {
+		return sections
+	}
+	return slices.DeleteFunc(sections, func(section Section) bool {
+		return !policy.PluginInGlobalSearch(ctx, section.PluginID)
+	})
+}
+
 // searchPluginTitles queries visible plugin libraries through Experience,
 // returning both direct title/field hits and all titles of matched cast
 // with title-first SearchScore values.
@@ -50,7 +61,7 @@ func (s *Server) searchPluginTitles(ctx context.Context, pr *Request, query stri
 	if query == "" || s.exp() == nil || pr == nil {
 		return nil
 	}
-	secs := s.pluginKindSections(pr.User, sectionID)
+	secs := s.pluginSearchSections(ctx, pr.User, sectionID)
 	if len(secs) == 0 {
 		return nil
 	}
@@ -177,7 +188,7 @@ func (s *Server) searchPluginPeople(ctx context.Context, pr *Request, query stri
 	if s.exp() == nil || pr == nil || strings.TrimSpace(query) == "" {
 		return out
 	}
-	secs := s.pluginKindSections(pr.User, sectionID)
+	secs := s.pluginSearchSections(ctx, pr.User, sectionID)
 	if len(secs) == 0 {
 		return out
 	}
@@ -188,11 +199,15 @@ func (s *Server) searchPluginPeople(ctx context.Context, pr *Request, query stri
 	if limit <= 0 {
 		limit = 10
 	}
-	people, err := reader.People(ctx, pr.User, plexDevice(pr), frontend.PeopleQuery{
+	peopleQuery := frontend.PeopleQuery{
 		Query:             query,
 		Limit:             max(limit*2, 20),
 		PluginResultsOnly: true,
-	})
+	}
+	if sectionID > 0 {
+		peopleQuery.ViewID = strconv.FormatInt(int64(secs[0].LibraryID), 10)
+	}
+	people, err := reader.People(ctx, pr.User, plexDevice(pr), peopleQuery)
 	if err != nil || len(people) == 0 {
 		return out
 	}

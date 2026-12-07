@@ -101,7 +101,11 @@ ORDER BY
 	i.item_ref ASC
 LIMIT ?`
 	qArgs := append(append([]any(nil), args...), exactTitle, exactSort, prefixTitle, prefixSort, exactTitle, exactSort, prefixTitle, prefixSort, limit+1)
-	items, err := s.queryItems(ctx, querySQL, qArgs, true)
+	var titleMatch string
+	if len(tokens) > 1 {
+		titleMatch = "title : (" + matchExpr + ")"
+	}
+	items, err := s.searchItemWindow(ctx, querySQL, qArgs, 0, titleMatch, limit)
 	if err != nil {
 		return BrowsePage{}, err
 	}

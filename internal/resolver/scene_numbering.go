@@ -8,6 +8,7 @@ import (
 )
 
 func applyReleaseNumbering(req core.SearchRequest, numbering core.ReleaseNumbering) core.SearchRequest {
+	req.DisableSeasonSplits = req.DisableSeasonSplits || numbering.Explicit || numbering.CanonicalOnly
 	candidate := req
 	candidate.AltSeason, candidate.AltEpisode = 0, 0
 	candidate.ReleaseAliases = numbering.Aliases
@@ -25,7 +26,9 @@ func (s *Service) numberedRequest(ctx context.Context, req core.SearchRequest, c
 	if s.episodeNumbering == nil || req.Type != core.TypeEpisode || req.EpisodeSource == core.MetadataTVDB || req.IDs.TMDB <= 0 {
 		return req
 	}
-	if numbering, err := s.episodeNumbering(ctx, req, cachedOnly); err == nil {
+	numbering, err := s.episodeNumbering(ctx, req, cachedOnly)
+	req.DisableSeasonSplits = req.DisableSeasonSplits || numbering.Explicit || numbering.CanonicalOnly
+	if err == nil {
 		req = applyReleaseNumbering(req, numbering)
 	}
 	return req
@@ -41,6 +44,7 @@ func (s *Service) explicitNumberedRequest(ctx context.Context, req core.SearchRe
 		return req
 	}
 	numbering, err := s.episodeNumbering(ctx, req, true)
+	req.DisableSeasonSplits = req.DisableSeasonSplits || numbering.Explicit || numbering.CanonicalOnly
 	if err != nil || !numbering.Explicit {
 		return req
 	}
@@ -64,6 +68,10 @@ func (s *Service) explicitNumberedRequest(ctx context.Context, req core.SearchRe
 func (s *Service) searchWithNumbering(ctx context.Context, req *core.SearchRequest, fresh bool) ([]core.Release, bool, error) {
 	ctx, gather, owner := core.WithSearchGather(ctx)
 	results, cached, err := s.searchNumbered(ctx, req, fresh)
+	if err == nil {
+		// Inside the gather: the later-season queries are part of this search.
+		results = s.addSeasonSplit(ctx, *req, results)
+	}
 	if owner && err == nil {
 		s.finishSearch(ctx, *req, results, gather)
 	}

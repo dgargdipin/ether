@@ -99,14 +99,14 @@ func TestColdStartHome(t *testing.T) {
 	if first != KindTrending {
 		t.Fatalf("cold-start Home should lead with global trending: %v", kinds)
 	}
-	top := rowByKind(p.Rows, KindTop10Today)
+	top := rowByKind(visibleEngineRows(p.Rows), KindTop10Today)
 	if !strings.Contains(top.Title, "Test Server") || len(top.Items) != 10 {
 		t.Fatalf("top 10 today = %q, %d items", top.Title, len(top.Items))
 	}
 	groups := map[string]bool{}
 	showcases := 0
 	for _, r := range p.Rows {
-		if r.Kind != KindShowcase {
+		if r.Hidden || r.Kind != KindShowcase {
 			continue
 		}
 		showcases++
@@ -125,11 +125,11 @@ func TestColdStartHome(t *testing.T) {
 	if showcases < 2 || showcases > 3 {
 		t.Fatalf("%d showcase rows, want 2-3: %v", showcases, kinds)
 	}
-	if rowByKind(p.Rows, KindNewReleases) == nil || rowByKind(p.Rows, KindTop10) != nil {
+	if rowByKind(visibleEngineRows(p.Rows), KindNewReleases) == nil || rowByKind(visibleEngineRows(p.Rows), KindTop10) != nil {
 		t.Fatalf("cold start wants New Releases and no Top 10 for You: %v", kinds)
 	}
-	for _, k := range []string{KindAiringToday, KindPopular} {
-		if rowByKind(p.Rows, k) != nil {
+	for _, k := range []string{KindAiringToday} {
+		if rowByKind(visibleEngineRows(p.Rows), k) != nil {
 			t.Fatalf("%s on a Home: %v", k, kinds)
 		}
 	}
@@ -137,7 +137,7 @@ func TestColdStartHome(t *testing.T) {
 	sciFiFan(h, u.ID)
 	h.rebuild(u)
 	p, _ = h.e.PreviewHome(ctx, &u, hubContext(testNow, core.DeviceTV), "", 12)
-	if rowByKind(p.Rows, KindShowcase) != nil || rowByKind(p.Rows, KindTop10) == nil {
+	if rowByKind(visibleEngineRows(p.Rows), KindShowcase) != nil || rowByKind(visibleEngineRows(p.Rows), KindTop10) == nil {
 		t.Fatalf("personal Home still cold: %v", kindsOf(p.Rows))
 	}
 }

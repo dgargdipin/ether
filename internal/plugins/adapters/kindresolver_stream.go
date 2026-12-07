@@ -354,6 +354,33 @@ func (r *KindResolver) validateIndexerSearchQuery(ctx context.Context, q core.So
 	return query, category, nil
 }
 
+// folderFileRefs mints the opaque hand-back reference for each
+// owner-folder file release (aligned with rels, "" when a reference
+// could not be stored). The path from the release GUID stays inside
+// Ether: only the reference reaches a candidate.
+func (r *KindResolver) folderFileRefs(ctx context.Context, rels []core.Release) []string {
+	refs := make([]string, len(rels))
+	if r.pluginNZBs == nil {
+		return refs
+	}
+	byPlugin := map[string][]int{}
+	for i := range rels {
+		if plugin, kind, _, ok := directStream(rels[i].GUID); ok && kind == "file" {
+			byPlugin[plugin] = append(byPlugin[plugin], i)
+		}
+	}
+	for plugin, at := range byPlugin {
+		files := make([]string, len(at))
+		for j, i := range at {
+			_, _, files[j], _ = directStream(rels[i].GUID)
+		}
+		for j, ref := range r.pluginNZBs.PluginFolderFileReferences(ctx, plugin, files) {
+			refs[at[j]] = ref
+		}
+	}
+	return refs
+}
+
 func (r *KindResolver) scoreIndexerReleases(ctx context.Context, query, profile string, rels []core.Release) ([]core.SourceCandidate, error) {
 	if len(rels) == 0 {
 		return []core.SourceCandidate{}, nil
@@ -369,6 +396,7 @@ func (r *KindResolver) scoreIndexerReleases(ctx context.Context, query, profile 
 	if r.pluginNZBs != nil {
 		nzbRefs, torrentRefs = r.pluginNZBs.PluginReleaseReferences(ctx, rels)
 	}
+	fileRefs := r.folderFileRefs(ctx, rels)
 	knownLookup, hasKnownLookup := r.debrid.(debridKnownCachedByBackend)
 	for i := range scored {
 		if r.pluginNZBs != nil {
@@ -381,6 +409,11 @@ func (r *KindResolver) scoreIndexerReleases(ctx context.Context, query, profile 
 			// A plugin source's category answer: no link of its own, the
 			// plugin lists and opens it (#792).
 			scored[i].PluginRelease = &core.PluginReleaseRef{Plugin: plugin, ID: ref}
+		} else if ok && kind == "file" && fileRefs[i] != "" {
+			// An owner-folder file answer: the candidate carries an
+			// opaque Ether reference, never the path; Ether lists and
+			// opens the one file, rechecking the grant each time (#1131).
+			scored[i].PluginRelease = &core.PluginReleaseRef{Plugin: plugin, ID: core.PluginFileRefPrefix + fileRefs[i]}
 		}
 		if fc := rels[i].KnownFileCount(); fc > scored[i].FileCount {
 			scored[i].FileCount = fc
@@ -554,9 +587,10 @@ func (r *KindResolver) startStreamingIndexerSearch(ctx context.Context, pluginID
 
 	if active > 0 {
 		searchReq := core.SearchRequest{
-			Title:    query,
-			Category: category,
-			Lookup:   q.Lookup,
+			Title:       query,
+			Category:    category,
+			CategoryKey: q.CategoryKey,
+			Lookup:      q.Lookup,
 		}
 		onArrived := func(batch []core.Release) {
 			if len(batch) == 0 {

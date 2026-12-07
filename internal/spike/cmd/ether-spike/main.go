@@ -65,7 +65,7 @@ func run() error {
 	if *token != "" {
 		opts.Tokens = []string{*token}
 	}
-	lib, err := spike.New(ctx, store.Get, opts)
+	lib, err := spike.New(ctx, store.Read, opts)
 	if err != nil {
 		return err
 	}

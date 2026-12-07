@@ -57,7 +57,7 @@ func TestDebridSecretsRedactedAndPreserved(t *testing.T) {
 		t.Fatalf("validation: %d %s", rec.Code, rec.Body)
 	}
 	errs := admin.ValidateConfig(func() config.Config {
-		c := store.Get()
+		c := store.Clone()
 		c.Indexers[0].Protocol = "ftp"
 		return c
 	}())

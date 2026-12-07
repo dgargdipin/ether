@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -257,3 +258,35 @@ func (s *Service) ConsoleCount(ctx context.Context, f core.Filter) (int, bool, e
 	}
 	return 0, false, nil
 }
+
+// OriginCountryValues returns the catalogue spellings of an origin code.
+// The mirror can contain both ISO codes and production country names.
+func OriginCountryValues(code string) []string {
+	region, err := language.ParseRegion(code)
+	if err != nil {
+		return nil
+	}
+	values := []string{region.String()}
+	if name := display.English.Regions().Name(region); name != "" {
+		values = append(values, name)
+	}
+	if name := countryNames[region.String()]; name != "" && !slices.Contains(values, name) {
+		values = append(values, name)
+	}
+	return values
+}
+
+// Country rules accept either spelling even when the catalogue stores a mix
+// of country codes and names for the same place.
+var countryCodesByName = func() map[string]string {
+	codes := make(map[string]string)
+	for _, region := range language.Supported.Regions() {
+		if name := display.English.Regions().Name(region); region.IsCountry() && name != "" {
+			codes[strings.ToUpper(name)] = region.String()
+		}
+	}
+	for code, name := range countryNames {
+		codes[strings.ToUpper(name)] = code
+	}
+	return codes
+}()

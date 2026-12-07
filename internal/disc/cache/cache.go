@@ -29,18 +29,21 @@ const (
 )
 
 // Store is a process-safe, bounded on-disk cache. Entries are individually
-// atomic and their mtimes form the LRU, so it survives an unclean restart.
+// atomic. The access sequence orders entries used by this Store, and mtimes
+// provide a fallback for entries left over after a restart.
 type Store struct {
 	dir      string
 	maxBytes int64
 	mu       sync.Mutex
+	sequence uint64
+	lastUsed map[string]uint64
 }
 
 func New(dir string, maxBytes int64) *Store {
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxBytes
 	}
-	return &Store{dir: dir, maxBytes: maxBytes}
+	return &Store{dir: dir, maxBytes: maxBytes, lastUsed: make(map[string]uint64)}
 }
 
 func releaseKey(release string) string {
@@ -68,8 +71,10 @@ func (s *Store) Get(release, kind, name string) ([]byte, bool) {
 	if !ok {
 		// Close before removing: Windows refuses to delete an open file.
 		_ = os.Remove(p)
+		delete(s.lastUsed, p)
 		return nil, false
 	}
+	s.recordUseLocked(p)
 	now := time.Now()
 	_ = os.Chtimes(p, now, now)
 	return b, true
@@ -113,8 +118,12 @@ func (s *Store) Delete(release, kind, name string) error {
 	if s == nil || s.dir == "" || release == "" {
 		return nil
 	}
-	err := os.Remove(s.path(release, kind, name))
-	if errors.Is(err, fs.ErrNotExist) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.path(release, kind, name)
+	err := os.Remove(p)
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		delete(s.lastUsed, p)
 		return nil
 	}
 	return err
@@ -146,15 +155,33 @@ func (s *Store) Put(release, kind, name string, data []byte) error {
 		err = os.Rename(tmpName, p)
 	}
 	if err == nil {
+		s.recordUseLocked(p)
 		s.pruneLocked()
 	}
 	return err
 }
 
+func (s *Store) recordUseLocked(path string) {
+	s.sequence++
+	s.lastUsed[path] = s.sequence
+}
+
 type entry struct {
-	path string
-	size int64
-	at   time.Time
+	path     string
+	size     int64
+	at       time.Time
+	sequence uint64
+}
+
+func (e entry) olderThan(other entry) bool {
+	// Entries with no sequence have not been used since this Store opened.
+	if e.sequence != other.sequence {
+		return e.sequence < other.sequence
+	}
+	if order := e.at.Compare(other.at); order != 0 {
+		return order < 0
+	}
+	return e.path < other.path
 }
 
 func (s *Store) pruneLocked() {
@@ -167,19 +194,21 @@ func (s *Store) pruneLocked() {
 		info, err := d.Info()
 		if err == nil {
 			total += info.Size()
-			entries = append(entries, entry{path: path, size: info.Size(), at: info.ModTime()})
+			entries = append(entries, entry{path: path, size: info.Size(), at: info.ModTime(), sequence: s.lastUsed[path]})
 		}
 		return nil
 	})
 	for total > s.maxBytes && len(entries) > 0 {
 		oldest := 0
 		for i := 1; i < len(entries); i++ {
-			if entries[i].at.Before(entries[oldest].at) {
+			if entries[i].olderThan(entries[oldest]) {
 				oldest = i
 			}
 		}
-		if os.Remove(entries[oldest].path) == nil {
-			total -= entries[oldest].size
+		victim := entries[oldest]
+		if err := os.Remove(victim.path); err == nil || errors.Is(err, fs.ErrNotExist) {
+			delete(s.lastUsed, victim.path)
+			total -= victim.size
 		}
 		entries = append(entries[:oldest], entries[oldest+1:]...)
 	}

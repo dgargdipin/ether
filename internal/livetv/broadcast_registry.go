@@ -14,25 +14,31 @@ import (
 // A registry is node-local. Personal channels include viewerID in their key;
 // ordinary channels use zero, so all viewers share the same input clock.
 type broadcastKey struct {
-	channelID string
-	viewerID  int64
+	channelID  string
+	viewerID   int64
+	recoveryID string
 }
 type broadcastRegistry struct {
-	mu        sync.Mutex
-	outputs   map[broadcastKey]*broadcast
-	retiring  map[*broadcast]broadcastKey
-	closed    bool
-	yielding  atomic.Int32
-	onAcquire func()
+	mu             sync.Mutex
+	outputs        map[broadcastKey]*broadcast
+	retiring       map[*broadcast]broadcastKey
+	closed         bool
+	yielding       atomic.Int32
+	onAcquire      func()
+	reclaimViewers func(string) bool
 }
 type broadcastLease struct {
-	mu        sync.Mutex
-	closed    bool
-	height    int
-	registry  *broadcastRegistry
-	broadcast *broadcast
-	rendition string
-	once      sync.Once
+	mu                sync.Mutex
+	closed            bool
+	height            int
+	registry          *broadcastRegistry
+	broadcast         *broadcast
+	rendition         string
+	once              sync.Once
+	attached          *broadcastRendition
+	joined            bool
+	reusedRendition   bool
+	discardWhenUnused bool
 }
 
 func (r *broadcastRegistry) hasActive() bool {
@@ -90,6 +96,19 @@ func (r *broadcastRegistry) watchedChannelIDs() map[string]bool {
 }
 
 func (r *broadcastRegistry) acquire(ctx context.Context, key broadcastKey, id string, decision core.Decision, create func() (*broadcast, error), caps ...core.ClientCaps) (*broadcastLease, error) {
+	lease, err := r.acquireOutput(ctx, key, id, decision, create, caps...)
+	if errors.Is(err, errBroadcastRetired) && ctx.Err() == nil {
+		lease, err = r.acquireOutput(ctx, key, id, decision, create, caps...)
+	}
+	if errors.Is(err, errBroadcastRetired) {
+		err = core.ErrNotFound
+	}
+	return lease, err
+}
+
+var errBroadcastRetired = errors.New("broadcast retired during attachment")
+
+func (r *broadcastRegistry) acquireOutput(ctx context.Context, key broadcastKey, id string, decision core.Decision, create func() (*broadcast, error), caps ...core.ClientCaps) (*broadcastLease, error) {
 	// Provider admission and stream-limit handling yield idle outputs only
 	// when capacity is needed. A new rendition alone must not evict warm TV.
 	r.mu.Lock()
@@ -103,7 +122,7 @@ func (r *broadcastRegistry) acquire(ctx context.Context, key broadcastKey, id st
 	b := r.outputs[key]
 	if b != nil {
 		b.mu.Lock()
-		closed := b.closed
+		closed := b.closed || (b.ctx != nil && b.ctx.Err() != nil)
 		b.mu.Unlock()
 		if closed {
 			delete(r.outputs, key)
@@ -130,9 +149,12 @@ func (r *broadcastRegistry) acquire(ctx context.Context, key broadcastKey, id st
 	if onAcquire != nil {
 		onAcquire()
 	}
-	_, err := b.addRendition(ctx, id, decision, caps...)
-	if err != nil && errors.Is(err, transcode.ErrTooManyTranscodes) && r.yieldIdleForCapacity(ctx, b) {
-		_, err = b.addRendition(ctx, id, decision, caps...)
+	rendition, reused, err := b.attachRendition(ctx, id, decision, caps...)
+	if errors.Is(err, transcode.ErrTooManyTranscodes) && ctx.Err() == nil {
+		reclaimed := r.reclaimViewers != nil && r.reclaimViewers("")
+		if r.yieldIdleForCapacity(ctx, b) || reclaimed {
+			rendition, reused, err = b.attachRendition(ctx, id, decision, caps...)
+		}
 	}
 	b.mu.Lock()
 	if b.attaching > 0 {
@@ -143,12 +165,22 @@ func (r *broadcastRegistry) acquire(ctx context.Context, key broadcastKey, id st
 		if !running || b.providerBacked {
 			r.discardCold(b)
 		}
+		if running && errors.Is(err, core.ErrNotFound) {
+			return nil, errBroadcastRetired
+		}
 		return nil, err
 	}
 	b.logger.Debug("broadcast viewer attached", "running", running, "rendition", id)
-	return &broadcastLease{registry: r, broadcast: b, rendition: id, height: decision.MaxHeight}, nil
+	return &broadcastLease{
+		registry: r, broadcast: b, rendition: id, height: decision.MaxHeight,
+		attached: rendition, joined: running, reusedRendition: reused, discardWhenUnused: key.recoveryID != "",
+	}, nil
 }
 func (l *broadcastLease) output() (transcode.SegmentIndex, error) {
+	return l.renditionOutput(true)
+}
+
+func (l *broadcastLease) renditionOutput(allowFallback bool) (transcode.SegmentIndex, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
@@ -157,11 +189,14 @@ func (l *broadcastLease) output() (transcode.SegmentIndex, error) {
 	b := l.broadcast
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed {
+	if b.closed || b.ctx != nil && b.ctx.Err() != nil {
 		return nil, core.ErrNotFound
 	}
-	if r := b.renditions[l.rendition]; r != nil {
+	if r := b.renditions[l.rendition]; r != nil && (l.attached == nil || l.attached == r) {
 		return r.encoder.Segments(), nil
+	}
+	if !allowFallback {
+		return nil, core.ErrNotAvailable
 	}
 	var fallback *broadcastRendition
 	for _, r := range b.renditions {
@@ -177,6 +212,7 @@ func (l *broadcastLease) output() (transcode.SegmentIndex, error) {
 	}
 	fallback.viewers++
 	l.rendition = fallback.id
+	l.attached = fallback
 	return fallback.encoder.Segments(), nil
 }
 func (l *broadcastLease) close() {
@@ -184,9 +220,9 @@ func (l *broadcastLease) close() {
 		l.once.Do(func() {
 			l.mu.Lock()
 			l.closed = true
-			l.broadcast.releaseRendition(l.rendition)
+			l.broadcast.releaseRendition(l.rendition, l.attached)
 			l.mu.Unlock()
-			if l.broadcast.providerBacked {
+			if l.registry != nil && (l.broadcast.providerBacked || l.discardWhenUnused) {
 				l.registry.discardCold(l.broadcast)
 			}
 		})
@@ -323,7 +359,7 @@ func (r *broadcastRegistry) yieldIdleForCapacity(ctx context.Context, except *br
 			b.cancel()
 			delete(r.outputs, key)
 			idle = append(idle, b)
-		} else if !b.closed && b.hasIdleRenditionLocked() {
+		} else if !b.closed && b.attaching == 0 && b.hasIdleRenditionLocked() {
 			active = append(active, b)
 		}
 		b.mu.Unlock()

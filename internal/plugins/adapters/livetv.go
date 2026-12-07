@@ -151,7 +151,7 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 	}
 	if resp.Status >= 400 {
 		reason := fmt.Sprintf("/ether/channels.json returned HTTP %d", resp.Status)
-		k.mgr.RecordFailure(ctx, k.pluginID, reason)
+		k.mgr.RecordResponseFailure(ctx, k.pluginID, resp, reason)
 		return livetv.Fetched{}, fmt.Errorf("plugin %s: %s", k.pluginID, reason)
 	}
 	rawChannels, err := decodeChannelsPayload(resp.Body)
@@ -342,7 +342,7 @@ func (k *channelSourceKind) fetchChannelGuide(ctx context.Context, rawChID strin
 	}
 	if resp.Status >= 400 {
 		reason := fmt.Sprintf("%s returned HTTP %d", path, resp.Status)
-		k.mgr.RecordFailure(ctx, k.pluginID, reason)
+		k.mgr.RecordResponseFailure(ctx, k.pluginID, resp, reason)
 		return nil, fmt.Errorf("plugin %s: %s", k.pluginID, reason)
 	}
 	progs, err := decodeGuidePayload(resp.Body)
@@ -398,7 +398,7 @@ func (b *Bridge) openPluginStream(ctx context.Context, c livetv.Channel, src liv
 		}
 		if resp.Status >= 400 {
 			reason := fmt.Sprintf("%s returned HTTP %d", p, resp.Status)
-			b.mgr.RecordFailure(openCtx, pluginID, reason)
+			b.mgr.RecordResponseFailure(openCtx, pluginID, resp, reason)
 			return "", nil, core.ErrNotAvailable
 		}
 		resolvedURL, hdr, ok := decodeOpenedStream(resp.Body)

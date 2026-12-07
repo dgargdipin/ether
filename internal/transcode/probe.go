@@ -50,7 +50,7 @@ func httpInputArgs(input string, reconnect bool) []string {
 }
 
 func probeArgsMode(input string, a probeAttempt, live bool) []string {
-	args := []string{"-hide_banner", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", "-show_data",
+	args := []string{"-hide_banner", "-v", "level+warning", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters", "-show_data",
 		"-probesize", strconv.FormatInt(a.probesize, 10),
 		"-analyzeduration", strconv.FormatInt(a.analyzeDuration.Microseconds(), 10),
 	}
@@ -85,10 +85,11 @@ func probeMode(ctx context.Context, r Runner, ffprobe, input string, live bool) 
 			lastErr = err
 			continue
 		}
-		// Preserve an observed duration if a subsequent pass finds more
-		// stream details but omits that same source's container duration.
+		// Preserve the prior duration and its provenance if a subsequent
+		// pass finds more stream details but omits the duration.
 		if info.Duration <= 0 && best != nil && best.Duration > 0 {
 			info.Duration = best.Duration
+			info.DurationEstimated = best.DurationEstimated
 		}
 		best = info
 		if probeCompleteMode(info, live) {
@@ -115,9 +116,38 @@ func probeOnceMode(ctx context.Context, r Runner, ffprobe, input string, a probe
 		return nil, ctx.Err()
 	}
 	if err != nil {
-		return nil, fmt.Errorf("transcode: ffprobe: %w: %s", err, tail(stderr.String(), 400))
+		return nil, fmt.Errorf("transcode: ffprobe: %w: %s", err, probeErrorTail(stderr.String()))
 	}
-	return ParseProbe(stdout.Bytes())
+	// ffprobe puts libavformat's bitrate estimate in format.duration, the
+	// same field it uses for a duration read from the media. The warning is
+	// the only indication in this output that the value came from bitrate.
+	info, err := ParseProbe(stdout.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	info.DurationEstimated = info.Duration > 0 && bytes.Contains(stderr.Bytes(), []byte("Estimating duration from bitrate, this may be inaccurate"))
+	return info, nil
+}
+
+// Keep probe failures at error severity even though probing also reads warnings
+// for duration provenance. FFmpeg prints the level after any context prefix.
+func probeErrorTail(log string) string {
+	var errors strings.Builder
+	for line := range strings.SplitSeq(log, "\n") {
+		prefix := ""
+		if label, rest, ok := strings.Cut(line, "] "); ok && strings.HasPrefix(label, "[") && strings.Contains(label, " @ ") {
+			prefix, line = label+"] ", rest
+		}
+		level, message, _ := strings.Cut(line, "] ")
+		switch level {
+		case "[warning":
+			continue
+		case "[error", "[fatal", "[panic":
+			line = message
+		}
+		errors.WriteString(prefix + line + "\n")
+	}
+	return tail(errors.String(), 400)
 }
 
 func probeCompleteMode(m *core.MediaInfo, live bool) bool {
@@ -195,6 +225,10 @@ type ffprobeStream struct {
 	Disposition    map[string]int    `json:"disposition"`
 	Tags           map[string]string `json:"tags"`
 	SideDataList   []map[string]any  `json:"side_data_list"`
+
+	StereoMode       string          `json:"stereo_mode"`
+	ViewIDsAvailable json.RawMessage `json:"view_ids_available"`
+	ViewID           json.RawMessage `json:"view_id"`
 }
 
 type ffprobeFormat struct {
@@ -339,6 +373,7 @@ func mapStream(s ffprobeStream) (core.StreamInfo, bool) {
 	}
 	switch s.CodecType {
 	case "video":
+		si.Stereo3D = stereoProbe(s)
 		si.Width, si.Height = s.Width, s.Height
 		si.ChromaLocation = probedColour(s.ChromaLocation)
 		si.CodedWidth, si.CodedHeight = s.CodedWidth, s.CodedHeight

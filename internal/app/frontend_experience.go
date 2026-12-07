@@ -27,7 +27,11 @@ import (
 type experienceSituationKey struct{}
 
 func situationFor(req frontend.RowRequest) core.HomeSituation {
-	h := core.NewHubContext(time.Now().Local(), req.Device.Product, req.Device.Platform, req.Device.DeviceName)
+	return situationAt(req, time.Now())
+}
+
+func situationAt(req frontend.RowRequest, at time.Time) core.HomeSituation {
+	h := core.NewHubContext(at.Local(), req.Device.Product, req.Device.Platform, req.Device.DeviceName)
 	h.ClientID = req.Device.ID
 	h.SectionID, _ = strconv.Atoi(req.ViewID)
 	return core.HomeSituation{Device: h.Device, Daypart: h.Daypart, Weekend: h.Weekend, Now: h.Now, LibraryID: h.SectionID, Product: h.Product, Platform: h.Platform, ClientID: h.ClientID, SessionID: h.SessionID}
@@ -397,7 +401,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			out = append(out, frontend.NotInterestedEntry{Key: entry.Key, AddedAt: entry.AddedAt})
 		}
 		return out, nil
-	}, ByExternalID: a.catalog.ByExternalID, ResolveEpisode: a.catalog.ResolveEpisode, KeysByProviderID: a.catalog.KeysByProviderID, Active: a.users.PolicyUser, Libraries: libs, LiveLibraries: liveLibraries, Visibility: vis, State: a.state, Rows: rows, DeliveredRows: deliveredRows, Protocol: protocol, Browse: a.catalog.Browse, PageExclusions: newLibraryPageExclusionsFor(a, stepAside), ViewerRules: a.catalog.ViewerRulesJudge, FacetFilter: a.catalog.FacetFilter, FacetPage: a.catalog.FacetPage, StudioByFacetID: a.catalog.StudioByFacetID, HasNamedFacet: a.catalog.HasNamedFacet, PersonByFacetID: a.catalog.PersonByFacetID, CountWatched: a.catalog.CountWatched, WatchedTitles: a.catalog.WatchedTitles, CountBrowsable: a.catalog.CountBrowsable, CreditItems: a.catalog.CachedCreditItems, PeopleIndex: a.peopleIndex, PersonCredits: a.catalog.PersonCreditKeys, PersonCreditsMany: a.catalog.PersonCreditsMany, RankingDetails: a.catalog.RankingDetails, PersonMetadata: a.catalog.PersonMetadata, LibraryMembers: a.libraryRecommendationMembers, PersonCreditForms: a.catalog.PersonCreditForms, PersonFormKeys: a.catalog.PersonFormKeys, AiredEpisodes: a.catalog.CachedAiredEpisodes, AiredEpisodesMany: a.catalog.CachedAiredEpisodesMany, AiredEpisodeTallies: airedEpisodeTallies, EpisodesSettledBefore: func(ctx context.Context) time.Time {
+	}, ByExternalID: a.catalog.ByExternalID, ResolveEpisode: a.catalog.ResolveEpisode, KeysByProviderID: a.catalog.KeysByProviderID, Active: a.users.PolicyUser, Libraries: libs, LiveLibraries: liveLibraries, Visibility: vis, State: a.state, Rows: rows, DeliveredRows: deliveredRows, Protocol: protocol, Browse: a.catalog.Browse, MatchTitleKeys: a.catalog.MatchTitleKeys, PageExclusions: newLibraryPageExclusionsFor(a, stepAside), ViewerRules: a.catalog.ViewerRulesJudge, FacetFilter: a.catalog.FacetFilter, FacetPage: a.catalog.FacetPage, StudioByFacetID: a.catalog.StudioByFacetID, HasNamedFacet: a.catalog.HasNamedFacet, PersonByFacetID: a.catalog.PersonByFacetID, CountWatched: a.catalog.CountWatched, WatchedTitles: a.catalog.WatchedTitles, CountBrowsable: a.catalog.CountBrowsable, CreditItems: a.catalog.CachedCreditItems, PeopleIndex: a.peopleIndex, LibraryPeopleIndex: a.catalog.MatchLibraryPeople, PersonCredits: a.catalog.PersonCreditKeys, PersonCreditsMany: a.catalog.PersonCreditsMany, RankingDetails: a.catalog.RankingDetails, PersonMetadata: a.catalog.PersonMetadata, LibraryMembers: a.libraryRecommendationMembers, PersonCreditForms: a.catalog.PersonCreditForms, PersonFormKeys: a.catalog.PersonFormKeys, AiredEpisodes: a.catalog.CachedAiredEpisodes, AiredEpisodesMany: a.catalog.CachedAiredEpisodesMany, AiredEpisodeTallies: airedEpisodeTallies, EpisodesSettledBefore: func(ctx context.Context) time.Time {
 		if a.availability == nil {
 			return time.Time{}
 		}
@@ -820,10 +824,10 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				revision.Viewer += "." + strconv.FormatUint(pending, 36)
 				revision.Listing += "." + strconv.FormatUint(pending, 36)
 			}
-			if err == nil && protocol == "vela" && a.availability != nil {
-				availability := a.availability.HomeRowsRevision(ctx)
-				revision.Viewer += "." + availability
-				revision.Listing += "." + availability
+			if err == nil && protocol == "vela" {
+				rows := a.velaHomeRowsRevision(ctx, u)
+				revision.Viewer += "." + rows + "." + a.personalize.VelaListingRevision(u.ID, time.Now())
+				revision.Listing += "." + rows
 			}
 			return revision, err
 		}
@@ -850,7 +854,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	if a.cfg != nil {
 		detail.enabled = func() bool { return a.cfg.Read().Personalize.MicroReasons }
 	}
-	scoped = &surfaceExperience{Service: service, receipts: receipts, protocol: protocol, artwork: artworkSource, pluginLibs: deps.PluginLibraries, active: a.users.ActiveUser, rowViews: rowViews, revealDetail: func(viewer *core.Viewer, device core.Device, key core.RatingKey) {
+	scoped = &surfaceExperience{background: &a.background, Service: service, receipts: receipts, protocol: protocol, artwork: artworkSource, pluginLibs: deps.PluginLibraries, active: a.users.ActiveUser, rowViews: rowViews, revealDetail: func(viewer *core.Viewer, device core.Device, key core.RatingKey) {
 		if a.playback == nil || viewer == nil {
 			return
 		}
@@ -873,7 +877,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			return 0
 		}
 		return a.personalize.LayoutVersion()
-	}, rowGen: func() uint64 {
+	}, recommendationGen: a.recommendationRevision, rowGen: func() uint64 {
 		if stepAside == nil {
 			return 0
 		}
@@ -957,6 +961,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 }
 
 type surfaceExperience struct {
+	background *appWork
 	*experience.Service
 	preloadArtworkTitles  func(context.Context, []core.RatingKey)
 	prepareExportChildren func(context.Context, *core.Viewer, []core.Title) (context.Context, error)
@@ -973,6 +978,7 @@ type surfaceExperience struct {
 	generation            func(context.Context) (int64, error)
 	rowGen                func() uint64
 	layoutGen             func() uint64
+	recommendationGen     func(int64) uint64
 	rowWatchlist          func(context.Context, int64) (experience.WatchlistRevision, error)
 	rowWatch              func(context.Context, int64) (experience.WatchRevision, error)
 	posters               func(context.Context, core.MediaType, int) ([]core.Title, error)
@@ -1225,7 +1231,7 @@ func (s *surfaceExperience) startCollage(slotKey, viewID string, gen uint64, typ
 	}
 	s.collage[slotKey] = collageSlot{busy: true}
 	s.collageMu.Unlock()
-	go func() {
+	if !s.background.start(func(parent context.Context) {
 		var result collageSlot
 		defer func() {
 			s.collageMu.Lock()
@@ -1236,7 +1242,7 @@ func (s *surfaceExperience) startCollage(slotKey, viewID string, gen uint64, typ
 			}
 			s.collageMu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 		defer cancel()
 		titles, err := s.posters(ctx, typ, 16)
 		if err != nil {
@@ -1248,7 +1254,11 @@ func (s *surfaceExperience) startCollage(slotKey, viewID string, gen uint64, typ
 		}
 		img.Subject = viewID
 		result = collageSlot{gen: gen, img: img, ready: true}
-	}()
+	}) {
+		s.collageMu.Lock()
+		delete(s.collage, slotKey)
+		s.collageMu.Unlock()
+	}
 }
 
 func (s *surfaceExperience) ItemArtworkPage(ctx context.Context, viewer *core.Viewer, device core.Device, keys []core.RatingKey) (map[core.RatingKey][]frontend.Image, error) {
@@ -1582,12 +1592,20 @@ func (a *App) prefetchDetailSearch(viewer *core.Viewer, deviceID string, title *
 	a.resolver.PrefetchSearchCache(title)
 }
 
+func (a *App) recommendationRevision(viewerID int64) uint64 {
+	if a.personalize == nil {
+		return 0
+	}
+	return a.personalize.RecommendationRevision(viewerID)
+}
+
 type rowCacheRevision struct {
-	layout    uint64
-	policy    int64
-	stepAside uint64
-	watchlist experience.WatchlistRevision
-	watch     experience.WatchRevision
+	recommendations uint64
+	layout          uint64
+	policy          int64
+	stepAside       uint64
+	watchlist       experience.WatchlistRevision
+	watch           experience.WatchRevision
 }
 
 type rowCacheSlot struct {
@@ -1631,7 +1649,7 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 		return s.loadRows(ctx, req, issue)
 	}
 	key, stepAside := s.rowCacheKey(req)
-	gen := rowCacheRevision{stepAside: stepAside}
+	gen := rowCacheRevision{stepAside: stepAside, recommendations: s.libraryRecommendationRevision(req)}
 	if s.layoutGen != nil {
 		gen.layout = s.layoutGen()
 	}
@@ -1670,8 +1688,11 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 		slot.busy = true
 		s.rowCache[key] = slot
 		rows := cloneHomeRows(slot.rows)
+		if !s.background.start(func(ctx context.Context) { s.refreshRows(ctx, key, gen, req, issue) }) {
+			slot.busy = false
+			s.rowCache[key] = slot
+		}
 		s.rowMu.Unlock()
-		go s.refreshRows(key, gen, req, issue)
 		return rows, nil
 	}
 	s.rowMu.Unlock()
@@ -1679,14 +1700,24 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkRowCacheRevision(ctx, gen); err != nil {
+	if err := s.checkRowCacheRevision(ctx, req, gen); err != nil {
 		return nil, err
 	}
 	s.storeRows(key, gen, rows)
 	return rows, nil
 }
 
-func (s *surfaceExperience) checkRowCacheRevision(ctx context.Context, gen rowCacheRevision) error {
+func (s *surfaceExperience) libraryRecommendationRevision(req frontend.RowRequest) uint64 {
+	if s.recommendationGen != nil && req.Viewer != nil && req.Placement == frontend.PlacementLibrary {
+		return s.recommendationGen(req.Viewer.ID)
+	}
+	return 0
+}
+
+func (s *surfaceExperience) checkRowCacheRevision(ctx context.Context, req frontend.RowRequest, gen rowCacheRevision) error {
+	if s.libraryRecommendationRevision(req) != gen.recommendations {
+		return viewerpolicy.ErrChanged
+	}
 	if s.layoutGen != nil && s.layoutGen() != gen.layout {
 		return viewerpolicy.ErrChanged
 	}
@@ -1703,18 +1734,22 @@ func (s *surfaceExperience) checkRowCacheRevision(ctx context.Context, gen rowCa
 	return nil
 }
 
-func (s *surfaceExperience) refreshRows(key string, gen rowCacheRevision, req frontend.RowRequest, issue bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func (s *surfaceExperience) refreshRows(parent context.Context, key string, gen rowCacheRevision, req frontend.RowRequest, issue bool) {
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	defer func() {
 		s.rowMu.Lock()
-		slot := s.rowCache[key]
-		slot.busy = false
-		s.rowCache[key] = slot
+		if slot := s.rowCache[key]; slot.gen == gen {
+			slot.busy = false
+			s.rowCache[key] = slot
+		}
 		s.rowMu.Unlock()
 	}()
+	if s.libraryRecommendationRevision(req) != gen.recommendations {
+		return
+	}
 	rows, err := s.loadRows(ctx, req, issue)
-	if err != nil || s.checkRowCacheRevision(ctx, gen) != nil {
+	if err != nil || s.checkRowCacheRevision(ctx, req, gen) != nil {
 		return
 	}
 	s.storeRows(key, gen, rows)

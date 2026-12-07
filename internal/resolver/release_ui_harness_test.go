@@ -50,7 +50,7 @@ func TestReleaseUIHarness(t *testing.T) {
 	original.Info = signalReleaseInfo(720, []string{"japanese"}, []string{"norwegian"})
 	other := rel("other", "The.Signal.1999.1080p.WEB-DL.ENG-GRP", 9000)
 	other.Info = signalReleaseInfo(1080, []string{"english"}, nil)
-	cfg := store.Get()
+	cfg := store.Read()
 	cfg.Resolver.MaxCandidates = 5
 	svc := New(&fakeIndexer{releases: []core.Release{other, original, nordic}}, fakeHealth{}, openTestDB(t), cfg, Options{})
 	t.Cleanup(func() { svc.Close() })

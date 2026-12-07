@@ -47,6 +47,7 @@ type Fetcher interface {
 type HTTPError struct {
 	Status     int
 	RetryAfter string
+	Cause      error
 }
 
 func (e *HTTPError) Error() string {
@@ -55,6 +56,8 @@ func (e *HTTPError) Error() string {
 	}
 	return fmt.Sprintf("the add-on answered HTTP %d", e.Status)
 }
+
+func (e *HTTPError) Unwrap() error { return e.Cause }
 
 // RateLimited reports an answer that asks Ether to slow down.
 func (e *HTTPError) RateLimited() bool {
@@ -148,25 +151,29 @@ func (a Addon) StreamsFor(ctx context.Context, typ, id string) ([]Stream, error)
 
 // MetaPreview is one catalog entry.
 type MetaPreview struct {
-	ID            string   `json:"id"`
-	Type          string   `json:"type"`
-	Name          string   `json:"name"`
-	Poster        string   `json:"poster,omitempty"`
-	Logo          string   `json:"logo,omitempty"`
-	Background    string   `json:"background,omitempty"`
-	Description   string   `json:"description,omitempty"`
-	Genres        []string `json:"genres,omitempty"`
-	ReleaseInfo   string   `json:"releaseInfo,omitempty"`
-	Released      string   `json:"released,omitempty"`
-	Runtime       string   `json:"runtime,omitempty"`
-	IMDBRating    string   `json:"imdbRating,omitempty"`
-	IMDbID        string   `json:"imdb_id,omitempty"`
-	IMDbIDAlt     string   `json:"imdbId,omitempty"`
-	TMDBID        any      `json:"tmdb_id,omitempty"`
-	TMDBIDAlt     any      `json:"tmdbId,omitempty"`
-	MovieDBID     any      `json:"moviedb_id,omitempty"`
-	TVDBID        any      `json:"tvdb_id,omitempty"`
-	TVDBIDAlt     any      `json:"tvdbId,omitempty"`
+	ID          string   `json:"id"`
+	Type        string   `json:"type"`
+	Name        string   `json:"name"`
+	Poster      string   `json:"poster,omitempty"`
+	Logo        string   `json:"logo,omitempty"`
+	Background  string   `json:"background,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Genres      []string `json:"genres,omitempty"`
+	ReleaseInfo string   `json:"releaseInfo,omitempty"`
+	Released    string   `json:"released,omitempty"`
+	Runtime     string   `json:"runtime,omitempty"`
+	IMDBRating  string   `json:"imdbRating,omitempty"`
+	IMDbID      string   `json:"imdb_id,omitempty"`
+	IMDbIDAlt   string   `json:"imdbId,omitempty"`
+	TMDBID      any      `json:"tmdb_id,omitempty"`
+	TMDBIDAlt   any      `json:"tmdbId,omitempty"`
+	MovieDBID   any      `json:"moviedb_id,omitempty"`
+	TVDBID      any      `json:"tvdb_id,omitempty"`
+	TVDBIDAlt   any      `json:"tvdbId,omitempty"`
+	// AIOMetadata sends these aliases alongside its Stremio resource ID.
+	AIOIMDbID     string `json:"_imdbId,omitempty"`
+	AIOTMDBID     any    `json:"_tmdbId,omitempty"`
+	AIOTVDBID     any    `json:"_tvdbId,omitempty"`
 	BehaviorHints struct {
 		DefaultVideoID     string `json:"defaultVideoId,omitempty"`
 		HasScheduledVideos bool   `json:"hasScheduledVideos,omitempty"`
@@ -410,14 +417,16 @@ func parseMetaNumericID(v any, prefix string) int64 {
 	return 0
 }
 
-// Ref reads a catalog entry's identity: its id, plus any explicit imdb_id,
-// imdbId, tmdb_id, tmdbId, moviedb_id, tvdb_id or tvdbId fields some add-ons include.
+// Ref reads a catalog entry's identity from its id and explicit provider ID fields.
 func (m MetaPreview) Ref() (imdb string, tmdb, tvdb int64) {
 	imdb, tmdb, tvdb = ParseCatalogRef(m.ID)
 	if imdb == "" {
 		imdb = IMDbID(m.IMDbID)
 		if imdb == "" {
 			imdb = IMDbID(m.IMDbIDAlt)
+		}
+		if imdb == "" {
+			imdb = IMDbID(m.AIOIMDbID)
 		}
 	}
 	if tmdb == 0 {
@@ -428,11 +437,17 @@ func (m MetaPreview) Ref() (imdb string, tmdb, tvdb int64) {
 		if tmdb == 0 {
 			tmdb = parseMetaNumericID(m.MovieDBID, "tmdb")
 		}
+		if tmdb == 0 {
+			tmdb = parseMetaNumericID(m.AIOTMDBID, "tmdb")
+		}
 	}
 	if tvdb == 0 {
 		tvdb = parseMetaNumericID(m.TVDBID, "tvdb")
 		if tvdb == 0 {
 			tvdb = parseMetaNumericID(m.TVDBIDAlt, "tvdb")
+		}
+		if tvdb == 0 {
+			tvdb = parseMetaNumericID(m.AIOTVDBID, "tvdb")
 		}
 	}
 	return imdb, tmdb, tvdb

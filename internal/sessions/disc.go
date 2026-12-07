@@ -25,6 +25,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/disc/hdmv"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/iso"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 const (
@@ -947,7 +948,7 @@ func firstDiscOffer(variants []core.ReleaseVariant, release string) *core.Releas
 
 func firstDiscOfferExcluding(variants []core.ReleaseVariant, release string, excluded []string) *core.ReleaseVariant {
 	for i := range variants {
-		if v := &variants[i]; v.DiscFormat != "" && (release == "" || v.Release.ID == release) && !slices.Contains(excluded, v.Release.ID) {
+		if v := &variants[i]; v.DiscFormat != "" && (v.Release.ID == release || release == "" && !releaseparse.IsStereo(releaseparse.StereoLayout(v.Release, "", v.Info))) && !slices.Contains(excluded, v.Release.ID) {
 			return v
 		}
 	}

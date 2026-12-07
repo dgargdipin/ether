@@ -86,11 +86,12 @@ type Subscription struct {
 	patterns      []string
 	includeDryRun bool
 
-	mu        sync.RWMutex
-	closed    bool
-	ch        chan Envelope
-	delivered atomic.Uint64
-	dropped   atomic.Uint64
+	mu         sync.RWMutex
+	closed     bool
+	ch         chan Envelope
+	workerDone chan struct{}
+	delivered  atomic.Uint64
+	dropped    atomic.Uint64
 }
 
 // NewBus creates an in-process event bus.
@@ -154,7 +155,9 @@ func (b *Bus) SubscribeFunc(ctx context.Context, opts SubscriptionOptions, fn fu
 	if fn == nil {
 		return sub
 	}
+	sub.workerDone = make(chan struct{})
 	go func() {
+		defer close(sub.workerDone)
 		defer sub.Unsubscribe()
 		for {
 			select {
@@ -313,6 +316,14 @@ func (s *Subscription) Unsubscribe() {
 	delete(s.bus.subs, s.id)
 	s.bus.mu.Unlock()
 	s.closeChannel()
+}
+
+// Wait joins the worker started by SubscribeFunc. Cancel its context or
+// unsubscribe before waiting. Subscriptions consumed by callers have no worker.
+func (s *Subscription) Wait() {
+	if s != nil && s.workerDone != nil {
+		<-s.workerDone
+	}
 }
 
 // Stats returns point-in-time delivery and overflow counters for s.

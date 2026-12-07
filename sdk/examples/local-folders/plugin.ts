@@ -232,6 +232,53 @@ export function createPlugin(host?: EtherHost) {
             })),
         };
       },
+      // Category searches (manifest contributes.source.search): a kind
+      // plugin looking for a film or episode by text gets the same folder
+      // files as candidates. Ether checks each path is still inside a
+      // granted folder before it becomes a candidate and again when it is
+      // opened, so there is nothing to list or open here (no releaseFiles
+      // or openStream routes). A folder that is briefly unmounted simply
+      // drops out and the caller's other sources take over.
+      sourceSearch(req, ctx) {
+        const wanted = normTitle(req.query);
+        if (!wanted) return { streams: [] };
+        const movies = req.categories.includes(2000);
+        const series = req.categories.includes(5000);
+        const found = read<{ titles: CatalogTitleSummary[] }>(
+          ctx.ether.catalog.search(req.query, 20, 0),
+        ).titles || [];
+        const streams: any[] = [];
+        for (const t of found) {
+          if (!t.tmdbId || normTitle(t.title) !== wanted) continue;
+          if (!["movie", "show", "series"].includes(t.type)) continue;
+          const type = t.type === "movie" ? "movie" : "series";
+          if ((type === "movie" && !movies) || (type === "series" && !series))
+            continue;
+          const items = parse(
+            read<string | null>(ctx.ether.kv.get(`index:${type}:${t.tmdbId}`)),
+            [],
+          ) as Item[];
+          for (const i of items) {
+            let size: number | undefined;
+            try {
+              size = read<{ size?: number }>(
+                ctx.ether.folders.stat(i.root, i.path),
+              ).size;
+            } catch {
+              // Ether reads a hosted file's size itself when size is omitted.
+            }
+            streams.push({
+              name: ctx.t("release"),
+              ether: {
+                file: rootedPath(i.root, i.path),
+                releaseName: i.path.split(/[\\/]/).pop(),
+                ...(size ? { size } : {}),
+              },
+            });
+          }
+        }
+        return { streams };
+      },
       view(_req, ctx) {
         const scanned = read<string | null>(ctx.ether.kv.get("scanned"));
         const unmatched = parse(

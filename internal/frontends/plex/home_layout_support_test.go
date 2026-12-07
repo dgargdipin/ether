@@ -27,9 +27,9 @@ func saveCuratedPage(t testing.TB, e *personalize.Engine, key core.PageKey, leng
 	t.Helper()
 	cur, _ := e.Page(context.Background(), key)
 	for i := range rows {
-		rows[i].Placement.Mode = core.PlacementShow
+		rows[i].Placement.Mode, rows[i].Placement.Position = core.PlacementPinned, i+1
 	}
-	page := core.RowPage{Key: key, Mode: core.PageCurated, Length: core.PageLength{Rows: length}, Rows: rows, Revision: cur.Revision}
+	page := core.RowPage{Key: key, Length: core.PageLength{Rows: length}, Rows: rows, Revision: cur.Revision}
 	if _, err := e.SavePage(context.Background(), page); err != nil {
 		t.Fatal(err)
 	}

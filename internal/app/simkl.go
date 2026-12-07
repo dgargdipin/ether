@@ -2,6 +2,11 @@ package app
 
 import "github.com/braedonsaunders/ether/internal/simkl"
 
+func (a *App) simklEnabled() bool {
+	c := a.cfg.Get().Simkl
+	return c.Enabled && c.ClientID != ""
+}
+
 func (a *App) simklAuth() simkl.AuthClient {
 	c := a.cfg.Get().Simkl
 	return simkl.AuthClient{ClientID: c.ClientID, ClientSecret: c.ClientSecret}

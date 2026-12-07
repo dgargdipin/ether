@@ -221,7 +221,8 @@
       "identity": {"product": "Emby for Android TV", "platform": "Android", "device": "Android TV"},
       "devices": ["Android TV"],
       "directPlay": "reported",
-      "certification": "pending"
+      "note": "unsupported-shell",
+      "certification": "unsupported"
     },
     {
       "protocol": "emby",
@@ -757,7 +758,7 @@
       "role": "playback",
       "class": "mobile",
       "preset": "htpc",
-      "audio": ["aac", "ac3", "eac3", "mp3", "flac", "opus", "vorbis", "pcm"],
+      "audio": ["aac", "ac3", "eac3", "dts", "dtshd", "mp3", "flac", "opus", "vorbis", "pcm"],
       "match": {"all": [
         {"any": [
           {"field": "product", "op": "equals", "value": "stremio"},
@@ -771,6 +772,7 @@
       "role": "playback",
       "class": "mobile",
       "preset": "apple",
+      "audio": ["aac", "ac3", "eac3", "dts", "dtshd", "mp3", "flac", "alac", "opus"],
       "dolbyVision": false,
       "match": {"all": [
         {"field": "product", "op": "equals", "value": "nuvio"},
@@ -1365,6 +1367,7 @@
     {
       "id": "android-mobile-ceiling",
       "role": "quirk",
+      "notes": "Android phones and tablets use a 1080p fallback when the client supplies no UHD decoder evidence. The quirk also identifies the legacy owner quality-rule lift (#187).",
       "quirks": ["android-mobile-ceiling"],
       "match": {
         "all": [

@@ -11,7 +11,7 @@ func (i *instance) nextUpSeries(r *http.Request, viewer *frontend.Viewer) (front
 	raw := firstQuery(r, "seriesId")
 	explicit := raw != ""
 	if !explicit {
-		raw = firstQuery(r, "parentId")
+		raw = firstLibraryParent(r)
 	}
 	key, err := ids.ParseRatingKeyGUID(raw)
 	if err != nil {

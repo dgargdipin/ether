@@ -70,8 +70,8 @@ func (s *Server) variantIDsFor(ctx context.Context, refs []frontend.VariantRef) 
 }
 
 // slotMedia is the single projection for configured menus, including hubs.
-// Settings choose the identities; cache/probe state can change their labels
-// and stream facts but never the shape. No release search occurs here.
+// Settings choose the fixed identities. A detected language can add an
+// offer for a missing language. No release search occurs here.
 func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, versions []frontend.ReleaseVariant, ids map[frontend.VariantRef]int64, info frontend.MediaInfo, ps *frontend.PlaySession, resumed resumedVersionResult, stamp int64, streams, batchDetail bool, selectedChapterMedia *frontend.MediaInfo) []model.Media {
 	ik := s.playIdentityFor(pr, t.Key)
 	now := s.now()

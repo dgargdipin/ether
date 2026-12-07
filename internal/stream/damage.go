@@ -43,12 +43,16 @@ func (s *source) SetDamageHandler(handler func(offset, length int64) bool) {
 }
 
 func (s *source) readRaw(ctx context.Context, p []byte, off int64, prio core.Priority) (int, error) {
-	return readPlan(ctx, s.e, s.rel, s.plan, p, off, prio, s.fo)
+	return s.readRawWithOpts(ctx, p, off, prio, s.fo)
 }
 
-func (s *source) readWithDamageRecovery(ctx context.Context, p []byte, off int64, prio core.Priority) (int, error) {
+func (s *source) readRawWithOpts(ctx context.Context, p []byte, off int64, prio core.Priority, fo fetchOpts) (int, error) {
+	return readPlan(ctx, s.e, s.rel, s.plan, p, off, prio, fo)
+}
+
+func (s *source) readWithDamageRecovery(ctx context.Context, p []byte, off int64, prio core.Priority, fo fetchOpts) (int, error) {
 	if prio != core.PriorityLive {
-		return s.readRaw(ctx, p, off, prio)
+		return s.readRawWithOpts(ctx, p, off, prio, fo)
 	}
 	n := 0
 	for n < len(p) {
@@ -61,7 +65,7 @@ func (s *source) readWithDamageRecovery(ctx context.Context, p []byte, off int64
 		enabled := s.damage.handler != nil
 		if !enabled && len(s.damage.spans) == 0 {
 			s.damage.mu.Unlock()
-			return s.readRaw(ctx, p, off, prio)
+			return s.readRawWithOpts(ctx, p, off, prio, fo)
 		}
 		var fill int64
 		for _, span := range s.damage.spans {
@@ -81,7 +85,7 @@ func (s *source) readWithDamageRecovery(ctx context.Context, p []byte, off int64
 			n += int(fill)
 			continue
 		}
-		m, err := s.readRaw(ctx, p[n:n+int(end-pos)], pos, prio)
+		m, err := s.readRawWithOpts(ctx, p[n:n+int(end-pos)], pos, prio, fo)
 		// A parallel reader may have proved a gap while this read fetched.
 		s.damage.mu.Lock()
 		for _, span := range s.damage.spans {

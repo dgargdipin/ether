@@ -29,6 +29,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
 	"github.com/braedonsaunders/ether/internal/webclient"
 )
 
@@ -475,10 +476,13 @@ func failWithPolicy(w http.ResponseWriter, policy any, viewer *frontend.Viewer, 
 		return
 	}
 
+	var ineligible *frontend.VersionIneligibleError
 	var incompatible *frontend.NoCompatiblePathError
 	var reqLang *frontend.RequiredAudioLanguageError
 	var changed *bootstrapChangedError
 	switch {
+	case errors.As(err, &ineligible):
+		send(w, http.StatusConflict, object{"error": object{"class": "source", "code": "version_unavailable", "reason": ineligible.Code, "retry": object{"allowed": false}}})
 	case errors.As(err, &incompatible):
 		message := "no compatible playback path"
 		if errors.Is(err, frontend.ErrVideoTranscodingDisabled) {
@@ -640,7 +644,9 @@ func cache(w http.ResponseWriter, r *http.Request, v any) {
 }
 
 func cacheWithRevision(w http.ResponseWriter, r *http.Request, v any, revision string) {
+	done := frontend.MeasureSearch(r.Context(), "encode")
 	b, err := json.Marshal(v)
+	done()
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -731,6 +737,10 @@ func (i *instance) serverNow() time.Time {
 
 func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	received := i.serverNow()
+	if i.host.ClientLaunch != nil && i.host.ClientLaunch.Scoped(r.URL.Path) {
+		i.host.ClientLaunch.ServeHTTP(w, r.WithContext(i.identityContext(r)))
+		return
+	}
 	if (strings.HasPrefix(r.URL.Path, "/vela/v0/") || strings.HasPrefix(r.URL.Path, "/sessions/media/")) && cors(w, r) {
 		return
 	}
@@ -768,6 +778,10 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	// and unsupported methods dispatch straight to ServeMux so they answer 404
 	// or 405 instead of 400/401.
 	_, r.Pattern = i.mux.Handler(r)
+	switch r.Pattern {
+	case "GET /vela/v0/live/guide", "POST /vela/v0/live/guide/window":
+		w, r = timeLiveGuide(w, r)
+	}
 	if r.Pattern == "POST /vela/v0/titles/{id}/watch" {
 		r = r.WithContext(context.WithValue(r.Context(), requestReceivedKey{}, received))
 	}
@@ -776,7 +790,7 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Sign-out has no request payload or replay result that needs persistence.
-	if r.Pattern == "POST /vela/v0/auth/revoke" || r.Pattern == "DELETE /vela/v0/disc-sessions/{id}" {
+	if r.Pattern == "POST /vela/v0/titles/{id}/launch" || r.Pattern == "POST /vela/v0/auth/revoke" || r.Pattern == "DELETE /vela/v0/disc-sessions/{id}" {
 		i.mux.ServeHTTP(w, r)
 		return
 	}
@@ -845,7 +859,12 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	idemKey := *envelope.IdempotencyKey
-	public := strings.HasPrefix(r.URL.Path, "/vela/v0/auth/") && !strings.HasSuffix(r.URL.Path, "/approve") && r.URL.Path != "/vela/v0/auth/web-code" && r.URL.Path != "/vela/v0/auth/plex/profiles/challenge"
+	authPath, authRoute := strings.CutPrefix(r.URL.Path, "/vela/v0/auth/")
+	public := authRoute && !strings.HasSuffix(authPath, "/approve")
+	switch authPath {
+	case "web-code", plexProfileChallengeRoute, plexProfileEnrollRoute:
+		public = false
+	}
 	public = public || r.URL.Path == "/vela/v0/negotiate"
 	scope := ""
 	var replayDevice device
@@ -1062,7 +1081,7 @@ func (i *instance) routes() {
 	i.route("GET", "/capabilities", func(w http.ResponseWriter, r *http.Request) { cache(w, r, i.requestCapabilities(r)) })
 	i.route("POST", "/negotiate", i.negotiate)
 	i.route("POST", "/auth/revoke", i.revoke)
-	for _, p := range []string{"sign-in", "plex", "plex/profile", "plex/profiles/challenge", "refresh", "web-code", "web-code/redeem", "device", "device/poll", "device/approve", "quick-connect", "quick-connect/poll", "quick-connect/approve"} {
+	for _, p := range []string{"sign-in", "plex", "plex/profile", plexProfileChallengeRoute, plexProfileEnrollRoute, "refresh", "web-code", "web-code/redeem", "device", "device/poll", "device/approve", "quick-connect", "quick-connect/poll", "quick-connect/approve"} {
 		i.route("POST", "/auth/"+p, i.auth)
 	}
 	i.route("GET", "/bootstrap", i.bootstrap)
@@ -1135,6 +1154,7 @@ func (i *instance) routes() {
 	i.route("GET", "/download/{ticket}/subtitles/{track}", i.downloadSubtitle)
 	i.route("HEAD", "/download/{ticket}/subtitles/{track}", i.downloadSubtitle)
 	i.route("POST", "/titles/{id}/read", i.read)
+	i.route("POST", "/titles/{id}/launch", i.launchClient)
 	i.route("GET", "/read/{ticket}", i.readFile)
 	i.route("HEAD", "/read/{ticket}", i.readFile)
 	i.route("POST", "/titles/{id}/reading-progress", i.readingProgress)
@@ -1235,7 +1255,11 @@ func (i *instance) capabilitiesForLive(live bool) object {
 	if plexAvail && auth.HouseholdProfiles {
 		if _, ok := i.host.Identity.(frontend.HouseholdProfileAuth); ok {
 			caps["plexHomeProfiles"] = true
+			caps[plexProfileEnrollFeature] = true
 		}
+	}
+	if live {
+		caps["features"].(object)["liveLineupBatch"] = object{"available": true, "maxLimit": maxCompactLiveChannels}
 	}
 	if _, ok := i.liveGuideWindowReader(); ok {
 		caps["liveGuideWindow"] = object{
@@ -1311,6 +1335,7 @@ func (i *instance) requestCapabilitiesFor(r *http.Request, v *frontend.Viewer, p
 	c := i.capabilitiesForLive(live)
 	if !plexHomeSwitchAllowed {
 		delete(c, "plexHomeProfiles")
+		delete(c, plexProfileEnrollFeature)
 	}
 	c["features"].(object)["liveCatchUp"] = i.catchUpFeature(r, v, live)
 	downloads, ok := r.Context().Value(downloadCapabilityKey{}).(downloadCapability)
@@ -1341,8 +1366,29 @@ func (i *instance) requestCapabilitiesFor(r *http.Request, v *frontend.Viewer, p
 func (i *instance) serveMedia(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/sessions/media/")
 	id, tail, ok := strings.Cut(rest, "/")
+	log := slog.Default()
+	var sessionID, clientID string
+	logEnabled := i.host.LogEnabled
+	if logEnabled == nil {
+		logEnabled = log.Enabled
+	}
+	if logEnabled(r.Context(), slog.LevelDebug) {
+		recorder := mediaRequestRecorders.Get().(*requestlog.Recorder)
+		recorder.ResponseWriter = w
+		w = recorder
+		start := time.Now()
+		defer func() {
+			defer func() {
+				*recorder = requestlog.Recorder{}
+				mediaRequestRecorders.Put(recorder)
+			}()
+			logMediaRequest(log, r, recorder, start, tail, sessionID, clientID)
+		}()
+	}
 	if grant, resource, found := strings.Cut(tail, "/"); found && strings.HasPrefix(resource, "disc/") {
-		i.serveDiscMedia(w, r, id, grant)
+		if device, found := i.serveDiscMedia(w, r, id, grant); found {
+			sessionID, clientID = id, device
+		}
 		return
 	}
 	i.mu.Lock()
@@ -1357,6 +1403,7 @@ func (i *instance) serveMedia(w http.ResponseWriter, r *http.Request) {
 	ended := !s.ended.IsZero() || (!s.previewExpires.IsZero() && !s.previewExpires.After(time.Now()))
 	scope, deviceID := s.scope, s.device
 	s.mu.Unlock()
+	sessionID, clientID = id, deviceID
 	if ended {
 		http.NotFound(w, r)
 		return

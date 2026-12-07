@@ -102,10 +102,6 @@ func (t *Thumbnails) generateRequested(ctx context.Context, src core.TrickplaySo
 		if !previewSourceCurrent(ctx, src) {
 			return
 		}
-		if len(jpegs) == 0 && errors.Is(err, context.Canceled) {
-			continue // Playback preempted the background permit. Retry this batch.
-		}
-		start = end
 		if err != nil {
 			t.log.Debug("seek preview extraction failed", "key", src.ReleaseID, "slots", targets, "err", err)
 		}
@@ -124,10 +120,14 @@ func (t *Thumbnails) generateRequested(ctx context.Context, src core.TrickplaySo
 		}
 		t.evictLocked(src.ReleaseID)
 		t.mu.Unlock()
-		if len(jpegs) == 0 && err != nil && !errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) {
+			continue // Playback preempted the permit. Retry the missing slots.
+		}
+		if len(jpegs) == 0 && err != nil {
 			t.finish(src.ReleaseID, false, "extraction failing")
 			return
 		}
+		start = end
 	}
 }
 
@@ -216,6 +216,9 @@ func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySour
 		copyArgs = append(copyArgs, "-map", fmt.Sprintf("%d:v:0", index), "-c:v", "copy", "-frames:v", "1", "-f", "matroska", name)
 	}
 	copyErr := t.runner.Run(ctx, Command{Path: t.ffmpeg, Args: copyArgs, PreviewPriority: true})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	var copied []int
 	for index := range targets {
 		name := filepath.Join(dir, prefix+strconv.Itoa(index)+".mkv")
@@ -224,6 +227,9 @@ func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySour
 		}
 	}
 	if len(copied) == 0 {
+		if copyErr == nil {
+			copyErr = errors.New("seek preview produced no keyframes")
+		}
 		return nil, copyErr
 	}
 	hardware := ""
@@ -232,7 +238,7 @@ func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySour
 	}
 	jpegs, err := t.decodePreviews(ctx, dir, prefix, len(targets), copied, hardware)
 	if err != nil && hardware != "" && ctx.Err() == nil {
-		return t.decodePreviews(ctx, dir, prefix, len(targets), copied, "")
+		jpegs, err = t.decodePreviews(ctx, dir, prefix, len(targets), copied, "")
 	}
 	return jpegs, errors.Join(copyErr, err)
 }
@@ -252,12 +258,21 @@ func (t *Thumbnails) decodePreviews(ctx context.Context, dir, prefix string, cou
 			"-f", "image2", "-update", "1", filepath.Join(dir, strconv.Itoa(index)+".jpg"))
 	}
 	err := t.runner.Run(ctx, Command{Path: t.ffmpeg, Args: args, PreviewPriority: true})
-	jpegs := make([][]byte, count)
+	var jpegs [][]byte
 	for _, index := range copied {
 		raw, readErr := os.ReadFile(filepath.Join(dir, strconv.Itoa(index)+".jpg"))
-		if readErr == nil {
-			jpegs[index] = limitPreviewJPEG(raw)
+		if readErr != nil {
+			continue
 		}
+		if frame := limitPreviewJPEG(raw); frame != nil {
+			if jpegs == nil {
+				jpegs = make([][]byte, count)
+			}
+			jpegs[index] = frame
+		}
+	}
+	if jpegs == nil && err == nil {
+		err = errors.New("seek preview decoded no frames")
 	}
 	return jpegs, err
 }

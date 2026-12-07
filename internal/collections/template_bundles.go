@@ -2,6 +2,7 @@ package collections
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -268,7 +269,7 @@ func PreviewTemplateBundle(templates []core.CollectionTemplate, existing []core.
 // ApplyTemplateBundle creates every non-duplicate collection in bundleID via
 // studio.CreateSpec and returns the created specs alongside the per-template
 // resolution summary.
-func ApplyTemplateBundle(ctx context.Context, studio BundleStudio, bundleID string) (*TemplateBundleApplyResult, error) {
+func ApplyTemplateBundle(ctx context.Context, studio BundleStudio, bundleID string, selected ...[]string) (*TemplateBundleApplyResult, error) {
 	existing, err := studio.ListSpecs(ctx)
 	if err != nil {
 		return nil, err
@@ -284,15 +285,18 @@ func ApplyTemplateBundle(ctx context.Context, studio BundleStudio, bundleID stri
 	}
 
 	result := &TemplateBundleApplyResult{
-		BundleID:     preview.Bundle.ID,
-		Bundle:       preview.Bundle,
-		Items:        make([]TemplateBundlePreviewItem, 0, len(preview.Items)),
-		Created:      make([]core.CollectionSpec, 0, preview.WillCreate),
-		Skipped:      make([]TemplateBundlePreviewItem, 0, preview.WillSkip),
-		SkippedCount: preview.WillSkip,
+		BundleID: preview.Bundle.ID,
+		Bundle:   preview.Bundle,
+		Items:    make([]TemplateBundlePreviewItem, 0, len(preview.Items)),
+		Created:  make([]core.CollectionSpec, 0, preview.WillCreate),
+		Skipped:  make([]TemplateBundlePreviewItem, 0, preview.WillSkip),
 	}
 	for _, item := range preview.Items {
+		if len(selected) > 0 && !slices.Contains(selected[0], item.TemplateID) {
+			continue
+		}
 		if item.Action != "create" {
+			result.SkippedCount++
 			result.Items = append(result.Items, item)
 			result.Skipped = append(result.Skipped, item)
 			continue

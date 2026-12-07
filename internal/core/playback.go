@@ -234,15 +234,16 @@ type DecideOptions struct {
 	// DisableVideoTranscode prevents optional enhancement from promoting direct playback.
 	DisableVideoTranscode bool
 
-	DirectPlay     bool     // client allows direct play
-	DirectStream   bool     // client allows remux
-	MaxBitrateKbps int      // client-requested cap (maxVideoBitrate)
-	MaxHeight      int      // from videoResolution
-	MaxWidth       int      // explicit output width ceiling
-	AudioStream    int      // selected stream index, -1 default
-	SubtitleStream int      // -1 none
-	AudioFilters   []string // trusted owner/viewer audio processing; forces audio encoding
-	BurnSubtitles  bool
+	DirectPlay       bool     // client allows direct play
+	DirectStream     bool     // client allows remux
+	MaxBitrateKbps   int      // client-requested cap (maxVideoBitrate)
+	MaxHeight        int      // from videoResolution
+	MaxWidth         int      // explicit output width ceiling
+	AudioStream      int      // selected stream index, -1 default
+	SubtitleStream   int      // -1 none
+	AudioFilters     []string // trusted owner/viewer audio processing; forces audio encoding
+	ForceAudioEncode bool     // a copied track failed the negotiated output profile
+	BurnSubtitles    bool
 	// BurnTextSubtitles lets BurnSubtitles burn a text track too. Set for
 	// a client that draws no soft text track in this playback (Plex Web
 	// asking to burn an ASS track). Additive.
@@ -297,7 +298,7 @@ type PlaySession struct {
 	// DecisionAudioCopy false is transcoding only the audio.
 	DecisionVideoCopy bool  `json:"decisionVideoCopy,omitempty"`
 	DecisionAudioCopy bool  `json:"decisionAudioCopy,omitempty"`
-	BytesServed       int64 // source bytes delivered (direct play and ffmpeg input)
+	BytesServed       int64 // media bytes written to client responses
 	SpeedBps          int64 // recent delivery rate, bytes per second
 	// BufferedBytes is contiguous media downloaded ahead of the reader; zero
 	// when the source cannot report it. BufferedUntil is the absolute media
@@ -533,9 +534,9 @@ type SourceBinding uint8
 const (
 	// SourceBindingUnspecified keeps the exact selection locked.
 	SourceBindingUnspecified SourceBinding = iota
-	// SourceBindingExplicit is a version the viewer picked. It is never
-	// replaced. A provably unreadable release ends playback with
-	// ErrVersionUnreadable instead.
+	// SourceBindingExplicit is a version the viewer picked. Active encoder
+	// playback can recover an unreadable source with an equivalent release.
+	// Otherwise permanent read failures end it with ErrVersionUnreadable.
 	SourceBindingExplicit
 	// SourceBindingRemembered resumes the release this viewer last played.
 	// It is replaced only when it is proven unreadable.
@@ -621,6 +622,9 @@ type sourceDecisionKey struct{}
 type SourceDecision struct {
 	Options DecideOptions
 	Decide  func(MediaInfo, *Resolution) Decision
+	// Compatibility uses the same delivery negotiation at the resolver's
+	// chosen source limits, independent of output presets.
+	Compatibility func(MediaInfo, *Resolution, ClientCaps) Decision
 }
 
 // WithSourceDecision carries the playback request's output permissions

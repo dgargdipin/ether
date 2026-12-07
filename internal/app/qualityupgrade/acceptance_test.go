@@ -205,8 +205,9 @@ func (m *fixtureMedia) lastRelease() string {
 func (m *fixtureMedia) Prefetch(context.Context, string, []byte, int64, int64) error { return nil }
 
 type fixtureHLS struct {
-	id    string
-	lease core.EncoderInputLease
+	id      string
+	lease   core.EncoderInputLease
+	request core.HLSRequest
 }
 
 func (s *fixtureHLS) ID() string { return s.id }
@@ -316,7 +317,7 @@ func (t *fixtureTranscoder) StartHLS(_ context.Context, req core.HLSRequest) (co
 	if id == "" {
 		id = "hls"
 	}
-	s := &fixtureHLS{id: id, lease: req.InputLease}
+	s := &fixtureHLS{id: id, lease: req.InputLease, request: req}
 	t.live[id] = s
 	return s, nil
 }
@@ -957,8 +958,8 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 		wantStereo     bool
 	}{
 		{"owner-home-regular-movie-appletv", ownerPlexToken, appleTV, "127.0.0.1:42001", core.MovieKey(5001), 2160, 0, false},
-		// Away 8 Mbps cap: automatic playback prefers the 3.5 Mbps 720p video-copy alternate over transcoding 9 Mbps 1080p.
-		{"owner-away-regular-movie-appletv", ownerPlexToken, appleTV, "198.51.100.10:42002", core.MovieKey(5001), 720, 8000, false},
+		// With encoder capacity, Auto keeps the ranked 1080p source and encodes to the migrated cap.
+		{"owner-away-regular-movie-appletv", ownerPlexToken, appleTV, "198.51.100.10:42002", core.MovieKey(5001), 1080, 8000, false},
 		{"owner-home-regular-tv-appletv", ownerPlexToken, appleTV, "127.0.0.1:42003", core.EpisodeKey(6001, 1, 1), 1080, 0, false},
 		{"owner-away-regular-tv-appletv", ownerPlexToken, appleTV, "198.51.100.10:42004", core.EpisodeKey(6001, 1, 1), 720, 8000, false},
 		{"owner-home-anime-movie-appletv", ownerPlexToken, appleTV, "127.0.0.1:42005", core.MovieKey(5002), 1080, 0, false},
@@ -966,12 +967,11 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 		{"owner-home-regular-movie-roku", ownerPlexToken, roku, "127.0.0.1:42007", core.MovieKey(5001), 720, 0, true},
 		{"owner-away-regular-movie-roku", ownerPlexToken, roku, "198.51.100.10:42008", core.MovieKey(5001), 720, 8000, true},
 		{"owner-home-regular-tv-roku", ownerPlexToken, roku, "127.0.0.1:42009", core.EpisodeKey(6001, 1, 1), 1080, 0, false},
-		// Tight 4 Mbps cap: automatic playback prefers the 3.5 Mbps 720p video-copy alternate over transcoding 9 Mbps 1080p.
-		{"tight-home-regular-movie-appletv", tightPlexToken, appleTV, "127.0.0.1:42010", core.MovieKey(5001), 720, 4000, false},
+		{"tight-home-regular-movie-appletv", tightPlexToken, appleTV, "127.0.0.1:42010", core.MovieKey(5001), 1080, 4000, false},
 		{"tight-away-regular-movie-roku", tightPlexToken, roku, "198.51.100.10:42011", core.MovieKey(5001), 720, 4000, true},
 		// Loose viewer's migrated 12 Mbps cap reaches resolver (which prefers clean 1080p over 2160p at <=12 Mbps) and transcoder.
 		{"loose-home-regular-movie-appletv", loosePlexToken, appleTV, "127.0.0.1:42012", core.MovieKey(5001), 1080, 12000, false},
-		{"loose-away-regular-movie-appletv", loosePlexToken, appleTV, "198.51.100.10:42013", core.MovieKey(5001), 720, 8000, false},
+		{"loose-away-regular-movie-appletv", loosePlexToken, appleTV, "198.51.100.10:42013", core.MovieKey(5001), 1080, 8000, false},
 	}
 	if idsOut.hasUHDOnly {
 		// When only a 2160p 22 Mbps release exists, loose at home opens 2160p under "Cinema" and enforces the migrated 12 Mbps cap.
@@ -1047,15 +1047,17 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 		ExceedsClientCap  bool   `json:"exceedsClientCap"`
 		ExceedsMaxBitrate bool   `json:"exceedsMaxBitrate"`
 		Bitrate           int    `json:"bitrate"`
+		OriginalVideo     struct {
+			Height int `json:"height"`
+		} `json:"originalVideo"`
 	}
 	type velaPlayWire struct {
 		SessionID      string         `json:"sessionId"`
 		SelectedPathID string         `json:"selectedPathId"`
 		Paths          []velaPathWire `json:"paths"`
 	}
-	callVelaPlay := func(t *testing.T, uid int64, remoteAddr string, key core.RatingKey, clientMaxBitrateBps int, devicePlatform string, idem string) (velaPlayWire, []decideRecord) {
+	callVelaPlay := func(t *testing.T, uid int64, remoteAddr string, key core.RatingKey, clientMaxBitrateBps int, devicePlatform string, idem string) velaPlayWire {
 		t.Helper()
-		tc.resetRecords()
 		clientObj := map[string]any{
 			"device": map[string]any{
 				"id":       velaDeviceID,
@@ -1099,7 +1101,7 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 			t.Fatalf("decode vela playback: %v (body=%s)", err, w.Body.String())
 		}
-		return out, tc.getRecords()
+		return out
 	}
 
 	findOriginalPath := func(paths []velaPathWire) (velaPathWire, bool) {
@@ -1223,35 +1225,40 @@ func verifyAllEndpoints(t *testing.T, label string, a *app.App, tc *fixtureTrans
 
 	for _, vc := range velaCases {
 		t.Run(label+"/vela/"+vc.name, func(t *testing.T) {
-			resp, recs := callVelaPlay(t, vc.uid, vc.remoteAddr, vc.key, vc.clientMaxBitrate, vc.platform, label+"-"+vc.name)
-			if len(recs) == 0 {
-				t.Fatalf("Vela playback did not invoke transcoder.Decide")
-			}
-			primary := recs[0]
-			gotH := 0
-			if v := primary.info.Video(); v != nil {
-				gotH = v.Height
-			}
-			if gotH != vc.wantSourceH {
-				t.Errorf("Vela resolved source height = %d, want %d (caps.MaxHeight=%d source=%q)", gotH, vc.wantSourceH, primary.caps.MaxHeight, primary.caps.MaxHeightSource)
-			}
-			gotKbps := effectiveKbps(primary.caps, primary.opts)
-			if gotKbps != vc.wantPrimaryKbps {
-				t.Errorf("Vela primary effective bitrate cap = %d (caps=%d opts=%d), want %d",
-					gotKbps, primary.caps.MaxBitrateKbps, primary.opts.MaxBitrateKbps, vc.wantPrimaryKbps)
-			}
+			resp := callVelaPlay(t, vc.uid, vc.remoteAddr, vc.key, vc.clientMaxBitrate, vc.platform, label+"-"+vc.name)
 			if vc.wantPrimaryKind == core.DecisionDirectPlay {
-				// Native Original bypasses Decide. Its first recorded
-				// decision is for the optional HLS fallback.
+				// Native Original bypasses Decide. The selected file reports its
+				// source height directly.
 				if resp.SelectedPathID != "primary" || len(resp.Paths) == 0 || resp.Paths[0].ID != "primary" ||
 					!resp.Paths[0].Original || resp.Paths[0].Transport != "file" || resp.Paths[0].URL == "" {
-					t.Error("Vela did not select a ready Original file as the primary path")
+					t.Fatal("Vela did not select a ready Original file as the primary path")
 				}
-			} else if primary.dec.Kind != vc.wantPrimaryKind {
-				t.Errorf("Vela primary decision kind = %s (reason=%q), want %s", primary.dec.Kind, primary.dec.Reason, vc.wantPrimaryKind)
-			}
-			if vc.wantPrimaryKbps > 0 && primary.dec.BitrateKbps > vc.wantPrimaryKbps {
-				t.Errorf("Vela primary decision BitrateKbps = %d exceeds cap %d", primary.dec.BitrateKbps, vc.wantPrimaryKbps)
+				if got := resp.Paths[0].OriginalVideo.Height; got != vc.wantSourceH {
+					t.Errorf("Vela Original source height = %d, want %d", got, vc.wantSourceH)
+				}
+			} else {
+				// Compatibility checks can run for any candidate and use
+				// uncapped inputs. Inspect delivery for the session Vela opened.
+				hls, ok := tc.Session(resp.SessionID)
+				if !ok {
+					t.Fatal("Vela playback did not start the primary HLS session")
+				}
+				started := hls.(*fixtureHLS).request
+				gotH := 0
+				if v := started.Info.Video(); v != nil {
+					gotH = v.Height
+				}
+				if gotH != vc.wantSourceH {
+					t.Errorf("Vela resolved source height = %d, want %d", gotH, vc.wantSourceH)
+				}
+				if started.Decision.Kind != vc.wantPrimaryKind {
+					t.Errorf("Vela primary decision kind = %s (reason=%q), want %s", started.Decision.Kind, started.Decision.Reason, vc.wantPrimaryKind)
+				}
+				// Each fixture source in these cases exceeds the cap, so
+				// the primary encoder decision should use the full budget.
+				if got := started.Decision.BitrateKbps; got != vc.wantPrimaryKbps {
+					t.Errorf("Vela primary decision bitrate = %d kbps, want %d", got, vc.wantPrimaryKbps)
+				}
 			}
 			orig, hasOrig := findOriginalPath(resp.Paths)
 			if hasOrig != vc.wantOriginalChoice {

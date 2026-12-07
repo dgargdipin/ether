@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	nethtml "golang.org/x/net/html"
 
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/retryafter"
@@ -111,10 +114,14 @@ func sameOriginRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+type freshListContextKey struct{}
+
+func freshLists(ctx context.Context) bool { return ctx.Value(freshListContextKey{}) == true }
+
 var errHTTPNotFound = errors.New("not found")
 
 func (w *webClient) get(ctx context.Context, rawURL string, hdr map[string]string) ([]byte, http.Header, error) {
-	return w.do(ctx, http.MethodGet, rawURL, nil, hdr, nil)
+	return w.do(ctx, http.MethodGet, rawURL, nil, hdr, nil, true)
 }
 
 // post sends body (a JSON query) and caches the reply by URL and body.
@@ -122,10 +129,10 @@ func (w *webClient) get(ctx context.Context, rawURL string, hdr map[string]strin
 // vets a fresh reply first: a reply it rejects is returned as an error
 // and not cached.
 func (w *webClient) post(ctx context.Context, rawURL string, body []byte, hdr map[string]string, check func([]byte) error) ([]byte, http.Header, error) {
-	return w.do(ctx, http.MethodPost, rawURL, body, hdr, check)
+	return w.do(ctx, http.MethodPost, rawURL, body, hdr, check, true)
 }
 
-func (w *webClient) do(ctx context.Context, method, rawURL string, reqBody []byte, hdr map[string]string, check func([]byte) error) ([]byte, http.Header, error) {
+func (w *webClient) do(ctx context.Context, method, rawURL string, reqBody []byte, hdr map[string]string, check func([]byte) error, cache bool) ([]byte, http.Header, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -134,7 +141,7 @@ func (w *webClient) do(ctx context.Context, method, rawURL string, reqBody []byt
 		cacheKey += "\x00" + string(reqBody)
 	}
 	w.mu.Lock()
-	if e, ok := w.cache[cacheKey]; ok && w.now().Before(e.expires) {
+	if e, ok := w.cache[cacheKey]; cache && ok && !freshLists(ctx) && w.now().Before(e.expires) {
 		w.mu.Unlock()
 		return e.body, e.header, nil
 	}
@@ -179,6 +186,9 @@ func (w *webClient) do(ctx context.Context, method, rawURL string, reqBody []byt
 	for k, v := range hdr {
 		req.Header.Set(k, v)
 	}
+	if !cache || freshLists(ctx) {
+		req.Header.Set("Cache-Control", "no-cache")
+	}
 	client := *w.http
 	if host == "graphql.anilist.co" || host == "popular-movies-data.stevenlu.com" {
 		client.CheckRedirect = sameOriginRedirect
@@ -220,6 +230,9 @@ func (w *webClient) do(ctx context.Context, method, rawURL string, reqBody []byt
 		if err := check(body); err != nil {
 			return nil, nil, err
 		}
+	}
+	if !cache {
+		return body, resp.Header, nil
 	}
 	w.mu.Lock()
 	if len(w.cache) > 2000 {
@@ -296,17 +309,24 @@ func parseLetterboxdURL(raw string) (string, error) {
 	return "/" + m[1] + "/list/" + m[2] + "/", nil
 }
 
-// parseMDBListURL returns the path of an MDBList list.
-func parseMDBListURL(raw string) (string, error) {
+// parseMDBListURL returns the list path and its explicit ordering options.
+func parseMDBListURL(raw string) (string, url.Values, error) {
 	u, err := parseListURL(raw, "mdblist.com")
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	m := mdbList.FindStringSubmatch(u.Path)
 	if m == nil || m[2] == "json" {
-		return "", fmt.Errorf("use a list URL like https://mdblist.com/lists/<user>/<list>")
+		return "", nil, fmt.Errorf("use a list URL like https://mdblist.com/lists/<user>/<list>")
 	}
-	return "/lists/" + m[1] + "/" + m[2], nil
+	query := u.Query()
+	order := url.Values{}
+	for _, key := range []string{"sort", "sortorder"} {
+		if query.Has(key) {
+			order.Set(key, query.Get(key))
+		}
+	}
+	return "/lists/" + url.PathEscape(m[1]) + "/" + url.PathEscape(m[2]), order, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -531,7 +551,6 @@ type mdbListItem struct {
 	MediaType   string      `json:"mediatype"`
 	ReleaseYear json.Number `json:"release_year"`
 	YearAlt     json.Number `json:"year"`
-	Rank        int         `json:"rank"`
 }
 
 func parseMDBInt64(nums ...json.Number) int64 {
@@ -596,8 +615,45 @@ func mdbListRefKey(r extRef) string {
 		strings.ToLower(strings.TrimSpace(r.Title)), r.Year)
 }
 
+// mdbListSavedOrder reads the sort the public list page uses. The JSON
+// export defaults to list rank when no sort is requested.
+func mdbListSavedOrder(body []byte) (sortBy, direction string) {
+	z := nethtml.NewTokenizer(bytes.NewReader(body))
+	for {
+		switch z.Next() {
+		case nethtml.ErrorToken:
+			return sortBy, direction
+		case nethtml.StartTagToken, nethtml.SelfClosingTagToken:
+			name, more := z.TagName()
+			if string(name) != "input" {
+				continue
+			}
+			var id, value string
+			for more {
+				var key, val []byte
+				key, val, more = z.TagAttr()
+				switch string(key) {
+				case "id":
+					id = string(val)
+				case "value":
+					value = string(val)
+				}
+			}
+			switch id {
+			case "sort":
+				sortBy = value
+			case "sortorder":
+				direction = value
+			}
+			if sortBy != "" && direction != "" {
+				return sortBy, direction
+			}
+		}
+	}
+}
+
 func (s *Service) fetchMDBList(ctx context.Context, rawURL string) ([]extRef, error) {
-	path, err := parseMDBListURL(rawURL)
+	path, query, err := parseMDBListURL(rawURL)
 	if err != nil {
 		return nil, err
 	}
@@ -617,9 +673,29 @@ func (s *Service) fetchMDBList(ctx context.Context, rawURL string) ([]extRef, er
 	var out []extRef
 	seen := make(map[string]struct{})
 	offset := 0
+	// MDBList's CDN can serve a cached export even with Cache-Control: no-cache.
+	// Use a new URL for each export, with one token shared by all its pages.
+	token := rand.Text()
+	if len(query) == 0 {
+		rawPage := s.bases.MDBList + path + "?ether_refresh=" + token
+		// If the page isn't available, the public JSON export can still work.
+		body, _, err := s.web.do(ctx, http.MethodGet, rawPage, nil, nil, nil, false)
+		if err == nil {
+			sortBy, direction := mdbListSavedOrder(body)
+			if sortBy != "" {
+				query.Set("sort", sortBy)
+			}
+			if direction == "desc" || (direction == "asc" && sortBy != "") {
+				query.Set("sortorder", direction)
+			}
+		}
+	}
+	query.Set("limit", strconv.Itoa(pageSize))
+	query.Set("ether_refresh", token)
 	for page := 1; ; page++ {
-		pageURL := fmt.Sprintf("%s%s/json?limit=%d&offset=%d", s.bases.MDBList, path, pageSize, offset)
-		body, _, err := s.web.get(ctx, pageURL, hdr)
+		query.Set("offset", strconv.Itoa(offset))
+		pageURL := s.bases.MDBList + path + "/json?" + query.Encode()
+		body, _, err := s.web.do(ctx, http.MethodGet, pageURL, nil, hdr, nil, false)
 		if err != nil {
 			if page == 1 || ctx.Err() != nil {
 				return nil, fmt.Errorf("mdblist: %w", err)

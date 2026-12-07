@@ -2,6 +2,46 @@ package plugins
 
 import "testing"
 
+func TestValidateScreenLibraryKind(t *testing.T) {
+	const field = "ether.contributes.screens[0].libraryKind"
+	for _, tc := range []struct {
+		name      string
+		kind      string
+		placement string
+		duplicate bool
+		wantField string
+	}{
+		{name: "default placement", kind: "recording"},
+		{name: "navigation placement", kind: "recording", placement: "navigation"},
+		{name: "unknown kind", kind: "unknown", wantField: field},
+		{name: "hidden placement", kind: "recording", placement: "hidden", wantField: field},
+		{name: "duplicate kind", kind: "recording", duplicate: true, wantField: "ether.contributes.screens[1].libraryKind"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := contentManifest()
+			m.Ether.Capabilities = append(m.Ether.Capabilities, CapScreens)
+			screen := ScreenMeta{
+				ID: "recordings", Title: "Recordings",
+				Pages:     map[string]DocumentPaths{"index": {"screens/index.json"}},
+				Placement: tc.placement, LibraryKind: tc.kind,
+			}
+			m.Ether.Contributes.Screens = []ScreenMeta{screen}
+			if tc.duplicate {
+				screen.ID = "second"
+				m.Ether.Contributes.Screens = append(m.Ether.Contributes.Screens, screen)
+			}
+			err := m.Validate()
+			if tc.wantField == "" {
+				if err != nil {
+					t.Fatalf("valid library kind rejected: %v", err)
+				}
+			} else if !hasField(err, tc.wantField) {
+				t.Fatalf("expected error on %s, got %v", tc.wantField, err)
+			}
+		})
+	}
+}
+
 func TestValidateScreens(t *testing.T) {
 	valid := func() Manifest {
 		m := baseManifest()

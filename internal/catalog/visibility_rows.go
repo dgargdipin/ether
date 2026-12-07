@@ -16,10 +16,10 @@ import (
 // required policy facts. This keeps repeated title keys and fact tags out of
 // the driver result and permits an indexed lookup for each selected facet.
 func (c *Catalog) readVisibilityRows(ctx context.Context, args []any, facts core.TitleFacts) ([]core.Title, error) {
-	return c.readVisibilityRowFacts(ctx, args, facts, facts != 0)
+	return c.readVisibilityRowFacts(ctx, args, facts, facts != 0, false)
 }
 
-func (c *Catalog) readVisibilityRowFacts(ctx context.Context, args []any, facts core.TitleFacts, episodeAir bool) ([]core.Title, error) {
+func (c *Catalog) readVisibilityRowFacts(ctx context.Context, args []any, facts core.TitleFacts, episodeAir, parentPolicy bool) ([]core.Title, error) {
 	columns := []string{qualifiedTitleCols("t")}
 	fields := [...]struct {
 		fact          core.TitleFacts
@@ -47,6 +47,14 @@ func (c *Catalog) readVisibilityRowFacts(ctx context.Context, args []any, facts 
 		joins += " LEFT JOIN catalog_home_release h ON h.key=t.key"
 		columns = append(columns, "COALESCE(h.checked,0)", "COALESCE(h.earliest_ts,0)", "COALESCE(h.fallback_admitted,0)")
 	}
+	// Playlist membership needs inherited policy, but only the rendered page
+	// needs a separate lookup for full series identity and episode numbering.
+	if parentPolicy {
+		joins += " LEFT JOIN catalog_titles show ON show.key=t.show_key AND t.type IN ('season','episode')"
+		columns = append(columns, "COALESCE(show.title,'')", "COALESCE(show.content_rating,'')",
+			"COALESCE(show.enforcement_rating,'')", "COALESCE(show.certifications,'')",
+			textFactList(c.db, "catalog_keywords", "keyword", "show.key"))
+	}
 	rows, err := c.db.QueryContext(ctx, "SELECT "+strings.Join(columns, ",")+" FROM catalog_titles t"+joins+
 		" WHERE t.key IN ("+placeholders(len(args))+")", args...)
 	if err != nil {
@@ -68,6 +76,11 @@ func (c *Catalog) readVisibilityRowFacts(ctx context.Context, args []any, facts 
 		}
 		if facts&core.FactHomeRelease != 0 {
 			dest = append(dest, &checked, &earliest, &admitted)
+		}
+		var show showPolicy
+		var certificates, showKeywords string
+		if parentPolicy {
+			dest = append(dest, &show.title, &show.contentRating, &show.enforcementRating, &certificates, &showKeywords)
 		}
 		st, err := scanTitle(extraScan{rows, dest})
 		if err != nil {
@@ -95,6 +108,16 @@ func (c *Catalog) readVisibilityRowFacts(ctx context.Context, args []any, facts 
 		t.HomeReleaseChecked, t.HomeReleaseFallbackAdmitted = checked != 0, admitted != 0
 		if earliest != 0 {
 			t.HomeReleased = time.Unix(earliest, 0).UTC()
+		}
+		if parentPolicy && t.ShowKey != 0 && (t.Type == core.TypeEpisode || t.Type == core.TypeSeason) {
+			show.certifications = decodeCertifications(certificates)
+			if showKeywords != "[]" {
+				if err := json.Unmarshal([]byte(showKeywords), &show.keywords); err != nil {
+					return nil, err
+				}
+				sort.Strings(show.keywords)
+			}
+			show.apply(t)
 		}
 		out = append(out, *t)
 	}

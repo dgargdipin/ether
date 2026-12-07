@@ -49,7 +49,7 @@ describe("metadata endpoint overrides UI & mock", () => {
     expect(screen.queryByText(/Using custom endpoint/)).toBeNull();
   });
 
-  it("shows custom endpoint note on MetadataCatalogue card and drawer", () => {
+  it("shows custom endpoint note on a configured metadata card", () => {
     render(
       <MemoryRouter>
         <MetadataCatalogue
@@ -75,12 +75,10 @@ describe("metadata endpoint overrides UI & mock", () => {
       ),
     ).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Manage TheTVDB" }));
-    expect(
-      screen.getAllByText(
-        "Using custom endpoint (ETHER_TVDB_BASE_URL): http://metadata-proxy.internal/tvdb/v4",
-      ).length,
-    ).toBeGreaterThanOrEqual(2);
+    expect(screen.getByRole("link", { name: "Manage TheTVDB" })).toHaveAttribute(
+      "href",
+      "/services/tvdb",
+    );
   });
 
   it("shows custom endpoint note on MDBListSettings when active", () => {
@@ -136,6 +134,7 @@ it("shows a built-in TheTVDB key and lets the owner save a replacement", async (
         storedKey=""
         bundled
         hasDefault
+        manage
         enabled
         onSetEnabled={async () => {}}
         locked={false}
@@ -146,8 +145,7 @@ it("shows a built-in TheTVDB key and lets the owner save a replacement", async (
     </MemoryRouter>,
   );
   expect(screen.getByText("Built in")).toBeVisible();
-  expect(screen.getByRole("switch", { name: "TheTVDB enabled" })).toBeDisabled();
-  fireEvent.click(screen.getByRole("button", { name: "Manage TheTVDB" }));
+  expect(screen.getByRole("switch", { name: "TheTVDB account enabled" })).toBeDisabled();
   const key = screen.getByLabelText("TheTVDB API key");
   expect(key).toBeEnabled();
   fireEvent.change(key, { target: { value: "owner-key" } });

@@ -65,6 +65,15 @@ func (b *Broker) withSourceDecision(ctx context.Context, req frontend.PlanReques
 	candidate := copyRequest(req)
 	return core.WithSourceDecision(ctx, core.SourceDecision{
 		Options: candidate.Intent.Options,
+		Compatibility: func(info core.MediaInfo, res *core.Resolution, caps core.ClientCaps) core.Decision {
+			request := candidate
+			request.Caps = caps
+			request.Intent.Options.MaxWidth = 0
+			request.Intent.Options.MaxHeight = 0
+			request.Intent.Options.MaxBitrateKbps = 0
+			decision, _ := b.decideTracks(&core.PlaySession{Info: info, Resolution: res}, &request)
+			return decision
+		},
 		Decide: func(info core.MediaInfo, res *core.Resolution) core.Decision {
 			probe := &core.PlaySession{Info: info, Resolution: res}
 			if info.Estimated {

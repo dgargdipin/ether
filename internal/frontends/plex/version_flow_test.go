@@ -220,8 +220,8 @@ func TestVersionIdentityAcrossPlayFlow(t *testing.T) {
 func TestVersionFlowSharedAcrossNodes(t *testing.T) {
 	for _, count := range []int{0, 1, 3} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			a, b, _ := twoServers(t)
 			pb := &fakeVariantPlayback{fakePlayback: newFakePlayback(sampleInfo)}
+			a, b, _ := twoServers(t, func(d *testServerDeps) { d.Playback = pb })
 			ra := &fakeVariantResolver{byKey: testVariantLists()}
 			full := ra.byKey[fightClub.Key]
 			ra.byKey[fightClub.Key] = full[:count]
@@ -229,9 +229,7 @@ func TestVersionFlowSharedAcrossNodes(t *testing.T) {
 			// Both frontends route the fake source through one broker owner;
 			// this test isolates version publication from encoder transport.
 			a.srv.usePlaybackBroker(b.srv.broker())
-			a.srv.setPlayback(pb)
 			a.srv.setVariants(ra)
-			b.srv.setPlayback(pb)
 			b.srv.setVariants(rb)
 			path := "/library/metadata/" + fightClub.Key.String()
 			headers := []string{"Accept", "application/json", "X-Plex-Product", "Plex for Samsung"}

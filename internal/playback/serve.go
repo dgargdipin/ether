@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -203,6 +204,15 @@ var (
 // moment; other containers require a new playback decision before the client
 // can read a replacement release.
 func (m *Manager) ServeRange(w http.ResponseWriter, r *http.Request, sessionID string) {
+	m.serveRange(w, r, sessionID, true)
+}
+
+// ServeRelayedRange serves bytes through a peer that cannot forward a late abort.
+func (m *Manager) ServeRelayedRange(w http.ResponseWriter, r *http.Request, sessionID string) {
+	m.serveRange(w, r, sessionID, false)
+}
+
+func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID string, allowPrefix bool) {
 	s := m.lookup(sessionID)
 	if s == nil {
 		http.Error(w, "unknown playback session", http.StatusNotFound)
@@ -239,7 +249,8 @@ func (m *Manager) ServeRange(w http.ResponseWriter, r *http.Request, sessionID s
 	rangeGen := s.cur
 	replaced := rangeGen != s.virtualGen
 	compatible := s.directRangeCompatibleLocked()
-	if (recovered != "" && original.Revision != recovered) || (recovered == "" && !compatible) {
+	webdav := s.ident.surface == "webdav"
+	if s.closed || (recovered != "" && original.Revision != recovered) || (recovered == "" && !compatible && !webdav) {
 		s.mu.Unlock()
 		// A remux handoff needs a new playback decision. The original file
 		// URL still identifies the old container and its byte coordinates.
@@ -262,13 +273,29 @@ func (m *Manager) ServeRange(w http.ResponseWriter, r *http.Request, sessionID s
 		rep.modTime = time.Time{} // only the fresh revision validates replacement ranges
 		name = rangeGen.src.Name()
 	}
+	if webdav {
+		size, tag, ok := rangeGen.webDAVFileMetadata()
+		if !ok {
+			s.mu.Unlock()
+			http.Error(w, "media source unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		rep.size, rep.etag, rep.modTime = size, tag, time.Time{}
+		name = rangeGen.src.Name()
+		// Only one nonempty If-Range validator is meaningful. Ignore the
+		// Range when ambiguous instead of selecting the first validator.
+		if values := r.Header.Values("If-Range"); len(values) > 1 || (len(values) == 1 && strings.TrimSpace(values[0]) == "") {
+			r = r.Clone(r.Context())
+			r.Header.Del("Range")
+		}
+	}
 	if rangeGen != nil {
 		if ct := contentTypeForInfo(rangeGen.infoSnapshot(), name, sourceMIME(rangeGen.src)); ct != "" && ct != "application/octet-stream" {
 			rep.contentType = ct
 		}
 	}
 	policy, customResponse := core.RangeResponseFrom(r.Context())
-	if replaced && policy.Serve == nil {
+	if replaced && !webdav && policy.Serve == nil {
 		policy.StrictRanges = true
 		r = r.WithContext(core.WithRangeResponse(r.Context(), policy))
 	}
@@ -281,6 +308,17 @@ func (m *Manager) ServeRange(w http.ResponseWriter, r *http.Request, sessionID s
 	if policy.FilterContentType != nil {
 		rep.contentType = policy.FilterContentType(rep.contentType)
 	}
+	var grant *provisionalGrant
+	if allowPrefix && !webdav && m.articlePrefix.Load() && !replaced && recovered == "" &&
+		r.Header.Get(core.DeliveryHopHeader) == "" && !strings.Contains(r.Header.Get("Range"), ",") {
+		grant = newProvisionalGrant(rangeGen)
+	}
+	freshCoordinates := recovered != "" || (webdav && (replaced || !compatible))
+	var pinned *generation
+	if webdav || freshCoordinates || original.Revision != "" {
+		pinned = rangeGen
+	}
+	onOriginalLost := original.Lost
 	rep.body = func(w io.Writer, start, length int64) error {
 		s.activeReads.Add(1)
 		defer s.activeReads.Add(-1)
@@ -324,13 +362,9 @@ func (m *Manager) ServeRange(w http.ResponseWriter, r *http.Request, sessionID s
 				w = meter
 			}
 		}
-		var pinned *generation
-		if recovered != "" || original.Revision != "" {
-			pinned = rangeGen
-		}
-		err := m.streamClientRange(r.Context(), w, s, start, length, pinned, recovered != "")
-		if errors.Is(err, core.ErrOriginalLost) && original.Lost != nil {
-			original.Lost()
+		err := m.streamClientRange(r.Context(), w, s, start, length, pinned, freshCoordinates, grant)
+		if errors.Is(err, core.ErrOriginalLost) && onOriginalLost != nil {
+			onOriginalLost()
 		}
 		if meter != nil {
 			meter.flush(m.now())
@@ -351,6 +385,11 @@ func (m *Manager) ServeRange(w http.ResponseWriter, r *http.Request, sessionID s
 	}
 	if err := serve(w, r, rep); err != nil && r.Context().Err() == nil {
 		m.log.Debug("direct play response ended early", "session", s.id, "err", err)
+		if grant != nil && errors.Is(err, errUnconfirmed) {
+			// Unchecked bytes went out and did not confirm: the client must
+			// see a broken response, not one that ends as if complete.
+			panic(http.ErrAbortHandler)
+		}
 	}
 }
 
@@ -373,10 +412,10 @@ type directReadBudgetKey struct{}
 
 // streamClient writes [vstart, vstart+length) of the session's virtual file.
 func (m *Manager) streamClient(ctx context.Context, w io.Writer, s *session, vstart, length int64) error {
-	return m.streamClientRange(ctx, w, s, vstart, length, nil, false)
+	return m.streamClientRange(ctx, w, s, vstart, length, nil, false, nil)
 }
 
-func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session, vstart, length int64, pinned *generation, freshCoordinates bool) error {
+func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session, vstart, length int64, pinned *generation, freshCoordinates bool, grant *provisionalGrant) error {
 	if ctx.Value(directReadBudgetKey{}) == nil {
 		ctx = context.WithValue(ctx, directReadBudgetKey{}, 25*time.Second)
 	}
@@ -390,7 +429,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 	vend := vstart + length
 	vpos := vstart
 	srcpos := vpos
-	if !freshCoordinates {
+	if !freshCoordinates && (pinned == nil || s.ident.surface != "webdav") {
 		srcpos = s.toSource(g, vpos)
 	}
 	if failure := g.sourceFailure(); errors.Is(failure, core.ErrOriginalLost) {
@@ -402,7 +441,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 	}
 	count := func(n int) {
 		now := m.now()
-		s.addBytes(n, now)
+		s.bytes.Add(int64(n))
 		if n > 0 {
 			if !rangeStarted.IsZero() {
 				m.log.Info("direct range first write", "session", s.id, "client_id", s.ident.clientID, "offset", vstart, "length", length,
@@ -414,10 +453,33 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			g.retryPending = false
 			g.mu.Unlock()
 			s.recordMediaBytes(n, now)
+			m.recordDeliveredRelease(s, g)
 		}
 	}
 	for vpos < vend {
-		n, rerr, werr := m.copyFrom(ctx, w, g, srcpos, vend-vpos, count, false)
+		readCtx := ctx
+		endRead := func() {}
+		if g.ctx != nil && s.mediaBytes.Load() == 0 {
+			// A startup handoff or terminal failure must wake the old range.
+			var cancel context.CancelFunc
+			readCtx, cancel = context.WithCancel(ctx)
+			stop := context.AfterFunc(g.ctx, cancel)
+			endRead = func() {
+				stop()
+				cancel()
+			}
+		}
+		n, rerr, werr := m.copyRange(readCtx, w, g, srcpos, vend-vpos, count, false, grant)
+		endRead()
+		if errors.Is(rerr, context.Canceled) && ctx.Err() == nil && g.ctx != nil && g.ctx.Err() != nil {
+			s.mu.Lock()
+			failed := s.startupFailed
+			s.mu.Unlock()
+			if failed {
+				return errStartupSourceUnavailable
+			}
+			rerr = errRetired
+		}
 		vpos += n
 		srcpos += n
 		if werr != nil {
@@ -428,6 +490,8 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 		}
 		var at time.Duration
 		switch {
+		case grant != nil && errors.Is(rerr, errUnconfirmed):
+			return rerr
 		case errors.Is(rerr, errRetired):
 			// Another reader failed over while we were between chunks.
 			ng := s.current()
@@ -640,12 +704,31 @@ const firstReadAlign = 512 << 10
 
 type encoderRangeKey struct{}
 
+// errUnconfirmed prevents continuing a response whose unchecked bytes failed confirmation.
+var errUnconfirmed = errors.New("playback: bytes already sent were not confirmed")
+
+// provisionalGrant permits one first read from the generation chosen for the response.
+type provisionalGrant struct {
+	atomic.Bool
+	gen *generation
+}
+
+func newProvisionalGrant(g *generation) *provisionalGrant {
+	grant := &provisionalGrant{gen: g}
+	grant.Store(true)
+	return grant
+}
+
 // copyFrom copies up to length bytes of g's source starting at off into w,
 // reading ahead of the writer in ChunkSize pieces. It returns the bytes
 // written, the read error that stopped it (nil when length was copied) and
 // any write error. A read error is reported only after every byte before
 // the failure has been written.
 func (m *Manager) copyFrom(ctx context.Context, w io.Writer, g *generation, off, length int64, onWrite func(int), background bool) (written int64, rerr, werr error) {
+	return m.copyRange(ctx, w, g, off, length, onWrite, background, nil)
+}
+
+func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off, length int64, onWrite func(int), background bool, grant *provisionalGrant) (written int64, rerr, werr error) {
 	if length <= 0 {
 		return 0, nil, nil
 	}
@@ -752,6 +835,19 @@ func (m *Manager) copyFrom(ctx context.Context, w io.Writer, g *generation, off,
 		defer close(ch)
 		pos, rem := off, length
 		first := !background
+		if grant != nil && first && grant.gen == g && grant.CompareAndSwap(true, false) {
+			if _, concurrent := g.src.(core.ConcurrentRangeReaderAt); !concurrent {
+				if src, ok := g.src.(core.ProvisionalReaderAt); ok {
+					n, proceed := m.copyArticlePrefix(ctx, g, src, ch, pool, pos, rem, meter, encoderRange)
+					if !proceed {
+						return
+					}
+					pos += n
+					rem -= n
+					first = false
+				}
+			}
+		}
 		for rem > 0 {
 			if ctx.Err() != nil {
 				return
@@ -851,9 +947,19 @@ func (m *Manager) copyFrom(ctx context.Context, w io.Writer, g *generation, off,
 		}
 	}()
 	flushFirst := !background
+	trackInput := input != nil && meter
 	for c := range ch {
 		if c.n > 0 {
+			if trackInput {
+				input.pendingWrites.Add(1)
+			}
 			k, err := w.Write((*c.buf)[:c.n])
+			if trackInput {
+				if k > 0 {
+					input.lastWrite.Store(time.Now().UnixNano())
+				}
+				input.pendingWrites.Add(-1)
+			}
 			written += int64(k)
 			onWrite(k)
 			if err == nil && k < c.n {
@@ -903,28 +1009,29 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unverified input", http.StatusForbidden)
 		return
 	}
-	if cluster := r.URL.Query().Get("cluster"); cluster != "" {
-		m.serveIndexedLoopback(w, r, g, cluster)
-		return
-	}
 	s := g.sess
-	s.mu.Lock()
-	registered := s.registered
-	s.mu.Unlock()
-	// ffmpeg and background probes are producers, not viewers. Their reads
-	// must not keep an abandoned playback alive.
-	size := g.src.Size()
-	sum := g.releaseID()
-	rep := representation{
-		size:        size,
-		etag:        `"` + sum + "-" + g.token[:8] + `"`,
-		contentType: contentTypeForInfo(g.infoSnapshot(), g.src.Name(), sourceMIME(g.src)),
-	}
+	registered := s.isRegistered()
 	background := r.URL.Query().Get("background") == "1"
 	preview, valid := m.previewRead(r)
 	if !valid {
 		http.Error(w, "expired preview input", http.StatusGone)
 		return
+	}
+	if registered && !background && preview == nil && s.caps.BroadcastBitrateKbps == 0 && permanentSourceFailure(g.sourceFailure()) {
+		m.backgroundFailover(s, g, 0)
+		http.Error(w, "gone", http.StatusGone)
+		return
+	}
+	if cluster := r.URL.Query().Get("cluster"); cluster != "" {
+		m.serveIndexedLoopback(w, r, g, cluster)
+		return
+	}
+	// ffmpeg and background probes are producers, not viewers. Their reads
+	// must not keep an abandoned playback alive.
+	rep := representation{
+		size:        g.src.Size(),
+		etag:        `"` + g.releaseID() + "-" + g.token[:8] + `"`,
+		contentType: contentTypeForInfo(g.infoSnapshot(), g.src.Name(), sourceMIME(g.src)),
 	}
 	readCtx := context.WithValue(r.Context(), encoderRangeKey{}, true)
 	if r.URL.Query().Get("probe") == "1" {
@@ -939,7 +1046,7 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 			g.backgroundReadBytes.Add(int64(n))
 		}
 		if registered && !background {
-			s.addBytes(n, m.now())
+			s.bytes.Add(int64(n))
 		}
 	}
 	rep.body = func(w io.Writer, start, length int64) error {
@@ -978,17 +1085,27 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		if werr != nil {
 			return werr
 		}
-		if rerr != nil && recoverableSourceFailure(rerr) && r.Context().Err() == nil && !background {
-			g.noteReadFailure(rerr)
-			m.log.Warn("source read failed", "session", s.id, "release", g.releaseID(), "offset", start+n, "err", rerr)
-			if registered {
-				m.backgroundFailover(s, g, g.timeMapSnapshot().TimeAt(start+n))
-			}
+		if !background {
+			m.noteEncoderReadFailure(r.Context(), g, start+n, rerr)
 		}
 		return rerr
 	}
 	if err := serveRepresentation(w, r, rep); err != nil && r.Context().Err() == nil {
 		m.log.Debug("loopback response ended early", "session", s.id, "err", err)
+	}
+}
+
+func (m *Manager) noteEncoderReadFailure(ctx context.Context, g *generation, offset int64, err error) {
+	if !recoverableSourceFailure(err) || ctx.Err() != nil {
+		return
+	}
+	firstPermanent := g.noteReadFailure(err)
+	s := g.sess
+	if firstPermanent || !permanentSourceFailure(err) {
+		m.log.Warn("source read failed", "session", s.id, "release", g.releaseID(), "offset", offset, "err", err)
+	}
+	if s.isRegistered() {
+		m.backgroundFailover(s, g, g.timeMapSnapshot().TimeAt(offset))
 	}
 }
 
@@ -1001,7 +1118,7 @@ func (m *Manager) backgroundFailover(s *session, g *generation, at time.Duration
 	if s.caps.BroadcastBitrateKbps > 0 {
 		return
 	}
-	if s.isClosed() || !g.backgroundFailover.CompareAndSwap(false, true) {
+	if s.isClosed() || s.current() != g || !g.backgroundFailover.CompareAndSwap(false, true) {
 		return
 	}
 	m.mu.Lock()
@@ -1027,7 +1144,8 @@ func (m *Manager) backgroundFailover(s *session, g *generation, at time.Duration
 			reason:         "source read failed while transcoding",
 			preserveBuffer: true,
 			followPlayer:   true,
-		}); err != nil && ctx.Err() == nil && !errors.Is(err, errRequireRemux) {
+			inputFailure:   true,
+		}); err != nil && ctx.Err() == nil && !errors.Is(err, errRequireRemux) && !errors.Is(err, core.ErrVersionUnreadable) {
 			m.log.Error("background failover failed", "session", s.id, "err", err)
 		}
 	}()

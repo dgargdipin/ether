@@ -17,7 +17,7 @@ func TestIndexedBrowseOrderTracksGroupAnchorAndCursor(t *testing.T) {
 	s := &Service{db: stampsDB(t), now: time.Now, log: slog.Default()}
 	insert := func(name, folder string, rank int, enabled bool, addon *core.CollectionAddonSync) *specRow {
 		t.Helper()
-		sp := core.CollectionSpec{Name: name, MediaType: MediaMovie, Folder: folder, SortOrder: rank, BrowseInApps: true, Enabled: enabled, AddonSync: addon}
+		sp := core.CollectionSpec{Name: name, MediaType: MediaMovie, Folder: folder, SortOrder: rank, BrowseInApps: enabled, AddonSync: addon}
 		Normalize(&sp)
 		row, err := s.insertRow(ctx, sp, 0)
 		if err != nil {
@@ -102,7 +102,7 @@ func TestIndexedOwnedPageKeepsDynamicCollectionsInWarmDisplayOrder(t *testing.T)
 		t.Fatal(err)
 	}
 	for i, name := range []string{"First", "Dynamic", "Third", "Fourth"} {
-		spec := core.CollectionSpec{Name: name, MediaType: MediaMovie, BrowseInApps: true, Enabled: true}
+		spec := core.CollectionSpec{Name: name, MediaType: MediaMovie, BrowseInApps: true}
 		if i == 1 {
 			spec.Folder, spec.SortOrder, spec.Limit = "group", 2, 1
 		}

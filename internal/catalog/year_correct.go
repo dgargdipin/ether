@@ -382,13 +382,14 @@ func (c *Catalog) kickMovieYears(items []core.Title) {
 	if len(c.yearKickKeys) < yearKickBacklog {
 		c.yearKickKeys = append(c.yearKickKeys, keys...)
 	}
-	if c.yearKickBusy {
+	if c.yearKickBusy || !c.beginBackground() {
 		c.yearKickMu.Unlock()
 		return
 	}
 	c.yearKickBusy = true
 	c.yearKickMu.Unlock()
 	go func() {
+		defer c.background.Done()
 		for {
 			c.yearKickMu.Lock()
 			batch := c.yearKickKeys
@@ -480,7 +481,13 @@ func (c *Catalog) startYearFetch(ctx context.Context, key core.RatingKey) bool {
 		c.yearInflight.Delete(key)
 		return false
 	}
+	if !c.beginBackground() {
+		c.yearInflightN.Add(-1)
+		c.yearInflight.Delete(key)
+		return false
+	}
 	go func() {
+		defer c.background.Done()
 		defer c.yearInflightN.Add(-1)
 		defer c.yearInflight.Delete(key)
 		advanced, err := c.refreshMovieYearKey(ctx, key)

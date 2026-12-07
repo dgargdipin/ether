@@ -8,7 +8,8 @@ import "fmt"
 // it again. Return false when the installed FFmpeg lacks the complete graph;
 // planVideo then retains the software-filter path (including subtitle burn-in).
 func gpuPipeline(s runSpec, accel string, w, h int, toneMap, tenBit, burn bool) (input, filters []string, ok bool) {
-	if burn || !s.canGPUDecode() || w <= 0 || h <= 0 {
+	decodeOK := s.canGPUDecode()
+	if burn || (!decodeOK && !(accel == AccelQSV && toneMap)) || w <= 0 || h <= 0 {
 		return nil, nil, false
 	}
 	format := "nv12"
@@ -64,11 +65,32 @@ func gpuPipeline(s runSpec, accel string, w, h int, toneMap, tenBit, burn bool) 
 			if tenBit || s.Accel.NoGPUTonemap || s.Features.qsvToneMap == nil {
 				return nil, nil, false
 			}
-			if v := s.Info.Video(); v != nil && v.DolbyVision && v.DolbyVisionProfile == 5 {
+			v := s.Info.Video()
+			if v == nil || encodedRange(v) != rangeHDR10 || pictureOf(v).full || v.Interlaced {
 				return nil, nil, false
 			}
-			qsvInput, qsvFilters, qsvOK := qsvToneMapGraph(s.Features.qsvToneMap.method(s.Accel, s.Features, s.waitDecode), s.Accel.Device, w, h)
+			if d := s.vaapiToneDecision; d != nil && d.Route == "cpu" {
+				return nil, nil, false
+			}
+			hw := s.Accel
+			if encoder, hardware := s.videoEncoder(); hardware {
+				hw.Encoders = []string{encoder}
+			}
+			method := s.Features.qsvToneMap.method(hw, s.Features, s.waitDecode)
+			if d := s.vaapiToneDecision; d != nil && d.Route == "gpu" && qsvToneMapMethod(d.method) != method {
+				return nil, nil, false
+			}
+			if method != qsvToneMapOpenCLUpload {
+				verifiedD3D11 := method == qsvToneMapD3D11 && !s.SoftwareDecode && v.Codec == "hevc" && v.BitDepth == 10
+				if !decodeOK && !verifiedD3D11 {
+					return nil, nil, false
+				}
+			}
+			qsvInput, qsvFilters, qsvOK := qsvToneMapGraph(method, s.Accel.Device, w, h)
 			return qsvInput, append(filters, qsvFilters...), qsvOK
+		}
+		if v := s.Info.Video(); v != nil && s.gpuDecodeRoute(v) != "qsv" {
+			return nil, nil, false
 		}
 		input = []string{"-hwaccel", "qsv", "-hwaccel_output_format", "qsv"}
 		filters = append(filters, fmt.Sprintf("vpp_qsv=w=%d:h=%d:format=%s", w, h, format))

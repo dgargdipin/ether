@@ -38,9 +38,10 @@ type rowEntryBatchProof struct {
 	channels     map[string]bool
 	playlists    map[core.RatingKey]bool
 	checkedPls   map[core.RatingKey]bool
+	available    map[*core.Title]bool
 }
 
-// PrepareRows batches collection visibility and playlist ownership checks for
+// PrepareRows batches title availability, collection visibility and playlist ownership for
 // one row-filtering pass. Callers invoke it fresh before each pass rather than
 // caching across layout or retries.
 func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []frontend.Row) context.Context {
@@ -49,6 +50,10 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 	}
 	var colKeys, plKeys, cardKeys []core.RatingKey
 	var channelIDs []string
+	var titles []core.Title
+	// A key can appear in two rows with different title facts. Only batch
+	// identical pointers or keys with a single representation in this pass.
+	byKey := map[core.RatingKey]*core.Title{}
 	checkedCols := map[core.RatingKey]bool{}
 	checkedPls := map[core.RatingKey]bool{}
 	addCol := func(k core.RatingKey) {
@@ -61,6 +66,15 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 		addCol(row.Collection)
 		for _, e := range row.Entries {
 			switch e.Kind {
+			case frontend.RowEntryTitle:
+				if e.Title != nil && !e.Watchlist {
+					if old, found := byKey[e.Title.Key]; !found {
+						byKey[e.Title.Key] = e.Title
+						titles = append(titles, *e.Title)
+					} else if old != e.Title {
+						byKey[e.Title.Key] = nil
+					}
+				}
 			case frontend.RowEntryCollection:
 				if e.Collection != nil {
 					cardKeys = append(cardKeys, e.Collection.Key)
@@ -78,6 +92,19 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 		}
 	}
 	proof := rowEntryBatchProof{viewer: u}
+	if len(titles) > 0 {
+		batch := titles[:0]
+		proof.available = make(map[*core.Title]bool, len(titles))
+		for _, title := range titles {
+			if original := byKey[title.Key]; original != nil {
+				batch = append(batch, title)
+				proof.available[original] = false
+			}
+		}
+		for _, title := range p.Visibility.Available(ctx, u, batch) {
+			proof.available[byKey[title.Key]] = true
+		}
+	}
 	if p.ChannelPermissions != nil && len(channelIDs) > 0 {
 		proof.channels, _ = p.ChannelPermissions(ctx, u, channelIDs)
 	}
@@ -103,7 +130,7 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 			proof.checkedPls = checkedPls
 		}
 	}
-	if proof.checkedCols == nil && proof.checkedPls == nil && proof.channels == nil && !proof.cardsChecked {
+	if proof.checkedCols == nil && proof.checkedPls == nil && proof.channels == nil && !proof.cardsChecked && len(proof.available) == 0 {
 		return ctx
 	}
 	return context.WithValue(ctx, rowEntryBatchKey{}, proof)
@@ -145,7 +172,7 @@ func (p RowEntryPolicy) Row(ctx context.Context, u *core.User, row frontend.Row)
 func (p RowEntryPolicy) Entry(ctx context.Context, u *core.User, e frontend.RowEntry) bool {
 	switch e.Kind {
 	case frontend.RowEntryTitle:
-		return e.Title != nil && p.Visibility.RowTitle(ctx, u, e.Title, e.Watchlist)
+		return e.Title != nil && rowTitleAllowed(ctx, p.Visibility, u, e)
 	case frontend.RowEntryCollection:
 		if e.Collection == nil {
 			return false
@@ -173,4 +200,15 @@ func (p RowEntryPolicy) Entry(ctx context.Context, u *core.User, e frontend.RowE
 	default:
 		return false
 	}
+}
+
+func rowTitleAllowed(ctx context.Context, vis Visibility, u *core.User, e frontend.RowEntry) bool {
+	if !e.Watchlist {
+		if proof, ok := ctx.Value(rowEntryBatchKey{}).(rowEntryBatchProof); ok && proof.viewer == u {
+			if available, checked := proof.available[e.Title]; checked {
+				return available && vis.Playable(ctx, u, e.Title)
+			}
+		}
+	}
+	return vis.RowTitle(ctx, u, e.Title, e.Watchlist)
 }

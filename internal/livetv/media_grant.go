@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/streamgrant"
 )
 
@@ -57,4 +58,12 @@ func (s *Service) AuthenticateMediaGrant(r *http.Request, active func(context.Co
 		return nil, false
 	}
 	return streamgrant.AuthenticateGrant(r.Context(), r.Method, r.URL.Query().Get(streamgrant.StreamGrantParam), streamgrant.GrantBinding{Token: grant, ViewerID: userID, Started: true}, active)
+}
+
+// Local playback authenticates every media request on the local listener.
+func newMediaGrant(ctx context.Context) string {
+	if frontend.LocalPlayback(ctx) {
+		return ""
+	}
+	return randomID()
 }

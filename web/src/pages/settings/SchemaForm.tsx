@@ -1480,7 +1480,7 @@ function MoreFields({
 }
 
 /** A collapsible advanced group (plugin SettingsSchema.groups[].advanced). */
-function CollapsibleGroup({
+export function CollapsibleGroup({
   group,
   value,
   onChange,
@@ -1509,6 +1509,7 @@ function CollapsibleGroup({
       <button
         type="button"
         aria-expanded={open}
+        data-more={group.id}
         onClick={() => setOpen((o) => !o)}
         className="flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left text-sm font-medium text-fg hover:bg-surface-hover"
       >

@@ -226,6 +226,7 @@ func TestThemedRowsStaleServeAndBackoff(t *testing.T) {
 		Catalog: cat, TTL: time.Hour, MinRefresh: 10 * time.Minute, ErrorBackoff: 5 * time.Minute,
 		Now: func() time.Time { return time.Unix(0, now.Load()) },
 	})
+	svc.client.retryDelay = func(int) time.Duration { return 0 }
 	user := &core.User{ID: 3, MaxContentRating: "PG-13"}
 	seedA := []core.Title{{Key: core.MovieKey(1), Title: "Thief", Year: 1981}}
 	ctx := context.Background()
@@ -264,13 +265,16 @@ func TestThemedRowsStaleServeAndBackoff(t *testing.T) {
 	waitFor(t, func() bool {
 		svc.mu.Lock()
 		defer svc.mu.Unlock()
-		return len(svc.flights) == 0 && calls.Load() == before+1
+		return len(svc.flights) == 0 && calls.Load() == before+4
 	})
 	for i := 0; i < 5; i++ {
 		_, _ = svc.ThemedRows(ctx, user, seedB, 5)
 	}
-	time.Sleep(20 * time.Millisecond)
-	if calls.Load() != before+1 {
+	svc.mu.Lock()
+	entry := svc.cache[rowsKey(user.ID)]
+	backingOff := entry.failures == 1 && entry.retryAt.Sub(entry.failedAt) == 45*time.Second && len(svc.flights) == 0
+	svc.mu.Unlock()
+	if !backingOff || calls.Load() != before+4 {
 		t.Fatalf("error backoff not applied: %d calls", calls.Load()-before)
 	}
 	// Another user has an independent cache entry.

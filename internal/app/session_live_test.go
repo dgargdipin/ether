@@ -371,7 +371,7 @@ func TestSwiftfinLiveTVSequenceIPTVAndVirtual(t *testing.T) {
 		}
 		request := func(method, target, body string, withHeader bool) *httptest.ResponseRecorder {
 			w := httptest.NewRecorder()
-			r := httptest.NewRequest(method, target, strings.NewReader(body))
+			r := httptest.NewRequest(method, "/"+string(proto)+target, strings.NewReader(body))
 			if withHeader {
 				r.Header.Set("X-Emby-Token", "grant")
 				r.Header.Set("Authorization", `MediaBrowser Client="Swiftfin", Device="Apple TV", DeviceId="swiftfin-appletv", Version="1.4.1"`)
@@ -461,7 +461,8 @@ func TestSwiftfinLiveTVSequenceIPTVAndVirtual(t *testing.T) {
 				t.Fatalf("%s %s probed streams mismatch: video=%+v audio=%+v", proto, tcChan.ch.Kind, vStream, aStream)
 			}
 
-			// Step 3: Swiftfin AVPlayer fetches TranscodingUrl with ?token=grant&api_key=grant (without X-Emby-Token header)
+			// Step 3: Swiftfin opens the HLS URL under its server base, with query-only auth.
+			// Moonfin also appends TranscodingUrl to its configured server base (#1147).
 			swiftfinHLSURL := transcodingURL + "?token=grant&api_key=grant"
 			plW := request("GET", swiftfinHLSURL, "", false)
 			if plW.Code != 200 || !strings.Contains(plW.Body.String(), "#EXTM3U") || strings.Contains(plW.Body.String(), "upstream-token") {

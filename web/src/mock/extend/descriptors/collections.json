@@ -4,7 +4,7 @@
     "id": "catalog",
     "owner": "builtin",
     "label": {
-      "source": "Whole catalogue"
+      "source": "Everything in your catalogue"
     },
     "hint": {
       "source": "Everything browsable in Ether"

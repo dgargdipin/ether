@@ -34,7 +34,7 @@ func TestServeVelaBrandCacheHeadersAndRevalidation(t *testing.T) {
 	baseTime := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 
 	files := map[string]string{
-		"index.html":                 `<!doctype html><html><head><title>Vela</title></head><body>shell</body></html>`,
+		"index.html":                 `<!doctype html><html><head><title>Vela</title></head><body><div id="root"></div></body></html>`,
 		"manifest.webmanifest":       `{"name":"Vela","short_name":"Vela","start_url":"/vela"}`,
 		"manifest.json":              `{"name":"Vela","short_name":"Vela","start_url":"/vela"}`,
 		"sw.js":                      `self.addEventListener("fetch", () => {});`,
@@ -113,6 +113,12 @@ func TestServeVelaBrandCacheHeadersAndRevalidation(t *testing.T) {
 			ServeVelaBrand(rec, httptest.NewRequest(http.MethodGet, tc.urlPath, nil), dir, "Cinema")
 			if rec.Code != http.StatusOK {
 				t.Fatalf("GET %s = %d body=%q", tc.urlPath, rec.Code, rec.Body.String())
+			}
+			switch tc.urlPath {
+			case "/vela", "/vela/index.html", "/vela/live":
+				if !strings.Contains(rec.Body.String(), "#root:empty::before") {
+					t.Fatalf("GET %s is missing the startup indicator", tc.urlPath)
+				}
 			}
 			cc := rec.Header().Get("Cache-Control")
 			if cc != tc.wantCC {

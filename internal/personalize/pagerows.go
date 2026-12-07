@@ -27,6 +27,7 @@ type pageRowBase struct {
 	typed               map[core.MediaType][]candItem
 	keepOrder           bool
 	source              string
+	hub                 *core.Hub
 }
 
 // Rows that can only be built from an upstream chart. Rows with independent
@@ -138,6 +139,12 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 	info := infoFor(base.kind)
 	c := &candRow{kind: base.kind, id: id, title: title, reason: base.reason, context: info.context, source: base.source,
 		items: items, minItems: 1, scale: 1, keepOrder: base.keepOrder}
+	if base.hub != nil {
+		c.collKey = base.hub.Key
+		if r.Status == "always" && strings.HasPrefix(base.kind, KindCollectionPrefix) {
+			c.minItems = collectionMinItems
+		}
+	}
 	if c.source == "" {
 		c.source = core.RowSourceEngine
 	}
@@ -296,13 +303,21 @@ func (e *Engine) pageRowBase(ctx context.Context, row *core.Row, m *userModel, o
 		} else if base = fromModel(KindAiringToday); base == nil {
 			base = fromList(KindAiringToday, "airing_today", "New episode today", core.TypeShow)
 		}
+	case KindCountry:
+		base = e.originRow(ctx, src)
+	case KindWorld:
+		if src.Param("language", "") == "" {
+			base = fromModel(KindWorld)
+		} else {
+			base = e.originRow(ctx, src)
+		}
 	case KindUpcoming:
 		base = fromList(KindUpcoming, "upcoming", "Coming soon", core.TypeMovie)
 	case SourceCollection:
 		want := KindCollectionPrefix + src.Param("collection", "")
 		for _, c := range owner {
 			if c.kind == want {
-				base = &pageRowBase{kind: c.kind, title: c.title, reason: c.reason, items: c.items, typed: splitTyped(c.items, 200), keepOrder: true, source: core.RowSourceOwner}
+				base = &pageRowBase{kind: c.kind, title: c.title, reason: c.reason, items: c.items, typed: splitTyped(c.items, 200), keepOrder: true, source: core.RowSourceOwner, hub: c.hub}
 			}
 		}
 	default:
@@ -329,7 +344,7 @@ func (e *Engine) pageRowBase(ctx context.Context, row *core.Row, m *userModel, o
 		}
 		return out
 	}
-	filtered := &pageRowBase{kind: base.kind, title: base.title, reason: base.reason, items: keep(base.items), typed: map[core.MediaType][]candItem{}, keepOrder: base.keepOrder, source: base.source}
+	filtered := &pageRowBase{kind: base.kind, title: base.title, reason: base.reason, items: keep(base.items), typed: map[core.MediaType][]candItem{}, keepOrder: base.keepOrder, source: base.source, hub: base.hub}
 	for t, items := range base.typed {
 		filtered.typed[t] = keep(items)
 	}

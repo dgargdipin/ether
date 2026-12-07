@@ -90,7 +90,7 @@ func TestWatchRefreshKeepsUnchangedCardsInTheirShelves(t *testing.T) {
 }
 
 func TestPresentationScopesAndExplicitRefresh(t *testing.T) {
-	k := memoKey{user: 1, section: core.TypeMovie, limit: 25, day: 20261021, hour: 12, bucket: "web", layout: 1, owner: 2, limits: "PG", tuning: "a"}
+	k := memoKey{user: 1, section: core.TypeMovie, limit: 25, day: 20261021, hour: 12, bucket: "web", layout: 1, owner: 2, limits: "PG", tuning: "a", rowDefinitions: 1}
 	want := presentationKey(k, false)
 	dynamic := k
 	dynamic.model, dynamic.stats, dynamic.intent, dynamic.lead, dynamic.owner, dynamic.cw = 9, 9, 9, 9, 9, "cw"
@@ -100,8 +100,9 @@ func TestPresentationScopesAndExplicitRefresh(t *testing.T) {
 	for name, change := range map[string]func(*memoKey){
 		"viewer": func(k *memoKey) { k.user++ }, "section": func(k *memoKey) { k.section = core.TypeShow },
 		"device": func(k *memoKey) { k.bucket = "tv" }, "day": func(k *memoKey) { k.day++ },
-		"layout": func(k *memoKey) { k.layout++ },
-		"limits": func(k *memoKey) { k.limits = "R" }, "tuning": func(k *memoKey) { k.tuning = "b" },
+		"definitions": func(k *memoKey) { k.rowDefinitions++ },
+		"layout":      func(k *memoKey) { k.layout++ },
+		"limits":      func(k *memoKey) { k.limits = "R" }, "tuning": func(k *memoKey) { k.tuning = "b" },
 	} {
 		changed := k
 		change(&changed)
@@ -160,12 +161,12 @@ func TestPresentationDoesNotOverrideOrderedRows(t *testing.T) {
 	}
 }
 
-func TestPresentationVisitSeedIsStableUntilIdleOrNewClientSession(t *testing.T) {
+func TestPresentationSeedMatchesPreviewInTheSameTimeBucket(t *testing.T) {
 	now := testNow
 	e := &Engine{opts: Options{Now: func() time.Time { return now }}}
 	key := memoKey{user: 1}
 	makeA := func() *assembly {
-		return &assembly{model: emptyModel(), hc: hubContext(testNow, core.DeviceTV), user: core.User{ID: 1}}
+		return &assembly{model: emptyModel(), hc: hubContext(now, core.DeviceTV), user: core.User{ID: 1}}
 	}
 	a := makeA()
 	e.assemblePage(a, key, false)
@@ -178,11 +179,16 @@ func TestPresentationVisitSeedIsStableUntilIdleOrNewClientSession(t *testing.T) 
 	if a.visit != first {
 		t.Fatal("active browsing shuffled")
 	}
-	now = now.Add(presentationTTL + time.Second)
+	preview := makeA()
+	e.assemblePage(preview, key, true)
+	if preview.visit != first {
+		t.Fatal("preview and client sampled different rows")
+	}
+	now = now.Add(time.Hour)
 	a = makeA()
 	e.assemblePage(a, key, false)
 	if a.visit == first {
-		t.Fatal("idle visit did not rotate")
+		t.Fatal("next time bucket did not rotate")
 	}
 	first = a.visit
 	now = now.Add(time.Second)

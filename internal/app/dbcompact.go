@@ -88,9 +88,9 @@ func (a *App) startCompaction(ctx context.Context) (any, error) {
 	c.running, c.started = true, time.Now()
 	c.mu.Unlock()
 	a.publishDashboard()
-	go func() {
+	if !a.background.start(func(ctx context.Context) {
 		res := &compactResult{BeforeBytes: st.DatabaseBytes}
-		after, err := store.Compact(context.WithoutCancel(ctx), a.db)
+		after, err := store.Compact(ctx, a.db)
 		res.Finished, res.TookSeconds, res.AfterBytes = time.Now(), time.Since(c.started).Seconds(), after.DatabaseBytes
 		if err != nil {
 			res.Error = err.Error()
@@ -102,7 +102,12 @@ func (a *App) startCompaction(ctx context.Context) (any, error) {
 		c.running, c.last = false, res
 		c.mu.Unlock()
 		a.publishDashboard()
-	}()
+	}) {
+		c.mu.Lock()
+		c.running = false
+		c.mu.Unlock()
+		return nil, context.Canceled
+	}
 	return a.compactionStatus(ctx)
 }
 

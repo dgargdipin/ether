@@ -36,13 +36,13 @@ func (a *App) supportDeps() diagnostics.Deps {
 		Container:   container,
 		InstallType: supportInstallType(container),
 		Uptime:      func() time.Duration { return time.Since(started) },
-		Secrets:     func() []string { return supportSecrets(a.cfg.Get()) },
-		Settings:    func() (diagnostics.Settings, error) { return a.supportSettings(a.cfg.Get()), nil },
+		Secrets:     func() []string { return supportSecrets(a.cfg.Read()) },
+		Settings:    func() (diagnostics.Settings, error) { return a.supportSettings(a.cfg.Read()), nil },
 		Sessions:    a.supportSessions,
 		Hardware:    a.supportHardware,
 		Storage:     a.supportStorage,
 		Connectivity: func() (diagnostics.ConnectivityFact, error) {
-			fact := supportConnectivity(a.cfg.Get())
+			fact := supportConnectivity(a.cfg.Read())
 			if a.registrar != nil {
 				st := a.registrar.Status()
 				if d := st.TokenDiagnostics; d != nil {

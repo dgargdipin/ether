@@ -2,70 +2,62 @@
 // (standard shelf, hero, wide, tiles, track list, round and square cards),
 // plus the chips every row header and source entry carries.
 import { Badge, cn } from "@braedonsaunders/appkit-ui";
-import { Eye, EyeOff, Pin, Puzzle, Sparkles, User, Users } from "lucide-react";
+import { Pin, Puzzle, Sparkles } from "lucide-react";
 import { Artwork } from "../../components/Artwork";
 import { PosterCard, PosterGrid } from "../../components/Poster";
-import { t } from "../../i18n";
+import { t, tn } from "../../i18n";
 import type { TitleCard } from "../../lib/contract";
 import type { PlacementMode, PreviewRow, RowCard, RowStyle } from "../../lib/pages";
 
-export function placementLabel(mode: PlacementMode, curated: boolean): string {
-  // Curated: pinned rows keep their number; the others sit in your order.
-  if (curated && mode !== "pinned") return mode === "hide" ? t("Hidden") : t("On the page");
-  switch (mode) {
-    case "pinned":
-      return t("Pinned");
-    case "show":
-      return t("Show");
-    case "auto":
-      return t("Auto");
-    default:
-      return t("Hide");
+export function previewCountReason(row: PreviewRow): string | undefined {
+  if (row.emptyReason === "personal") return t("Each viewer’s own — fills in per person");
+  if (row.emptyReason === "home-overlap" && row.emptyCount != null) {
+    return t("Home already shows every title in this row ({count}).", { count: row.emptyCount });
+  }
+  if (row.emptyReason === "minimum-size" && row.emptyCount != null && row.minimumCount != null) {
+    return tn(
+      row.emptyCount,
+      "This row has {count} title and needs {minimum}. Give it a fixed spot to show it anyway.",
+      "This row has {count} titles and needs {minimum}. Give it a fixed spot to show it anyway.",
+      {
+        count: row.emptyCount,
+        minimum: row.minimumCount,
+      },
+    );
   }
 }
 
-export function PlacementChip({
-  mode,
-  position,
-  curated,
-}: {
-  mode: PlacementMode;
-  position?: number;
-  curated: boolean;
-}) {
-  const variant =
-    mode === "pinned"
-      ? "success"
-      : mode === "show"
-        ? "info"
-        : mode === "hide"
-          ? "warning"
-          : "secondary";
-  return (
-    <Badge variant={variant} className="gap-1">
-      {mode === "pinned" ? (
-        <Pin size={11} />
-      ) : mode === "auto" ? (
-        <Sparkles size={11} />
-      ) : mode === "hide" ? (
-        <EyeOff size={11} />
-      ) : (
-        <Eye size={11} />
-      )}
-      {placementLabel(mode, curated)}
-      {mode === "pinned" && position ? ` #${position}` : ""}
+export function placementLabel(mode: PlacementMode, position?: number): string {
+  return mode === "pinned"
+    ? t("Always #{position}", { position: position ?? 1 })
+    : t("Ether picks");
+}
+
+export function episodeCaption(item: TitleCard): string | undefined {
+  if (item.type !== "episode" || item.season == null || item.episode == null) return item.showTitle;
+  const episode = t("S{season} E{episode}", { season: item.season, episode: item.episode });
+  return [item.showTitle, episode].filter(Boolean).join(" · ");
+}
+
+export function PlacementChip({ mode, position }: { mode: PlacementMode; position?: number }) {
+  if (mode === "hide") return null;
+  return mode === "pinned" ? (
+    <Badge variant="success" className="gap-1">
+      <Pin size={11} />
+      {placementLabel(mode, position)}
+    </Badge>
+  ) : (
+    <Badge variant="secondary" className="gap-1">
+      <Sparkles size={11} />
+      {placementLabel(mode)}
     </Badge>
   );
 }
 
-export function KindChip({ personal }: { personal: boolean }) {
-  return personal ? (
-    <Badge variant="outline" className="gap-1 border-primary/40 font-normal text-primary">
-      <User size={11} /> {t("Personal")}
-    </Badge>
-  ) : (
-    <Badge variant="outline" className="gap-1 font-normal">
-      <Users size={11} /> {t("Shared")}
+export function KindChip({ collection }: { collection: boolean }) {
+  return (
+    <Badge variant="outline" className="font-normal">
+      {collection ? t("Your collection") : t("Built in")}
     </Badge>
   );
 }
@@ -345,7 +337,12 @@ export function RowGrid({
       </div>
     );
   }
-  if (layout === "hero" || layout === "wide" || shape === "landscape") {
+  if (
+    layout === "hero" ||
+    layout === "wide" ||
+    shape === "landscape" ||
+    (!shape && items.every((item) => item.type === "episode"))
+  ) {
     return (
       <ul className="grid grid-cols-2 gap-x-2 gap-y-4 sm:grid-cols-[repeat(auto-fill,minmax(11rem,1fr))] sm:gap-x-3">
         {items.map((it, i) => (
@@ -369,6 +366,9 @@ export function RowGrid({
               ) : null}
             </div>
             <p className="mt-1.5 truncate text-xs font-medium text-fg">{it.title}</p>
+            {episodeCaption(it) ? (
+              <p className="truncate text-xs text-fg-muted">{episodeCaption(it)}</p>
+            ) : null}
           </li>
         ))}
       </ul>
@@ -421,4 +421,25 @@ export function RowGrid({
       }
     />
   );
+}
+
+export function previewHiddenReason(row: PreviewRow): string | undefined {
+  switch (row.hiddenCode) {
+    case "only_fixed":
+      return t("This page only shows rows you chose");
+    case "watched":
+      return t("Already watched");
+    case "restricted":
+      return t("Hidden by this viewer’s limits");
+    case "no_in_progress":
+      return t("No next episodes are ready");
+    case "duplicate":
+      if (
+        row.kind === "up-next" &&
+        row.skippedTitles?.some((item) => item.reason === "earlier_row")
+      ) {
+        return t("These shows already appear in Continue Watching");
+      }
+  }
+  return row.hiddenReason;
 }

@@ -100,7 +100,7 @@ func (a *assembly) admit(c *candRow, hubID string, newViewer bool) (float64, boo
 // default surfaces.
 func (a *assembly) ownerPlaced(c *candRow, hubID string) bool {
 	p := a.plan.match(core.HomeRow{HubID: hubID, Kind: c.kind})
-	return p != nil && p.Status != "off"
+	return p != nil && p.Status != "off" && !a.plan.starterAuto(p)
 }
 
 // ownerAlways reports whether the page pins or shows this row right now.

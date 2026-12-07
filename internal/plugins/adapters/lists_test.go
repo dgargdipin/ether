@@ -338,9 +338,9 @@ func TestListSourceLifecycleAndMatching(t *testing.T) {
 		Sources: []core.CollectionSource{
 			{Kind: kindID, Params: map[string]string{"genre": "scifi"}},
 		},
-		Sort:         "source",
-		Refresh:      "daily",
-		Enabled:      true,
+		Sort:    "source",
+		Refresh: "daily",
+
 		BrowseInApps: true,
 	}
 
@@ -545,7 +545,7 @@ func TestCollectionViewerUsesSnapshot(t *testing.T) {
 	h.rt.routes["/catalog/movie/staff_picks/genre=scifi.json"] = func(plugins.Request) (plugins.Response, error) {
 		return plugins.Response{Status: 200, Body: json.RawMessage(`{"metas":[{"id":"tmdb:101"}],"hasMore":false}`)}, nil
 	}
-	created, err := h.cols.CreateSpec(ctx, core.CollectionSpec{Name: "Snapshot", MediaType: "movie", Refresh: "daily", Enabled: true, Sources: []core.CollectionSource{{Kind: extend.PluginID(rec.ID, "staff_picks"), Params: map[string]string{"genre": "scifi"}}}, BrowseInApps: true})
+	created, err := h.cols.CreateSpec(ctx, core.CollectionSpec{Name: "Snapshot", MediaType: "movie", Refresh: "daily", Sources: []core.CollectionSource{{Kind: extend.PluginID(rec.ID, "staff_picks"), Params: map[string]string{"genre": "scifi"}}}, BrowseInApps: true})
 	if err != nil {
 		t.Fatal(err)
 	}

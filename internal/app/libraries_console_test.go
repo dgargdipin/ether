@@ -112,8 +112,8 @@ func TestLibrariesConsoleCollectionSource(t *testing.T) {
 	// Persist a collection whose members are exactly the listed film.
 	now := time.Now().UTC()
 	for _, stmt := range []string{
-		`INSERT INTO collections_specs(id,slug,builtin,owner_user_id,spec_json,enabled,created_at,updated_at,last_built_at,build_hash,changed_at)
-		 VALUES(31,'',0,0,'{}',1,?,?,?,'built',?)`,
+		`INSERT INTO collections_specs(id,slug,builtin,owner_user_id,spec_json,created_at,updated_at,last_built_at,build_hash,changed_at)
+		 VALUES(31,'',0,0,'{}',?,?,?,'built',?)`,
 		`INSERT INTO collections_members(spec_id,pos,key,shared) VALUES(31,0,?,1)`,
 	} {
 		args := []any{now.Unix(), now.Unix(), now.Unix(), now.Unix()}
@@ -780,5 +780,48 @@ func TestLibrariesConsoleFieldValuesAPI(t *testing.T) {
 	code, pq := get("order=count&declared=1&q=cafe")
 	if code != 200 || pq.More || len(pq.Values) != 1 || pq.Values[0].Value != "Café" || pq.Values[0].Count != 0 {
 		t.Fatalf("folded query = %d %+v", code, pq)
+	}
+}
+
+func TestLocalizedConsoleKindLabels(t *testing.T) {
+	decl := plugins.MediaKindMeta{
+		Fields: []plugins.KindField{
+			{Key: "narrator", Label: "$t:filters.narrator"},
+			{Key: "platform", Label: "Game platform"},
+			{Key: "releaseYear", Label: "$t:missing"},
+		},
+		Levels: []plugins.KindLevel{{Key: "book", Label: "$t:level.book"}},
+	}
+	text := map[string]string{"filters.narrator": "Narrateur", "level.book": "Livre"}
+	localized := localizedConsoleKind(decl, func(key string) (string, bool) {
+		value, ok := text[key]
+		return value, ok
+	})
+	if got := localized.Fields; got[0].Label != "Narrateur" || got[1].Label != "Game platform" || got[2].Label != "" {
+		t.Errorf("unexpected fields: %+v", got)
+	}
+	if localized.Levels[0].Label != "Livre" {
+		t.Errorf("unexpected levels: %+v", localized.Levels)
+	}
+	if decl.Fields[0].Label != "$t:filters.narrator" || decl.Levels[0].Label != "$t:level.book" {
+		t.Fatal("localizing labels mutated the stored kind declaration")
+	}
+}
+
+func TestLibraryConsoleCountsTitlesAndContainers(t *testing.T) {
+	decl := plugins.MediaKindMeta{Levels: []plugins.KindLevel{
+		{Key: "collection", Container: true},
+		{Key: "entry", Launchable: true},
+		{Key: "part"},
+	}}
+	tally := map[string]int{"collection": 5, "entry": 4812, "part": 10}
+	titles, containers := kindLibraryCounts(decl, tally, 4827)
+	if titles != 4812 || containers == nil || *containers != 5 {
+		t.Fatalf("launchable hierarchy counted %d titles and %v containers", titles, containers)
+	}
+	decl.Levels[1].Launchable = false
+	titles, containers = kindLibraryCounts(decl, tally, 4827)
+	if titles != 10 || containers == nil || *containers != 5 {
+		t.Fatalf("media hierarchy counted %d titles and %v containers", titles, containers)
 	}
 }

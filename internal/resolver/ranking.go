@@ -2,7 +2,6 @@ package resolver
 
 import (
 	"cmp"
-	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -264,7 +263,7 @@ func keysFor(rel core.Release, starved bool, rc rankContext) rankKeys {
 	if rc.addonOrder[rel.IndexerID] {
 		k.addonOrder = rel.SourceOrder
 	}
-	k.position = qualityPosition(rc.profile.QualityOrder, info, k.height)
+	k.position = core.QualityPosition(rc.profile.QualityOrder, info, k.height)
 	if rc.preferRevision {
 		k.revision = revisionRank(info)
 	}
@@ -312,39 +311,6 @@ func gradedHeight(h int, starved bool) int {
 		return 480
 	}
 	return h
-}
-
-// releaseQualityName is a release's quality in a quality order's terms
-// ("webdl-1080", "unknown-2160") at height h; "" when it names no height.
-// A DVD rip that names none is a 480p DVD, as Radarr and Sonarr grade it.
-func releaseQualityName(info core.ReleaseInfo, h int) string {
-	source := string(info.Source)
-	if info.Source == core.SourceUnknown {
-		source = "unknown"
-	}
-	if h == 0 {
-		if info.Source != core.SourceDVD {
-			return ""
-		}
-		h = 480
-	}
-	return fmt.Sprintf("%s-%d", source, h)
-}
-
-// qualityPosition is the release's place in the quality order (Radarr and
-// Sonarr's QualityProfile.GetIndex): higher is better, qualities in one item
-// tie, and a quality no item lists ranks 0.
-func qualityPosition(order []core.QualityItem, info core.ReleaseInfo, height int) int {
-	q := releaseQualityName(info, height)
-	if q == "" {
-		return 0
-	}
-	for i, item := range order {
-		if slices.Contains(item.Qualities, q) {
-			return len(order) - i
-		}
-	}
-	return 0
 }
 
 // revisionRank is Quality.Revision for ordering: a Proper or Repack outranks
@@ -437,6 +403,9 @@ func sameProfilePreferenceTier(a, b candidate) bool {
 // owner granted it (the plugin:<id>:file:<path> GUID), as opposed to a
 // stream or download it found elsewhere.
 func grantedLocalFile(rel core.Release) bool {
+	if rel.Protocol == "direct" && strings.HasPrefix(rel.GUID, "arr-file:") {
+		return true
+	}
 	rest, ok := strings.CutPrefix(rel.GUID, "plugin:")
 	return ok && rel.Protocol == "direct" && strings.Contains(rest, ":file:")
 }

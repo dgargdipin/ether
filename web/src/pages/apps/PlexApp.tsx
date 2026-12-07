@@ -34,6 +34,7 @@ import {
   saveMainListenerPort,
   type HubFrontendInfo,
 } from "./ConnectionHub";
+import { LANViewer } from "./LANViewer";
 import { awaySummary } from "./reachability";
 
 type Obj = Record<string, unknown>;
@@ -305,6 +306,53 @@ function confirmUnclaim() {
   });
 }
 
+function PlexLANSignIn({ lock }: { lock?: string }) {
+  const settings = useAsync(() => apiFetch<{ viewerId?: number }>("/frontends/plex/settings"), []);
+  const { draft, setDraft, dirty, reset } = useDraft(settings.data);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<unknown>();
+
+  async function save() {
+    if (!draft || lock) return;
+    setSaving(true);
+    setError(undefined);
+    try {
+      await apiFetch("/frontends/plex/settings", {
+        method: "PUT",
+        body: JSON.stringify({ viewerId: draft.viewerId ?? null }),
+      });
+      await settings.reload();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <SettingsSection
+      title={t("Sign in without plex.tv")}
+      description={t(
+        "Anyone connecting directly from your local network without a Plex token gets this viewer's access. Leave it empty to require Plex sign-in.",
+      )}
+    >
+      {lock ? (
+        <p className="px-5 pt-4 text-sm text-muted-foreground">{environmentLockNote(lock)}</p>
+      ) : null}
+      {settings.error ? <ErrorPanel error={settings.error} onRetry={settings.reload} /> : null}
+      {draft ? (
+        <LANViewer
+          viewersOnly
+          disabled={Boolean(lock) || saving}
+          value={draft.viewerId}
+          onChange={(viewerId) => setDraft({ ...draft, viewerId })}
+        />
+      ) : null}
+      <SaveBar dirty={dirty} saving={saving} error={error} onSave={save} onDiscard={reset} />
+    </SettingsSection>
+  );
+}
+
 export function PlexApp({
   hidden,
   section,
@@ -493,6 +541,7 @@ export function PlexApp({
       />
       {active === "account" ? (
         <>
+          <PlexLANSignIn lock={boot?.environmentLocks?.["plex.lanViewerId"]} />
           <PlexMetadata claimed={plexAccountClaimed(plex)} />
           <PlexWebhooks plex={plex} onSaved={config.reload} />
           <OptionGroup

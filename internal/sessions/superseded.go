@@ -3,6 +3,7 @@ package sessions
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -31,13 +32,19 @@ func (b *Broker) rememberRetiredLocked(s *brokerSession) {
 }
 
 // collectSupersededLocked keeps one active playback for a viewer, surface and
-// device, except sibling tiles within the same multiview group. A playback
+// device, except independent raw reads and sibling multiview tiles. A playback
 // outside the group still supersedes the whole group, and re-tuning the same
 // tile replaces only that tile.
 func (b *Broker) collectSupersededLocked(replacement *brokerSession) []*brokerSession {
 	var old []*brokerSession
 	for id, s := range b.sessions {
 		if id == replacement.public.ID || s.public.ViewerID != replacement.public.ViewerID || s.clientID != replacement.clientID {
+			continue
+		}
+		if replacement.public.StaticRead && (!s.public.StaticRead || s.public.Item != replacement.public.Item) {
+			continue
+		}
+		if replacement.public.Protocol == "webdav" && s.public.Item != replacement.public.Item {
 			continue
 		}
 		if s.public.Protocol == "plex" && replacement.public.Protocol == "plex" &&
@@ -98,7 +105,8 @@ func (b *Broker) finishSuperseded(ctx context.Context, entries []*brokerSession,
 		if old.live {
 			retired := true
 			if old.playID != newSource && b.deps.Live != nil {
-				if err := b.deps.Live.Stop(ctx, &core.Viewer{ID: old.public.ViewerID}, old.playID); err != nil {
+				// The Live TV service may already have superseded this exact tune.
+				if err := b.deps.Live.Stop(ctx, &core.Viewer{ID: old.public.ViewerID}, old.playID); err != nil && !errors.Is(err, core.ErrNotFound) {
 					retired = false
 					if b.deps.OnEventError != nil {
 						b.deps.OnEventError(err)
@@ -172,7 +180,7 @@ func (b *Broker) reuseDirectFileSession(v *core.Viewer, req frontend.OpenRequest
 		return frontend.Session{}, false
 	}
 	for _, s := range b.sessions {
-		if s.live || s.restored || s.multiviewGroup != "" || s.format != frontend.StreamDirect || s.playID != ps.ID ||
+		if s.live || s.restored || s.public.StaticRead != p.request.Caps.StaticRead || s.multiviewGroup != "" || s.format != frontend.StreamDirect || s.playID != ps.ID ||
 			s.public.ViewerID != v.ID || s.public.Protocol != req.Protocol || s.clientID != p.request.Caps.ClientID ||
 			s.public.Device.ID != req.Device.ID || s.public.Item != p.request.Item {
 			continue

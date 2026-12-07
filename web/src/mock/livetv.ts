@@ -1,5 +1,8 @@
 import { scheduleFixture } from "./schedule-timeline";
 import {
+  MAX_OWNER_GROUPS,
+  type GuideTabSelection,
+  type OwnerGroupBatch,
   compileOwnerGroupMatcher,
   compileOwnerGroupRegExp,
   sortByNumber,
@@ -493,6 +496,38 @@ export function createLiveTVMock(titles: FakeTitle[], empty = false) {
       items: [],
     },
   );
+  const guideTabsFixture = new URLSearchParams(window.location.search).get("guideTabsFixture");
+  const panelGroups: ((typeof PANEL_GROUPS)[number] & { newGuideTab?: boolean })[] =
+    PANEL_GROUPS.map((group) => ({ ...group }));
+  const recentGroups = new Map<string, Set<string>>();
+  function addMockGroupChannel(sourceId: string, group: string, index: number) {
+    channels.push({
+      id: `${sourceId}-group-${index}`,
+      sourceId,
+      group,
+      number: String(3200 + index),
+      name: group.replace(" | ", " · "),
+      kind: "iptv",
+      enabled: true,
+      favorite: false,
+      items: [],
+    });
+  }
+  if (guideTabsFixture) {
+    panelGroups.forEach((group, i) => {
+      if (!group.adult && group.name !== "24/7 Series")
+        addMockGroupChannel("demo-xtream", group.name, i);
+    });
+    const regional = sources.find((s) => s.id === "regional-epg")!;
+    Object.assign(regional, {
+      name: "Regional IPTV playlist",
+      playlistUrl: "https://iptv.example/regional.m3u",
+      hasPlaylist: true,
+    });
+    ["Local News", "Public Television", "Regional Sports", "Community"].forEach((group, i) =>
+      addMockGroupChannel(regional.id, group, 500 + i),
+    );
+  }
   if (empty) channels.length = 0;
   // Two channels have a guide id their own source doesn't carry.
   const unlisted = new Set(["iptv-4", "iptv-10", "iptv-11", "iptv-16"]);
@@ -601,14 +636,15 @@ export function createLiveTVMock(titles: FakeTitle[], empty = false) {
     return out;
   }
 
-  function source(s: Source) {
+  function source(s: Source): Record<string, unknown> {
     const own = channels.filter((c) => c.sourceId === s.id);
     const out: Record<string, unknown> = { ...s };
     if (s.id === "demo-xtream") {
       const left = new Set(((s.excludeGroups as string[] | undefined) ?? []).map(norm));
-      const groups = PANEL_GROUPS.map((g) => ({
+      const groups = panelGroups.map((g) => ({
         ...g,
         excluded: left.has(norm(g.name)) || (Boolean(s.hideAdult) && Boolean(g.adult)),
+        newGuideTab: recentGroups.get(s.id)?.has(g.name),
       }));
       return {
         ...out,
@@ -637,6 +673,7 @@ export function createLiveTVMock(titles: FakeTitle[], empty = false) {
       out.groups = [...counts].map(([name, n]) => ({
         name,
         channels: n,
+        newGuideTab: recentGroups.get(s.id)?.has(name),
         ...(left.has(norm(name)) ? { excluded: true } : {}),
       }));
     }
@@ -690,11 +727,74 @@ export function createLiveTVMock(titles: FakeTitle[], empty = false) {
       channels: ["v-movie-night", "v-80s", "v-horror"],
     },
   ];
+  if (guideTabsFixture === "cap") {
+    ownerGroups.push(
+      ...Array.from({ length: 156 }, (_, i) => ({
+        id: `existing-${i}`,
+        name: `Custom group ${i + 1}`,
+        groups: [],
+      })),
+    );
+  }
+
+  function addTabs(s: Source, names: string[]) {
+    const requested = new Set(names.map(norm));
+    const linked = new Set(
+      ownerGroups.flatMap((g) =>
+        g.groups.filter((m) => m.sourceId === s.id).map((m) => norm(m.name)),
+      ),
+    );
+    const providerGroups = (source(s).groups as { name: string }[]) ?? [];
+    const selected = providerGroups.filter((g) => requested.has(norm(g.name)));
+    const additions = selected.filter((g) => !linked.has(norm(g.name)));
+    if (
+      selected.length !== requested.size ||
+      ownerGroups.length + additions.length > MAX_OWNER_GROUPS
+    )
+      return null;
+    for (const group of additions) {
+      ownerGroups.push({
+        id: crypto.randomUUID(),
+        name: group.name,
+        groups: [{ sourceId: s.id, name: group.name }],
+      });
+      recentGroups.get(s.id)?.delete(group.name);
+    }
+    return { added: additions.length, skipped: selected.length - additions.length };
+  }
+
   function handle(method: string, seg: string[], q: URLSearchParams, body: unknown) {
     if (seg[0] !== "livetv") return null;
     const route = `${method} /${seg.slice(1).join("/")}`;
     const now = Date.now();
     if (route === "GET /groups") return { body: ownerGroups };
+    if (route === "POST /groups/guide-tabs") {
+      const selection = body as GuideTabSelection;
+      const s = sources.find((s) => s.id === selection.sourceId);
+      const result = s && addTabs(s, selection.names);
+      if (!s || !result)
+        return {
+          status: 400,
+          body: { error: { code: "livetv", message: "Could not add guide tabs" } },
+        };
+      if (selection.autoAdd !== undefined) s.autoAddGuideTabs = selection.autoAdd;
+      return { body: { ...result, groups: ownerGroups, autoAdd: Boolean(s.autoAddGuideTabs) } };
+    }
+    if (route === "POST /groups/bulk") {
+      const { ids, action, app } = body as OwnerGroupBatch;
+      const picked = ownerGroups.filter((g) => ids.includes(g.id));
+      const rest = ownerGroups.filter((g) => !ids.includes(g.id));
+      if (action === "delete") ownerGroups = rest;
+      if (action === "top") ownerGroups = [...picked, ...rest];
+      if (action === "bottom") ownerGroups = [...rest, ...picked];
+      if (action === "show" || action === "hide") {
+        for (const g of picked) {
+          if (app) g.apps = { ...g.apps, [app]: action === "show" };
+          else g.hidden = action === "hide";
+        }
+      }
+      return { body: { groups: ownerGroups } };
+    }
     if (route === "POST /groups/preview") {
       const draft = (body ?? {}) as Partial<OwnerGroup>;
       for (const [i, r] of (draft.rules ?? []).entries()) {
@@ -1332,7 +1432,18 @@ export function createLiveTVMock(titles: FakeTitle[], empty = false) {
     }
     if (method === "POST" && seg[1] === "sources" && seg[3] === "refresh") {
       const s = sources.find((x) => x.id === seg[2]);
-      if (s) s.updatedAt = new Date().toISOString();
+      if (s) {
+        s.updatedAt = new Date().toISOString();
+        if (guideTabsFixture && !recentGroups.has(s.id)) {
+          const names = ["Live Concerts", "Seasonal Sports", "Regional Spotlight"];
+          recentGroups.set(s.id, new Set(names));
+          names.forEach((name, i) => {
+            addMockGroupChannel(s.id, name, 800 + i);
+            if (s.id === "demo-xtream") panelGroups.push({ name, channels: 1 });
+          });
+          if (s.autoAddGuideTabs) addTabs(s, names);
+        }
+      }
       return s
         ? { body: source(s) }
         : { body: { error: { code: "livetv", message: "not found" } }, status: 404 };

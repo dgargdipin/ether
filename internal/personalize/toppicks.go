@@ -36,21 +36,16 @@ func rowHasItems(r core.HomeRow) bool {
 	return len(r.Items) > 0 || r.Hub.ItemCount > 0
 }
 
-func leadDefaults(rows []core.HomeRow, pl *pagePlan, maxRows int) (lead string, defaults map[string]*rule) {
-	defaults = map[string]*rule{}
-	covered := func(r core.HomeRow) bool { return pl.match(r) != nil }
+func leadDefaults(rows []core.HomeRow, placements map[string]*rule, maxRows int) map[string]*rule {
+	defaults := map[string]*rule{}
 	reserved := map[int]bool{}
-	availableWatchlists := visibleWatchlistCompanions(rows)
-	for _, r := range rows {
-		p := matchPlacement(pl, r, availableWatchlists)
-		if p != nil && p.Status != "off" {
-			if p.Slot > 0 {
-				reserved[p.Slot] = true
-			} else if p.MaxSlot > 0 {
-				// Leave bounded owner placements room before default anchors.
-				for n := max(1, p.MinSlot); n <= min(maxRows, p.MaxSlot); n++ {
-					reserved[n] = true
-				}
+	for _, p := range placements {
+		if p.Slot > 0 {
+			reserved[p.Slot] = true
+		} else if p.MaxSlot > 0 {
+			// Leave bounded owner placements room before default anchors.
+			for n := max(1, p.MinSlot); n <= min(maxRows, p.MaxSlot); n++ {
+				reserved[n] = true
 			}
 		}
 	}
@@ -73,13 +68,10 @@ func leadDefaults(rows []core.HomeRow, pl *pagePlan, maxRows int) (lead string, 
 		found := false
 		for _, kind := range kinds {
 			for _, r := range rows {
-				if r.Kind != kind || !rowHasItems(r) || covered(r) {
+				if r.Kind != kind || !rowHasItems(r) || placements[r.HubID] != nil {
 					continue
 				}
 				place(r)
-				if lead == "" {
-					lead = r.HubID
-				}
 				found = true
 				break
 			}
@@ -90,11 +82,11 @@ func leadDefaults(rows []core.HomeRow, pl *pagePlan, maxRows int) (lead string, 
 	}
 	// Keep the feed near the bottom even when fewer than eight rows qualify.
 	for _, r := range rows {
-		if r.Kind == KindRecentlyAdded && !covered(r) {
+		if r.Kind == KindRecentlyAdded && placements[r.HubID] == nil {
 			defaults[r.HubID] = &rule{Row: r.HubID, Status: "eligible", MinSlot: max(1, min(recentlyAddedMinSlot, maxRows, len(rows)))}
 		}
 	}
-	return lead, defaults
+	return defaults
 }
 
 // mixDiscoveryTypes preserves ranking within each type while interleaving

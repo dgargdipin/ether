@@ -77,15 +77,16 @@ type View struct {
 	// with rules, visibility defaults, narrower sources, or a collection.
 	Subset bool
 	// Plugin library presentation metadata (optional; populated for plugin libraries).
-	Media       core.MediaClass   `json:"media,omitempty"`
-	Card        string            `json:"card,omitempty"`
-	DateDisplay string            `json:"dateDisplay,omitempty"`
-	Experience  string            `json:"experience,omitempty"` // watch|listen|read|gallery|live… (core.LibraryExperience*)
-	Tabs        []ViewTab         `json:"tabs,omitempty"`
-	Sorts       []string          `json:"sorts,omitempty"`
-	SortLabels  map[string]string `json:"sortLabels,omitempty"`
-	Facets      []ViewFacet       `json:"facets,omitempty"`
-	ListLevels  []string          `json:"-"`
+	Media       core.MediaClass      `json:"media,omitempty"`
+	Card        string               `json:"card,omitempty"`
+	DateDisplay string               `json:"dateDisplay,omitempty"`
+	Experience  string               `json:"experience,omitempty"` // watch|listen|read|gallery|live… (core.LibraryExperience*)
+	Tabs        []ViewTab            `json:"tabs,omitempty"`
+	Sorts       []string             `json:"sorts,omitempty"`
+	SortLabels  map[string]string    `json:"sortLabels,omitempty"`
+	Facets      []ViewFacet          `json:"facets,omitempty"`
+	KindLevels  []core.KindLevelView `json:"kindLevels,omitempty"`
+	ListLevels  []string             `json:"-"`
 	// TabsCustomized distinguishes owner tab lists from protocol defaults.
 	TabsCustomized bool `json:"-"`
 	// HiddenBrowseTabs retain the query settings for direct links to hidden grids.
@@ -304,9 +305,11 @@ type RowLiveChannel struct {
 // RowProgramme describes one guide entry without an upstream stream URL.
 type RowProgramme struct {
 	ID, Title, EpisodeTitle string
+	Rating                  string
 	Start, End              time.Time
 	Season, Episode         int
 	Item                    core.RatingKey
+	Images                  []Image
 }
 
 // RowDirectory identifies a browsable destination in the experience.
@@ -343,8 +346,9 @@ type RowPaint struct {
 }
 
 type Row struct {
-	RankedTop10    bool
-	PreviewOnFocus bool
+	CollectionEdited bool
+	RankedTop10      bool
+	PreviewOnFocus   bool
 	// Situation is the server-owned ranking context retained for deferred receipts.
 	Situation core.HomeSituation
 	ID, Title string
@@ -927,6 +931,8 @@ type CollectionPage struct {
 
 // PageQuery defaults nonpositive Limit to 50 and caps it at 500.
 type PageQuery struct {
+	// NamesOnly skips sample-title reads on catalogue facet pages.
+	NamesOnly     bool
 	Offset, Limit int
 	Query         string
 	Level         string
@@ -1325,6 +1331,9 @@ type StreamRequest struct {
 	MaxHeight *int
 	// LazyStart leaves the encoder idle until a rendition is requested.
 	LazyStart bool
+	// NoEncoderWait returns a retryable capacity error instead of queuing
+	// inside an interactive version switch's command deadline.
+	NoEncoderWait bool
 	// PrimeOpening starts a single-rendition HLS opening after admission,
 	// without waiting for a media request or blocking publication of the plan.
 	PrimeOpening bool
@@ -1373,9 +1382,15 @@ const (
 	AutoSourceDelivery     = core.AutoSourceDelivery
 	AutoResumeSource       = core.AutoResumeSource
 	AutoSourceSelection    = core.AutoSourceSelection
+	AutoSourceBelow4K      = core.AutoSourceBelow4K
+	AutoEncoderBusy        = core.AutoEncoderBusy
+	AutoEncoderDisabled    = core.AutoEncoderDisabled
 )
 
 type PlayPlan struct {
+	// DeliveryUnchanged is set by a version command that only changed the
+	// selection. Keep the active media URL, transport and timeline.
+	DeliveryUnchanged          bool
 	AutoSelectionReason        AutoSelectionReason
 	SourceChosenAt, DecisionAt time.Time
 	ID                         string
@@ -1414,6 +1429,8 @@ type PlayPlan struct {
 	// VersionHandle is the opaque VersionHandles ID for the admitted version
 	// when one was resolved or matched for this plan.
 	VersionHandle string
+	// VersionCaps carries source selection caps to the deferred menu.
+	VersionCaps *core.ClientCaps `json:"-"`
 	// ReleaseID is the internal resolved release identity used by frontends
 	// to correlate the admitted source with offered VersionSlots (never
 	// exposed directly on external APIs).
@@ -1477,6 +1494,7 @@ type OpenRequest struct {
 	Device   core.Device
 }
 type Session struct {
+	StaticRead    bool   `json:"-"`
 	Purpose       string // preview grants never report library progress
 	ID, MediaPath string
 	Protocol      Protocol
@@ -1513,6 +1531,8 @@ type SessionCapabilities struct {
 func ValidClientThroughput(bps float64) bool { return core.ValidClientThroughput(bps) }
 
 type Timeline struct {
+	// Started marks an explicit player start, including item-only reports.
+	Started bool `json:"started,omitempty"`
 	// ThroughputBps is optional client download telemetry in bits/s.
 	ThroughputBps float64 `json:"throughputBps,omitempty"`
 	// Observed track indices are presence-aware client telemetry, not proof of
@@ -1723,6 +1743,14 @@ type NamedFacetLookup interface {
 // FilterFacetReader supplies bounded indexed filter values without a title walk.
 type FilterFacetReader interface {
 	FilterFacets(context.Context, *Viewer, Device, string, string) ([]FacetValue, error)
+}
+
+// TitleSetFilterReader applies indexed catalogue filters to the authorized keys
+// of a materialized row. Callers retain responsibility for row order and access.
+type TitleSetFilterReader interface {
+	MatchTitleSet(context.Context, *Viewer, []RatingKey, Filter) (map[RatingKey]bool, error)
+	TitleSetFacets(context.Context, *Viewer, []RatingKey, string) ([]FacetValue, error)
+	TitleSetPersonKey(context.Context, string) (int64, error)
 }
 
 // StreamDecisionReader returns the admitted decision after an authorized restart.

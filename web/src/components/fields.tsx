@@ -184,6 +184,7 @@ export function SecretInput({
 export interface TestState {
   status: "idle" | "running" | "ok" | "fail";
   message?: string;
+  detail?: string;
   durationMs?: number;
 }
 
@@ -221,9 +222,12 @@ export function TestButton({
           {state.message ? t("Failed: {message}", { message: state.message }) : t("Failed")}
         </Badge>
       ) : null}
-      {state.status === "ok" && state.message ? (
+      {(state.status === "ok" && (state.message || state.detail)) ||
+      (state.status === "fail" && state.detail) ? (
         <span className="basis-full text-xs text-fg-muted" role="status">
-          {state.message}
+          {[state.status === "ok" ? state.message : undefined, state.detail]
+            .filter(Boolean)
+            .join(" · ")}
         </span>
       ) : null}
     </span>

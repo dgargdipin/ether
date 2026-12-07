@@ -17,7 +17,7 @@ func TestPluginMinimumRefreshCadence(t *testing.T) {
 	if err := s.RegisterSourceKind(timedPluginKind{}); err != nil {
 		t.Fatal(err)
 	}
-	row := &specRow{enabled: true, lastBuilt: now.Add(-2 * time.Hour), buildHash: "built", spec: core.CollectionSpec{Refresh: RefreshLive, Sources: []core.CollectionSource{{Kind: "plugin:test/list"}}}}
+	row := &specRow{lastBuilt: now.Add(-2 * time.Hour), buildHash: "built", spec: core.CollectionSpec{Refresh: RefreshLive, Sources: []core.CollectionSource{{Kind: "plugin:test/list"}}}}
 	if s.due(row) {
 		t.Fatal("live collection refreshed before the plugin interval")
 	}

@@ -12,6 +12,7 @@ interface AgentChunk {
   /** The assistant message (turn) id, on the start chunk. */
   messageId?: string;
   delta?: string;
+  data?: unknown;
   toolCallId?: string;
   toolName?: string;
   input?: Record<string, unknown>;

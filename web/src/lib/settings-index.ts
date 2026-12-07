@@ -308,7 +308,7 @@ export function settingsIndex(): SettingHit[] {
     ]),
     ...groupHits(S.UP_NEXT, "/playback/extras", playback),
     // Home
-    ...groupHits(S.PERSONAL_TOUCHES, "/recommendations", t("Recommendations")),
+    ...groupHits(S.PERSONAL_TOUCHES, "/viewers/watchlists", `${viewers} › ${t("Watchlists")}`),
     // Notifications
     ...rows("/notifications/report", t("Weekly report"), [
       ["email-the-weekly-report", t("Email the weekly report")],
@@ -317,6 +317,7 @@ export function settingsIndex(): SettingHit[] {
       ["report-viewer", t("Report viewer")],
     ]),
     // Maintenance
+    ...groupHits(S.MAINTENANCE_WINDOW, "/maintenance/schedule", t("Schedule")),
     ...groupHits(S.UPDATES, "/maintenance/updates", t("Updates")),
     ...rows("/maintenance/health", t("Health"), [
       ["send-uptime-heartbeat", t("Send uptime heartbeat")],

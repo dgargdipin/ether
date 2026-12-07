@@ -148,6 +148,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			return err == nil && d.Type == "public"
 		},
 		ClientIdentity: cfg.ClientIdentity,
+		ProwlarrURL:    cfg.Prowlarr.URL,
 		HostLimiter:    indexerHosts,
 		Backend: func(ix config.Indexer) (newznab.Backend, error) {
 			if ix.IsStremio() {
@@ -234,7 +235,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		}
 		switch pref.Mode {
 		case "tmdb":
-			return core.ReleaseNumbering{}, nil
+			return core.ReleaseNumbering{CanonicalOnly: true}, nil
 		case "group":
 			season, episode, err := a.episodeorder.SearchNumbering(ctx, show, req.Season, req.Episode, cachedOnly)
 			out := core.ReleaseNumbering{Explicit: true}
@@ -249,6 +250,21 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			}
 			return sceneNumbers.Lookup(ctx, req, func() (core.EpisodeLayout, error) { return a.catalog.ReleaseEpisodeLayout(ctx, show) })
 		}
+	}, SeasonSplits: func(ctx context.Context, tmdbID int64) ([]core.SeasonSplit, error) {
+		if a.episodeorder == nil {
+			return nil, nil
+		}
+		show := core.ShowKey(tmdbID)
+		// An owner who chose a release numbering keeps exactly that one.
+		pref, err := a.episodeorder.ReleasePreference(ctx, show)
+		if err != nil || pref.Mode != "automatic" {
+			return nil, err
+		}
+		layout, err := a.catalog.ReleaseEpisodeLayout(ctx, show)
+		if err != nil {
+			return nil, err
+		}
+		return a.episodeorder.SeasonSplits(ctx, show, layout)
 	}, EpisodeIdentity: a.catalog.EpisodeIdentity, SpecialTitles: a.cachedSpecialTitles, Now: parityClock(), SearchObserved: a.observeSearch, Discovered: a.discoveredReleases, Observed: a.observeRelease, Invalidated: a.invalidateRelease, SeriesYearConflict: a.seriesYearConflict, ReleaseTitleIDs: releaseTitleIDs, VerifyTitleIDs: verifyTitleIDs, SeriesNamesake: a.seriesNamesake, AnimeCour: animeCour, AnimeIDs: animeIDs, LibraryProfiles: a.libProfiles, UsenetServing: usenetServing, Logger: log.With("component", "resolver"), SiloPrimaryIndexer: os.Getenv("ETHER_SILO_PRIMARY_INDEXER"), SiloPrimaryLookup: a.indexers})
 	a.resolver.SetSourceSignals(a.debrid)
 	a.closers = append(a.closers, func() { a.resolver.Close() })

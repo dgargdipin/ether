@@ -41,7 +41,12 @@ import type {
   DebridProviderStatus,
   EtherConfig,
 } from "../../lib/types";
-import { SchemaField, useSettingsSchema, type FieldDef } from "../settings/SchemaForm";
+import {
+  environmentLockNote,
+  SchemaField,
+  useSettingsSchema,
+  type FieldDef,
+} from "../settings/SchemaForm";
 import { PluginSourceCards, SourceCard, debridFix } from "./cards";
 import { addableKinds, debridKindsFrom, kindInfo, kindLabel, kindOptions } from "./debrid-kinds";
 import { debridMark } from "./marks";
@@ -246,7 +251,11 @@ export function DebridSources({
   addKind?: { nonce: number; kind: DebridKind } | null;
 } = {}) {
   const { boot, refreshDashboard } = useApp();
-  const isFileSource = (id: string) => boot.sourcesFile?.debrid?.includes(id) ?? false;
+  const isDeclaredSource = (id: string) => boot.sourcesFile?.debrid?.includes(id) ?? false;
+  const sourceLockNote = (id: string) =>
+    boot.sourcesFile?.debridEnvironment?.includes(id)
+      ? environmentLockNote("ETHER_DEBRID_PROVIDERS")
+      : undefined;
   const config = useAsync(() => api.getConfig(), [importVersion]);
   // Live status refreshes on its own; a failed poll leaves the list usable.
   const status = useAsync(() => api.debridStatus().catch(() => null), [importVersion]);
@@ -374,7 +383,7 @@ export function DebridSources({
       const remaining = providers.filter((_, j) => j !== index);
       const list = boot.sourcesFile?.debrid?.length
         ? remaining
-        : orderProviders(remaining, isFileSource);
+        : orderProviders(remaining, isDeclaredSource);
       await commit(list, t("Provider removed"));
       setEditing(null);
     } catch (e) {
@@ -386,7 +395,10 @@ export function DebridSources({
 
   async function reorder(list: typeof providers) {
     try {
-      await commit(orderProviders(list, isFileSource), t("Provider order saved"));
+      await commit(
+        orderProviders(list, isDeclaredSource, sourceLockNote),
+        t("Provider order saved"),
+      );
     } catch (e) {
       toastError(t("Couldn't reorder providers"), e);
     }
@@ -400,7 +412,7 @@ export function DebridSources({
 
   const draft = editing?.draft;
   const fileLocked = Boolean(
-    editing && editing.index < providers.length && isFileSource(editing.draft.id),
+    editing && editing.index < providers.length && isDeclaredSource(editing.draft.id),
   );
   const defaultAddress = draft && boot.debridDefaultUrls?.[draft.kind];
   const usesDefaultAddress = defaultAddress && (defaultAddress.locked || !draft?.baseUrl?.trim());
@@ -467,7 +479,7 @@ export function DebridSources({
             getId={(p) => p.id}
             className="space-y-3"
             onReorder={(next) => void reorder(next)}
-            canDrag={(p) => !isFileSource(p.id)}
+            canDrag={(p) => !isDeclaredSource(p.id)}
             renderItem={(p, handle, i) => {
               const s = live.find((x) => x.id === p.id);
               const label = providerName(kinds, p, i);
@@ -507,8 +519,10 @@ export function DebridSources({
                   problem={retrySeconds > 0 ? null : debridFix(p.enabled, s?.state)}
                   meta={
                     <>
-                      {isFileSource(p.id) ? (
-                        <Badge variant="outline">{t("From the sources file")}</Badge>
+                      {isDeclaredSource(p.id) ? (
+                        <Badge variant="outline">
+                          {sourceLockNote(p.id) ?? t("From the sources file")}
+                        </Badge>
                       ) : null}
                       <Badge variant="outline">{debridKindLabel(kinds, p.kind)}</Badge>
                       {kindInfo(kinds, p.kind)?.allowed === false ? (
@@ -524,13 +538,13 @@ export function DebridSources({
                       i={i}
                       n={providers.length}
                       onMove={(d) => void reorder(swap(providers, i, i + d))}
-                      disabled={isFileSource(p.id)}
+                      disabled={isDeclaredSource(p.id)}
                     />
                   }
-                  handle={isFileSource(p.id) ? undefined : handle}
-                  fileLocked={isFileSource(p.id)}
+                  handle={isDeclaredSource(p.id) ? undefined : handle}
+                  fileLocked={isDeclaredSource(p.id)}
                   editLabel={
-                    isFileSource(p.id)
+                    isDeclaredSource(p.id)
                       ? t("View {name}", { name: label })
                       : t("Edit {name}", { name: label })
                   }
@@ -563,6 +577,7 @@ export function DebridSources({
 
       <RecordDrawer
         fileLocked={fileLocked}
+        lockNote={editing ? sourceLockNote(editing.draft.id) : undefined}
         afterFields={
           draft &&
           !isNew && (

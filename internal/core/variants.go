@@ -165,3 +165,46 @@ func IsAutoVersionSelector(selector string) bool {
 func IsExplicitVersionSlotSelector(selector string) bool {
 	return strings.HasPrefix(selector, VersionSelectorPrefix) && !IsAutoVersionSelector(selector)
 }
+
+// VersionSlotLanguage returns the audio language a per-language version
+// slot was offered for, as encoded in its selector, or "" for Auto,
+// other slots and concrete release IDs. Reading it never authorizes
+// the slot; only the resolver does that. Playback uses it to default
+// to the chosen language's audio track.
+func VersionSlotLanguage(selector string) string {
+	if !strings.HasPrefix(selector, VersionSelectorPrefix) || len(selector) > 256 {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(selector, VersionSelectorPrefix))
+	if err != nil {
+		return ""
+	}
+	var slot struct {
+		Kind     string `json:"k"`
+		Language string `json:"l"`
+	}
+	if json.Unmarshal(raw, &slot) != nil || slot.Kind != "language" {
+		return ""
+	}
+	return strings.TrimSpace(slot.Language)
+}
+
+// VersionIneligibilityCode identifies a terminal delivery refusal for the
+// selected release under the current client and server capabilities.
+type VersionIneligibilityCode string
+
+const (
+	VersionVideoTranscodingDisabled VersionIneligibilityCode = "video_transcoding_disabled"
+	VersionToneMapCapacity          VersionIneligibilityCode = "encoder_tonemap_capacity"
+	VersionEncoderUnavailable       VersionIneligibilityCode = "encoder_unavailable"
+	VersionNoCompatiblePath         VersionIneligibilityCode = "no_compatible_path"
+)
+
+type VersionIneligibleError struct {
+	Code  VersionIneligibilityCode
+	Cause error
+}
+
+func (e *VersionIneligibleError) Error() string        { return string(e.Code) }
+func (e *VersionIneligibleError) Unwrap() error        { return e.Cause }
+func (e *VersionIneligibleError) Is(target error) bool { return target == ErrVersionUnavailable }

@@ -33,6 +33,10 @@ func RangeResponseFrom(ctx context.Context) (RangeResponse, bool) {
 	return p, ok
 }
 
+// DeliveryHopHeader marks peer-forwarded delivery requests. Its presence can
+// only suppress provisional reads. Peer authentication is handled separately.
+const DeliveryHopHeader = "X-Ether-Delivery-Hop"
+
 type downloadRangeKey struct{}
 
 // WithDownloadRange binds a transfer to the source's actual byte coordinates.

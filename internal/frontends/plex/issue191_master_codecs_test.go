@@ -25,8 +25,9 @@ import (
 // unanchored too: SUPPLEMENTAL-CODECS="..." must count as a hit.
 var plexMasterCodecs = regexp.MustCompile(`CODECS="[^"]*"`)
 
+const androidDirectAndStreamProfile = "add-direct-play-profile(type=videoProfile&container=mkv&videoCodec=h264,hevc&audioCodec=aac,eac3,ac3,dts,flac)+add-transcode-target(type=videoProfile&context=all&protocol=hls&container=%s&videoCodec=h264,hevc&audioCodec=mp3,aac,ac3,eac3,dts,flac,vorbis)"
+
 func TestStartMasterCodecsFollowClientTransport(t *testing.T) {
-	extra := "add-direct-play-profile(type=videoProfile&container=mkv&videoCodec=h264,hevc&audioCodec=aac,eac3,ac3,dts,flac)+add-transcode-target(type=videoProfile&context=all&protocol=hls&container=%s&videoCodec=h264,hevc&audioCodec=mp3,aac,ac3,eac3,dts,flac,vorbis)"
 	phone := []string{"X-Plex-Product", "Plex for Android (Mobile)", "X-Plex-Platform", "Android", "X-Plex-Device", "Pixel 9 Pro", "X-Plex-Model", "komodo"}
 	apple := []string{"X-Plex-Product", "Plex for Apple TV", "X-Plex-Platform", "tvOS", "X-Plex-Device", "Apple TV"}
 	shield := []string{"X-Plex-Product", "Plex for Android (TV)", "X-Plex-Platform", "Android", "X-Plex-Device", "SHIELD Android TV", "X-Plex-Model", "mdarcy"}
@@ -75,7 +76,7 @@ func TestStartMasterCodecsFollowClientTransport(t *testing.T) {
 				{Index: 2, Type: "subtitle", Codec: "subrip", Language: "eng"},
 			}}
 			hdr := append(append([]string{}, tc.client...), "X-Plex-Client-Identifier", "client-191", "X-Plex-Client-Profile-Name", "Generic",
-				"X-Plex-Client-Profile-Extra", strings.Replace(extra, "%s", tc.container, 1))
+				"X-Plex-Client-Profile-Extra", strings.Replace(androidDirectAndStreamProfile, "%s", tc.container, 1))
 			query := "path=%2Flibrary%2Fmetadata%2F" + fightClub.Key.String() + "&hasMDE=1&directPlay=0&directStream=1&protocol=hls&session=issue191-" + tc.container + "&subtitleStreamID=3&subtitles=embedded"
 			if rec := f.get(t, "/video/:/transcode/universal/decision?"+query, append(jsonAccept, hdr...)...); rec.Code != http.StatusOK {
 				t.Fatalf("decision: %d %s", rec.Code, rec.Body.String())

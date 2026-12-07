@@ -41,7 +41,18 @@ func (h *Handler) handleApplyTemplateBundle(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusNotImplemented, "not_configured", "collections studio is not configured")
 		return
 	}
-	res, err := collections.ApplyTemplateBundle(r.Context(), h.deps.Collections, r.PathValue("id"))
+	var input struct {
+		TemplateIDs *[]string `json:"templateIds"`
+	}
+	if r.Body != nil && r.Body != http.NoBody && decodeJSON(r, &input) != nil {
+		writeError(w, http.StatusBadRequest, "invalid_input", "invalid template selection")
+		return
+	}
+	var selected [][]string
+	if input.TemplateIDs != nil {
+		selected = append(selected, *input.TemplateIDs)
+	}
+	res, err := collections.ApplyTemplateBundle(r.Context(), h.deps.Collections, r.PathValue("id"), selected...)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return

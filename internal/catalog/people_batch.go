@@ -350,11 +350,6 @@ func (c *Catalog) CachedPolicyRows(ctx context.Context, keys []core.RatingKey) (
 // content-rating policy checks (title, ratings, certifications, keywords) for
 // seasons and episodes, without reading alternative titles or sibling seasons.
 func (c *Catalog) hydrateShowPolicy(ctx context.Context, items []core.Title) error {
-	type showPolicy struct {
-		title, contentRating, enforcementRating string
-		certifications                          map[string]string
-		keywords                                []string
-	}
 	shows := map[core.RatingKey]*showPolicy{}
 	var showArgs []any
 	for i := range items {
@@ -410,23 +405,33 @@ func (c *Catalog) hydrateShowPolicy(ctx context.Context, items []core.Title) err
 		if show == nil {
 			continue
 		}
-		if len(items[i].Keywords) == 0 && len(show.keywords) > 0 {
-			items[i].Keywords = uniqueStrings(append([]string(nil), show.keywords...))
-		}
-		if items[i].ShowTitle == "" && show.title != "" {
-			items[i].ShowTitle = show.title
-		}
-		if items[i].ContentRating == "" && show.contentRating != "" {
-			items[i].ContentRating = show.contentRating
-		}
-		if len(items[i].ContentRatings) == 0 && len(show.certifications) > 0 {
-			items[i].ContentRatings = maps.Clone(show.certifications)
-		}
-		if items[i].EnforcementRating == "" {
-			if enf := contentrating.EffectiveEnforcement(show.enforcementRating, items[i].ContentRating, items[i].Adult, show.keywords); enf != "" {
-				items[i].EnforcementRating = enf
-			}
-		}
+		show.apply(&items[i])
 	}
 	return nil
+}
+
+type showPolicy struct {
+	title, contentRating, enforcementRating string
+	certifications                          map[string]string
+	keywords                                []string
+}
+
+func (show *showPolicy) apply(item *core.Title) {
+	if len(item.Keywords) == 0 && len(show.keywords) > 0 {
+		item.Keywords = uniqueStrings(append([]string(nil), show.keywords...))
+	}
+	if item.ShowTitle == "" && show.title != "" {
+		item.ShowTitle = show.title
+	}
+	if item.ContentRating == "" && show.contentRating != "" {
+		item.ContentRating = show.contentRating
+	}
+	if len(item.ContentRatings) == 0 && len(show.certifications) > 0 {
+		item.ContentRatings = maps.Clone(show.certifications)
+	}
+	if item.EnforcementRating == "" {
+		if enf := contentrating.EffectiveEnforcement(show.enforcementRating, item.ContentRating, item.Adult, show.keywords); enf != "" {
+			item.EnforcementRating = enf
+		}
+	}
 }

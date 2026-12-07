@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/language"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
@@ -940,6 +941,9 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 			req.PlayedSelector = resumed.selector
 			relCopy := resumed.rel
 			req.PlayedReleaseRecord = &relCopy
+		}
+		if !frontend.IsExplicitVersionSlotSelector(req.PlayedSelector) {
+			req.PresentedAudioLanguages = language.ProbedAudioLanguages(info)
 		}
 		vctx := ctx
 		if pr != nil && pr.playIntentVersionKey == t.Key {
@@ -1946,8 +1950,10 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 			o.state = s.stateFor(ctx, pr, ts)
 		}
 	}
-	s.preloadUltraBlur(ctx, ts)
-	ctx = s.preloadPageStreams(ctx, pr, ts, o)
+	if !batched {
+		s.preloadUltraBlur(ctx, ts)
+		ctx = s.preloadPageStreams(ctx, pr, ts, o)
+	}
 	var guids map[frontend.RatingKey]string
 	var missingGUIDs []frontend.RatingKey
 	var missingSearchGUIDs []frontend.RatingKey

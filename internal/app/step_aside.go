@@ -20,6 +20,7 @@ func (a *App) newStepAsideFor(protocol core.Protocol) *experience.StepAside {
 	var cachedHeld experience.StepAsideHeld
 
 	sa := experience.NewStepAside(experience.StepAsideOptions{
+		StartRefresh: a.background.start,
 		Held: func() experience.StepAsideHeld {
 			if a.plexServers == nil {
 				return experience.StepAsideHeld{}

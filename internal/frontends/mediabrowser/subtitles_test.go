@@ -64,10 +64,10 @@ func TestPlaybackInfoAdvertisesScopedTextSubtitle(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("POST", "/Items/"+ids.RatingKeyGUID(5)+"/PlaybackInfo", strings.NewReader(`{"IsPlayback":true}`))
+	r := httptest.NewRequest("POST", "/jellyfin/Items/"+ids.RatingKeyGUID(5)+"/PlaybackInfo", strings.NewReader(`{"IsPlayback":true}`))
 	r.Header.Set("X-Emby-Token", "grant")
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"IsTextSubtitleStream":true`) || !strings.Contains(w.Body.String(), `"SupportsExternalStream":true`) || !strings.Contains(w.Body.String(), "/sessions/media/session/scoped/subtitles/") {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"IsTextSubtitleStream":true`) || !strings.Contains(w.Body.String(), `"SupportsExternalStream":true`) || !strings.Contains(w.Body.String(), `"DeliveryUrl":"/sessions/media/session/scoped/subtitles/`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }

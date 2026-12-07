@@ -68,7 +68,7 @@ func TestOptimisticPlayUsesArrivedSourcesWithoutWaitingForTheFleet(t *testing.T)
 	s := New(nil, nil, nil, cfg, Options{})
 	t.Cleanup(func() { _ = s.Close() })
 	title := matrixTitle()
-	prep := newSearchPreparation(t.Context(), s, core.ResolveRequest{Title: title}, searchRequestFor(title), core.QualityProfile{}, "", false)
+	prep := newSearchPreparation(t.Context(), s, core.ResolveRequest{Title: title}, searchRequestFor(title), core.QualityProfile{}, "")
 	t.Cleanup(prep.close)
 	source := rel("fast", "The.Signal.1999.1080p.BluRay.x264-GROUP", 6000)
 	prep.arrived([]core.Release{source})
@@ -82,10 +82,12 @@ func TestOptimisticPlayUsesArrivedSourcesWithoutWaitingForTheFleet(t *testing.T)
 }
 
 func TestEarlyPlayWaitsForRequestedRelease(t *testing.T) {
-	s := New(nil, nil, nil, testCfg(), Options{})
+	cfg := testCfg()
+	cfg.Resolver.OptimisticStart = true
+	s := New(nil, nil, nil, cfg, Options{})
 	t.Cleanup(func() { _ = s.Close() })
 	title := matrixTitle()
-	prep := newSearchPreparation(t.Context(), s, core.ResolveRequest{Title: title, Prefer: "picked"}, searchRequestFor(title), core.QualityProfile{}, "", false)
+	prep := newSearchPreparation(t.Context(), s, core.ResolveRequest{Title: title, Prefer: "picked"}, searchRequestFor(title), core.QualityProfile{}, "")
 	t.Cleanup(prep.close)
 	prep.arrived([]core.Release{rel("other", "The.Signal.1999.1080p.BluRay.x264-ONE", 6000)})
 	prep.first = time.Now().Add(-playStartDeadline)
@@ -133,6 +135,68 @@ func TestPlayableCandidateDoesNotWaitForSlowIndexer(t *testing.T) {
 		t.Fatalf("discovery trace: %+v", got)
 	}
 	t.Logf("playable source selected in %s while the remaining search was blocked", time.Since(start))
+}
+
+func TestHealthyPlaybackPreferenceDoesNotWaitForSlowIndexer(t *testing.T) {
+	preferred := rel("preferred", "The.Signal.1999.1080p.BluRay.x264-GROUP", 6000)
+	other := rel("other", "The.Signal.1999.720p.BluRay.x264-OTHER", 4000)
+	for _, scenario := range []string{"release", "shown version"} {
+		t.Run(scenario, func(t *testing.T) {
+			cfg := testCfg()
+			cfg.Resolver.AlternativesPerResolution = true
+			idx := &slowTailIndexer{fakeIndexer: fakeIndexer{releases: []core.Release{other, preferred}}}
+			s := New(idx, fakeHealth{}, nil, cfg, Options{})
+			t.Cleanup(func() { _ = s.Close() })
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			req := core.ResolveRequest{Title: matrixTitle(), Client: webCaps(), Prefer: preferred.ID}
+			if scenario == "shown version" {
+				req.Prefer = (versionSlot{Kind: "tier", Height: 1080}).id()
+				ctx = core.WithPlaybackVersionOffer(ctx, req.Prefer, core.VersionOffer{Release: preferred})
+			}
+			result, err := s.Resolve(ctx, req)
+			if err != nil || !result.MatchesVersion(req.Prefer) || result.Release.ID != preferred.ID {
+				t.Fatalf("wanted the preferred release before the slow indexer finished: %+v, %v", result, err)
+			}
+			if idx.joined.Load() {
+				t.Fatal("early start canceled the remaining indexer search")
+			}
+		})
+	}
+}
+
+func TestColdSameQualityVersionStartsBeforeSlowIndexer(t *testing.T) {
+	auto := rel("auto", "The.Signal.1999.2160p.BluRay.x265-FIRST", 20000)
+	alternative := rel("alternative", "The.Signal.1999.2160p.BluRay.x265-SECOND", 19000)
+	cfg := testCfg()
+	cfg.Quality.Default = "4K"
+	cfg.Resolver.SameQualityAlternatives = 1
+	idx := &slowTailIndexer{fakeIndexer: fakeIndexer{releases: []core.Release{auto, alternative}}}
+	s := New(idx, fakeHealth{}, nil, cfg, Options{})
+	t.Cleanup(func() { _ = s.Close() })
+	s.SetLocalCacheLookup(func(id string) bool { return id == auto.ID || id == alternative.ID })
+
+	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), 2*time.Second)
+	defer cancel()
+	req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps(), Prefer: (versionSlot{Kind: "alternative"}).id()}
+	prep := newSearchPreparation(ctx, s, req, searchRequestFor(req.Title), SelectProfile(cfg.Quality, req.Client, nil), "")
+	lower := []core.Release{
+		rel(auto.ID, "The.Signal.1999.1080p.BluRay.x264-FIRST", 6500),
+		rel(alternative.ID, "The.Signal.1999.1080p.BluRay.x264-SECOND", 6000),
+	}
+	if prep.offerReady != nil && prep.offerReady(lower) {
+		t.Fatal("early discovery downgraded an unfilled 4K slot before the search completed")
+	}
+	result, err := s.Resolve(ctx, req)
+	if err != nil || !result.MatchesVersion(req.Prefer) || result.Release.Info.Height != 2160 {
+		t.Fatalf("cold same-quality version selection: %+v %v", result, err)
+	}
+	if trace := s.Traces()[0]; len(trace.Discovery) != 1 || trace.Discovery[0].Path != "live-early" {
+		t.Fatalf("version selection waited for the fleet: %+v", trace.Discovery)
+	}
+	if idx.joined.Load() {
+		t.Fatal("early start canceled the remaining indexer search")
+	}
 }
 
 func (p *pipelinedIndexer) SearchWith(ctx context.Context, _ core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {

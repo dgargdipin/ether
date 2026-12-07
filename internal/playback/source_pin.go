@@ -61,12 +61,22 @@ func (m *Manager) UnpinSourceRevision(id string) {
 // remembered start opens its release exactly, yet only a viewer's own pick
 // stays on a release that cannot be read.
 func (m *Manager) BindSource(id string, binding core.SourceBinding) {
+	m.bindSource(id, binding, false)
+}
+
+// SetVersionSwitchBinding changes the selection policy of the active
+// source when the viewer chose a different version entry for the same file.
+func (m *Manager) SetVersionSwitchBinding(id string, binding core.SourceBinding) {
+	m.bindSource(id, binding, true)
+}
+
+func (m *Manager) bindSource(id string, binding core.SourceBinding, versionSwitch bool) {
 	s := m.lookup(id)
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	if s.binding != core.SourceBindingExplicit {
+	if versionSwitch || s.binding != core.SourceBindingExplicit {
 		s.binding = binding
 	}
 	auto := s.binding == core.SourceBindingAuto
@@ -89,7 +99,7 @@ func (m *Manager) BindSource(id string, binding core.SourceBinding) {
 // unusable (permanent unreadability or repeated stalls).
 // Caller holds s.mu.
 func (s *session) replaceableLocked(allowRemembered bool) bool {
-	if s.sourcePins > 0 || s.originalRevision != "" {
+	if s.sourcePins > 0 || s.originalRevision != "" || s.binding == core.SourceBindingExplicit {
 		return false
 	}
 	if !s.exact {

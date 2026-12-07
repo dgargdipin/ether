@@ -405,7 +405,7 @@ func (c *Client) streamOpenAI(ctx context.Context, base string, cfg config.LLM, 
 	if req.Temperature != 0 {
 		body["temperature"] = req.Temperature
 	}
-	// Always bound the reply, as in chatOnce (#649): an unbounded request
+	// Always bound the reply, as in chatOnceBudget (#649): an unbounded request
 	// makes some routers drop every provider.
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {

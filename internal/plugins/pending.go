@@ -78,7 +78,7 @@ func isPendingResolverRoute(path string) bool {
 
 // Call applies the total pending budget to kind resolvers and matchers.
 func (m *Manager) Call(ctx context.Context, pluginID string, req Request) (Response, error) {
-	if !isPendingResolverRoute(req.Path) {
+	if localLaunchPrefetch(ctx) || !isPendingResolverRoute(req.Path) {
 		return m.callOnce(ctx, pluginID, req)
 	}
 	parent := ctx
@@ -88,9 +88,12 @@ func (m *Manager) Call(ctx context.Context, pluginID string, req Request) (Respo
 	// simultaneous Plays. Include the request body when older callers do not
 	// supply an item reference.
 	var identity struct {
-		PartIndex *int   `json:"partIndex"`
-		Source    string `json:"source"`
-		Item      struct {
+		PartIndex       *int   `json:"partIndex"`
+		Source          string `json:"source"`
+		PreviousAttempt struct {
+			CandidateRef string `json:"candidateRef"`
+		} `json:"previousAttempt"`
+		Item struct {
 			Ref        string `json:"ref"`
 			ExternalID string `json:"id"`
 		} `json:"item"`
@@ -108,6 +111,9 @@ func (m *Manager) Call(ctx context.Context, pluginID string, req Request) (Respo
 		}
 		if identity.Source != "" {
 			item = fmt.Sprintf("%s#source:%s", item, identity.Source)
+		}
+		if identity.PreviousAttempt.CandidateRef != "" {
+			item = fmt.Sprintf("%s#previous:%s", item, identity.PreviousAttempt.CandidateRef)
 		}
 	}
 	suffix := fmt.Sprintf("|%x", sha256.Sum256([]byte(strings.TrimSuffix(strings.TrimSuffix(req.Path, "/resolve"), "/match")+"|"+item)))

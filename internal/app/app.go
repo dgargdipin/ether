@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/arrdownload"
 	"github.com/braedonsaunders/ether/internal/artwork"
 	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"github.com/braedonsaunders/ether/internal/auth"
@@ -144,6 +145,8 @@ type Options struct {
 	CatalogNow func() time.Time
 	// fixtureNow supplies a shared clock to time-sensitive fixture services.
 	fixtureNow func() time.Time
+	// fixtureDisablePluginScheduler keeps periodic plugin work out of response fixtures.
+	fixtureDisablePluginScheduler bool
 	// fixtureStartupSubtitleWait overrides the broker's foreground wait in tests.
 	fixtureStartupSubtitleWait time.Duration
 	// FlowActions optionally injects a Flows action registry; nil creates an
@@ -169,6 +172,7 @@ type Options struct {
 
 // App is a running Ether server.
 type App struct {
+	background       appWork
 	proxyAuth        *admin.ProxyAuth
 	adminRoutes      *admin.Handler
 	deployment       *deploymentRuntime
@@ -193,6 +197,10 @@ type App struct {
 	proxyMu        sync.Mutex
 	pluginLiveTVMu sync.Mutex
 	arrMu          sync.Mutex
+	arrDownloads   *arrdownload.Service
+	arrRevision    map[string]uint64 // guarded by arrMu
+	arrEvents      chan queuedArrEvent
+	arrFileChecks  arrFileChecks
 	catalogueWake  chan struct{}
 	prowlarrMu     sync.Mutex
 	apiKeysMu      sync.Mutex
@@ -363,6 +371,9 @@ type App struct {
 	// integrity is the database's last integrity check (SQLite).
 	integrity         atomic.Pointer[store.Integrity]
 	integrityChecking atomic.Bool
+	maintenance       maintenanceControl
+	vaultCompact      func(context.Context) error
+
 	// compaction is the owner's "Compact database" action (dbcompact.go).
 	compaction databaseCompaction
 	// restart is an owner-requested restart (restart.go).
@@ -497,12 +508,12 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if declarations := a.cfg.DeclaredSources(); len(declarations.Usenet.Providers)+len(declarations.Debrid.Providers)+len(declarations.Indexers) > 0 {
 		if problems := admin.ValidateConfigSections(declarations, []string{"usenet", "debrid", "indexers"}); len(problems) > 0 {
 			p := problems[0]
-			return nil, startFail(startup.FailConfig, fmt.Errorf("%s: %s %s", config.SourcesFileEnv, p.Field, p.Message))
+			return nil, startFail(startup.FailConfig, fmt.Errorf("declared sources: %s %s", p.Field, p.Message))
 		}
 		for i, p := range declarations.Debrid.Providers {
 			if !a.cfg.OperatorPolicy().AllowsDebridKind(p.Kind) {
 				err := &config.DebridKindPolicyError{Index: i, Kind: p.Kind}
-				return nil, startFail(startup.FailConfig, fmt.Errorf("%s: %w", config.SourcesFileEnv, err))
+				return nil, startFail(startup.FailConfig, fmt.Errorf("declared sources: %w", err))
 			}
 		}
 	}
@@ -532,14 +543,14 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if err := a.keepListeningPort(); err != nil {
 		return nil, startFail(startup.FailConfig, err)
 	}
-	cfg := a.cfg.Get()
+	cfg := a.cfg.Read()
 	if opts.Spike {
 		_ = a.cfg.Update(func(c *config.Config) error {
 			c.Spike.Enabled = true
 			c.Spike.LocalFiles = appendUnique(c.Spike.LocalFiles, opts.SpikeFiles...)
 			return nil
 		})
-		cfg = a.cfg.Get()
+		cfg = a.cfg.Read()
 	}
 	dbCfg := cfg.Database.Effective(os.Getenv)
 	if a.deployment != nil {
@@ -604,6 +615,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		phaseStart = time.Now()
 	}
 	a.closers = append(a.closers, func() { a.db.Close() })
+	a.closers = append(a.closers, identity.TrackBackgroundWrites(a.db))
 	// The rest of construction writes through the gate in startup steps
 	// (restored-dump import, credential sealing, seeding). Hold the gate
 	// in maintenance mode until New returns so anything already writing
@@ -670,13 +682,13 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 			a.Close()
 			return nil, err
 		}
-		cfg = a.cfg.Get()
+		cfg = a.cfg.Read()
 	}
 	if err := a.migrateAppOverrides(); err != nil {
 		a.Close()
 		return nil, fmt.Errorf("migrate app overrides: %w", err)
 	}
-	cfg = a.cfg.Get()
+	cfg = a.cfg.Read()
 	if err := a.libraries.MigrateConfigRules(ctx, cfg.Catalog.Exclusions, cfg.Catalog.VisibilityDefault); err != nil {
 		a.Close()
 		return nil, fmt.Errorf("libraries: migrate config rules: %w", err)
@@ -765,7 +777,7 @@ func (a *App) build(ctx context.Context, cfg config.Config) error {
 	a.qualitySync = resolver.NewQualitySyncer(resolver.QualitySyncDeps{
 		Guides:      a.guides,
 		Dictionarry: a.dictionarry,
-		Config:      a.cfg.Get,
+		Config:      a.cfg.Read,
 		Save:        a.saveValidated,
 		Logger:      a.log.With("component", "quality-sync"),
 	})
@@ -777,7 +789,7 @@ func (a *App) build(ctx context.Context, cfg config.Config) error {
 	if err := a.migrateQualityRules(ctx); err != nil {
 		return err
 	}
-	cfg = a.cfg.Get()
+	cfg = a.cfg.Read()
 	cfg.Cache = cfg.EffectiveCache()
 	a.applyOutbound(cfg)
 	// Identity precedes model construction: background builders receive a fully
@@ -815,6 +827,7 @@ func (a *App) applyConfig(c config.Config) {
 	a.indexers.ApplyConfig(sources)
 	a.engine.UpdateRepair(c.Usenet.Repair)
 	a.engine.UpdateParallelism(c.Usenet.StreamParallelism())
+	a.engine.UpdateArticlePrefix(c.Usenet.ServeArticlePrefix)
 	a.debrid.UpdateConfig(c.Debrid)
 	a.resolver.UpdateConfig(sources)
 	a.catalog.UpdateConfig(c.Catalog)
@@ -897,7 +910,7 @@ func (a *App) Run(ctx context.Context) error {
 	defer cancel()
 	a.bindRestart(ctx, cancel)
 	servePprof(ctx, a.log.With("component", "pprof"))
-	cfg := a.cfg.Get()
+	cfg := a.cfg.Read()
 
 	// Leave the cluster last, after background work has stopped.
 	defer a.cluster.Close()
@@ -950,7 +963,7 @@ func (a *App) Run(ctx context.Context) error {
 	addr := front.ln.Addr()
 	a.frontends.start(ctx, addr)
 	defer a.frontends.stop()
-	cfg = a.cfg.Get() // the port may have moved off a busy default
+	cfg = a.cfg.Read() // the port may have moved off a busy default
 	front.setTLS(a.certs.TLSConfig)
 	front.setProxies(a.cfg.TrustedProxyCIDRs)
 	front.setRemote(a.cfg.AllowRemoteConsole)
@@ -1010,10 +1023,9 @@ func (a *App) Run(ctx context.Context) error {
 	// Every node that serves search keeps its own long-tail index.
 	background.start(func() { a.catalog.RunTail(ctx) })
 	if parityRunCatalogueWorkers() {
-		background.start(func() { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.Run) })
+		background.start(func() { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.RunFeatureWorkers) })
 	}
 	background.start(func() { a.cluster.RunAsLeader(ctx, "release availability", a.availability.Run) })
-	background.start(func() { a.cluster.RunAsLeader(ctx, "collection refresh", a.collections.Run) })
 	background.start(func() { a.trakt.Start(ctx) })
 	if a.plexWatch != nil {
 		background.start(func() { a.plexWatch.Run(ctx) })
@@ -1024,7 +1036,12 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	background.start(func() {
 		a.cluster.RunAsLeader(ctx, "simkl delivery", func(ctx context.Context) {
-			simkl.RunDelivery(ctx, a.simklService, func() bool { return a.cfg.Get().Simkl.Enabled }, a.log.With("component", "simkl"))
+			simkl.RunDelivery(ctx, a.simklService, a.simklEnabled, a.log.With("component", "simkl"))
+		})
+	})
+	background.start(func() {
+		a.cluster.RunAsLeader(ctx, "simkl imports", func(ctx context.Context) {
+			simkl.RunImports(ctx, a.simklService, a.simklEnabled, a.log.With("component", "simkl"))
 		})
 	})
 	background.start(func() {
@@ -1033,7 +1050,7 @@ func (a *App) Run(ctx context.Context) error {
 		})
 	})
 	background.start(func() { a.load.Run(ctx) })
-	background.start(func() { a.cache.Run(ctx) })
+	background.start(func() { a.cache.RunAccounting(ctx) })
 	if a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
 		background.start(func() { a.cachefill.Run(ctx) })
 	}
@@ -1041,7 +1058,7 @@ func (a *App) Run(ctx context.Context) error {
 
 	background.start(func() { a.housekeeping(ctx) })
 	background.start(func() { a.checkpointWAL(ctx) })
-	background.start(func() { a.cluster.RunAsLeader(ctx, "database maintenance", a.maintainDB) })
+	background.start(func() { a.cluster.RunAsLeader(ctx, "scheduled maintenance", a.runMaintenance) })
 	background.start(func() { a.cluster.RunAsLeader(ctx, "poll limiter maintenance", a.maintainPollBuckets) })
 	background.start(func() { a.stats.Run(ctx) })
 	if a.hostResources != nil {
@@ -1060,20 +1077,11 @@ func (a *App) Run(ctx context.Context) error {
 		background.start(func() { a.watchlist.RunAddedChecks(ctx) })
 		background.start(func() { a.cluster.RunAsLeader(ctx, "release calendar", a.calendar.Run) })
 	}
-	background.start(func() { a.ratings.Run(ctx) })
+	background.start(func() { a.ratings.RunQueue(ctx) })
 	if a.prerolls != nil {
 		background.start(func() { a.prerolls.Run(ctx) })
 	}
 	background.start(func() { a.discoveryFeatures.Run(ctx) })
-	background.start(func() {
-		a.cluster.RunAsLeader(ctx, "scheduled backups", func(ctx context.Context) {
-			alerts := &backupAlerts{log: a.log.With("component", "backup")}
-			if a.notifications != nil {
-				alerts.notify = func(err error) error { return a.notifications.BackupFailed(ctx, err) }
-			}
-			a.backups.Run(ctx, alerts.observe)
-		})
-	})
 	background.start(func() { a.runUpdates(ctx) })
 	background.start(func() { a.runClusterSync(ctx) })
 	background.start(func() { a.runBudgets(ctx) })
@@ -1102,12 +1110,11 @@ func (a *App) Run(ctx context.Context) error {
 	if a.registrar != nil {
 		a.registrar.ListenerReady()
 	}
-	background.start(func() { a.checkIntegrityLater(ctx) })
 	a.emitServerStarted()
 	a.notifyLifecycle("server.started", "Ether is online", cfg.Server.FriendlyName+" is ready for connections.")
 	// Hang watchdog: restart via the supervisor if we stop answering.
 	watchdogErr := make(chan error, 1)
-	go func() {
+	background.start(func() {
 		watchdog := newWatchdog(probeURL(addr), a.log.With("component", "watchdog"))
 		probe := watchdog.probe
 		watchdog.probe = func(ctx context.Context) error {
@@ -1120,7 +1127,7 @@ func (a *App) Run(ctx context.Context) error {
 			return nil
 		}
 		watchdogErr <- watchdog.run(ctx)
-	}()
+	})
 	var runErr error
 	var setupStop <-chan struct{}
 	if a.opts.clusterSetup != nil {
@@ -1265,6 +1272,10 @@ func (a *App) housekeeping(ctx context.Context) {
 // Close releases every component in reverse order of construction.
 func (a *App) Close() {
 	a.closeOnce.Do(func() {
+		a.background.close()
+		if a.streamRT != nil {
+			a.streamRT.closeDashboard()
+		}
 		a.familyMu.Lock()
 		a.familyClosed = true
 		a.familyMu.Unlock()

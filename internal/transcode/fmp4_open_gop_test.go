@@ -250,7 +250,7 @@ func (e *realEnv) packets(t *testing.T, file, sel string) []srcPacket {
 // matchSource requires out's packets to be a run of src's with the same
 // presentation times (within tol). Leading pictures of out's first
 // keyframe (presenting before it) are counted and skipped when skipLead.
-func matchSource(t *testing.T, label string, src, out []srcPacket, tol float64, skipLead bool) (lead int) {
+func matchSource(t *testing.T, label string, src, out []srcPacket, tol, keyTol float64, skipLead bool) (lead int) {
 	t.Helper()
 	if len(out) == 0 {
 		t.Errorf("%s: no packets", label)
@@ -285,7 +285,11 @@ func matchSource(t *testing.T, label string, src, out []srcPacket, tol float64, 
 			lead++
 			continue
 		}
-		if math.Abs(o.pts-s.pts) > tol {
+		packetTol := tol
+		if o.key {
+			packetTol = keyTol
+		}
+		if math.Abs(o.pts-s.pts) > packetTol {
 			if bad++; bad <= 3 {
 				t.Errorf("%s: packet %d (key %v) presents at %.4f, source %.4f", label, k, o.key, o.pts, s.pts)
 			}
@@ -309,10 +313,7 @@ func TestIntegrationFMP4OpenGOPMatchesSource(t *testing.T) {
 	}
 	for _, fx := range []struct {
 		name string
-		// Matroska keeps millisecond times: the muxer starts each
-		// fragment at the previous decode time plus its millisecond
-		// duration, up to 1ms off (as for closed GOPs). MP4 is exact.
-		tol float64
+		tol  float64
 	}{{"opengop.mkv", 0.0015}, {"opengop.mp4", 0.00005}} {
 		t.Run(fx.name, func(t *testing.T) {
 			src := filepath.Join(e.dir, fx.name)
@@ -377,13 +378,18 @@ func TestIntegrationFMP4OpenGOPMatchesSource(t *testing.T) {
 func (e *realEnv) checkOnClock(t *testing.T, hs core.HLSSession, init []byte, starts []float64, from int,
 	srcV, srcA []srcPacket, tol float64, skipLead bool, label string) {
 	t.Helper()
+	// These fixtures retain Matroska's millisecond rounding even after
+	// remuxing to MP4. FFmpeg 9.1 derives MOV packet durations from PTS
+	// order, so the previous fragment can end one millisecond early.
+	// Allow that rounding only at video keyframes, which open fragments.
+	keyTol := max(tol, 0.00105)
 	joined := append([]byte(nil), init...)
 	for n := from; n < len(starts)-1; n++ {
 		seg := fetch(t, hs, n)
 		joined = append(joined, seg...)
 		file := e.writeTemp(t, fmt.Sprintf("%s-%d.mp4", label, n), append(append([]byte(nil), init...), seg...))
 		v := e.packets(t, file, "v")
-		if len(v) == 0 || !v[0].key || math.Abs(v[0].pts-starts[n]) > tol {
+		if len(v) == 0 || !v[0].key || math.Abs(v[0].pts-starts[n]) > keyTol {
 			t.Errorf("%s segment %d starts %+v, plan %.4f", label, n, firstPacket(v), starts[n])
 		}
 		if n == from {
@@ -391,14 +397,14 @@ func (e *realEnv) checkOnClock(t *testing.T, hs core.HLSSession, init []byte, st
 		}
 	}
 	file := e.writeTemp(t, label+"-joined.mp4", joined)
-	lead := matchSource(t, label+" video", srcV, e.packets(t, file, "v"), tol, skipLead)
+	lead := matchSource(t, label+" video", srcV, e.packets(t, file, "v"), tol, keyTol, skipLead)
 	if lead > 4 {
 		t.Errorf("%s: %d leading pictures skipped", label, lead)
 	}
 	if skipLead {
 		t.Logf("%s: skipped %d leading pictures of the first keyframe", label, lead)
 	}
-	matchSource(t, label+" audio", srcA, e.packets(t, file, "a"), tol, false)
+	matchSource(t, label+" audio", srcA, e.packets(t, file, "a"), tol, tol, false)
 }
 
 // A failover to a release with a deeper reorder delay (x265 bframes=4

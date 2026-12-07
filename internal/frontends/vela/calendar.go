@@ -17,11 +17,16 @@ func offersCalendar(settings map[string]any) bool {
 }
 
 func (i *instance) calendar(w http.ResponseWriter, r *http.Request) {
+	w, r = timeResponse(w, r, "viewer", "query", "candidates", "interest", "hydrate", "visibility", "events", "cards", "encode")
+	ctx := r.Context()
+	viewerDone := frontend.MeasureSearch(ctx, "viewer")
 	v, token, err := i.viewer(r)
+	viewerDone()
 	if err != nil {
 		fail(w, err, r)
 		return
 	}
+	queryDone := frontend.MeasureSearch(ctx, "query")
 	settings, _ := i.velaSettings()
 	if !offersCalendar(settings) || i.host.ReleaseCalendar == nil {
 		problem(w, http.StatusNotFound, "not-found", "not_found")
@@ -36,12 +41,14 @@ func (i *instance) calendar(w http.ResponseWriter, r *http.Request) {
 	if query.Has("filter") {
 		filter = query.Get("filter")
 	}
-	if startErr != nil || endErr != nil || end.Before(start) || end.After(start.AddDate(0, 0, 41)) ||
-		zone == "" || zone == "Local" || zoneErr != nil || filter != "all" && filter != "mine" && filter != "picks" {
+	valid := startErr == nil && endErr == nil && !end.Before(start) && !end.After(start.AddDate(0, 0, 41)) &&
+		zone != "" && zone != "Local" && zoneErr == nil && (filter == "all" || filter == "mine" || filter == "picks")
+	queryDone()
+	if !valid {
 		problem(w, http.StatusBadRequest, "request", "invalid_request")
 		return
 	}
-	rows, err := i.host.ReleaseCalendar(r.Context(), v, frontend.ReleaseCalendarQuery{
+	rows, err := i.host.ReleaseCalendar(ctx, v, frontend.ReleaseCalendarQuery{
 		Start: start, End: end, Location: location, Filter: filter,
 		Personal: true, ExcludeFavorites: !offersFavorites(settings),
 	})
@@ -57,11 +64,14 @@ func (i *instance) calendar(w http.ResponseWriter, r *http.Request) {
 	for n, row := range rows {
 		titles[n] = row.Card
 	}
-	wired, err := i.titles(r, v, token, titles)
+	cardsDone := frontend.MeasureSearch(ctx, "cards")
+	wired, err := i.titles(r.WithContext(frontend.WithStoredArtwork(ctx)), v, token, titles)
+	cardsDone()
 	if err != nil {
 		fail(w, err, r)
 		return
 	}
+	eventsDone := frontend.MeasureSearch(ctx, "events")
 	events := make([]object, 0, len(rows))
 	for n, row := range rows {
 		event := object{"id": ids.RatingKeyGUID(row.Key), "date": calendarDate(row, location), "kind": row.Type,
@@ -89,6 +99,7 @@ func (i *instance) calendar(w http.ResponseWriter, r *http.Request) {
 		}
 		events = append(events, event)
 	}
+	eventsDone()
 	varyLanguage(w)
 	cache(w, r, object{"events": events})
 }

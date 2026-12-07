@@ -205,3 +205,34 @@ func TestAdmitPluginUsenetCheckDailyAllowanceAndReset(t *testing.T) {
 		t.Fatalf("zero allowance err = %v, want core.ErrBudgetExhausted", err)
 	}
 }
+
+func TestUnlimitedIndexerBypassesAssumedAvailabilityBudget(t *testing.T) {
+	ctx := context.Background()
+	x := setup(t)
+	x.c.Availability.Verify = false
+	x.now = time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC)
+	b := &busyIndexers{
+		start: x.now.Add(-time.Hour),
+		now:   &x.now,
+		sources: []core.ReleaseFeed{
+			{ID: "unlimited", Name: "Unlimited", Generation: "g", Supported: true, UnlimitedDailyLimit: true, PageMax: 100},
+			{ID: "capped", Name: "Capped", Generation: "g", Supported: true, DailyFeedLimit: 48, PageMax: 100},
+		},
+		rate: map[string]int{"unlimited": 1, "capped": 1},
+		hits: map[string]int{}, heads: map[string]int{}, pairs: map[string]int{}, releases: map[core.RatingKey]string{},
+	}
+	x.s.d.Feeds = b
+	if got := x.s.budgets().FeedRequests; got != 100 {
+		t.Fatalf("FeedRequests with one unlimited + one unknown = %d, want 100", got)
+	}
+	searchCtx := x.s.budgetContext(ctx, titleSearch)
+	for i := range 250 {
+		if err := core.SpendBackground(searchCtx, "hit", "unlimited", 1); err != nil {
+			t.Fatalf("unlimited spend %d failed: %v", i, err)
+		}
+	}
+	// Companion capped indexer still has its own non-head-poll allowance intact.
+	if err := core.SpendBackground(searchCtx, "hit", "capped", 1); err != nil {
+		t.Fatalf("capped companion spend failed: %v", err)
+	}
+}

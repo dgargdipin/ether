@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -38,6 +37,7 @@ type typeAheadTurn struct {
 	ranked     []frontend.RatingKey
 	match      string
 	exact      bool
+	global     bool
 
 	submitted bool
 	handle    string
@@ -185,7 +185,7 @@ func (i *instance) typeAheadSearch(w http.ResponseWriter, r *http.Request, v *fr
 		}
 		known = &typeAheadTurn{
 			client: client, generation: b.Generation, scope: scope, id: rand.Text(), expires: now.Add(typeAheadTurnTTL),
-			ranked: page.Ranked, match: searchTypeAheadMatch(page), exact: page.Exact, changed: make(chan struct{}),
+			ranked: page.Ranked, match: searchTypeAheadMatch(page), exact: page.Exact, global: iq.SearchView == "", changed: make(chan struct{}),
 		}
 		state.clients[client] = known
 	}
@@ -213,6 +213,9 @@ func (i *instance) typeAheadSearch(w http.ResponseWriter, r *http.Request, v *fr
 			return
 		}
 	}
+	if turn.global && !useFirstRead {
+		titles = i.globalSearchTitles(r.Context(), titles)
+	}
 	cardsAt := time.Now()
 	cards, err := i.typeAheadCards(r, v, token, titles)
 	if err != nil {
@@ -228,6 +231,13 @@ func (i *instance) typeAheadSearch(w http.ResponseWriter, r *http.Request, v *fr
 		}
 	}
 	sendTypeAhead(w, r, out, localTime, cardTime, time.Since(liveAt))
+}
+
+func (i *instance) globalSearchTitles(ctx context.Context, titles []frontend.Title) []frontend.Title {
+	if policy, ok := i.host.Experience.(frontend.GlobalSearchPolicy); ok {
+		return policy.GlobalSearchTitles(ctx, titles)
+	}
+	return titles
 }
 
 func failForSearch(w http.ResponseWriter, r *http.Request, err error) {
@@ -384,27 +394,30 @@ func (i *instance) typeAheadUpdates(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(batches) > 0 || terminal {
-			i.sendTypeAheadBatches(w, r, source, viewer, token, turn.generation, batches, after, terminal)
+			i.sendTypeAheadBatches(w, r, source, viewer, token, turn.generation, turn.global, batches, after, terminal)
 			return
 		}
 		select {
 		case <-r.Context().Done():
 			return
 		case <-timeout.C:
-			i.sendTypeAheadBatches(w, r, source, viewer, token, turn.generation, nil, after, false)
+			i.sendTypeAheadBatches(w, r, source, viewer, token, turn.generation, turn.global, nil, after, false)
 			return
 		case <-changed:
 		}
 	}
 }
 
-func (i *instance) sendTypeAheadBatches(w http.ResponseWriter, r *http.Request, source frontend.TypeAheadSearcher, viewer *frontend.Viewer, token string, generation int, batches []typeAheadBatch, after int, terminal bool) {
+func (i *instance) sendTypeAheadBatches(w http.ResponseWriter, r *http.Request, source frontend.TypeAheadSearcher, viewer *frontend.Viewer, token string, generation int, global bool, batches []typeAheadBatch, after int, terminal bool) {
 	out := make([]object, 0, len(batches))
 	for n, batch := range batches {
 		titles, err := visibleTypeAheadTitles(r.Context(), source, viewer, batch.keys)
 		if err != nil {
 			fail(w, err, r)
 			return
+		}
+		if global {
+			titles = i.globalSearchTitles(r.Context(), titles)
 		}
 		cards, err := i.typeAheadCards(r, viewer, token, titles)
 		if err != nil {
@@ -427,11 +440,13 @@ func sendTypeAhead(w http.ResponseWriter, r *http.Request, out object, local, ca
 		fail(w, err, r)
 		return
 	}
-	ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
-	timings := []string{fmt.Sprintf("local;dur=%.2f, cards;dur=%.2f, live;dur=%.2f, encoding;dur=%.2f", ms(local), ms(cards), ms(live), ms(time.Since(encodeAt)))}
+	timings := []string{
+		serverTiming("local", local), serverTiming("cards", cards), serverTiming("live", live),
+		serverTiming("encoding", time.Since(encodeAt)),
+	}
 	spans := frontend.SearchTimings(r.Context())
 	for _, stage := range slices.Sorted(maps.Keys(spans)) {
-		timings = append(timings, fmt.Sprintf("%s;dur=%.2f", stage, ms(spans[stage])))
+		timings = append(timings, serverTiming(stage, spans[stage]))
 	}
 	w.Header().Set("Server-Timing", strings.Join(timings, ", "))
 	if origin := r.Header.Get("Origin"); origin != "" {

@@ -9,6 +9,7 @@ import (
 )
 
 var (
+	errPlaybackStart    = errors.New("playback could not start: no playable source")
 	errInputExhausted   = errors.New("transcode: input failed after bounded retries")
 	errSessionExhausted = fmt.Errorf("transcode: session failure limit reached: %w", core.ErrEncoderExhausted)
 	errSegmentExhausted = fmt.Errorf("transcode: segment failure limit reached: %w", core.ErrEncoderExhausted)
@@ -16,6 +17,16 @@ var (
 	errStartSuperseded  = errors.New("transcode: encoder start superseded")
 	errStartInterrupted = errors.New("transcode: encoder start interrupted by retirement")
 )
+
+// FailPlaybackStart wakes outstanding media requests with a terminal source
+// error before playback retires the encoder and its loopback input.
+func (s *Session) FailPlaybackStart() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.startupFailed = true
+	s.inputFailed = true
+	s.broadcastLocked()
+}
 
 func (s *Session) writeMediaStartError(w http.ResponseWriter, resource string, track, segment int, err error) {
 	status, message, retry := mediaStartErrorResponse(err)
@@ -38,6 +49,8 @@ func (s *Session) writeMediaStartError(w http.ResponseWriter, resource string, t
 func mediaStartErrorResponse(err error) (status int, message, retry string) {
 	var provider *core.ProviderConnectionCapError
 	switch {
+	case errors.Is(err, errPlaybackStart):
+		return http.StatusBadGateway, errPlaybackStart.Error(), ""
 	case errors.Is(err, errStartInterrupted), errors.Is(err, errStartSuperseded):
 		return http.StatusServiceUnavailable, "superseded by a newer request", "1"
 	case errors.Is(err, errPauseDraining):

@@ -21,8 +21,9 @@ const (
 )
 
 type titleRefresher struct {
-	refresh func(context.Context, core.RatingKey) error
-	now     func() time.Time
+	background *appWork
+	refresh    func(context.Context, core.RatingKey) error
+	now        func() time.Time
 
 	mu      sync.Mutex
 	running int
@@ -60,11 +61,14 @@ func (t *titleRefresher) RefreshTitleMetadata(_ context.Context, viewer *core.Vi
 	if !t.reserve(target, true) {
 		return nil
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), titleRefreshTimeout)
+	if !t.background.start(func(parent context.Context) {
+		ctx, cancel := context.WithTimeout(parent, titleRefreshTimeout)
 		defer cancel()
 		t.finish(target, t.refresh(ctx, target))
-	}()
+	}) {
+		t.finish(target, context.Canceled)
+		return core.ErrNotAvailable
+	}
 	return nil
 }
 
@@ -130,6 +134,7 @@ func (a *App) appTitleRefresher() *titleRefresher {
 			}
 			return err
 		})
+		a.titleRefresh.background = &a.background
 	})
 	return a.titleRefresh
 }

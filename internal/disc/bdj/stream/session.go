@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,12 @@ const (
 	defaultPlaySwitchDebounce = 250 * time.Millisecond
 	defaultMinPlayHandoffDur  = 60 * time.Second
 	defaultInputStateWait     = 30 * time.Millisecond
+	warmTopMenuWindow         = 650 * time.Millisecond
+	warmMenuWindow            = 1450 * time.Millisecond
+	navigationStartupTimeout  = 30 * time.Second
+	// libbluray reports menu activity at graphics-plane initialization.
+	// Shrek 2 selected its playlist 2.384 s after early readiness on rc.48.
+	graphicsNavigationSettle = 4 * time.Second
 )
 
 // Config tunes BD-J stream-mode compositing, encoding, and play-mode handoff.
@@ -133,8 +140,11 @@ type Session struct {
 	stateDirty       bool
 	stateSignal      chan struct{}
 	closed           bool
+	pointer          bool
+	touch            *disc.DiscTouchState
 	feeder           *playlistFeeder
 	currentPlaylist  int
+	featurePlaylist  int // playlist of the active native playback plan
 	playlistInfo     *PlaylistInfo
 	playlistDur      float64
 	playlistMainHint bool
@@ -145,7 +155,12 @@ type Session struct {
 	menuActive       bool
 	topMenuAvail     bool
 	popupAvail       bool
+	menuControls     *MediaEvent
 	title            *disc.DiscTitle
+
+	navigationTimer         *time.Timer
+	graphicsNavigationTimer *time.Timer
+	navigationPlaylistSeen  bool
 
 	handoffTimer   *time.Timer
 	pendingHandoff bool
@@ -155,6 +170,8 @@ type Session struct {
 	startingTitle  bool
 	playlistEpoch  uint64
 	menuRequested  bool
+	warmMenuKey    disc.DiscKey
+	warmRejected   bool
 }
 
 var _ Feed = (*Session)(nil)
@@ -191,6 +208,7 @@ func NewSession(d disc.Disc, sink InputSink, opts ...Option) (*Session, error) {
 		planRevision:    1,
 		stateSignal:     make(chan struct{}),
 		currentPlaylist: -1,
+		featurePlaylist: -1,
 		currentPTS:      -1,
 		handoffPl:       -1,
 		handoffFailed:   -1,
@@ -272,6 +290,57 @@ func (s *Session) Metrics() LatencyMetrics {
 	return s.metrics.Snapshot()
 }
 
+// PushTouch updates the current menu bounds and records each completed tap.
+func (s *Session) PushTouch(ctx context.Context, update TouchUpdate) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.closed || s.mode != disc.Stream || !s.disc.Request.Pointer {
+		s.mu.Unlock()
+		return nil
+	}
+	previous := s.touch
+	w, h := s.canvas.Dimensions()
+	var targets []disc.Rect
+	for _, target := range update.Targets {
+		if target.X+target.Width <= w && target.Y+target.Height <= h {
+			targets = append(targets, target)
+		}
+	}
+	if update.Strategy == "" && previous != nil && previous.PlaneWidth == w &&
+		previous.PlaneHeight == h && slices.Equal(previous.Targets, targets) {
+		s.mu.Unlock()
+		return nil
+	}
+	next := &disc.DiscTouchState{PlaneWidth: w, PlaneHeight: h, Targets: targets}
+	if previous != nil {
+		next.LastTap = previous.LastTap
+		next.PointerUnsupported = previous.PointerUnsupported && len(targets) == 0
+	}
+	if update.Strategy != "" {
+		number := uint64(1)
+		if next.LastTap != nil {
+			number = next.LastTap.Number + 1
+		}
+		next.LastTap = &disc.DiscTap{Number: number, Strategy: update.Strategy}
+		next.PointerUnsupported = update.Strategy == disc.TapUnsupported && len(targets) == 0
+		if s.log != nil {
+			s.log.DebugContext(ctx, "BD-J tap handled", "tap", number, "strategy", update.Strategy,
+				"pointer_unsupported", next.PointerUnsupported, "target_count", len(targets))
+		}
+	}
+	s.touch = next
+	streamState := *s.state.Stream
+	streamState.Touch = next
+	s.state.Stream = &streamState
+	s.stateDirty = true
+	s.signalStateLocked()
+	s.mu.Unlock()
+	s.notifyHost()
+	return nil
+}
+
 // PushOverlay receives an ARGB overlay command from DM6's BD-J sidecar.
 func (s *Session) PushOverlay(ctx context.Context, upd OverlayUpdate) error {
 	if ctx.Err() != nil {
@@ -305,19 +374,12 @@ func (s *Session) onCanvasChange(gen uint64, visible bool, inputSeq uint64, flus
 		return
 	}
 	if visible {
+		s.maybeScheduleGraphicsNavigationLocked()
 		if !s.startingTitle {
 			s.cancelHandoffTimerLocked("visible overlay")
 		}
-		if s.mode == disc.Play && s.menuRequested && !s.startingTitle {
-			// Overlay reappeared during playback (popup or top menu): switch back to stream mode.
-			s.mode = disc.Stream
-			s.planRevision++
-			s.state = s.buildStreamStateLocked()
-			s.stateDirty = true
-			s.signalStateLocked()
-			shouldNotify = true
-			startEnc = true
-		}
+		startEnc = s.resumeMenuLocked("overlay")
+		shouldNotify = startEnc
 	} else {
 		// Overlay became invisible: check whether an eligible main-feature
 		// playlist is already running and schedule debounced handoff to play mode.
@@ -333,6 +395,49 @@ func (s *Session) onCanvasChange(gen uint64, visible bool, inputSeq uint64, flus
 	}
 }
 
+// resumeMenuLocked publishes the stream only after an authored response.
+func (s *Session) resumeMenuLocked(trigger string) bool {
+	if s.mode != disc.Play || !s.menuRequested || s.startingTitle {
+		return false
+	}
+	// A same-playlist Popup has no menu playlist event to attach video.
+	// Keep the authored graphics responsive while FFmpeg reads the frame.
+	if s.isWarmPopupLocked() && s.playlistInfo != nil && s.encoder != nil &&
+		s.cfg.CompositeMode != CompositeOverlayOnly {
+		feeder, err := startPopupFeeder(s.disc.Source, s.playlistInfo, s.positionSec)
+		if err == nil {
+			if s.feeder != nil {
+				_ = s.feeder.Close()
+			}
+			s.feeder = feeder
+			_ = s.encoder.SetVideo(feeder.Video())
+		} else if s.log != nil {
+			s.log.Warn("BD-J popup background unavailable", "playlist", s.currentPlaylist, "error", err)
+		}
+	}
+	s.mode = disc.Stream
+	s.menuRequested = false
+	if s.touch != nil {
+		s.touch = &disc.DiscTouchState{
+			PlaneWidth: s.touch.PlaneWidth, PlaneHeight: s.touch.PlaneHeight, LastTap: s.touch.LastTap,
+		}
+	}
+	s.planRevision++
+	s.state = s.buildStreamStateLocked()
+	s.stateDirty = true
+	s.signalStateLocked()
+	if s.log != nil {
+		s.log.Info("BD-J warm menu resumed", "trigger", trigger, "playlist", s.currentPlaylist,
+			"plan_revision", s.planRevision)
+	}
+	return true
+}
+
+func (s *Session) isWarmPopupLocked() bool {
+	return s.mode == disc.Play && s.menuRequested && s.warmMenuKey == "popupMenu" &&
+		s.currentPlaylist >= 0 && s.currentPlaylist == s.featurePlaylist
+}
+
 // PushMediaEvent receives a playlist, clock, popup, menu, title, or exit event
 // from DM6's BD-J sidecar.
 func (s *Session) PushMediaEvent(ctx context.Context, ev MediaEvent) error {
@@ -344,6 +449,11 @@ func (s *Session) PushMediaEvent(ctx context.Context, ev MediaEvent) error {
 	if s.closed {
 		s.mu.Unlock()
 		return errors.New("bdj/stream: session closed")
+	}
+	if ev.Kind == MediaEventPlaylist && ev.Playlist >= 0 {
+		// Give the playlist priority while its metadata is being read.
+		s.navigationPlaylistSeen = true
+		s.stopGraphicsNavigationTimerLocked()
 	}
 	s.mu.Unlock()
 
@@ -384,17 +494,31 @@ func (s *Session) PushMediaEvent(ctx context.Context, ev MediaEvent) error {
 		}
 		s.mu.Unlock()
 		return nil
+	case MediaEventMenuControls:
+		s.mu.Lock()
+		s.menuControls = &ev
+		notify := s.updatePlayMenusLocked()
+		s.mu.Unlock()
+		if notify {
+			s.notifyHost()
+		}
+		return nil
+	case MediaEventMenuInput:
+		if s.log != nil {
+			s.log.DebugContext(ctx, "BD-J native menu input result", "playlist", ev.Playlist,
+				"key", ev.MenuKey, "result", ev.MenuResult)
+		}
+		s.mu.Lock()
+		if s.warmMenuKey == ev.MenuKey && ev.MenuResult != MenuInputDispatched {
+			s.warmRejected = true
+			s.signalStateLocked()
+		}
+		s.mu.Unlock()
+		return nil
 	case MediaEventPopup:
 		s.mu.Lock()
-		changed := s.popupAvail != ev.PopupAvailable
 		s.popupAvail = ev.PopupAvailable
-		notify := false
-		if changed && s.mode == disc.Play && s.state.Menus != nil {
-			s.state.Menus = &disc.DiscMenus{Top: s.topMenuAvail, Popup: s.popupAvail}
-			s.stateDirty = true
-			s.signalStateLocked()
-			notify = true
-		}
+		notify := s.updatePlayMenusLocked()
 		s.mu.Unlock()
 		if notify {
 			s.notifyHost()
@@ -403,29 +527,17 @@ func (s *Session) PushMediaEvent(ctx context.Context, ev MediaEvent) error {
 	case MediaEventMenu:
 		var notify, startEnc bool
 		s.mu.Lock()
-		topChanged := s.topMenuAvail != ev.TopMenu
 		s.topMenuAvail = ev.TopMenu
 		s.menuActive = ev.MenuActive
 		if ev.MenuActive {
+			s.maybeScheduleGraphicsNavigationLocked()
 			if !s.startingTitle {
 				s.cancelHandoffTimerLocked("menu active")
 			}
-			if s.mode == disc.Play && s.menuRequested && !s.startingTitle {
-				s.mode = disc.Stream
-				s.planRevision++
-				s.state = s.buildStreamStateLocked()
-				s.stateDirty = true
-				s.signalStateLocked()
-				notify = true
-				startEnc = true
-			}
+			startEnc = s.resumeMenuLocked("menu event")
+			notify = startEnc
 		} else {
-			if topChanged && s.mode == disc.Play && s.state.Menus != nil {
-				s.state.Menus = &disc.DiscMenus{Top: s.topMenuAvail, Popup: s.popupAvail}
-				s.stateDirty = true
-				s.signalStateLocked()
-				notify = true
-			}
+			notify = s.updatePlayMenusLocked()
 			s.maybeScheduleHandoffLocked()
 		}
 		s.mu.Unlock()
@@ -471,16 +583,13 @@ func (s *Session) PushMediaEvent(ctx context.Context, ev MediaEvent) error {
 		}
 		s.mu.Lock()
 		s.cancelHandoffTimerLocked("sidecar exited")
+		s.stopNavigationTimerLocked()
 		s.mode = disc.Ended
-		reason := "stopped"
-		if ev.Error != "" {
-			reason = "error"
+		message := "The Blu-ray menu runtime exited. Reopen the disc menu to retry."
+		if ev.Error != "" && s.log != nil {
+			s.log.WarnContext(ctx, "BD-J menu runtime exited", "error", ev.Error)
 		}
-		s.state = disc.DiscState{
-			Mode:    disc.Ended,
-			Reason:  reason,
-			Message: ev.Error,
-		}
+		s.state = disc.DiscState{Mode: disc.Ended, Reason: "runtime_exited", Message: message}
 		s.stateDirty = true
 		s.signalStateLocked()
 		s.mu.Unlock()
@@ -505,8 +614,10 @@ func (s *Session) handlePlaylistEvent(ctx context.Context, ev MediaEvent) error 
 	}
 	s.mu.Lock()
 	s.cancelHandoffTimerLocked("playlist changed")
+	playlistChanged := s.currentPlaylist != ev.Playlist
 	s.currentPlaylist = ev.Playlist
 	s.playlistEpoch++
+	epoch := s.playlistEpoch
 	s.playlistInfo = probed
 	s.playlistDur = dur
 	s.playlistMainHint = ev.MainFeature
@@ -532,9 +643,12 @@ func (s *Session) handlePlaylistEvent(ctx context.Context, ev MediaEvent) error 
 	}
 	s.handoffFailed = -1
 
-	inStream := s.mode == disc.Stream
+	prepareMenuVideo := s.mode == disc.Stream || (s.mode == disc.Play && s.menuRequested)
 	eligible := s.isTitlePlaylistLocked()
-	s.startingTitle = eligible
+	s.startingTitle = eligible && !s.isWarmPopupLocked()
+	// The authored playlist is the primary signal, including for discs that
+	// start playback directly.
+	ready := ev.Playlist >= 0 && s.markNavigationReadyLocked("playlist")
 	if s.log != nil {
 		s.log.InfoContext(ctx, "BD-J playlist selected", "playlist", ev.Playlist, "duration_seconds", dur, "position_seconds", ev.PositionSeconds,
 			"canvas_visible", s.canvas.Visible(), "menu_active", s.menuActive, "nav_menu_active", ev.MenuActive, "still_active", s.stillActive, "title_handoff", s.startingTitle, "eligible", eligible)
@@ -544,10 +658,14 @@ func (s *Session) handlePlaylistEvent(ctx context.Context, ev MediaEvent) error 
 	}
 	s.mu.Unlock()
 
+	if ready {
+		s.notifyHost()
+	}
+
 	// If we are in stream mode and have readable M2TS clips for this playlist,
 	// attach the playlist video feeder to FFmpeg's overlay filter (unless we're
 	// about to hand off directly to native play mode).
-	if inStream && s.encoder != nil && s.cfg.CompositeMode != CompositeOverlayOnly {
+	if prepareMenuVideo && s.encoder != nil && s.cfg.CompositeMode != CompositeOverlayOnly {
 		if probed != nil && len(probed.ClipNames) > 0 && !eligible {
 			loopMenu := dur > 0 && dur < s.cfg.MinPlayHandoffDuration.Seconds()
 			feeder, err := startPlaylistFeeder(s.ctx, s.disc.Source, probed, loopMenu)
@@ -561,6 +679,17 @@ func (s *Session) handlePlaylistEvent(ctx context.Context, ev MediaEvent) error 
 		} else if ev.Playlist < 0 {
 			s.stopFeeder()
 			_ = s.encoder.SetVideo(videoSpec{})
+		}
+	}
+	if playlistChanged && ev.Playlist >= 0 && !eligible {
+		s.mu.Lock()
+		resumed := s.playlistEpoch == epoch && s.resumeMenuLocked("menu playlist")
+		s.mu.Unlock()
+		if resumed {
+			if s.encoder != nil {
+				_ = s.encoder.Start()
+			}
+			s.notifyHost()
 		}
 	}
 	return nil
@@ -724,25 +853,31 @@ func (s *Session) Advance(ctx context.Context) (disc.DiscState, error) {
 		} else {
 			s.mu.Lock()
 			if s.playlistEpoch == epoch && s.canHandoffLocked() {
+				// Finish suspending the compositor before a warm input can resume it.
+				if s.feeder != nil {
+					_ = s.feeder.Close()
+					s.feeder = nil
+				}
+				if s.encoder != nil {
+					s.encoder.Stop()
+					_ = s.encoder.SetVideo(videoSpec{})
+				}
 				s.mode = disc.Play
+				s.featurePlaylist = pl
 				s.startingTitle = false
 				s.menuRequested = false
 				s.seekPosition = nil
 				s.state = disc.DiscState{
-					Mode:  disc.Play,
-					Plan:  plan,
-					Menus: &disc.DiscMenus{Top: s.topMenuAvail, Popup: s.popupAvail},
-					Title: cloneTitle(s.title),
+					Mode:            disc.Play,
+					NavigationReady: s.state.NavigationReady,
+					Plan:            plan,
+					Menus:           s.playMenusLocked(),
+					Title:           cloneTitle(s.title),
 				}
 				s.stateDirty = false
 				out := cloneDiscState(s.state)
 				s.mu.Unlock()
 
-				// Suspend encoder & menu feeder while native play mode runs (no transcode).
-				s.stopFeeder()
-				if s.encoder != nil {
-					s.encoder.Stop()
-				}
 				return out, nil
 			}
 			s.mu.Unlock()
@@ -766,9 +901,23 @@ func (s *Session) HandleInput(ctx context.Context, in disc.DiscInput) (disc.Disc
 		s.mu.Unlock()
 		return disc.DiscState{}, errors.New("bdj/stream: session closed")
 	}
+	if s.mode == disc.Ended {
+		state := cloneDiscState(s.state)
+		s.mu.Unlock()
+		return state, nil
+	}
+	if !s.state.NavigationReady {
+		s.mu.Unlock()
+		return disc.DiscState{}, disc.NavigationNotReady{}
+	}
 	curMode := s.mode
-	if curMode == disc.Play && (in.Action == "playback" ||
-		(in.Action == "key" && (in.Key == "popupMenu" || in.Key == "topMenu" || in.Key == "back"))) {
+	pointer := s.pointer
+	if curMode == disc.Play && in.Action == "key" &&
+		(in.Key == "back" || in.Key == "topMenu" || in.Key == "popupMenu") {
+		s.mu.Unlock()
+		return s.requestWarmMenu(ctx, in.Key)
+	}
+	if curMode == disc.Play && in.Action == "playback" {
 		s.menuRequested = true
 	}
 	pts := s.currentPTS
@@ -794,15 +943,32 @@ func (s *Session) HandleInput(ctx context.Context, in disc.DiscInput) (disc.Disc
 				SentAt: now,
 			})
 		}
-		if curMode == disc.Play && (in.Key == "popupMenu" || in.Key == "topMenu" || in.Key == "back" || in.Key == "stop") {
-			waitForStateChange = true
-		}
+		waitForStateChange = curMode == disc.Play && in.Key == "stop"
 
 	case "pointer":
-		// libbluray tells Xlets there is no mouse (HMouseCapabilities), and
-		// disc frameworks drive focus from the remote only: a forwarded tap
-		// is acknowledged and changes nothing. Streams advertise no pointer.
-		return disc.DiscState{}, fmt.Errorf("bdj/stream: BD-J menus take no pointer input: %w", disc.ErrInvalid)
+		if !pointer || curMode != disc.Stream || in.X == nil || in.Y == nil {
+			return disc.DiscState{}, disc.ErrInvalid
+		}
+		nx, ny := *in.X, *in.Y
+		kind := PointerKind(in.Kind)
+		if !(nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1) || (kind != PointerMove && kind != PointerPress) {
+			return disc.DiscState{}, disc.ErrInvalid
+		}
+		// Vela normalizes to the fitted video rectangle, excluding viewport
+		// letterboxing. The encoder scales the entire graphics plane to
+		// that picture even when the background video has its own bars.
+		w, h := s.canvas.Dimensions()
+		x, y := min(int(nx*float64(w)), w-1), min(int(ny*float64(h)), h-1)
+		seq := s.inputSeq.Add(1)
+		if s.log != nil {
+			s.log.DebugContext(ctx, "BD-J pointer mapped", "input", seq, "kind", kind,
+				"x_normalized", nx, "y_normalized", ny, "plane_x", x, "plane_y", y,
+				"plane_width", w, "plane_height", h)
+		}
+		s.metrics.RecordInput(seq, now)
+		err = s.sink.SendPointer(ctx, PointerEvent{
+			Seq: seq, X: x, Y: y, NormX: nx, NormY: ny, Kind: kind, SentAt: now,
+		})
 
 	case "playback":
 		pos := 0.0
@@ -848,9 +1014,7 @@ func (s *Session) HandleInput(ctx context.Context, in disc.DiscInput) (disc.Disc
 		return disc.DiscState{}, err
 	}
 
-	// If an input may trigger an immediate mode transition (e.g. popupMenu during
-	// play mode, or playback ended), allow a brief grace window so POST /input
-	// can return the new state directly without waiting for the long-poll.
+	// Allow playback notifications and Stop to return an immediate state change.
 	if waitForStateChange && s.cfg.InputStateWait > 0 {
 		timer := time.NewTimer(s.cfg.InputStateWait)
 		select {
@@ -864,6 +1028,93 @@ func (s *Session) HandleInput(ctx context.Context, in disc.DiscInput) (disc.Disc
 	return s.Advance(ctx)
 }
 
+func (s *Session) playMenusLocked() *disc.DiscMenus {
+	if controls := s.menuControls; controls != nil {
+		return &disc.DiscMenus{
+			Top:   controls.TopMenu && !controls.TopMenuMasked,
+			Popup: controls.PopupAvailable && !controls.PopupMasked,
+		}
+	}
+	return &disc.DiscMenus{Top: s.topMenuAvail, Popup: s.popupAvail}
+}
+
+func (s *Session) updatePlayMenusLocked() bool {
+	if s.mode != disc.Play || s.state.Menus == nil {
+		return false
+	}
+	menus := s.playMenusLocked()
+	if *menus == *s.state.Menus {
+		return false
+	}
+	s.state.Menus = menus
+	s.stateDirty = true
+	s.signalStateLocked()
+	return true
+}
+
+func (s *Session) requestWarmMenu(ctx context.Context, requested disc.DiscKey) (disc.DiscState, error) {
+	budget, cancel := context.WithTimeout(ctx, warmMenuWindow)
+	defer cancel()
+	s.mu.Lock()
+	defer func() {
+		s.menuRequested = false
+		s.warmMenuKey = ""
+		s.mu.Unlock()
+	}()
+
+	keys := []disc.DiscKey{"topMenu", "popupMenu"}
+	if requested == "popupMenu" {
+		keys = keys[1:]
+	}
+	for _, key := range keys {
+		if s.mode != disc.Play || s.closed || budget.Err() != nil {
+			break
+		}
+		menus := s.playMenusLocked()
+		if s.sink == nil || (key == "topMenu" && !menus.Top) || (key == "popupMenu" && !menus.Popup) {
+			continue
+		}
+		s.menuRequested, s.warmMenuKey, s.warmRejected = true, key, false
+		ev := KeyEvent{Seq: s.inputSeq.Add(1), Key: key, Action: KeyPress, PTS: s.currentPTS, SentAt: time.Now()}
+		s.mu.Unlock()
+
+		wait := warmMenuWindow
+		if key == "topMenu" && menus.Popup {
+			wait = warmTopMenuWindow
+		}
+		window, stop := context.WithTimeout(budget, wait)
+		err := s.sink.SendKey(window, ev)
+		if s.log != nil {
+			s.log.DebugContext(ctx, "BD-J warm menu input relayed", "input", ev.Seq,
+				"requested_key", requested, "disc_key", key, "error", err)
+		}
+
+		s.mu.Lock()
+		for err == nil && s.mode == disc.Play && !s.closed && !s.warmRejected && window.Err() == nil {
+			signal := s.stateSignal
+			s.mu.Unlock()
+			select {
+			case <-signal:
+			case <-window.Done():
+			}
+			s.mu.Lock()
+		}
+		stop()
+	}
+	if s.mode != disc.Play {
+		s.stateDirty = false
+		return cloneDiscState(s.state), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return disc.DiscState{}, err
+	}
+	if s.log != nil {
+		s.log.DebugContext(ctx, "BD-J warm menu unavailable", "playlist", s.currentPlaylist,
+			"requested_key", requested, "controls", s.playMenusLocked())
+	}
+	return disc.DiscState{}, disc.WarmMenuUnavailable{}
+}
+
 // Close releases all stream resources: FFmpeg process tree, loopback playlist
 // feeder, live HLS ring buffer, and timers.
 func (s *Session) Close() error {
@@ -873,6 +1124,7 @@ func (s *Session) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.stopNavigationTimerLocked()
 	s.cancelHandoffTimerLocked("session closed")
 	s.signalStateLocked()
 	s.mu.Unlock()
@@ -898,6 +1150,79 @@ func (s *Session) replaceFeeder(next *playlistFeeder) {
 
 func (s *Session) stopFeeder() {
 	s.replaceFeeder(nil)
+}
+
+func (s *Session) maybeScheduleGraphicsNavigationLocked() {
+	if s.closed || s.mode == disc.Ended || s.state.NavigationReady ||
+		s.navigationPlaylistSeen || s.graphicsNavigationTimer != nil ||
+		!s.menuActive || !s.canvas.interactiveVisible() {
+		return
+	}
+	s.graphicsNavigationTimer = time.AfterFunc(graphicsNavigationSettle, func() {
+		s.mu.Lock()
+		ready := !s.navigationPlaylistSeen && s.markNavigationReadyLocked("graphics-settle")
+		s.mu.Unlock()
+		if ready {
+			s.notifyHost()
+		}
+	})
+}
+
+func (s *Session) markNavigationReadyLocked(trigger string) bool {
+	if s.closed || s.mode == disc.Ended || s.state.NavigationReady {
+		return false
+	}
+	s.stopNavigationTimerLocked()
+	s.state.NavigationReady = true
+	s.stateDirty = true
+	s.signalStateLocked()
+	s.logNavigationGateLocked(trigger)
+	return true
+}
+
+func (s *Session) logNavigationGateLocked(trigger string) {
+	if s.log != nil {
+		s.log.Info("BD-J navigation gate resolved", "trigger", trigger, "navigation_ready", s.state.NavigationReady)
+	}
+}
+
+func (s *Session) stopNavigationTimerLocked() {
+	if s.navigationTimer != nil {
+		s.navigationTimer.Stop()
+		s.navigationTimer = nil
+	}
+	s.stopGraphicsNavigationTimerLocked()
+}
+
+func (s *Session) stopGraphicsNavigationTimerLocked() {
+	if s.graphicsNavigationTimer != nil {
+		s.graphicsNavigationTimer.Stop()
+		s.graphicsNavigationTimer = nil
+	}
+}
+
+// Allow an already active graphics fallback to finish settling. A runtime
+// with neither startup signal must eventually stop client retries.
+func (s *Session) expireNavigation() {
+	s.mu.Lock()
+	if s.closed || s.mode == disc.Ended || s.state.NavigationReady ||
+		s.navigationPlaylistSeen || s.graphicsNavigationTimer != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.navigationTimer = nil
+	s.mode = disc.Ended
+	s.state = disc.DiscState{
+		Mode: disc.Ended, Reason: "navigation_timeout",
+		Message: "The Blu-ray disc did not start navigation. Reopen the disc menu to retry.",
+	}
+	s.stateDirty = true
+	s.signalStateLocked()
+	s.logNavigationGateLocked("timeout")
+	s.cancel()
+	s.mu.Unlock()
+	s.hls.Close()
+	s.notifyHost()
 }
 
 func (s *Session) signalStateLocked() {
@@ -965,11 +1290,14 @@ func (s *Session) buildStreamStateLocked() disc.DiscState {
 	}
 
 	return disc.DiscState{
-		Mode: disc.Stream,
+		Mode:            disc.Stream,
+		NavigationReady: s.state.NavigationReady,
 		Stream: &disc.DiscStream{
-			Plan:   plan,
-			Width:  s.outW,
-			Height: s.outH,
+			Plan:    plan,
+			Width:   s.outW,
+			Height:  s.outH,
+			Pointer: s.pointer,
+			Touch:   s.touch,
 		},
 		Title: cloneTitle(s.title),
 	}
@@ -1008,6 +1336,15 @@ func cloneDiscState(st disc.DiscState) disc.DiscState {
 	cp := st
 	if st.Stream != nil {
 		sc := *st.Stream
+		if sc.Touch != nil {
+			touch := *sc.Touch
+			touch.Targets = slices.Clone(touch.Targets)
+			if touch.LastTap != nil {
+				lastTap := *touch.LastTap
+				touch.LastTap = &lastTap
+			}
+			sc.Touch = &touch
+		}
 		cp.Stream = &sc
 	}
 	if st.Menus != nil {
@@ -1070,11 +1407,23 @@ func (e *Engine) Start(ctx context.Context, d disc.Disc) (disc.DiscState, error)
 		_ = sc.Close()
 		return disc.DiscState{}, err
 	}
+	d.Context = sess.ctx
 	if err := sc.Start(ctx, d, sess); err != nil {
 		_ = sess.Close()
 		_ = sc.Close()
 		return disc.DiscState{}, fmt.Errorf("bdj/stream: start sidecar: %w", err)
 	}
+	sess.mu.Lock()
+	if !sess.state.NavigationReady && sess.mode != disc.Ended {
+		sess.navigationTimer = time.AfterFunc(navigationStartupTimeout, sess.expireNavigation)
+	}
+	if capable, ok := sc.(interface{ SupportsPointer() bool }); ok && d.Request.Pointer && capable.SupportsPointer() {
+		sess.pointer = true
+		if sess.state.Stream != nil {
+			sess.state.Stream.Pointer = true
+		}
+	}
+	sess.mu.Unlock()
 	e.mu.Lock()
 	e.sidecar = sc
 	e.session = sess

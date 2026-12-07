@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,43 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestWatchChannelPrefixCacheDuringSearchBackfill(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc, err := New(Options{DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	for generation, id := range []string{"first", "second"} {
+		if _, err := db.ExecContext(ctx, `INSERT INTO livetv_channels(id, data) VALUES(?, '{"name":"ESPN HD"}')`, id); err != nil {
+			t.Fatal(err)
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			queryCtx, stats := store.WithQueryStats(ctx)
+			fallbackCtx := context.WithValue(queryCtx, watchSearchEpochKey{}, int64(generation))
+			ids, err := svc.searchWatchChannelsByPhrase(queryCtx, fallbackCtx, false, false, []string{"espn"}, 10)
+			if err != nil || !slices.Contains(ids, id) {
+				t.Fatalf("generation %d: channels = %v, err = %v", generation, ids, err)
+			}
+			var prefixQueries int
+			for _, stmt := range stats.Statements() {
+				if strings.Contains(stmt.SQL, "char(65535)") {
+					prefixQueries++
+				}
+			}
+			if want := []int{2, 0}[attempt]; prefixQueries != want {
+				t.Fatalf("generation %d, attempt %d: %d prefix queries, want %d", generation, attempt, prefixQueries, want)
+			}
+		}
+	}
+}
 
 func TestWatchTimeIndexQueryPlanUsesIndex(t *testing.T) {
 	db, err := store.Open(context.Background(), t.TempDir())

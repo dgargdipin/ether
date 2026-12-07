@@ -416,8 +416,33 @@ func writeNoCacheDoc(w http.ResponseWriter, r *http.Request, doc velaShellDoc) {
 	}
 }
 
+const velaStartupIndicator = `<style>
+#root:empty::before {
+  content: "";
+  position: fixed;
+  top: calc(50% - 14px);
+  left: calc(50% - 14px);
+  width: 22px;
+  height: 22px;
+  border: 3px solid #62666e;
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: ether-vela-startup 0.8s linear infinite;
+  pointer-events: none;
+}
+@keyframes ether-vela-startup { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #root:empty::before { animation: none; } }
+</style>
+<noscript><style>#root:empty::before { display: none; }</style></noscript>
+`
+
 func patchVelaHTML(raw []byte, appName string, hasCustomIcon, iconIsSVG bool, basePath string) []byte {
 	out := raw
+	// The release's Expo mount starts empty. Its first render removes
+	// the indicator through :empty, without a timer or a script.
+	if bytes.Contains(out, []byte(`<div id="root"></div>`)) {
+		out = bytes.Replace(out, []byte("</head>"), []byte(velaStartupIndicator+"</head>"), 1)
+	}
 	if appName != "" {
 		out = patchVelaHTMLTitle(out, appName)
 	}

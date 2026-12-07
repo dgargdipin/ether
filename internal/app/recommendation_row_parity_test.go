@@ -75,11 +75,10 @@ func TestRecommendationRowParityAcrossFrontends(t *testing.T) {
 	})
 
 	everyone := core.Audience{Mode: core.AudienceEveryone}
-	home := core.RowPage{Key: core.PageHome, Mode: core.PagePersonalized, Picks: false, Length: core.PageLength{Rows: 2}, Rows: []core.Row{
+	home := core.RowPage{Key: core.PageHome, Length: core.PageLength{Rows: 2}, Rows: []core.Row{
 		{ID: "raaaaaaaa", Name: "Parity trending", Source: core.RowSource{Kind: personalize.KindTrending}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2, Audience: everyone}},
 		{ID: "rbbbbbbbb", Name: "Parity short", Source: core.RowSource{Kind: personalize.KindShortOnTime}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: everyone}},
 		{ID: "rcccccccc", Name: "Parity new", Source: core.RowSource{Kind: personalize.KindNewReleases}, Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: everyone}},
-		{ID: "rffffffff", Name: "Parity removed", Source: core.RowSource{Kind: personalize.KindPopular}, Placement: core.RowPlacement{Mode: core.PlacementHide, Audience: everyone}},
 	}, Variants: []core.PageVariant{{Viewer: viewer.ID, Rows: []core.RowOverride{
 		{Row: "rbbbbbbbb", Placement: &core.RowPlacement{Mode: core.PlacementHide, Audience: everyone}},
 		{Row: "rcccccccc", Placement: &core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: everyone}},
@@ -88,9 +87,9 @@ func TestRecommendationRowParityAcrossFrontends(t *testing.T) {
 		t.Fatal(err)
 	}
 	libraryKey := core.LibraryPage(core.LibraryMovies, "recommended")
-	library := core.RowPage{Key: libraryKey, Mode: core.PageCurated, Rows: []core.Row{
-		{ID: "rdddddddd", Name: "Parity library popular", Source: core.RowSource{Kind: personalize.KindPopular}, Placement: core.RowPlacement{Mode: core.PlacementShow, Audience: everyone}},
-		{ID: "reeeeeeee", Name: "Parity library trending", Source: core.RowSource{Kind: personalize.KindTrending}, Placement: core.RowPlacement{Mode: core.PlacementShow, Audience: everyone}},
+	library := core.RowPage{Key: libraryKey, Rows: []core.Row{
+		{ID: "rdddddddd", Name: "Parity library popular", Source: core.RowSource{Kind: personalize.KindPopular}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: everyone}},
+		{ID: "reeeeeeee", Name: "Parity library trending", Source: core.RowSource{Kind: personalize.KindTrending}, Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 2, Audience: everyone}},
 	}}
 	if _, err := a.personalize.SavePage(ctx, library); err != nil {
 		t.Fatal(err)
@@ -157,6 +156,8 @@ func TestRecommendationRowParityAcrossFrontends(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The console renders list order. Slot still records the runtime order.
+		slices.SortStableFunc(preview.Rows, func(a, b core.HomeRow) int { return a.Slot - b.Slot })
 		for _, row := range preview.Rows {
 			if !row.Hidden {
 				titles = append(titles, row.Title)
@@ -341,5 +342,67 @@ func TestRecommendationRowParityAcrossFrontends(t *testing.T) {
 	wantFlattened := []string{"New item 1", "New item 2", "New item 3", "New item 4", "Trending item 1", "Trending item 2", "Trending item 3", "Trending item 4"}
 	if !slices.Equal(flattened, wantFlattened) {
 		t.Fatalf("Stremio flattened Home = %v, want %v", flattened, wantFlattened)
+	}
+}
+
+func TestLibraryRowSnapshotsFollowRecommendationRevision(t *testing.T) {
+	for _, protocol := range []core.Protocol{"jellyfin", "emby", "vela"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			viewer := &core.User{ID: 11, IsOwner: true}
+			title := &core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Movie"}
+			revision := uint64(1)
+			calls := 0
+			rows, err := experience.NewRowsService(experience.RowServiceDeps{
+				Source: frontendtest.Experience{RowsFunc: func(context.Context, frontend.RowRequest) ([]frontend.Row, error) {
+					calls++
+					id := "movie.hiddengems"
+					if revision > 1 {
+						id = "movie.top10"
+					}
+					return []frontend.Row{{ID: id, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: title}}}}, nil
+				}},
+				Visibility: experience.Visibility{
+					GetTitle:   func(context.Context, core.RatingKey) (*core.Title, error) { return title, nil },
+					SectionFor: func(core.MediaType) (int, bool) { return 1, true },
+				},
+				Active:     func(context.Context, *core.User) bool { return true },
+				AllowRow:   func(context.Context, *core.User, frontend.Row) bool { return true },
+				AllowEntry: func(context.Context, *core.User, frontend.RowEntry) bool { return true },
+				Receipts:   &experience.Receipts{},
+				Situation: func(context.Context, frontend.RowRequest) (core.HomeSituation, error) {
+					return core.HomeSituation{}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			active := func(context.Context, int64) (*core.User, error) { return viewer, nil }
+			svc := &surfaceExperience{
+				Service:           experience.NewDirectService(experience.ServiceDeps{Rows: rows, Active: active, Protocol: protocol}),
+				active:            active,
+				protocol:          protocol,
+				recommendationGen: func(int64) uint64 { return revision },
+			}
+			req := frontend.RowRequest{Viewer: viewer, Device: core.Device{ID: "client"}, Placement: frontend.PlacementLibrary, ViewID: "1", Limit: 12}
+			read := func(want string, wantCalls int) {
+				t.Helper()
+				got, err := svc.SnapshotRows(t.Context(), req)
+				if err != nil || len(got) != 1 || got[0].ID != want || calls != wantCalls {
+					t.Fatalf("snapshot = %v, %v, builds = %d. Want %s after %d builds", got, err, calls, want, wantCalls)
+				}
+			}
+			read("movie.hiddengems", 1)
+			read("movie.hiddengems", 1)
+
+			key, _ := svc.rowCacheKey(req)
+			old := svc.rowCache[key].gen
+			revision++
+			svc.refreshRows(context.Background(), key, old, req, false)
+			if calls != 1 {
+				t.Fatalf("superseded refresh built rows %d times", calls)
+			}
+			read("movie.top10", 2)
+			read("movie.top10", 2)
+		})
 	}
 }

@@ -201,8 +201,8 @@ func TestCacheHintSearchDeadlineHeaderMilliseconds(t *testing.T) {
 	callerDeadline := time.Date(2020, 1, 2, 12, 0, 0, 345_800_000, time.UTC)
 	env.m.now = func() time.Time { return start }
 	dctx := deadlineOnlyCtx{Context: ctx, deadline: callerDeadline}
-	if _, err := env.m.Call(dctx, rec.ID, Request{Method: "POST", Path: "/ether/debrid/hints", Body: json.RawMessage(`{"candidates":[]}`), CacheHintSearch: true}); err != nil {
-		t.Fatalf("short caller: %v", err)
+	if _, err := env.m.Call(dctx, rec.ID, Request{Method: "POST", Path: "/ether/debrid/hints", Body: json.RawMessage(`{"candidates":[]}`), CacheHintSearch: true}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("short caller: %v, want deadline exceeded", err)
 	}
 	env.fake.mu.Lock()
 	got = env.fake.calls[len(env.fake.calls)-1].Headers["X-Ether-Deadline"]

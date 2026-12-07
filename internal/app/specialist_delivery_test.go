@@ -28,7 +28,7 @@ func TestDeliveryRoleConstructionBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	if err = a.buildDeliveryRole(context.Background(), cfg.Get()); err != nil {
+	if err = a.buildDeliveryRole(context.Background(), cfg.Read()); err != nil {
 		t.Fatal(err)
 	}
 	if a.handler == nil || a.users == nil || !a.deployment.playback.Ready() {

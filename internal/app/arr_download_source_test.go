@@ -1,0 +1,112 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/braedonsaunders/ether/internal/arrdownload"
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/stream"
+	"github.com/braedonsaunders/ether/internal/vault"
+)
+
+func TestArrDownloadCachedTorrentFiles(t *testing.T) {
+	const hash = "0123456789012345678901234567890123456789"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/torrents/checkcached":
+			fmt.Fprintf(w, `{"success":true,"data":{"%s":{}}}`, hash)
+		case "/torrents/mylist":
+			if r.URL.Query().Get("id") == "" {
+				io.WriteString(w, `{"success":true,"data":[]}`)
+				return
+			}
+			fmt.Fprintf(w, `{"success":true,"data":{"id":91,"hash":"%s","name":"Example.S01.1080p","download_present":true,"download_finished":true,"files":[{"id":0,"name":"Example.S01E01.1080p.mkv","size":9999999,"mimetype":"video/x-matroska"},{"id":1,"name":"Example.S01E02.1080p.mkv","size":20000000,"mimetype":"video/x-matroska"}]}}`, hash)
+		case "/torrents/createtorrent":
+			io.WriteString(w, `{"success":true,"data":{"torrent_id":91}}`)
+		case "/torrents/requestdl":
+			fmt.Fprintf(w, `{"success":true,"data":"http://%s/media.mkv"}`, r.Host)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	svc := debrid.NewService(config.Debrid{CachedOnly: true, Providers: []config.DebridProvider{
+		{ID: "torbox", Kind: "torbox", Name: "Test TorBox", APIKey: "test-key", Enabled: true},
+	}}, debrid.Options{ProviderOptions: debrid.ProviderOptions{BaseURL: server.URL, HTTPClient: server.Client()}})
+	engine := debrid.NewEngine(svc, debrid.EngineOptions{})
+	defer engine.Close()
+	src := arrDownloadSource{app: &App{debrid: svc}}
+	ctx := context.Background()
+	prepared, err := src.Prepare(ctx, arrdownload.Grab{
+		Protocol: core.ProtocolTorrent, URL: "magnet:?xt=urn:btih:" + hash + "&dn=Example.S01.1080p",
+	})
+	if err != nil || prepared.ID != hash {
+		t.Fatalf("prepare: %+v, %v", prepared, err)
+	}
+	files, err := src.Resolve(ctx, "sonarr", prepared)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("resolve: %+v, %v", files, err)
+	}
+	for _, file := range files {
+		if file.Release.InfoHash != hash || file.Release.Target.ExactFile != file.Name {
+			t.Fatalf("file not pinned to its original torrent member: %+v", file)
+		}
+	}
+}
+
+type arrTestArticles struct{ dead bool }
+
+func (a arrTestArticles) Body(_ context.Context, _ string, _ []string, _ core.Priority) ([]byte, error) {
+	if a.dead {
+		return nil, core.ErrArticleMissing
+	}
+	b := make([]byte, 32768)
+	copy(b, []byte{0x1a, 0x45, 0xdf, 0xa3})
+	return b, nil
+}
+
+func (a arrTestArticles) BodyPart(ctx context.Context, id string, groups []string, priority core.Priority) ([]byte, core.ArticlePart, error) {
+	b, err := a.Body(ctx, id, groups, priority)
+	return b, core.ArticlePart{Name: "Example.2024.1080p.mkv", FileSize: int64(len(b)), Part: 1, Total: 1, Begin: 1, End: int64(len(b))}, err
+}
+
+func (a arrTestArticles) Stat(context.Context, string) (bool, error) { return !a.dead, nil }
+
+func TestArrDownloadUsesVaultForNZB(t *testing.T) {
+	for _, dead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dead=%t", dead), func(t *testing.T) {
+			ctx := context.Background()
+			v, err := vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: store.OpenTest(t)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := stream.New(arrTestArticles{dead: dead}, nil, stream.Options{}, nil)
+			defer e.Close()
+			src := arrDownloadSource{app: &App{vault: v, engine: e}}
+			g := arrdownload.Grab{Protocol: core.ProtocolUsenet, Name: "Example.2024.1080p.nzb", Data: []byte(`<?xml version="1.0"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1700000000" subject="Example.2024.1080p.mkv (1/1)">
+<groups><group>alt.binaries.test</group></groups><segments><segment bytes="32768" number="1">movie@test</segment></segments></file></nzb>`)}
+			prepared, err := src.Prepare(ctx, g)
+			if err != nil || vault.KeyOf(prepared.Release) == "" {
+				t.Fatalf("vault prepare: %+v, %v", prepared, err)
+			}
+			files, err := src.Resolve(ctx, "radarr", prepared)
+			if dead {
+				if err == nil || !strings.Contains(err.Error(), "missing") {
+					t.Fatalf("expected a dead NZB failure, got %v", err)
+				}
+			} else if err != nil || len(files) != 1 || files[0].Name != "Example.2024.1080p.mkv" {
+				t.Fatalf("resolve: %+v, %v", files, err)
+			}
+		})
+	}
+}

@@ -10,6 +10,27 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func TestPendingDiscTimelinePreservesEarlyResume(t *testing.T) {
+	const resumeAfter = 4 * time.Minute
+	ws := core.WatchStatus{ViewOffset: 9 * time.Minute, Duration: time.Hour}
+	at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, authored := range []bool{true, false} {
+		for _, offset := range []time.Duration{0, 3 * time.Minute} {
+			write := pendingWrite{kind: "progress", progress: progressWrite{
+				at: at, state: "stopped", offset: offset, discAuthored: authored,
+			}}
+			got := overlayPending(ws, write, false, time.Time{}, resumeAfter)
+			want := time.Duration(0)
+			if authored {
+				want = ws.ViewOffset
+			}
+			if got.ViewOffset != want {
+				t.Errorf("disc-authored %t at %s: resume = %s, want %s", authored, offset, got.ViewOffset, want)
+			}
+		}
+	}
+}
+
 func TestPendingStopSurvivesWriterAndCompletionIsNotDowngraded(t *testing.T) {
 	ctx := context.Background()
 	db, err := store.OpenPath(ctx, filepath.Join(t.TempDir(), "watch.db"))

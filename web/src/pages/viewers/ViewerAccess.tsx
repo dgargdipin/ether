@@ -10,7 +10,7 @@ import {
   Switch,
   toast,
 } from "@braedonsaunders/appkit-ui";
-import { useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ChipGroup, NumberInput, Segmented } from "../../components/fields";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
@@ -70,28 +70,21 @@ function TimeZoneSelect({
 
 /** Libraries this viewer can open (empty restriction = every library, §1.4). */
 function ViewerLibraries({
-  userId,
-  allowed,
+  value,
   isOwner,
-  onSaved,
+  disabled,
+  onChange,
 }: {
-  userId: number;
-  allowed?: number[] | null;
-  isOwner?: boolean;
-  onSaved: () => void;
+  value: number[] | null;
+  isOwner: boolean;
+  disabled: boolean;
+  onChange: (allowed: number[] | null) => void;
 }) {
   const libs = useAsync((signal) => librariesApi.list(signal), []);
-  const [draft, setDraft] = useState<number[] | null>(null);
-  const [saving, setSaving] = useState(false);
+  const prefix = useId();
+  const unrestricted = value === null;
+  const selected = value ?? [];
   const all = libs.data ?? [];
-  const current = draft ?? allowed ?? [];
-  const unrestricted = current.length === 0;
-  const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(allowed ?? []);
-  const toggleLibrary = (id: number, on: boolean) =>
-    setDraft((prev) => {
-      const base = prev ?? allowed ?? [];
-      return on ? [...base, id].sort((a, b) => a - b) : base.filter((x) => x !== id);
-    });
   return (
     <SettingsSection
       title={t("Libraries this viewer can open")}
@@ -99,62 +92,59 @@ function ViewerLibraries({
         "With every library allowed, new libraries open for this viewer too. Pick libraries to limit them to just those.",
       )}
     >
-      {libs.loading ? (
+      {libs.error ? (
+        <ErrorPanel error={libs.error} onRetry={() => void libs.reload()} />
+      ) : libs.loading ? (
         <LoadingRows rows={2} />
       ) : (
         <>
           <SettingsRow
-            title={t("All libraries")}
+            title={<label htmlFor={prefix}>{t("All libraries")}</label>}
             control={
               <Switch
-                aria-label={t("All libraries")}
-                checked={unrestricted || Boolean(isOwner)}
-                disabled={Boolean(isOwner)}
-                onChange={(e) => setDraft(e.target.checked ? [] : all.map((l) => l.id))}
+                id={prefix}
+                checked={unrestricted || isOwner}
+                disabled={disabled || isOwner || !all.length}
+                onChange={(e) => onChange(e.target.checked ? null : all.map((l) => l.id))}
               />
             }
           />
           {!unrestricted && !isOwner
-            ? all.map((l) => (
-                <SettingsRow
-                  key={l.id}
-                  title={l.name}
-                  control={
-                    <Switch
-                      aria-label={l.name}
-                      checked={current.includes(l.id)}
-                      onChange={(e) => toggleLibrary(l.id, e.target.checked)}
-                    />
-                  }
-                />
-              ))
+            ? all.map((library) => {
+                const id = `${prefix}-${library.id}`;
+                const checked = selected.includes(library.id);
+                return (
+                  <SettingsRow
+                    key={library.id}
+                    title={<label htmlFor={id}>{library.name}</label>}
+                    control={
+                      <Switch
+                        id={id}
+                        checked={checked}
+                        disabled={disabled}
+                        onChange={(e) =>
+                          onChange(
+                            e.target.checked
+                              ? [...selected, library.id]
+                              : selected.filter((id) => id !== library.id),
+                          )
+                        }
+                      />
+                    }
+                  />
+                );
+              })
             : null}
+          {!isOwner && value?.length === 0 ? (
+            <p className="px-5 py-2 text-sm text-warning">
+              {t("Choose at least one library to keep open.")}
+            </p>
+          ) : null}
           {isOwner ? (
             <p className="px-5 py-4 text-sm text-fg-muted">
               {t("The owner can always open every library.")}
             </p>
-          ) : (
-            <div className="pt-2">
-              <Button
-                size="sm"
-                disabled={!dirty || saving}
-                onClick={() => {
-                  setSaving(true);
-                  api
-                    .updateUser(userId, { allowedLibraries: current })
-                    .then(() => {
-                      toast.success(t("Saved"));
-                      setDraft(null);
-                      onSaved();
-                    })
-                    .catch((e: unknown) => toast.error(errorMessage(e)))
-                    .finally(() => setSaving(false));
-                }}
-              >
-                {t("Save")}
-              </Button>
-            </div>
-          )}
+          ) : null}
         </>
       )}
     </SettingsSection>
@@ -226,10 +216,22 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
     [id, viewer.isOwner],
   );
   const user = users.data?.find((u) => u.id === id);
-  const limits = useDraft<UserLimits>(user ? userLimits(user) : null);
+  const limits = useDraft<UserLimits & { allowedLibraries: number[] | null }>(
+    user
+      ? {
+          ...userLimits(user),
+          allowedLibraries: user.allowedLibraries?.length
+            ? [...user.allowedLibraries].sort((a, b) => a - b)
+            : null,
+        }
+      : null,
+  );
   const rules = useDraft<SafetyPolicy>(policy.data);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const [savedLimits, setSavedLimits] = useState(false);
   const [presetBusy, setPresetBusy] = useState(false);
+  const [presetEdited, setPresetEdited] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
   const patchLimits = (p: Partial<UserLimits>) => limits.setDraft((d) => (d ? { ...d, ...p } : d));
@@ -250,6 +252,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
         Partial<SafetyPolicy> & { maxContentRating?: string }
       >(`/safety/policies/presets/kids?age=${age}`);
       rules.setDraft(normalizePolicy(preset));
+      setPresetEdited(true);
       if (maxContentRating !== undefined) patchLimits({ maxContentRating });
     } catch (e) {
       toast.error(t("Couldn't load the preset"), { description: errorMessage(e) });
@@ -259,12 +262,23 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
   };
 
   const save = async () => {
+    if (savingRef.current || limits.draft?.allowedLibraries?.length === 0) return;
+    savingRef.current = true;
+    setSavedLimits(false);
     setSaving(true);
     setError(null);
     try {
       if (limits.dirty && limits.draft && user) {
-        const saved = await api.updateUser(id, limits.draft);
-        const next = saved ?? { ...user, ...limits.draft };
+        const { allowedLibraries, ...values } = limits.draft;
+        const previous = [...(user.allowedLibraries ?? [])].sort((a, b) => a - b);
+        const changes = {
+          ...values,
+          ...(JSON.stringify(previous) !== JSON.stringify(allowedLibraries ?? [])
+            ? { allowedLibraries: allowedLibraries ?? [] }
+            : {}),
+        };
+        const saved = await api.updateUser(id, changes);
+        const next = saved ?? { ...user, ...changes };
         users.setData((list) => (list ?? []).map((u) => (u.id === id ? next : u)));
       }
       if (rules.dirty && rules.draft) {
@@ -274,12 +288,15 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
         });
         policy.setData(rules.draft);
       }
+      setSavedLimits(true);
+      setPresetEdited(false);
       toast.success(t("Preferences saved"), {
         description: t("{name}'s Ether preferences are up to date.", { name }),
       });
     } catch (e) {
       setError(e);
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -310,6 +327,20 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
         : serverFriendsDownloads;
   return (
     <div className="space-y-6">
+      {savedLimits && !limits.dirty && !rules.dirty ? (
+        <p
+          role="status"
+          className="rounded-lg border border-success/40 bg-success-subtle px-4 py-3 text-sm"
+        >
+          {t("Preferences saved")}{" "}
+          <Link
+            className="font-medium text-primary underline"
+            to={`/recommendations?page=home&as=${id}`}
+          >
+            {t("See what {viewer} sees", { viewer: name })}
+          </Link>
+        </p>
+      ) : null}
       <ViewerCatalogRules key={id} id={id} region={String(config.data?.catalog?.region || "US")} />
 
       {users.error ? (
@@ -330,9 +361,16 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
           {!isOwner ? (
             <SettingsSection
               title={t("Parental controls")}
-              description={t(
-                "Adult titles are always excluded. Unrated titles are blocked when a rating limit applies.",
-              )}
+              description={
+                l?.maxContentRating &&
+                (l.maxContentRating !== user?.maxContentRating || (presetEdited && rules.dirty))
+                  ? t("Rating limit: {rating}, not saved yet", { rating: l.maxContentRating })
+                  : l?.maxContentRating
+                    ? t(
+                        "The rating limit hides titles above the limit and titles without a rating. Choose library access separately below.",
+                      )
+                    : t("No rating limit is set. Choose library access separately below.")
+              }
             >
               <SettingsRow
                 title={t("Start from a preset")}
@@ -392,10 +430,18 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
           ) : null}
 
           <ViewerLibraries
-            userId={id}
-            allowed={user?.allowedLibraries}
+            value={l?.allowedLibraries ?? null}
             isOwner={isOwner}
-            onSaved={() => void users.reload()}
+            disabled={saving || !l}
+            onChange={(allowedLibraries) =>
+              limits.setDraft(
+                (current) =>
+                  current && {
+                    ...current,
+                    allowedLibraries: allowedLibraries?.sort((a, b) => a - b) ?? null,
+                  },
+              )
+            }
           />
 
           <SettingsSection title={t("Playback restrictions")}>
@@ -794,11 +840,13 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
       <SaveBar
         dirty={limits.dirty || rules.dirty}
         saving={saving}
+        disabled={limits.draft?.allowedLibraries?.length === 0 || presetBusy}
         error={error}
         onSave={save}
         onDiscard={() => {
           limits.reset();
           rules.reset();
+          setPresetEdited(false);
           setError(null);
         }}
       />

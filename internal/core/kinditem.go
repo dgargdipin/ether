@@ -511,7 +511,9 @@ type SourceQuery struct {
 	Query string `json:"query,omitempty"`
 	// Category accepts comma-separated Newznab IDs or standard family names.
 	// When set with an empty Query, indexer_search requests recent releases.
-	Category string `json:"category,omitempty"`
+	Category    string `json:"category,omitempty"`
+	MediaKind   string `json:"mediaKind,omitempty"`
+	CategoryKey string `json:"-"`
 	// Lookup, on an indexer_search with a Category, adds a typed lookup
 	// (e.g. {type: "album", fields: {artist, title}}) for plugin sources that
 	// declared it. Every other indexer searches Query alone.
@@ -549,6 +551,10 @@ type SourceQuery struct {
 	// probe still runs. The answer's ProbeSkipped says which happened.
 	// Older hosts ignore the field and probe as usual.
 	SkipProbe bool `json:"skipProbe,omitempty"`
+	// ArchiveFile asks release_files to list members of this exact outer file
+	// in a cached release. Large archives are read within the plugin's data
+	// grants. The default returns the provider's file list unchanged.
+	ArchiveFile string `json:"archiveFile,omitempty"`
 	// Stream, when true on indexer_search, starts the indexer fan-out and
 	// returns immediately with a searchId handle to poll via
 	// indexer_search_results or stop via indexer_search_cancel.
@@ -884,7 +890,9 @@ type SourceCandidate struct {
 	// PluginRelease names a release a stream_source plugin answered for a
 	// category search it declared (ether.contributes.source.search). It has
 	// no info hash, magnet or NZB: release_files asks that plugin for the
-	// files and a release source opens it through the plugin's open route.
+	// files and a release source opens it through the plugin's open route,
+	// or, for an opaque owner-folder reference (PluginFileRefPrefix),
+	// Ether lists and opens the one file itself.
 	PluginRelease *PluginReleaseRef `json:"pluginRelease,omitempty"`
 }
 
@@ -892,6 +900,10 @@ type SourceCandidate struct {
 const (
 	PluginNZBRefPrefix     = "ether-nzb:"
 	PluginTorrentRefPrefix = "ether-torrent:"
+	// PluginFileRefPrefix marks a PluginReleaseRef ID as an opaque Ether
+	// reference to a file in a folder the owner granted the named plugin,
+	// never a filesystem path.
+	PluginFileRefPrefix = "ether-file:"
 )
 
 // NZBIdentity identifies a native indexer release when no search reference is available.
@@ -901,7 +913,11 @@ type NZBIdentity struct {
 }
 
 // PluginReleaseRef identifies one release of a stream_source plugin: the
-// plugin's id and the lazy stream id it answered the search with.
+// plugin's id and the lazy stream id it answered the search with. For a
+// file inside a folder the owner granted that plugin, ID is instead an
+// opaque Ether reference (PluginFileRefPrefix) that Ether maps back to
+// the file server-side: the path never leaves Ether, and the plugin's
+// grants are rechecked every time the file is listed or opened.
 type PluginReleaseRef struct {
 	Plugin string `json:"plugin"`
 	ID     string `json:"id"`

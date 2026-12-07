@@ -385,7 +385,7 @@ func timelineStopEvent(s *session, now time.Time) (TimelineEvent, bool) {
 		return TimelineEvent{}, false
 	}
 	s.mu.Lock()
-	bytes := s.servedBytesLocked()
+	bytes := s.mediaBytes.Load()
 	preparedOnly := s.preparedOnly
 	failure := s.exp.failure
 	hasViewerPos := !s.viewerAt.IsZero()

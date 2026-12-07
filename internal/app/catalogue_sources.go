@@ -8,7 +8,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/libraries"
+	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/tvdb"
+	"slices"
 )
 
 type catalogueSource struct {
@@ -26,13 +28,17 @@ type catalogueSource struct {
 	// Listed is how many items the last sync read from the list and
 	// Limit the most it could read; Listed reaching Limit means the list
 	// was cut off at the plugin's "Titles per list" limit.
-	Listed    int                `json:"listed,omitempty"`
-	Limit     int                `json:"limit,omitempty"`
-	Health    string             `json:"health"`
-	Enabled   bool               `json:"enabled"`
-	PluginID  string             `json:"pluginId,omitempty"`
-	KindKey   string             `json:"kindKey,omitempty"`
-	Libraries []catalogueLibrary `json:"libraries"`
+	Listed           int                               `json:"listed,omitempty"`
+	Limit            int                               `json:"limit,omitempty"`
+	Health           string                            `json:"health"`
+	Enabled          bool                              `json:"enabled"`
+	PluginID         string                            `json:"pluginId,omitempty"`
+	KindKey          string                            `json:"kindKey,omitempty"`
+	KindLabel        string                            `json:"kindLabel,omitempty"`
+	SearchCategories []int                             `json:"searchCategories,omitempty"`
+	Service          *plugins.ContentIntegrationStatus `json:"service,omitempty"`
+	Libraries        []catalogueLibrary                `json:"libraries"`
+	Selectable       bool                              `json:"selectable,omitempty"`
 }
 type catalogueLibrary struct {
 	ID   core.LibraryID `json:"id"`
@@ -48,13 +54,16 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 		{ID: libraries.TMDBMoviesSource, Name: "TMDB Movies", Owner: "Built in", Group: "builtin", MediaTypes: []string{"movie"}, Enabled: !cfg.TMDBDisabled, Health: "ok", Libraries: []catalogueLibrary{}},
 		{ID: libraries.TMDBShowsSource, Name: "TMDB TV shows", Owner: "Built in", Group: "builtin", MediaTypes: []string{"show"}, Enabled: !cfg.TMDBDisabled, Health: "ok", Libraries: []catalogueLibrary{}},
 		{ID: "manual", Name: "Manual titles", Owner: "Built in", Group: "builtin", MediaTypes: []string{"movie"}, Enabled: true, Health: "ok", Libraries: []catalogueLibrary{}},
-		{ID: "tvdb", Name: "TheTVDB", Owner: "TheTVDB", Group: "builtin", MediaTypes: []string{"show"}, Enabled: tvdb.ResolveKey(cfg.TVDBKey) != "", Health: "unknown", Libraries: []catalogueLibrary{}},
+		{ID: "tvdb", Name: "TheTVDB", Owner: "TheTVDB", Group: "builtin", MediaTypes: []string{"show"}, Enabled: (!cfg.TVDBDisabled || tvdb.EnvKey() != "") && tvdb.ResolveKey(cfg.TVDBKey) != "", Health: "unknown", Libraries: []catalogueLibrary{}},
 	}
 	for _, connection := range config.ArrIntegrations {
+		if connection.Disabled && r.URL.Query().Get("includeDisabled") != "true" {
+			continue
+		}
 		out = append(out, catalogueSource{
 			ID: core.ArrCatalogueSourcePrefix + connection.ID, IntegrationID: connection.ID,
 			Name: connection.Brand() + " — " + connection.Name, Owner: connection.Brand(), Group: "arr",
-			MediaTypes: []string{connection.MediaType()}, Enabled: true, Health: "unknown", Libraries: []catalogueLibrary{},
+			MediaTypes: []string{connection.MediaType()}, Enabled: !connection.Disabled, Health: "unknown", Libraries: []catalogueLibrary{},
 		})
 	}
 	if c.app.catalog != nil {
@@ -93,18 +102,29 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 	out = append(out, libraryCatalogueSources(libs, picker)...)
 	if c.app.pluginsRT != nil && c.app.pluginsRT.mgr != nil {
 		includeDisabled := r.URL.Query().Get("includeDisabled") == "true"
+		librarySources := r.URL.Query().Get("librarySources") == "true"
 		recs, err := c.app.pluginsRT.mgr.List(r.Context())
 		if err != nil {
 			libError(w, 500, "Could not list plugins")
 			return
 		}
 		for _, rec := range recs {
-			if !rec.Enabled && !includeDisabled {
+			e := rec.Manifest.EffectiveEther()
+			declaresServices := e != nil && len(e.Contributes.Integrations) > 0
+			if !rec.Enabled && (!includeDisabled || declaresServices) {
 				continue
 			}
-			if e := rec.Manifest.EffectiveEther(); e != nil {
+			if e != nil {
+				var services []plugins.ContentIntegrationStatus
+				if picker || includeDisabled || librarySources {
+					services, err = c.app.pluginsRT.mgr.ContentIntegrationStatuses(r.Context(), rec, r.URL.Query().Get("locale"))
+					if err != nil {
+						c.app.log.Debug("plugin integrations unavailable", "plugin", rec.ID, "error", err)
+					}
+				}
 				for _, kind := range e.Contributes.MediaKinds {
-					src := catalogueSource{ID: "plugin:" + rec.ID + ":" + kind.Key, Name: c.catalogueLabel(r.Context(), rec.ID, kind.Label, rec.Name), Owner: rec.Name, Group: "plugin", PluginID: rec.ID, KindKey: kind.Key, MediaTypes: []string{kind.Key}, Enabled: rec.Enabled, Health: "unknown", Libraries: []catalogueLibrary{}}
+					label := c.catalogueLabel(r.Context(), rec.ID, kind.Label, rec.Name)
+					src := catalogueSource{ID: "plugin:" + rec.ID + ":" + kind.Key, Name: c.catalogueLabel(r.Context(), rec.ID, kind.Label, rec.Name), Owner: rec.Name, Group: "plugin", PluginID: rec.ID, KindKey: kind.Key, KindLabel: label, SearchCategories: kind.SearchCategories, MediaTypes: []string{kind.Key}, Enabled: rec.Enabled, Health: "unknown", Libraries: []catalogueLibrary{}}
 					if kind.Library.Name != "" {
 						src.Name = c.catalogueLabel(r.Context(), rec.ID, kind.Library.Name, src.Name)
 					}
@@ -133,7 +153,39 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 							}
 						}
 					}
-					out = append(out, src)
+					// Keep one kind row for existing management and indexer controls.
+					// In the picker, named catalogue services take its place.
+					hasCatalog := slices.ContainsFunc(services, func(service plugins.ContentIntegrationStatus) bool {
+						return service.Role == "catalog" && slices.Contains(service.MediaKinds, kind.Key)
+					})
+					if !hasCatalog || !picker && !includeDisabled {
+						out = append(out, src)
+					}
+					for _, service := range services {
+						if !slices.Contains(service.MediaKinds, kind.Key) ||
+							picker && (service.Role != "catalog" || !service.Enabled) ||
+							librarySources && (kind.Library.CatalogueField == "" || service.Role != "catalog") ||
+							!picker && !librarySources && service.Local {
+							continue
+						}
+						entry := src
+						entry.ID = core.PluginCatalogueSourceID(rec.ID, kind.Key, service.Key)
+						entry.SearchCategories = nil
+						entry.Selectable = kind.Library.CatalogueField != "" && service.Role == "catalog"
+						entry.Name, entry.Logo = service.Label, service.Logo
+						if entry.Logo == "" {
+							entry.Logo = src.Logo
+						}
+						entry.Enabled, entry.Health, entry.ItemCount = service.Enabled, service.Health, service.ItemCount
+						entry.LastError = ""
+						// The catalogue registry is also used by the picker.
+						// Settings and locks belong only to the owner Integrations view.
+						if !includeDisabled {
+							service.Fields, service.Values, service.Locks = nil, nil, nil
+						}
+						entry.Service = &service
+						out = append(out, entry)
+					}
 				}
 			}
 			// Offer exactly the lists the plugin registers as list sources, so
@@ -173,7 +225,7 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 			out[i].LastError = tvdb.ErrKeyRequired.Error()
 		}
 		for _, lib := range libs {
-			if out[i].Group == "plugin" && lib.PluginID == out[i].PluginID && lib.KindKey == out[i].KindKey {
+			if out[i].Group == "plugin" && out[i].Service == nil && lib.PluginID == out[i].PluginID && lib.KindKey == out[i].KindKey {
 				out[i].Libraries = append(out[i].Libraries, catalogueLibrary{lib.ID, lib.Name})
 				continue
 			}

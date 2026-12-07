@@ -121,7 +121,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		Coordination:        a.sessionCoordination,
 		OnProfileDiagnostic: scorecardProfileDiagnostic(a),
 		DB:                  a.db, Cluster: a.clusterNode(), Live: live,
-		Logger:               a.log.With("component", "plex"),
+		Logger:               a.log.With("component", "sessions"),
 		Downloads:            a.downloadRemuxer,
 		DecisionTraces:       a.resolver,
 		PrefetchDetailSearch: a.prefetchDetailSearch,

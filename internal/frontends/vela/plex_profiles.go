@@ -17,9 +17,12 @@ import (
 )
 
 const (
-	plexSelectionTTL         = 5 * time.Minute
-	plexSelectionMaxPIN      = 5
-	plexSelectionMaxRetained = 1000
+	plexSelectionTTL          = 5 * time.Minute
+	plexSelectionMaxPIN       = 5
+	plexSelectionMaxRetained  = 1000
+	plexProfileChallengeRoute = "plex/profiles/challenge"
+	plexProfileEnrollRoute    = "plex/profile/enroll"
+	plexProfileEnrollFeature  = "plexHomeProfileEnroll"
 )
 
 // plexSelection is one in-progress Plex Home profile selection. It lives
@@ -331,8 +334,9 @@ func (i *instance) plexProfileChallenge(w http.ResponseWriter, r *http.Request, 
 	})
 }
 
-// plexProfileComplete handles POST /auth/plex/profile.
-func (i *instance) plexProfileComplete(w http.ResponseWriter, r *http.Request, selectionToken, profileID, pin string, d frontend.Device) {
+// plexProfileComplete uses the same proof and attempt budget for all selections.
+// Enrollment also requires the authenticated bearer that started the challenge.
+func (i *instance) plexProfileComplete(w http.ResponseWriter, r *http.Request, selectionToken, profileID, pin string, d frontend.Device, enrollAccess string) {
 	auth, ok := i.plexHomeAuth()
 	if !ok {
 		i.unavailable(w, r)
@@ -354,6 +358,11 @@ func (i *instance) plexProfileComplete(w http.ResponseWriter, r *http.Request, s
 		delete(i.plexSels, key)
 		i.plexSelMu.Unlock()
 		plexSelectionGone(w, false)
+		return
+	}
+	if enrollAccess != "" && (!sel.isSwitch || sel.oldAccess != enrollAccess) {
+		i.plexSelMu.Unlock()
+		problem(w, http.StatusForbidden, "policy", "selection_session_mismatch")
 		return
 	}
 	if sel.consumed || sel.busy {
@@ -380,7 +389,7 @@ func (i *instance) plexProfileComplete(w http.ResponseWriter, r *http.Request, s
 			}
 		}
 	}
-	if profile == nil {
+	if profile == nil || (enrollAccess != "" && profile.ViewerID == sel.viewerID) {
 		i.plexSelMu.Unlock()
 		plexProfileFail(w, frontend.ErrHouseholdProfileIneligible)
 		return
@@ -425,7 +434,7 @@ func (i *instance) plexProfileComplete(w http.ResponseWriter, r *http.Request, s
 		plexProfileFail(w, signErr)
 		return
 	}
-	if snapshot.isSwitch && snapshot.oldAccess != "" && snapshot.oldAccess != access {
+	if enrollAccess == "" && snapshot.isSwitch && snapshot.oldAccess != "" && snapshot.oldAccess != access {
 		// Replace the old session; a failed revoke must not strand the
 		// viewer without the new session they just proved.
 		_ = i.host.Identity.Revoke(i.identityContext(r), snapshot.oldAccess)

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
@@ -108,6 +109,46 @@ func TestConsoleStreamDashboardThrottle(t *testing.T) {
 	if got := builds.Load(); got != 2 {
 		t.Fatalf("builds after trailing push: %d, want 2", got)
 	}
+}
+
+func TestCloseDrainsDashboardSnapshots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt := testStreamRuntime(nil)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var builds int
+		rt.SetDashboard(func(context.Context) map[string]any {
+			builds++
+			if builds == 2 {
+				close(started)
+				<-release
+			}
+			return nil
+		})
+		a := &App{streamRT: rt}
+		a.publishDashboard()
+		a.publishDashboard()
+		<-started
+		a.publishDashboard() // Queue another trailing snapshot before closing.
+		closed := make(chan struct{})
+		go func() {
+			a.Close()
+			close(closed)
+		}()
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Error("App.Close returned while the trailing snapshot was active")
+		default:
+		}
+		a.publishDashboard()
+		synctest.Wait()
+		if builds != 2 || rt.dashTimer != nil {
+			t.Error("dashboard publication admitted work during shutdown")
+		}
+		close(release)
+		<-closed
+	})
 }
 
 func TestConsoleStreamDashboardRebuildsPerNode(t *testing.T) {

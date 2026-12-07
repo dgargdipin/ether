@@ -369,7 +369,9 @@ func (b *broadcast) hasIdleRenditionLocked() bool {
 }
 
 func (b *broadcast) dropIdleRenditions() bool {
-	b.startMu.Lock()
+	if !b.startMu.TryLock() {
+		return false
+	}
 	defer b.startMu.Unlock()
 	b.mu.Lock()
 	if b.closed {
@@ -442,6 +444,14 @@ func (b *broadcast) awaitRenditionOrigin(ctx context.Context, id string) {
 }
 
 func (b *broadcast) addRendition(ctx context.Context, id string, decision core.Decision, caps ...core.ClientCaps) (transcode.SegmentIndex, error) {
+	r, _, err := b.attachRendition(ctx, id, decision, caps...)
+	if err != nil {
+		return nil, err
+	}
+	return r.encoder.Segments(), nil
+}
+
+func (b *broadcast) attachRendition(ctx context.Context, id string, decision core.Decision, caps ...core.ClientCaps) (*broadcastRendition, bool, error) {
 	b.startMu.Lock()
 	defer b.startMu.Unlock()
 	var clientCaps core.ClientCaps
@@ -449,9 +459,9 @@ func (b *broadcast) addRendition(ctx context.Context, id string, decision core.D
 		clientCaps = caps[0]
 	}
 	b.mu.Lock()
-	if b.closed {
+	if b.closed || b.ctx.Err() != nil {
 		b.mu.Unlock()
-		return nil, core.ErrNotFound
+		return nil, false, core.ErrNotFound
 	}
 	if r := b.renditions[id]; r != nil {
 		wasIdle := r.viewers <= 0
@@ -466,7 +476,7 @@ func (b *broadcast) addRendition(ctx context.Context, id string, decision core.D
 				sg.SetSlotGroup(clientCaps.MultiviewGroup)
 			}
 		}
-		return enc.Segments(), nil
+		return r, true, nil
 	}
 	startSeq := b.nextStartSeqLocked()
 	var idle []*broadcastRendition
@@ -483,13 +493,13 @@ func (b *broadcast) addRendition(ctx context.Context, id string, decision core.D
 		_ = r.encoder.Close()
 	}
 	b.mu.Lock()
-	if b.closed {
+	if b.closed || b.ctx.Err() != nil {
 		b.mu.Unlock()
-		return nil, core.ErrNotFound
+		return nil, false, core.ErrNotFound
 	}
 	if len(b.renditions) >= 3 {
 		b.mu.Unlock()
-		return nil, fmt.Errorf("channel rendition limit reached: %w", transcode.ErrTooManyTranscodes)
+		return nil, false, fmt.Errorf("channel rendition limit reached: %w", transcode.ErrTooManyTranscodes)
 	}
 	if next := b.nextStartSeqLocked(); next > startSeq {
 		startSeq = next
@@ -504,23 +514,23 @@ func (b *broadcast) addRendition(ctx context.Context, id string, decision core.D
 		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 			err = ctx.Err()
 		}
-		return nil, err
+		return nil, false, err
 	}
 	if ctx.Err() != nil || b.ctx.Err() != nil {
 		cancel()
 		encoder.Close()
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
-		return nil, context.Canceled
+		return nil, false, context.Canceled
 	}
 	r := &broadcastRendition{originDone: make(chan struct{}), height: decision.MaxHeight, id: id, encoder: encoder, queue: newBroadcastFrameQueue((b.format.FPSNum + b.format.FPSDen - 1) / b.format.FPSDen), cancel: cancel, viewers: 1}
 	b.mu.Lock()
-	if b.closed {
+	if b.closed || b.ctx.Err() != nil {
 		b.mu.Unlock()
 		cancel()
 		encoder.Close()
-		return nil, core.ErrNotFound
+		return nil, false, core.ErrNotFound
 	}
 	b.renditions[id] = r
 	b.viewers++
@@ -599,7 +609,7 @@ func (b *broadcast) addRendition(ctx context.Context, id string, decision core.D
 				"publishedLead", time.Until(last.Start.Add(last.Duration)))
 		}
 	}()
-	return encoder.Segments(), nil
+	return r, false, nil
 }
 func (b *broadcast) dropRendition(id string, r *broadcastRendition) {
 	b.mu.Lock()
@@ -611,14 +621,14 @@ func (b *broadcast) dropRendition(id string, r *broadcastRendition) {
 	}
 	b.mu.Unlock()
 }
-func (b *broadcast) releaseRendition(id string) {
+func (b *broadcast) releaseRendition(id string, attached *broadcastRendition) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.viewers > 0 {
 		b.viewers--
 	}
 	b.lastViewer = time.Now()
-	if r := b.renditions[id]; r != nil {
+	if r := b.renditions[id]; r != nil && (attached == nil || attached == r) {
 		r.viewers--
 		b.lastViewer = time.Now()
 		if r.viewers <= 0 && len(b.renditions) > 1 {

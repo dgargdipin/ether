@@ -313,20 +313,38 @@ func TestTrashRateLimitIsExplained(t *testing.T) {
 	}
 }
 
+type trashListAdmissionContext struct {
+	context.Context
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *trashListAdmissionContext) Err() error {
+	// DoDetached checks cancellation after list's initial cache read,
+	// before looking for an existing flight.
+	c.once.Do(func() {
+		close(c.entered)
+		<-c.release
+	})
+	return c.Context.Err()
+}
+
 func TestTrashConcurrentListingsShareOneRequest(t *testing.T) {
 	gh := newFakeGitHub(t, trashTree())
 	g := gh.guides(nil)
-	var wg sync.WaitGroup
-	for range 10 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if _, err := g.list(context.Background(), AppRadarr, trashKindFormats); err != nil {
-				t.Error(err)
-			}
-		}()
+	ctx := &trashListAdmissionContext{Context: t.Context(), entered: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() {
+		_, err := g.list(ctx, AppRadarr, trashKindFormats)
+		done <- err
+	}()
+	<-ctx.entered
+	_, err := g.list(t.Context(), AppRadarr, trashKindFormats)
+	close(ctx.release)
+	if err := errors.Join(err, <-done); err != nil {
+		t.Fatal(err)
 	}
-	wg.Wait()
 	if lists, _ := gh.fetched(); lists != 1 {
 		t.Fatalf("%d listing requests for one directory", lists)
 	}

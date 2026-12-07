@@ -71,6 +71,7 @@ describe("sitemap", () => {
       ["Simkl", "simkl"],
       ["Language model", "llm"],
       ["OpenSubtitles", "opensubtitles"],
+      ["RemuxDB", "remuxdb"],
     ] as const) {
       expect(byTitle.get(title)).toBe(`/services/overview#${card}`);
     }
@@ -92,7 +93,9 @@ describe("settings index", () => {
     expect(at("Trailers and Cinema Trailers")[0]).toMatchObject({ href: "/playback/prerolls" });
     expect(at("Custom server URLs")[0]).toMatchObject({ href: "/apps/overview" });
     expect(at("Watchlist monitoring")[0]).toMatchObject({ href: "/viewers/watchlists" });
-    expect(at("Adapt Home to tonight's browsing")[0]).toMatchObject({ href: "/recommendations" });
+    expect(at("Adapt Home to tonight's browsing")[0]).toMatchObject({
+      href: "/viewers/watchlists",
+    });
   });
 
   it("uses a stable More options disclosure key for hidden settings", () => {

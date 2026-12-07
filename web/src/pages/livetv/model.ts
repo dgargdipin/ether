@@ -247,6 +247,21 @@ export type ChannelMergePreview = {
   inputs: ChannelMergePreviewItem[];
 };
 /** One of the owner's ordered channel groups ("Your groups"). */
+export const MAX_OWNER_GROUPS = 200;
+
+export type GuideTabSelection = { sourceId: string; names: string[]; autoAdd?: boolean };
+export type GuideTabResult = {
+  added: number;
+  skipped: number;
+  groups: OwnerGroup[];
+  autoAdd: boolean;
+};
+export type OwnerGroupBatch = {
+  ids: string[];
+  action: "delete" | "hide" | "show" | "top" | "bottom";
+  app?: string;
+};
+
 export type OwnerGroup = {
   id: string;
   name: string;
@@ -339,6 +354,7 @@ export type SourceGroup = {
   adult?: boolean;
   /** The owner's rules leave this group out. */
   excluded?: boolean;
+  newGuideTab?: boolean;
 };
 /** Owner rules that shape a playlist source's lineup; a save re-imports the source. */
 export type GroupRules = {
@@ -407,6 +423,7 @@ export type Source = {
   refreshFailures?: number;
   account?: SourceAccount;
   groups?: SourceGroup[];
+  autoAddGuideTabs?: boolean;
 } & GroupRules &
   SourceLimitRules;
 export type SourceDraft = {
@@ -793,6 +810,10 @@ export const tv = {
     const saved = unpackOwnerGroups(res);
     return saved.length || groups.length === 0 ? saved : groups;
   },
+  addGuideTabs: (selection: GuideTabSelection) =>
+    apiFetch<GuideTabResult>("/livetv/groups/guide-tabs", json("POST", selection)),
+  updateGroups: (batch: OwnerGroupBatch) =>
+    apiFetch<{ groups: OwnerGroup[] }>("/livetv/groups/bulk", json("POST", batch)),
   previewGroup: (group: Partial<OwnerGroup>, signal?: AbortSignal) =>
     apiFetch<OwnerGroupPreview>("/livetv/groups/preview", {
       ...json("POST", { groups: [], ...group }),

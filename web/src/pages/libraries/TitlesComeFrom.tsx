@@ -31,9 +31,11 @@ export function TitlesComeFrom({
   onChange: (sources: string[]) => void;
   children?: ReactNode;
 }) {
+  const pluginCatalogue =
+    library.source === "plugin" && Boolean(library.kind?.library.catalogueField);
   const registry = useAsync(
-    (signal) => librariesApi.catalogueSources(signal),
-    [JSON.stringify(sources)],
+    (signal) => librariesApi.catalogueSources(signal, { librarySources: pluginCatalogue }),
+    [JSON.stringify(sources), pluginCatalogue],
   );
   const [draft, setDraft] = useState<string[] | null>(null);
   const [edited, setEdited] = useState<Record<string, Source>>({});
@@ -68,14 +70,15 @@ export function TitlesComeFrom({
   };
   const manageHref = arrSource?.integrationId
     ? `/services/overview?arr=${encodeURIComponent(arrSource.integrationId)}`
-    : plugin?.pluginId
+    : plugin?.pluginId && !pluginCatalogue
       ? `/plugins/installed?plugin=${encodeURIComponent(plugin.pluginId)}&tab=setup`
       : ids.length > 0 && ids.every((id) => id === "tmdb-movies" || id === "tmdb-tv")
         ? "/services/tmdb"
         : "/services/overview";
-  const manageLabel = plugin?.pluginId
-    ? t("Manage {app}", { app: plugin.owner })
-    : t("Manage in Integrations");
+  const manageLabel =
+    plugin?.pluginId && !pluginCatalogue
+      ? t("Manage {app}", { app: plugin.owner })
+      : t("Manage in Integrations");
   const mediaType = String(library.mediaType ?? "movie");
   const save = () => {
     if (draft) {
@@ -96,7 +99,7 @@ export function TitlesComeFrom({
               ? attached[0]
                 ? t("Always {source}.", { source: sourceLabel(attached[0]) })
                 : undefined
-              : library.source === "plugin"
+              : library.source === "plugin" && !pluginCatalogue
                 ? t("Comes from the {plugin} plugin.", {
                     plugin: attached[0]?.owner ?? library.pluginName ?? t("Plugin"),
                   })
@@ -119,7 +122,9 @@ export function TitlesComeFrom({
                   {syncing ? t("Syncing…") : t("Sync now")}
                 </Button>
               ) : null}
-              {!arr && library.source !== "builtin" && library.source !== "plugin" ? (
+              {!arr &&
+              library.source !== "builtin" &&
+              (library.source !== "plugin" || pluginCatalogue) ? (
                 <Button
                   size="sm"
                   variant="outline"
@@ -197,12 +202,16 @@ export function TitlesComeFrom({
               <ErrorPanel error={registry.error} onRetry={() => void registry.reload()} />
             ) : null}
             {registry.data
-              ?.filter(
-                (source) =>
-                  source.group !== "plugin" &&
-                  source.group !== "arr" &&
-                  !source.parameters &&
-                  source.mediaTypes.includes(mediaType),
+              ?.filter((source) =>
+                pluginCatalogue
+                  ? source.selectable &&
+                    source.pluginId === library.pluginId &&
+                    source.kindKey === library.kindKey &&
+                    (source.enabled || ids.includes(source.id))
+                  : source.group !== "plugin" &&
+                    source.group !== "arr" &&
+                    !source.parameters &&
+                    source.mediaTypes.includes(mediaType),
               )
               .map((source) => (
                 <label

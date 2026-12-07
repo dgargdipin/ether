@@ -96,3 +96,16 @@ func (p *DetailPending) Fields() []string {
 	slices.Sort(fields)
 	return fields
 }
+
+type completeEpisodeListKey struct{}
+
+// WithCompleteEpisodeList allows a bounded fill of the seasons in an explicit
+// request for all episodes of one show.
+func WithCompleteEpisodeList(ctx context.Context, show RatingKey) context.Context {
+	return context.WithValue(ctx, completeEpisodeListKey{}, show)
+}
+
+func CompleteEpisodeList(ctx context.Context, show RatingKey) bool {
+	requested, ok := ctx.Value(completeEpisodeListKey{}).(RatingKey)
+	return ok && requested == show
+}

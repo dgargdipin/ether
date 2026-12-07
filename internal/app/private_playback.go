@@ -76,7 +76,7 @@ func (a *App) buildClusterPlayback(ctx context.Context, _ config.Config) error {
 		}
 	}
 	if p.settings.Roles.Has(config.RoleTranscode) && !p.settings.Roles.FullServer() {
-		if err := a.buildPrivateEncoder(a.cfg.Get()); err != nil {
+		if err := a.buildPrivateEncoder(a.cfg.Read()); err != nil {
 			return err
 		}
 		if tc := p.encoder; tc != nil {

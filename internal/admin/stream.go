@@ -23,6 +23,7 @@ const (
 	StreamStudioReload  = "studio.reload"
 	StreamAgentApproval = "agent.approval"
 	StreamNotice        = "notice"
+	StreamLiveTVChanged = "livetv.changed"
 	// StreamSessions says the set of live streams changed. It carries no
 	// list: Overview and Activity both refetch GET /api/status/sessions, so
 	// they always show the same streams.
@@ -44,6 +45,7 @@ func KnownStreamType(typ string) bool {
 		StreamStudioReload,
 		StreamAgentApproval,
 		StreamNotice,
+		StreamLiveTVChanged,
 		StreamSessions,
 		StreamFlowsChanged,
 		StreamFlowRun:
@@ -242,7 +244,7 @@ func (h *Handler) dashboardBody(r *http.Request) map[string]any {
 	for _, n := range names {
 		sections[n] = h.safeStatus(r, providers[n])
 	}
-	cfg := h.deps.Config.Get()
+	cfg := h.deps.Config.Read()
 	steps, complete := h.setupStatus(r)
 	plexEnabled := cfg.Frontends == nil || cfg.Frontends["plex"].Enabled
 	if !plexEnabled {

@@ -77,6 +77,7 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 
 			case <-playingC:
 				i.pollPlayingRelease(ctx, viewer, device, id, s)
+				i.refreshVersionHealth(s)
 
 			case <-trickplayC:
 				i.pollSessionTrickplay(ctx, viewer, device, id, s)

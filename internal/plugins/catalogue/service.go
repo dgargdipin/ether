@@ -127,11 +127,21 @@ func (s *Service) EnforceCachedRevocations(ctx context.Context) error {
 // Run refreshes the catalogue immediately and then on every tick of interval
 // (default 6h) until ctx is cancelled.
 func (s *Service) Run(ctx context.Context, interval time.Duration) {
+	s.run(ctx, interval, true)
+}
+
+// RunRevocations keeps the signed index current and applies security
+// revocations. The host schedules routine plugin updates separately.
+func (s *Service) RunRevocations(ctx context.Context, interval time.Duration) {
+	s.run(ctx, interval, false)
+}
+
+func (s *Service) run(ctx context.Context, interval time.Duration, checkUpdates bool) {
 	if interval <= 0 {
 		interval = DefaultRefreshInterval
 	}
 	if s.Configured() {
-		if _, err := s.Refresh(ctx); err != nil {
+		if _, err := s.refresh(ctx, checkUpdates); err != nil {
 			s.log.Warn("catalogue initial refresh", "err", err)
 		}
 	}
@@ -145,7 +155,7 @@ func (s *Service) Run(ctx context.Context, interval time.Duration) {
 			if !s.Configured() {
 				continue
 			}
-			if _, err := s.Refresh(ctx); err != nil {
+			if _, err := s.refresh(ctx, checkUpdates); err != nil {
 				s.log.Warn("catalogue periodic refresh", "err", err)
 			}
 		}
@@ -326,6 +336,9 @@ func (s *Service) reconcile(ctx context.Context, idx Index, checkUpdates bool) {
 		return
 	}
 	for _, rec := range recs {
+		if ctx.Err() != nil {
+			return
+		}
 		entry, inCat := byID[rec.ID]
 		if inCat && entry.Revoked {
 			if _, err := s.mgr.Revoke(ctx, rec.ID, entry.Reason); err != nil {
@@ -357,7 +370,7 @@ func (s *Service) Resolve(ctx context.Context, idOrURL string, version string) (
 	s.mu.RUnlock()
 
 	if len(idx.Entries) == 0 && fetched.IsZero() && s.Configured() {
-		if refreshed, err := s.Refresh(ctx); err == nil {
+		if refreshed, err := s.refresh(ctx, false); err == nil {
 			idx = refreshed
 		}
 	}

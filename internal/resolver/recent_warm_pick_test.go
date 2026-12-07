@@ -189,7 +189,7 @@ func TestPlayWarmPickRespectsCurrentRank(t *testing.T) {
 			key := warmPickKey{viewer: 1, client: "screen", title: matrixTitle().Key}
 			lead := core.Release{ID: "lead", Protocol: core.ProtocolUsenet, Score: tc.score, Info: core.ReleaseInfo{Height: tc.height}}
 			warm := core.Release{ID: "warm", Protocol: core.ProtocolUsenet, Score: 10, Info: core.ReleaseInfo{Height: 1080}}
-			s.rememberWarmPick(key, &core.Resolution{Release: warm, NZB: []byte("warm NZB"), HealthVerified: true}, false)
+			s.rememberWarmPick(key, &core.Resolution{Release: warm, NZB: []byte("warm NZB"), HealthVerified: true}, false, false)
 			ranked := []candidate{
 				{rel: lead, keys: rankKeys{height: tc.height}, trace: 0},
 				{rel: warm, keys: rankKeys{height: 1080}, trace: 1},

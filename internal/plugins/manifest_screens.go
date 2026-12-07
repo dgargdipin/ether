@@ -35,6 +35,9 @@ type ScreenMeta struct {
 	// Placement is "navigation" (a top-level section, the default) or
 	// "hidden" (reachable only by navigate).
 	Placement string `json:"placement,omitempty"`
+	// LibraryKind names one of this plugin's media kinds whose library
+	// navigation slot this screen uses in Vela. Requires navigation placement.
+	LibraryKind string `json:"libraryKind,omitempty"`
 	// ContentRating hides the screen from viewers whose maximum content
 	// rating is lower.
 	ContentRating string `json:"contentRating,omitempty"`
@@ -316,12 +319,29 @@ func validateScreens(m Manifest, add func(string, string), label func(string, st
 		add("ether.contributes.screens", fmt.Sprintf("must declare at most %d screens", MaxPluginScreens))
 	}
 	seenScreens := map[string]bool{}
+	kinds := map[string]bool{}
+	for _, kind := range m.Ether.Contributes.MediaKinds {
+		kinds[kind.Key] = true
+	}
+	seenLibraryKinds := map[string]bool{}
 	for i, sc := range screens {
 		base := fmt.Sprintf("ether.contributes.screens[%d]", i)
 		if !screenSlugRe.MatchString(sc.ID) || seenScreens[sc.ID] {
 			add(base+".id", "must be a unique slug matching ^[a-z][a-z0-9-]{0,31}$")
 		}
 		seenScreens[sc.ID] = true
+		if sc.LibraryKind != "" {
+			if !kinds[sc.LibraryKind] {
+				add(base+".libraryKind", "must be one of this plugin's media kinds")
+			}
+			if seenLibraryKinds[sc.LibraryKind] {
+				add(base+".libraryKind", "only one screen can use each library kind")
+			}
+			seenLibraryKinds[sc.LibraryKind] = true
+			if sc.Placement != "" && sc.Placement != "navigation" {
+				add(base+".libraryKind", "requires navigation placement")
+			}
+		}
 		label(base+".title", sc.Title, 40)
 		if sc.Icon != "" && !screenSlugRe.MatchString(sc.Icon) {
 			add(base+".icon", "must be a slug matching ^[a-z][a-z0-9-]{0,31}$")

@@ -270,12 +270,12 @@ func TestRealDebridFindSmallAccountMakesNoFullRead(t *testing.T) {
 	wantRequests(t, a, "recent")
 }
 
-// The whole list prefers a downloaded row over a pending one, like the
-// recent page.
+// A pending copy on the recent page still lets the whole list find a
+// downloaded copy.
 func TestRealDebridFindFullListPrefersDownloaded(t *testing.T) {
 	a := newRDAccount(t, 300)
 	hash := rdRowHash(250)
-	a.rows[120] = rdLookupRow{id: "PENDING", hash: hash, status: "downloading"}
+	a.rows[20] = rdLookupRow{id: "PENDING", hash: hash, status: "downloading"}
 	rd := a.start()
 	if id, err := rd.Find(t.Context(), hash); err != nil || id != "R250" {
 		t.Fatalf("find %q %v, want the downloaded row", id, err)

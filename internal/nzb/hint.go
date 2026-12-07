@@ -48,6 +48,10 @@ func (n *NZB) EpisodeHint() (EpisodeHint, bool) {
 	return h, true
 }
 
+// MetaRuntimeExcluded lists the first article IDs of posted files already
+// tried and ruled out by the playback runtime gate.
+const MetaRuntimeExcluded = "ether-runtime-excluded"
+
 // MetaMovie carries the requested movie identity and audio language preferences
 // into multi-file NZB and archive member selection.
 const MetaMovie = "ether-movie"

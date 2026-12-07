@@ -294,3 +294,69 @@ func TestPluginJobLabelsAndRetention(t *testing.T) {
 		t.Error("resolver churn evicted the only sync snapshot")
 	}
 }
+
+func TestOwnerActionRunsWhilePlaybackIsBusy(t *testing.T) {
+	env := newTestEnv(t)
+	rec := env.installHello(t, "1.0.0")
+	busyChecked := make(chan struct{}, 1)
+	env.m.deps.Busy = func() bool {
+		select {
+		case busyChecked <- struct{}{}:
+		default:
+		}
+		return true
+	}
+	actionBody := json.RawMessage(`{"job":"/ether/job/update","label":"Update items"}`)
+	env.fake.routes["/ether/action/update"] = func(Request) (Response, error) {
+		return Response{Status: 200, Body: actionBody}, nil
+	}
+	steps := make(chan Request, 2)
+	env.fake.routes["/ether/job/update"] = func(req Request) (Response, error) {
+		steps <- req
+		if string(req.Body) == "{}" {
+			return Response{Status: 200, Body: json.RawMessage(`{"continueInMs":100,"continuation":{"step":2},"progress":"Reading items"}`)}, nil
+		}
+		return Response{Status: 200, Body: json.RawMessage(`{"done":true,"progress":"Updated items"}`)}, nil
+	}
+
+	background, err := env.m.startResolverJob(rec.ID, actionBody, nil, "")
+	if err != nil || background == nil {
+		t.Fatalf("queue scheduled action: job=%v err=%v", background, err)
+	}
+	t.Cleanup(background.cancel)
+	select {
+	case <-busyChecked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduled action did not check playback")
+	}
+	select {
+	case <-steps:
+		t.Fatal("scheduled action ran while playback was busy")
+	default:
+	}
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/"+rec.ID+"/actions/update", strings.NewReader("{}"))
+	env.m.Handler().ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("manual action status=%d body=%s", w.Code, w.Body)
+	}
+	select {
+	case <-background.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("manual action did not promote the existing scheduled job")
+	}
+	if got := background.snapshot(); got.State != "done" || got.Attempts != 2 || got.Progress != "Updated items" {
+		t.Fatalf("manual job status: %+v", got)
+	}
+	for _, want := range []string{`{}`, `{"continuation":{"step":2}}`} {
+		select {
+		case req := <-steps:
+			if !req.Foreground || string(req.Body) != want {
+				t.Fatalf("step foreground=%t body=%s, want true and %s", req.Foreground, req.Body, want)
+			}
+		default:
+			t.Fatal("missing manual continuation")
+		}
+	}
+}

@@ -26,7 +26,8 @@ import (
 //     first keyframe past start+k*hls_time, k counting cuts made, and a
 //     restart resets k), so runs of a keyframe-planned session cut at every
 //     keyframe and the session regroups those chunks by timestamp
-//     (chunks.go). Without a keyframe index the boundaries are nominal and
+//     (chunks.go). Unindexed Matroska copy publishes measured cuts.
+//     Other copies without a keyframe index use nominal boundaries, and
 //     a copy segment may really start at the next keyframe, exactly as
 //     before this abstraction existed.
 //   - The spike governor may re-plan MPEG-TS copy segments the player has
@@ -53,6 +54,7 @@ type adaptiveSettings struct {
 	FastStartMaxHeight int
 	Ladder             bool
 	LadderUnderCopy    bool // soft encode rungs under a video-copy primary
+	LadderSDRHEVC      bool // client and hardware support HEVC encodes
 	VBV                bool
 	VBVBufSeconds      int
 	Governor           bool

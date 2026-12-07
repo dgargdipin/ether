@@ -261,18 +261,24 @@ func validateMediaKind(m Manifest, k MediaKindMeta, base string, hasProvider boo
 		}
 		levelKeys[lv.Key] = true
 		label(lbase+".label", lv.Label, 40)
+		if lv.LabelPlural != "" {
+			label(lbase+".labelPlural", lv.LabelPlural, 40)
+		}
 		if lv.Media != "" && !core.ValidMediaClass(lv.Media) {
 			add(lbase+".media", "must be video, music, audiobook, book, podcast or photo")
 		}
 		if lv.Role != "" && !validKindLevelRole(lv.Role) {
 			add(lbase+".role", "must be trimmed printable text of at most 40 characters")
 		}
-		if lv.Playable {
+		if lv.Launchable && (lv.Playable || lv.Container || lv.Members) {
+			add(lbase+".launchable", "requires a leaf without standard playback")
+		}
+		if lv.Playable || lv.Launchable {
 			playable = true
 		}
 	}
 	if len(k.Levels) > 0 && !playable {
-		add(base+".levels", "at least one level must be playable")
+		add(base+".levels", "at least one level must be playable or launchable")
 	}
 	for j, lv := range k.Levels {
 		if lv.Parent != "" {
@@ -326,6 +332,12 @@ func validateMediaKind(m Manifest, k MediaKindMeta, base string, hasProvider boo
 					seenValues[v] = true
 				}
 			}
+		}
+	}
+
+	for j, lv := range k.Levels {
+		if lv.Presentation != nil {
+			validateLevelPresentation(lv.Presentation, fields, fmt.Sprintf("%s.levels[%d].presentation", base, j), add, label)
 		}
 	}
 
@@ -1150,8 +1162,8 @@ func ValidateMediaKindsUpgrade(prev, next []MediaKindMeta) error {
 			if nl.Key != lv.Key {
 				add(lbase+".key", "levels cannot be removed or reordered; add new levels at the end")
 			}
-			if nl.Playable != lv.Playable || nl.Container != lv.Container {
-				add(lbase, "level "+lv.Key+" changed its playable or container flag")
+			if nl.Playable != lv.Playable || nl.Launchable != lv.Launchable || nl.Container != lv.Container {
+				add(lbase, "level "+lv.Key+" changed its playable, launchable or container flag")
 			}
 			if old.LevelParent(lv.Key) != nk.LevelParent(nl.Key) {
 				add(lbase+".parent", "level "+lv.Key+" changed its parent")
@@ -1328,4 +1340,39 @@ func (k MediaKindMeta) ListLevels() []KindLevel {
 		}
 	}
 	return out
+}
+
+func validateLevelPresentation(p *core.KindLevelPresentation, fields map[string]KindField, base string, add func(string, string), label func(string, string, int)) {
+	if !core.ValidCardShape(p.CardShape) {
+		add(base+".cardShape", "must be poster, landscape or square")
+	}
+	if p.ViewerActions != nil {
+		seen := make(map[string]bool)
+		for i, action := range *p.ViewerActions {
+			path := fmt.Sprintf("%s.viewerActions[%d]", base, i)
+			switch action {
+			case "watched", "favorite", "watchlist", "rating", "resume", "playlist", "download":
+				if seen[action] {
+					add(path, "is listed twice")
+				}
+				seen[action] = true
+			default:
+				add(path, "must be watched, favorite, watchlist, rating, resume, playlist or download")
+			}
+		}
+	}
+	if p.DetailFacts != nil {
+		seen := make(map[string]bool)
+		for i, fact := range *p.DetailFacts {
+			path := fmt.Sprintf("%s.detailFacts[%d]", base, i)
+			switch {
+			case seen[fact.Field]:
+				add(path+".field", "is listed twice")
+			case fields[fact.Field].Key == "" && fact.Field != "year" && fact.Field != "released":
+				add(path+".field", "must name a declared field, year or released")
+			}
+			seen[fact.Field] = true
+			label(path+".label", fact.Label, 40)
+		}
+	}
 }

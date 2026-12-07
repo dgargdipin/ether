@@ -239,20 +239,26 @@ func TestProgressSnapshotItemCount(t *testing.T) {
 	// append if the overlap on page two validated against that stale count.
 	prior := historyCursor{head: items[1].ID, total: stale - 1, overlapDigest: historyDigest(items[1:1+historyOverlap], "episodes")}
 	for _, tc := range []struct {
-		name     string
-		playback bool
-		first    int
-		second   int
-		breakAt  int
-		batch    []progressItem
-		wantErr  bool
+		name          string
+		playback      bool
+		first         int
+		second        int
+		reportedPages int
+		breakAt       int
+		batch         []progressItem
+		wantErr       bool
 	}{
-		{name: "stale first and final counts", first: stale, second: actual},
-		{name: "stale middle count", first: actual, second: stale},
-		{name: "incomplete history", first: stale, second: actual + 1, wantErr: true},
-		{name: "duplicate play", first: stale, second: actual, breakAt: 2, batch: items[:progressPageSize], wantErr: true},
-		{name: "empty intermediate page", first: stale, second: actual, breakAt: 2, batch: []progressItem{}, wantErr: true},
-		{name: "playback count changes", playback: true, first: stale, second: actual, wantErr: true},
+		{name: "stale first and final counts", first: stale, second: actual, reportedPages: pages},
+		{name: "stale middle count", first: actual, second: stale, reportedPages: pages},
+		// Trakt can report more plays than the listing returns. The completed
+		// scan is authoritative, so this must import rather than fail forever.
+		{name: "inflated history count", first: stale, second: actual + 1, reportedPages: pages},
+		{name: "history count matches first full page", first: progressPageSize, second: actual},
+		{name: "reported last history page is full", first: stale, second: actual, reportedPages: pages - 1},
+		{name: "duplicate play", first: stale, second: actual, reportedPages: pages, breakAt: 2, batch: items[:progressPageSize], wantErr: true},
+		{name: "empty intermediate page", first: stale, second: actual, reportedPages: pages, breakAt: 2, batch: []progressItem{}, wantErr: true},
+		{name: "playback count changes", playback: true, first: stale, second: actual, reportedPages: pages, wantErr: true},
+		{name: "playback final count mismatch", playback: true, first: 2, reportedPages: 1, breakAt: 1, batch: items[:1], wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -274,7 +280,9 @@ func TestProgressSnapshotItemCount(t *testing.T) {
 					count = tc.second
 				}
 				w.Header().Set("X-Pagination-Item-Count", strconv.Itoa(count))
-				w.Header().Set("X-Pagination-Page-Count", strconv.Itoa(pages))
+				if tc.reportedPages > 0 {
+					w.Header().Set("X-Pagination-Page-Count", strconv.Itoa(tc.reportedPages))
+				}
 				offset := (page - 1) * progressPageSize
 				batch := items[offset:min(offset+progressPageSize, actual)]
 				if page == tc.breakAt {

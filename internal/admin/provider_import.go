@@ -245,7 +245,7 @@ func (h *Handler) handleProviderImportPreview(w http.ResponseWriter, r *http.Req
 			}
 			return cmp.Compare(a.priority(), b.priority())
 		})
-		saved := providerImportAccounts(h.deps.Config.Get())
+		saved := providerImportAccounts(h.deps.Config.Read())
 		seen := make(map[importedAccount]bool, len(rows))
 		preview := make([]providerImportRow, 0, len(rows))
 		for i, row := range rows {
@@ -359,7 +359,7 @@ func (h *Handler) handleProviderImportApply(w http.ResponseWriter, r *http.Reque
 		selected[i] = true
 	}
 
-	seen := providerImportAccounts(h.deps.Config.Get())
+	seen := providerImportAccounts(h.deps.Config.Read())
 	results := make([]providerImportResult, 0, len(input.Indexes))
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()

@@ -106,6 +106,7 @@ import { studioBackLink } from "./pages/collections/links";
 
 const loadRecommendations = () => import("./pages/recommendations/Recommendations");
 const CollectionsGallery = lazy(() => import("./pages/collections/Gallery"));
+const CollectionTemplates = lazy(() => import("./pages/collections/Templates"));
 const CollectionEditor = lazy(() => import("./pages/collections/Editor"));
 const Recommendations = lazy(loadRecommendations);
 const ViewersList = lazy(() => import("./pages/viewers/ViewersList"));
@@ -144,7 +145,15 @@ const RouterAnchor = forwardRef<
 });
 
 const linkRender: LinkRender = ({ href, children, className, title, ariaCurrent, role }) => (
-  <Link to={href} className={className} title={title} aria-current={ariaCurrent} role={role}>
+  <Link
+    to={href}
+    className={className}
+    title={
+      href === "/recommendations" ? t("What viewers see first on Home and each library") : title
+    }
+    aria-current={ariaCurrent}
+    role={role}
+  >
     {children}
   </Link>
 );
@@ -358,10 +367,22 @@ function versionLabel(v: string): string {
 function CollectionsLayout() {
   const location = useLocation();
   const navigate = useNavigate();
-  const editing = location.pathname.replace(/\/$/, "") !== "/collections";
+  const path = location.pathname.replace(/\/$/, "");
+  const editing = path !== "/collections" && path !== "/collections/templates";
+  const templates =
+    path === "/collections/templates" || (editing && location.state?.fromTemplates === true);
   const browseSearch = useRef(editing ? "" : location.search);
-  if (!editing) browseSearch.current = location.search;
-  const outlet = useOutlet({ close: () => navigate(`/collections${browseSearch.current}`) });
+  if (path === "/collections") browseSearch.current = location.search;
+  const outlet = useOutlet({
+    close: () => {
+      const savedId = (location.state as { savedCollection?: string } | null)?.savedCollection;
+      const params = new URLSearchParams(browseSearch.current);
+      if (savedId) params.set("collection", savedId);
+      navigate(templates ? "/collections/templates" : `/collections?${params}`, {
+        state: templates ? location.state?.templateStart : undefined,
+      });
+    },
+  });
   return (
     <>
       <div
@@ -369,10 +390,14 @@ function CollectionsLayout() {
         inert={editing}
         className="flex min-h-0 flex-1 flex-col"
       >
-        <CollectionsGallery
-          browseSearch={editing ? browseSearch.current : undefined}
-          active={!editing}
-        />
+        {templates ? (
+          <CollectionTemplates active={!editing} />
+        ) : (
+          <CollectionsGallery
+            browseSearch={editing ? browseSearch.current : undefined}
+            active={!editing}
+          />
+        )}
       </div>
       {outlet}
     </>
@@ -432,6 +457,7 @@ const BUILTIN_PAGES: Record<
     element: <CollectionsLayout />,
     children: (
       <>
+        <Route path="templates" element={<></>} />
         <Route path="new" element={<CollectionDrawer fresh />} />
         <Route path=":id" element={<CollectionDrawer />} />
       </>
@@ -529,7 +555,20 @@ function Shell() {
         groups={hideSetupNav ? [] : buildNavigation(navDescriptors)}
         pathname={location.pathname}
         navigationMode="sidebar"
-        linkRender={linkRender}
+        linkRender={(props) => {
+          if (props.href !== "/collections") return linkRender(props);
+          const context = new URLSearchParams();
+          if (location.pathname === "/recommendations") {
+            const query = new URLSearchParams(location.search);
+            for (const key of ["page", "editing"]) {
+              const value = query.get(key);
+              if (value) context.set(key, value);
+            }
+          }
+          const library = /^\/libraries\/(\d+)/.exec(location.pathname)?.[1];
+          if (library) context.set("fromLibrary", library);
+          return linkRender(context.size ? { ...props, href: `/collections?${context}` } : props);
+        }}
         brand={
           <Link
             to="/"
@@ -573,7 +612,7 @@ function Shell() {
               </span>
               <HealthIndicator />
               <UpdateIndicator />
-              <WatchButton />
+              <WatchButton showSetupLink />
               <AskEther />
               <ThemeToggle collapsed labels={themeLabels} />
               <Link
@@ -621,7 +660,7 @@ function Shell() {
                   <HealthIndicator mobile />
                   <UpdateIndicator mobile />
                 </div>
-                <WatchButton popoverSide="top" />
+                <WatchButton popoverSide="top" showSetupLink />
               </div>
               <div className="-mx-2 flex flex-wrap items-center justify-between gap-1 border-t border-border-subtle pt-2">
                 <Link

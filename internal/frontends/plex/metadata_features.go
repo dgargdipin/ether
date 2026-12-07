@@ -39,7 +39,7 @@ func (s *Server) metadataChildren(ctx context.Context, pr *Request, k frontend.R
 	if pr != nil && pr.User != nil {
 		uid = pr.User.ID
 	}
-	items, err := reqmemo.Do(ctx, fmt.Sprintf("plex:children:%p:%d:%d", s, uid, k), load)
+	items, err := reqmemo.Do(ctx, fmt.Sprintf("plex:children:%p:%d:%d:%t", s, uid, k, frontend.ColdDetail(ctx, k)), load)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +77,7 @@ func (s *Server) metadataGrandchildren(ctx context.Context, pr *Request, k front
 	if pr != nil && pr.User != nil {
 		uid = pr.User.ID
 	}
-	items, err := reqmemo.Do(ctx, fmt.Sprintf("plex:grandchildren:%p:%d:%d", s, uid, k), load)
+	items, err := reqmemo.Do(ctx, fmt.Sprintf("plex:grandchildren:%p:%d:%d:%t", s, uid, k, frontend.CompleteEpisodeList(ctx, k)), load)
 	return append([]frontend.Title(nil), items...), err
 }
 

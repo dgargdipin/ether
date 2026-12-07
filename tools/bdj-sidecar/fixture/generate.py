@@ -36,7 +36,8 @@ def main():
     index = b"INDX0200" + u32(40 + len(app_info)) + bytes(28)
     (root / "index.bdmv").write_bytes(index + app_info + section(title * 2 + u16(1) + title))
 
-    graphics_1080 = b"00000" + bytes.fromhex("1000000000")
+    # Mask the Top Menu user operation once the fixture Xlet is running.
+    graphics_1080 = b"00000" + bytes.fromhex("1800000000")
     jar_cache = u16(0x0100) + b"\x01" + b"00000eng" + bytes(3)
     play_list_access = u32(0x00100000)
     autostart_app = bytes.fromhex("0110") + u32(1) + u16(0x4000)

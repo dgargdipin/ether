@@ -67,6 +67,7 @@ const (
 	mkvFlagInterlaced = 0x9a
 	mkvFieldOrder     = 0x9d
 	mkvPixelWidth     = 0xb0
+	mkvStereoMode     = 0x53b8
 	mkvPixelHeight    = 0xba
 	mkvColour         = 0x55b0
 	mkvBitsPerChan    = 0x55b2
@@ -266,10 +267,17 @@ func ProbeSource(ctx context.Context, src io.ReaderAt, size int64) (*core.MediaI
 		if err != nil {
 			return nil, err
 		}
-		// Statistics tags often sit after the clusters. They add bitrates
-		// without pulling tail chapters onto the play-path probe.
-		applyMKVTagBitrates(ctx, src, size, m)
-		applyMKVHeaderBitrates(ctx, src, size, m)
+		// Stream statistics are optional. On range-backed playback, a cold
+		// tail or first-cluster read must not hold up usable stream headers.
+		// The background trailer fill can complete the same facts later.
+		factsCtx := ctx
+		if _, ranges := src.(metadataReader); ranges && core.IsPlaybackProbe(ctx) {
+			var cancel context.CancelFunc
+			factsCtx, cancel = context.WithTimeout(ctx, 750*time.Millisecond)
+			defer cancel()
+		}
+		applyMKVTagBitrates(factsCtx, src, size, m)
+		applyMKVHeaderBitrates(factsCtx, src, size, m)
 		return m, nil
 	case isISOBMFF(head):
 		return s.mp4()
@@ -321,6 +329,7 @@ type mkvTrack struct {
 	height      uint64
 	interlaced  uint64
 	fieldOrder  *uint64
+	stereo3D    string
 
 	transfer    int
 	primaries   int
@@ -544,6 +553,11 @@ func (s *nativeSource) matroska() (*core.MediaInfo, error) {
 // already known and never changes stream identity or codec parameters, so
 // it can run after playback has started.
 func ProbeTrailer(ctx context.Context, src io.ReaderAt, size int64, m *core.MediaInfo) bool {
+	changed := probeMKVTrailer(ctx, src, size, m)
+	return applyMKVHeaderBitrates(ctx, src, size, m) || changed
+}
+
+func probeMKVTrailer(ctx context.Context, src io.ReaderAt, size int64, m *core.MediaInfo) bool {
 	if m == nil || m.Container != "mkv" || size <= 0 {
 		return false
 	}
@@ -739,9 +753,10 @@ func applyMKVTagBitrates(ctx context.Context, src io.ReaderAt, size int64, m *co
 // applyMKVHeaderBitrates fills stream bitrates the container statistics tags
 // do not carry. AC-3 publishes its bitrate in the syncframe, and Jellyfin's
 // stored video bitrate is the container rate minus the known audio rates.
-func applyMKVHeaderBitrates(ctx context.Context, src io.ReaderAt, size int64, m *core.MediaInfo) {
+func applyMKVHeaderBitrates(ctx context.Context, src io.ReaderAt, size int64, m *core.MediaInfo) bool {
+	changed := false
 	if m == nil || m.Container != "mkv" || size <= 0 {
-		return
+		return changed
 	}
 	want := map[uint64]int{}
 	for i, stream := range m.Streams {
@@ -750,23 +765,23 @@ func applyMKVHeaderBitrates(ctx context.Context, src io.ReaderAt, size int64, m 
 		}
 	}
 	if len(want) == 0 {
-		return
+		return changed
 	}
 	s := &nativeSource{ctx: ctx, src: src, size: size, left: nativeReadBudget}
 	head, err := s.read(0, int(min(size, 64<<10)))
 	if err != nil || len(head) < 4 || binary.BigEndian.Uint32(head) != mkvEBML {
-		return
+		return changed
 	}
 	s.head = head
 	_, _, end, err := s.header(0, size)
 	if err != nil {
-		return
+		return changed
 	}
 	var segStart, segEnd int64
 	for off, n := end, 0; off < size && n < 16; n++ {
 		id, start, stop, err := s.header(off, size)
 		if err != nil {
-			return
+			return changed
 		}
 		if id == mkvSegment {
 			segStart, segEnd = start, stop
@@ -775,13 +790,13 @@ func applyMKVHeaderBitrates(ctx context.Context, src io.ReaderAt, size int64, m 
 		off = stop
 	}
 	if segStart == 0 {
-		return
+		return changed
 	}
 	var clusterStart, clusterEnd int64
 	for off, n := segStart, 0; off < segEnd && n < 64; n++ {
 		id, start, stop, err := s.header(off, segEnd)
 		if err != nil || stop <= off {
-			return
+			return changed
 		}
 		if id == mkvCluster {
 			clusterStart, clusterEnd = start, stop
@@ -790,7 +805,7 @@ func applyMKVHeaderBitrates(ctx context.Context, src io.ReaderAt, size int64, m 
 		off = stop
 	}
 	if clusterStart == 0 {
-		return
+		return changed
 	}
 	limit := clusterEnd - clusterStart
 	if limit > 1<<20 {
@@ -798,20 +813,21 @@ func applyMKVHeaderBitrates(ctx context.Context, src io.ReaderAt, size int64, m 
 	}
 	body, err := s.read(clusterStart, int(limit))
 	if err != nil || len(body) == 0 {
-		return
+		return changed
 	}
+	defer assignContainerVideoBitrate(m)
 	for off := 0; off+2 < len(body) && len(want) > 0; {
 		id, ni, ok := mkvVint(body[off:], true)
 		if !ok {
-			return
+			return changed
 		}
 		sz, ns, ok := mkvVint(body[off+ni:], false)
 		if !ok {
-			return
+			return changed
 		}
 		start := off + ni + ns
 		if sz > uint64(len(body)-start) {
-			return
+			return changed
 		}
 		stop := start + int(sz)
 		block := []byte(nil)
@@ -834,13 +850,14 @@ func applyMKVHeaderBitrates(ctx context.Context, src io.ReaderAt, size int64, m 
 			if i, ok := want[track]; ok {
 				if kbps := ac3FrameKbps(frame); kbps > 0 {
 					m.Streams[i].BitrateKbps = kbps
+					changed = true
 					delete(want, track)
 				}
 			}
 		}
 		off = stop
 	}
-	assignContainerVideoBitrate(m)
+	return changed
 }
 
 // mkvBlockFrame returns the track number and the first frame of a Block or
@@ -1018,6 +1035,17 @@ func mkvTracksOf(b []byte) ([]mkvTrack, error) {
 					case mkvFieldOrder:
 						order := mkvUint(v.body)
 						t.fieldOrder = &order
+					case mkvStereoMode:
+						switch mkvUint(v.body) {
+						case 0:
+							t.stereo3D = "2D"
+						case 1, 11:
+							t.stereo3D = "SBS"
+						case 2, 3:
+							t.stereo3D = "TAB"
+						case 4, 5, 6, 7, 8, 9, 10, 12, 13, 14:
+							t.stereo3D = "3D"
+						}
 					case mkvPixelWidth:
 						t.width = mkvUint(v.body)
 					case mkvPixelHeight:
@@ -1231,6 +1259,7 @@ func (t mkvTrack) video(si *core.StreamInfo) error {
 		return incomplete("video geometry or frame rate missing")
 	}
 	si.Width, si.Height = int(t.width), int(t.height)
+	si.Stereo3D = t.stereo3D
 	si.CodedHeight = si.Height
 	si.CodedWidth = si.Width
 	// libavformat reduces 1e9/DefaultDuration with av_reduce's 30000 cap,

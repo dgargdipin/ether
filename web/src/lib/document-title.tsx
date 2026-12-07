@@ -153,8 +153,8 @@ function resolveBuiltinSubparts(
     }
     case "collections": {
       if (tab === "new") return [t("New collection")];
-      if (tab) return [t("Edit collection")];
-      return query.get("tab") === "templates" ? [t("Templates")] : [];
+      if (tab === "templates") return [t("Templates")];
+      return tab ? [t("Edit collection")] : [];
     }
     case "livetv": {
       if (tab === "library") return [t("Library")];
@@ -320,6 +320,7 @@ function resolveBuiltinSubparts(
         subsource: () => "SubSource",
         ratings: () => t("Ratings"),
         introdb: () => "TheIntroDB",
+        remuxdb: () => "RemuxDB",
       });
       return serviceLabel ? [serviceLabel] : [];
     }
@@ -331,6 +332,7 @@ function resolveBuiltinSubparts(
       return [];
     }
     case "maintenance": {
+      if (tab === "schedule") return [t("Schedule")];
       if (tab === "updates") return [t("Updates")];
       if (tab === "health") return [t("Health")];
       if (tab === "logs") return [t("Logs")];
@@ -464,7 +466,7 @@ export function resolveRouteTitle(
 
   if (options.registryLoading) {
     if (descriptors.length === 0 && path === "/recommendations") {
-      return { matched: true, parts: [t("Recommendations")] };
+      return { matched: true, parts: [t("Home screens")] };
     }
     return { matched: false, parts: [] };
   }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
@@ -40,7 +41,8 @@ func TestVelaDetailBoundedQueries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	title := core.Title{Key: core.MovieKey(44), Type: core.TypeMovie, IDs: core.IDs{TMDB: 44}, Title: "Inception", Year: 2010, Released: time.Date(2010, 1, 1, 0, 0, 0, 0, time.UTC)}
+	// Keep the release year valid under synctest's clock, which starts in 2000.
+	title := core.Title{Key: core.MovieKey(603), Type: core.TypeMovie, IDs: core.IDs{TMDB: 603}, Title: "The Matrix", Year: 1999, Released: time.Date(1999, 1, 1, 0, 0, 0, 0, time.UTC)}
 	for n := 1; n <= 27; n++ {
 		title.Cast = append(title.Cast, core.Person{TMDB: int64(n), Name: fmt.Sprint("Actor ", n), ThumbPath: fmt.Sprintf("/person%d.jpg", n)})
 	}
@@ -55,31 +57,15 @@ func TestVelaDetailBoundedQueries(t *testing.T) {
 	source.Metadata = nil
 	source.Variants = func(*core.Title, string) (*tmdb.Images, bool) { return &tmdb.Images{}, true }
 	source.Images = artworkservice.NewRemoteCache(1024, &http.Client{Transport: disabledArtworkTransport{}})
-	originalResolver := a.resolver
-	defer func() { a.resolver = originalResolver }()
 	for _, count := range []int{1, 442} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			releases := make([]core.Release, count)
 			for n := range releases {
-				releases[n] = core.Release{ID: fmt.Sprint("release-", n), Name: fmt.Sprintf("Inception.2010.1080p.WEB-DL.H264-G%d", n), Size: 8 << 30}
+				releases[n] = core.Release{ID: fmt.Sprint("release-", n), Name: fmt.Sprintf("The.Matrix.1999.1080p.WEB-DL.H264-G%d", n), Size: 8 << 30}
 			}
 			// A learned verdict, without HC in the name, must filter the
 			// completed snapshot even though the GET never waits for ranking.
-			releases = append(releases, core.Release{ID: "blocked", Name: "Inception.2010.1080p.WEB-DL.H264-BLOCKED", Size: 8 << 30})
-			cfg := a.cfg.Read()
-			cfg.Resolver.HardSubtitles = "exclude"
-			a.resolver = resolver.New(detailQueryIndexer{releases}, nil, a.db, cfg, resolver.Options{})
-			defer a.resolver.Close()
-			if err := a.resolver.RememberSubtitleVerdict(ctx, "blocked", true); err != nil {
-				t.Fatal(err)
-			}
-			if done := a.resolver.RefillSearchCache(&title); done != nil {
-				select {
-				case <-done:
-				case <-time.After(5 * time.Second):
-					t.Fatal("offline cache fill timed out")
-				}
-			}
+			releases = append(releases, core.Release{ID: "blocked", Name: "The.Matrix.1999.1080p.WEB-DL.H264-BLOCKED", Size: 8 << 30})
 			exp, err := a.newSurfaceExperience("vela", source)
 			if err != nil {
 				t.Fatal(err)
@@ -113,18 +99,33 @@ func TestVelaDetailBoundedQueries(t *testing.T) {
 			if w.Code != 200 {
 				t.Fatalf("detail: %d %s", w.Code, w.Body.String())
 			}
-			// Observe background completion outside the request. The completed
-			// snapshot must contain a checked source, never the blocked source.
-			local := core.WithLocalResponse(ctx)
-			reqVariants := core.ResolveRequest{Title: &title, User: viewer, Client: core.ClientCaps{Product: "Vela", ClientID: "tv"}}
-			if slots, err := a.resolver.Variants(local, reqVariants, 4); err != nil || len(slots) == 0 {
-				t.Fatalf("immediate slots: %v %v", slots, err)
-			}
-			deadline := time.Now().Add(5 * time.Second)
-			for {
-				completed, err := a.resolver.Variants(local, reqVariants, 4)
-				if err != nil || len(completed) == 0 {
-					t.Fatalf("completed snapshot: %v %v", completed, err)
+			// The HTTP fixture has no editions port. Exercise background ranking
+			// separately without exposing the offline resolver to app startup's
+			// asynchronous add-on config reapply.
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				cfg := a.cfg.Read()
+				cfg.Resolver.HardSubtitles = "exclude"
+				svc := resolver.New(detailQueryIndexer{releases}, nil, a.db, cfg, resolver.Options{})
+				defer svc.Close()
+				if err := svc.RememberSubtitleVerdict(ctx, "blocked", true); err != nil {
+					t.Fatal(err)
+				}
+				done := svc.RefillSearchCache(&title)
+				if done == nil {
+					t.Fatal("offline cache fill did not start")
+				}
+				<-done
+
+				local := core.WithLocalResponse(ctx)
+				req := core.ResolveRequest{Title: &title, User: viewer, Client: core.ClientCaps{Product: "Vela", ClientID: "tv"}}
+				if slots, err := svc.Variants(local, req, 4); err != nil || len(slots) == 0 {
+					t.Fatalf("immediate slots: %v %v", slots, err)
+				}
+				synctest.Wait()
+				completed, err := svc.Variants(local, req, 4)
+				if err != nil {
+					t.Fatal(err)
 				}
 				checked := false
 				for _, version := range completed {
@@ -133,14 +134,10 @@ func TestVelaDetailBoundedQueries(t *testing.T) {
 					}
 					checked = checked || version.Release.ID != version.ID
 				}
-				if checked {
-					break
+				if !checked {
+					t.Fatalf("completed snapshot has %d slots and no checked source", len(completed))
 				}
-				if time.Now().After(deadline) {
-					t.Fatal("completed snapshot never supplied a checked source")
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			})
 		})
 	}
 }

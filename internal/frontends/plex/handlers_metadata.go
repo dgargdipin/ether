@@ -778,7 +778,19 @@ func (s *Server) sameDayUnavailableFunc(ctx context.Context, pr *Request, items 
 // showOnDeck picks the episode to resume or start next.
 func (s *Server) showOnDeck(ctx context.Context, pr *Request, show frontend.RatingKey, memo showEpisodes) (*frontend.Title, map[frontend.RatingKey]frontend.WatchStatus) {
 	eps, err := s.episodesOfShow(ctx, pr, memo, show)
-	if err != nil || len(eps) == 0 {
+	if err != nil {
+		return nil, nil
+	}
+	if len(eps) == 0 && frontend.ColdDetail(ctx, show) {
+		seasons, _ := s.metadataChildren(ctx, pr, show)
+		for _, season := range seasons {
+			if season.Season > 0 && season.ChildCount > 0 && s.visibleTitle(ctx, pr.User, &season) {
+				eps, _ = s.metadataChildren(frontend.WithColdDetail(ctx, season.Key), pr, season.Key)
+				break
+			}
+		}
+	}
+	if len(eps) == 0 {
 		return nil, nil
 	}
 	st := s.stateFor(ctx, pr, eps)
@@ -1123,6 +1135,9 @@ func (s *Server) handleAllLeaves(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx = frontend.WithColdDetail(ctx, k)
+	if k.Kind() == frontend.KindShow {
+		ctx = frontend.WithCompleteEpisodeList(ctx, k)
+	}
 	parent, err := s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, k)
 	if err == nil && !k.IsPluginKey() && !s.visibleTitle(ctx, pr.User, parent) {
 		err = frontend.ErrNotFound
@@ -1340,6 +1355,7 @@ func (s *Server) handleItemOnDeck(w http.ResponseWriter, r *http.Request) {
 	}
 	mc := libraryContainer()
 	if k.Kind() == frontend.KindShow {
+		ctx = frontend.WithColdDetail(s.exp().NoProviderWait(ctx), k)
 		show, err := s.metadataTitle(ctx, pr, k)
 		if err == nil && !s.visibleTitle(ctx, pr.User, show) {
 			err = frontend.ErrNotFound
@@ -1499,6 +1515,29 @@ func (s *Server) sectionCollections(w http.ResponseWriter, r *http.Request, sec 
 		} else {
 			size = defaultUnpagedLimit
 		}
+	}
+	if s.sectionHasLibraryScope(ctx, sec, pr.User) {
+		cq := frontend.CollectionQuery{ViewID: sec.IDString(), Limit: size, Offset: offset, IndexedOnly: true}
+		if hasFilter {
+			// Only the scoped source may provide candidates for title filters.
+			cq.Query, cq.Offset, cq.Limit = q.Get("title"), 0, defaultUnpagedLimit
+		}
+		page, err := s.exp().Collections(ctx, pr.User, plexDevice(pr), cq)
+		if err != nil && !errors.Is(err, frontend.ErrNotFound) && !errors.Is(err, frontend.ErrNotAvailable) {
+			s.writeErr(w, r, err)
+			return
+		}
+		if hasFilter {
+			page.Items = filterCollectionTitles(page.Items, q)
+			page.Total = len(page.Items)
+			lo, hi := pr.window(page.Total)
+			page.Items = page.Items[lo:hi]
+		}
+		mc.Metadata = s.collectionRows(ctx, page.Items)
+		mc.Size = len(mc.Metadata)
+		mc.SetPage(offset, page.Total)
+		s.write(w, r, mc)
+		return
 	}
 	// Catalogue collections are typed by movie or show and belong to the
 	// built-in libraries. A plugin library has none of them.

@@ -64,6 +64,18 @@ func TestSimultaneousIPLimitImmediateBackoffAndWait(t *testing.T) {
 	}
 }
 
+// waitStartedContext signals when WaitProviderBackoff reaches its blocking select.
+type waitStartedContext struct {
+	context.Context
+	started chan struct{}
+	once    sync.Once
+}
+
+func (c *waitStartedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.started) })
+	return c.Context.Done()
+}
+
 func TestWaitProviderBackoffWakesWhenIdleSocketReturns(t *testing.T) {
 	srv := nntptest.Start(t, nntptest.Options{Username: "u", Password: "p"})
 	wantA := []byte("first-article")
@@ -75,13 +87,13 @@ func TestWaitProviderBackoffWakesWhenIdleSocketReturns(t *testing.T) {
 	inBody := make(chan struct{})
 	releaseBody := make(chan struct{})
 	var bodyOnce sync.Once
-	t.Cleanup(func() {
+	defer func() {
 		select {
 		case <-releaseBody:
 		default:
 			close(releaseBody)
 		}
-	})
+	}()
 
 	srv.SetFault(func(cmd, arg string) nntptest.Fault {
 		if cmd == "AUTHINFO" && ipLocked.Load() {
@@ -101,6 +113,14 @@ func TestWaitProviderBackoffWakesWhenIdleSocketReturns(t *testing.T) {
 		Retries:           0,
 	})
 
+	// Exercise the idle handoff with one BODY worker and no speculative readers.
+	f.live.policy.off = true
+	p := poolFor(t, f, "primary")
+	p.brk.mu.Lock()
+	now := time.Now()
+	p.brk.now = func() time.Time { return now }
+	p.brk.mu.Unlock()
+
 	firstDone := make(chan error, 1)
 	go func() {
 		_, err := f.Body(context.Background(), "hold@test", nil, core.PriorityLive)
@@ -110,33 +130,48 @@ func TestWaitProviderBackoffWakesWhenIdleSocketReturns(t *testing.T) {
 
 	// Lock out any new dial while the first connection is still active.
 	ipLocked.Store(true)
-	_, err := f.Body(context.Background(), "wait@test", nil, core.PriorityLive)
+	_, err := f.Stat(context.Background(), "wait@test")
 	if !errors.Is(err, ErrProviderBackoff) {
-		t.Fatalf("second Body while new dials are IP-locked = %v, want ErrProviderBackoff", err)
+		t.Fatalf("STAT while new dials are IP-locked = %v, want ErrProviderBackoff", err)
 	}
 	if !f.HasServingProvider() {
 		t.Fatal("HasServingProvider = false while pool still has an established socket")
 	}
 
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	waitCtx := &waitStartedContext{Context: ctx, started: make(chan struct{})}
 	waitRes := make(chan error, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		ok, werr := f.WaitProviderBackoff(ctx, "wait@test", err)
-		if werr != nil {
-			waitRes <- werr
-			return
+		ok, err := f.WaitProviderBackoff(waitCtx, "wait@test", err)
+		if err == nil && !ok {
+			err = errors.New("WaitProviderBackoff returned ok=false")
 		}
-		if !ok {
-			waitRes <- errors.New("WaitProviderBackoff returned ok=false")
-			return
-		}
-		waitRes <- nil
+		waitRes <- err
 	}()
+	select {
+	case <-waitCtx.started:
+	case err := <-waitRes:
+		t.Fatalf("WaitProviderBackoff returned with the socket busy: %v", err)
+	}
 
-	// Returning the active socket to idle wakes WaitProviderBackoff immediately
-	// without waiting for the 30s connect backoff timer.
+	// Stop the BODY worker after it records success but before it returns
+	// the socket. The same ordering can occur when a waiter runs on another
+	// core between those operations.
+	p.latMu.Lock()
+	p.brk.mu.Lock()
+	bodyRecorded := p.brk.changed
+	p.brk.mu.Unlock()
 	close(releaseBody)
+	<-bodyRecorded
+	ready, _, _, _, _, _ := p.backoffWait()
+	p.latMu.Unlock()
+	if ready {
+		t.Fatal("provider reported ready after BODY success while the socket was still busy")
+	}
+
+	// The idle notification must wake the waiter with the breaker clock
+	// still frozen inside connect backoff.
 	if err := <-firstDone; err != nil {
 		t.Fatalf("first Body: %v", err)
 	}
@@ -147,5 +182,8 @@ func TestWaitProviderBackoffWakesWhenIdleSocketReturns(t *testing.T) {
 	got, err := f.Body(context.Background(), "wait@test", nil, core.PriorityLive)
 	if err != nil || !bytes.Equal(got, wantB) {
 		t.Fatalf("Body on returned idle socket = (%q, %v)", got, err)
+	}
+	if err := p.brk.allow(); !errors.Is(err, ErrProviderBackoff) {
+		t.Fatalf("new dials after reusing the idle socket = %v, want ErrProviderBackoff", err)
 	}
 }

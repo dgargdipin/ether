@@ -55,6 +55,10 @@ func (e *Engine) segment(ctx context.Context, r *release, pf *postedFile, i int,
 		}
 		return seg, nil
 	}
+	return e.repairFailedSegment(ctx, r, pf, i, prio, fo, err)
+}
+
+func (e *Engine) repairFailedSegment(ctx context.Context, r *release, pf *postedFile, i int, prio core.Priority, fo fetchOpts, err error) (*segData, error) {
 	if !repairErasure(err) || ctx.Err() != nil || r.repairParity(pf) {
 		return nil, err
 	}

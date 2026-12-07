@@ -60,7 +60,7 @@ func TestBuiltinIndexerSecretsRedactedAndPreserved(t *testing.T) {
 	// The exported helper restores placeholders for unsaved tests.
 	probe := builtinIndexer()
 	probe.SecretSettings = map[string]string{"password": admin.RedactedSecret, "passkey": "typed"}
-	probe = admin.UnredactIndexer(probe, store.Get())
+	probe = admin.UnredactIndexer(probe, store.Read())
 	if probe.SecretSettings["password"] != "site-password" || probe.SecretSettings["passkey"] != "typed" {
 		t.Fatalf("UnredactIndexer = %+v", probe.SecretSettings)
 	}

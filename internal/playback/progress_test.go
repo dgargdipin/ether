@@ -10,7 +10,7 @@ import (
 func TestSessionSnapshotReportsClientPlayheadNotSourceBytes(t *testing.T) {
 	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute)}, []string{"A"})
 	ps := h.prepare(owner, movieKey, "viewer")
-	h.m.lookup(ps.ID).bytes.Store(33_000)
+	h.m.lookup(ps.ID).mediaBytes.Store(33_000)
 	unknown, _ := h.m.Session(ps.ID)
 	data, err := json.Marshal(unknown)
 	if err != nil {

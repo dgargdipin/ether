@@ -14,6 +14,25 @@ type qualityTranscoder struct{ fakeMediaTranscoder }
 
 func (*qualityTranscoder) ProactiveFallbackAvailable() bool { return true }
 
+func TestAdaptiveVideoKeepsNegotiatedHEVCToneMap(t *testing.T) {
+	b := &Broker{deps: BrokerDeps{Transcoder: profileTranscoder{}}}
+	ps := &core.PlaySession{Info: core.MediaInfo{
+		Container: "mp4",
+		Streams: []core.StreamInfo{
+			{Type: "video", Codec: "hevc", Width: 3840, Height: 2160, DolbyVision: true, DolbyVisionProfile: 8},
+		},
+	}}
+	s := &brokerSession{
+		public: frontend.Session{Protocol: "vela"},
+		caps:   core.ClientCaps{VideoCodecs: []string{"h264", "hevc"}},
+		opts:   core.DecideOptions{AudioStream: -1, SubtitleStream: -1},
+	}
+	d := core.Decision{Kind: core.DecisionTranscode, VideoCodec: "hevc", ToneMap: true, MaxHeight: 1080}
+	if got := b.adaptiveVideoDecision(ps, s, d); got.VideoCodec != d.VideoCodec || !got.ToneMap || got.MaxHeight != d.MaxHeight {
+		t.Fatalf("adaptive playback replaced the negotiated HEVC tone map: %+v", got)
+	}
+}
+
 type toneMapQualityTranscoder struct {
 	qualityTranscoder
 	hevc  bool
@@ -308,4 +327,35 @@ func TestAdaptiveQualityVariantsRespectsToneMapCeiling(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestVelaKeepsLocalAndroidTVCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		protocol frontend.Protocol
+		platform string
+		remote   bool
+		maxKbps  int
+		copy     bool
+		want     bool
+	}{
+		{"local Android TV", "vela", "androidtv", false, 0, true, true},
+		{"remote Android TV", "vela", "androidtv", true, 0, true, false},
+		{"capped Android TV", "vela", "androidtv", false, 7000, true, false},
+		{"re-encoded Android TV", "vela", "androidtv", false, 0, false, false},
+		{"Android phone", "vela", "android", false, 0, true, false},
+		{"Apple TV", "vela", "tvos", false, 0, true, false},
+		{"Jellyfin Android TV", "jellyfin", "androidtv", false, 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &brokerSession{
+				public: frontend.Session{Protocol: tc.protocol, Device: core.Device{Platform: tc.platform}},
+				caps:   core.ClientCaps{HDR10: true, Remote: tc.remote},
+			}
+			d := core.Decision{VideoCopy: tc.copy}
+			if got := prefersVelaLocalCopy(s, d, tc.maxKbps); got != tc.want {
+				t.Fatalf("prefer copy = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

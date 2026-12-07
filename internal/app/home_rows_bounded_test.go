@@ -100,10 +100,10 @@ func TestHomeRowsBoundedAcrossRowGrowth(t *testing.T) {
 		}
 	}
 	seedCollections([]core.CollectionSpec{
-		{Name: "Home Movies 1", Enabled: true, MediaType: "movie", Sources: []core.CollectionSource{{Kind: "titles", Keys: movieKeys}}, BrowseInApps: true},
-		{Name: "Home Shows 1", Enabled: true, MediaType: "show", Sources: []core.CollectionSource{{Kind: "titles", Keys: showKeys}}, BrowseInApps: true},
-		{Name: "Home Mixed 1", Enabled: true, MediaType: "mixed", Sources: []core.CollectionSource{{Kind: "titles", Keys: mixedKeys}}, BrowseInApps: true},
-		{Name: "Home Movies 2", Enabled: true, MediaType: "movie", Sources: []core.CollectionSource{{Kind: "titles", Keys: movieKeys[20:]}}, BrowseInApps: true},
+		{Name: "Home Movies 1", MediaType: "movie", Sources: []core.CollectionSource{{Kind: "titles", Keys: movieKeys}}, BrowseInApps: true},
+		{Name: "Home Shows 1", MediaType: "show", Sources: []core.CollectionSource{{Kind: "titles", Keys: showKeys}}, BrowseInApps: true},
+		{Name: "Home Mixed 1", MediaType: "mixed", Sources: []core.CollectionSource{{Kind: "titles", Keys: mixedKeys}}, BrowseInApps: true},
+		{Name: "Home Movies 2", MediaType: "movie", Sources: []core.CollectionSource{{Kind: "titles", Keys: movieKeys[20:]}}, BrowseInApps: true},
 	})
 	for i := range users {
 		if err := a.personalize.Rebuild(ctx, &users[i]); err != nil {
@@ -185,8 +185,8 @@ func TestHomeRowsBoundedAcrossRowGrowth(t *testing.T) {
 			mt = "show"
 		}
 		extraSpecs = append(extraSpecs, core.CollectionSpec{
-			Name:    fmt.Sprintf("Home Extra %d", i+1),
-			Enabled: true, MediaType: mt,
+			Name:         fmt.Sprintf("Home Extra %d", i+1),
+			MediaType:    mt,
 			Sources:      []core.CollectionSource{{Kind: "titles", Keys: keys}},
 			BrowseInApps: true,
 		})

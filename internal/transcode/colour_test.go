@@ -185,6 +185,29 @@ func TestProbeFeaturesDegradesWhenFiltersUnreadable(t *testing.T) {
 	}
 }
 
+func TestProbeFeaturesDetectsInputThreadQueue(t *testing.T) {
+	for _, supported := range []bool{true, false} {
+		fr := newFakeRunner()
+		fr.runFunc = func(_ context.Context, cmd Command) error {
+			if !hasArg(cmd.Args, "-thread_queue_size") {
+				return errUnhandled
+			}
+			if supported {
+				return nil
+			}
+			return errors.New("thread_queue_size is only an output option")
+		}
+		f, err := probeFeatures(t.Context(), fr, "ffmpeg", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := Manager{feat: f}
+		if got := hasArg(m.appendContinuousInputQueue(nil, "8"), "-thread_queue_size"); got != supported {
+			t.Fatalf("input queue present = %v, want %v", got, supported)
+		}
+	}
+}
+
 func TestProbeFeaturesRetriesFilterRead(t *testing.T) {
 	fr := newFakeRunner()
 	attempts := 0

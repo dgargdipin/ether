@@ -65,6 +65,12 @@ func refreshStatistics(ctx context.Context, db *sql.DB, startup bool) ([]string,
 	if err != nil || len(stale) == 0 {
 		return nil, err
 	}
+	if startup {
+		stale, err = missingStatistics(ctx, conn, stale)
+		if err != nil || len(stale) == 0 {
+			return nil, err
+		}
+	}
 	started := time.Now()
 	var analysed []string
 	var ran int
@@ -271,6 +277,31 @@ func staleTables(ctx context.Context, conn *sql.Conn) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// missingStatistics keeps startup analysis limited to indexes with no
+// statistics. Existing estimates remain usable until the scheduled refresh.
+func missingStatistics(ctx context.Context, conn *sql.Conn, tables []string) ([]string, error) {
+	var stat1 int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE name='sqlite_stat1'`).Scan(&stat1); err != nil || stat1 == 0 {
+		return tables, err
+	}
+	missing := tables[:0]
+	for _, table := range tables {
+		var needed bool
+		err := conn.QueryRowContext(ctx, `SELECT
+			NOT EXISTS (SELECT 1 FROM sqlite_stat1 WHERE tbl=?) OR
+			EXISTS (SELECT 1 FROM pragma_index_list(?) i WHERE
+				NOT EXISTS (SELECT 1 FROM sqlite_stat1 s WHERE s.tbl=? AND
+					(s.idx=i.name OR (i.origin='pk' AND s.idx=s.tbl))))`, table, table, table).Scan(&needed)
+		if err != nil {
+			return nil, err
+		}
+		if needed {
+			missing = append(missing, table)
+		}
+	}
+	return missing, nil
 }
 
 // optimizeTarget parses one line of PRAGMA optimize's debugging output,

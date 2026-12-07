@@ -21,15 +21,19 @@ func TestVAAPIToneAdmission(t *testing.T) {
 		{"cold", 0, 0, false, 0, 0, "cpu"},
 		{"faster CPU", 5.8, 1.38, false, 0, 0, "cpu"},
 		{"busy CPU with GPU headroom", 3, 1.6, true, 0, 0, "gpu"},
-		{"busy CPU with marginal GPU", 3, 1.38, true, 0, 0, "cpu"},
+		{"busy CPU with real-time GPU", 3, 1.05, true, 0, 0, "gpu"},
+		{"HD 530 at 1080p stays on CPU", 40.91 / 30, 27.34 / 30, false, 0, 0, "cpu"},
+		{"HD 530 GPU misses real time under CPU saturation", 40.91 / 30, 27.34 / 30, true, 0, 0, "cpu"},
+		{"slower GPU stays off even if the contention estimate favors it", 1.9, 1.8, false, 0, 1, "cpu"},
+		{"slower GPU stays off when CPU misses headroom but is not saturated", 1.83, 1.8, false, 0, 1, "unavailable"},
 		{"faster GPU", 1.3, 1.4, false, 0, 0, "gpu"},
 		{"GPU contention prefers CPU with spare CPU throughput", 3, 1.79, false, 0, 1, "cpu"},
 		{"second 4K conversion fits on GPU", 1.46, 1.81, false, 0, 1, "gpu"},
 		{"third 4K conversion exhausts shared bandwidth", 1.46, 1.81, false, 0, 2, "unavailable"},
-		{"third 720p conversion can offload", 4.07, 3.48, true, 2, 0, "gpu"},
-		{"GPU contention exhausts headroom", 1.1, 1.5, true, 0, 1, "unavailable"},
+		{"third CPU tone map can offload despite low host-wide CPU load", 4.07, 3.48, false, 2, 0, "gpu"},
+		{"GPU contention pushes offload below real time", 1.1, 1.5, true, 0, 2, "unavailable"},
 		{"only GPU meets floor", 1.1, 1.3, false, 0, 0, "gpu"},
-		{"neither meets floor", 1.1, 1.15, true, 0, 0, "unavailable"},
+		{"neither meets admission floor at idle", 1.1, 1.15, false, 0, 0, "unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result := vaapiSpeedResult{cpu: tc.cpu, gpu: tc.gpu, method: vaapiToneVulkanVPP}
@@ -99,11 +103,21 @@ func TestManagerDecideStepsDownSlowVAAPIToneMap(t *testing.T) {
 		output:       1080,
 	}
 
-	t.Run("cold cache leaves 4K decision untouched", func(t *testing.T) {
+	t.Run("cold cache steps 4K down through unproven 1080p", func(t *testing.T) {
 		m := newMgr(nil, false)
 		d := m.Decide(hdrInfo(3840, 2160), sdrCaps, opts)
-		if !d.ToneMap || d.MaxHeight != 2160 {
-			t.Fatalf("got ToneMap=%v MaxHeight=%d, want true 2160", d.ToneMap, d.MaxHeight)
+		if !d.ToneMap || d.MaxHeight != 720 {
+			t.Fatalf("got ToneMap=%v MaxHeight=%d, want true 720", d.ToneMap, d.MaxHeight)
+		}
+	})
+
+	t.Run("cold HEVC route keeps the negotiated codec at a lower resolution", func(t *testing.T) {
+		m := newMgr(nil, false)
+		caps := sdrCaps
+		caps.VideoCodecs = []string{"h264", "hevc"}
+		d := m.Decide(hdrInfo(3840, 2160), caps, opts)
+		if !d.ToneMap || d.MaxHeight != 720 || d.VideoCodec != "hevc" {
+			t.Fatalf("want 720p HEVC SDR, got %+v", d)
 		}
 	})
 
@@ -192,13 +206,14 @@ func TestManagerDecideStepsDownSlowVAAPIToneMap(t *testing.T) {
 		}
 	})
 
-	t.Run("disabled Vulkan measurement does not cap CPU fallback", func(t *testing.T) {
+	t.Run("disabled Vulkan measurement still requires a proven CPU route", func(t *testing.T) {
 		m := newMgr(map[vaapiSpeedKey]vaapiSpeedResult{
-			key2160: {method: vaapiToneVulkanVPP, cpu: 0.69, gpu: 0.59},
+			key2160: {method: vaapiToneVulkanVPP, cpu: 0.69, gpu: 1.8},
+			key1080: {method: vaapiToneVulkanVPP, cpu: 1.5, gpu: 1.8},
 		}, true)
 		d := m.Decide(hdrInfo(3840, 2160), sdrCaps, opts)
-		if !d.ToneMap || d.MaxHeight != 2160 {
-			t.Fatalf("got ToneMap=%v MaxHeight=%d, want true 2160", d.ToneMap, d.MaxHeight)
+		if !d.ToneMap || d.MaxHeight != 1080 {
+			t.Fatalf("got ToneMap=%v MaxHeight=%d, want true 1080", d.ToneMap, d.MaxHeight)
 		}
 	})
 }
@@ -324,6 +339,27 @@ func TestManagerAdmitDecisionVAAPIToneMap(t *testing.T) {
 
 		if err := m.AdmitDecision(info, toneDec(720)); !errors.Is(err, core.ErrStreamLimit) {
 			t.Fatalf("contended AdmitDecision = %v, want core.ErrStreamLimit", err)
+		}
+	})
+
+	t.Run("replacement preflight discounts only its own retiring encoder", func(t *testing.T) {
+		m := newMgr(map[vaapiSpeedKey]vaapiSpeedResult{
+			key720: {method: vaapiToneOpenCL, cpu: 1.05, gpu: 1.45},
+		})
+		spec := runSpec{Info: info, Decision: toneDec(720), Accel: m.hw, Features: m.feat}
+		release := m.admitVAAPITone(&spec, "outgoing")
+		if release == nil {
+			t.Fatal("could not admit the outgoing encoder on an idle host")
+		}
+		defer release(nil)
+		if err := m.AdmitDecision(info, toneDec(720)); !errors.Is(err, ErrVAAPIToneCapacity) {
+			t.Fatalf("unrelated admission = %v, want tone-map capacity refusal", err)
+		}
+		if err := m.AdmitReplacementDecision(info, toneDec(720), "other-session"); !errors.Is(err, ErrVAAPIToneCapacity) {
+			t.Fatalf("different session replacement = %v, want tone-map capacity refusal", err)
+		}
+		if err := m.AdmitReplacementDecision(info, toneDec(720), "outgoing"); err != nil {
+			t.Fatalf("same session replacement = %v", err)
 		}
 	})
 }

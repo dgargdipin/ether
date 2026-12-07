@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/blobcache"
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
@@ -21,6 +23,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/plugins/frontendadapter"
 )
 
 // Owner console API for Libraries (spec §11, slice H). Mounted as the
@@ -126,13 +129,35 @@ func kindDTOs(items []core.KindItem) []kindItemDTO {
 	return out
 }
 
+type libraryAdapterApp struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	Visible bool   `json:"visible"`
+}
+
+func libraryAdapterApps(cfg *config.Config, rec plugins.Record, lib core.Library) []libraryAdapterApp {
+	if lib.Source != core.LibraryPlugin || lib.PluginID != rec.ID {
+		return nil
+	}
+	var apps []libraryAdapterApp
+	for _, meta := range enabledAdapterMetas(rec) {
+		id := string(frontendadapter.AdapterID(rec.ID, meta.Key))
+		if cfg.Frontends[id].Enabled && slices.Contains(meta.Libraries, lib.KindKey) {
+			apps = append(apps, libraryAdapterApp{ID: id, Label: strings.TrimSpace(meta.Label), Visible: lib.PresentOverrides.AdapterEnabled(id)})
+		}
+	}
+	return apps
+}
+
 type libraryDTO struct {
 	core.Library
+	AdapterApps       []libraryAdapterApp         `json:"adapterApps,omitempty"`
 	EffectiveTabs     []core.LibraryTab           `json:"effectiveTabs,omitempty"`
 	Presentations     *core.ResolvedPresentations `json:"presentations,omitempty"`
 	NoVisibleTitles   bool                        `json:"noVisibleTitles,omitempty"`
 	VisibilityPending bool                        `json:"visibilityPending,omitempty"`
 	ItemCount         *int                        `json:"itemCount,omitempty"`
+	ContainerCount    *int                        `json:"containerCount,omitempty"`
 	StoredItems       *int                        `json:"storedItems,omitempty"`
 	PluginItems       *int                        `json:"pluginItems,omitempty"`
 	MaxPluginItems    *int                        `json:"maxPluginItems,omitempty"`
@@ -184,6 +209,67 @@ func (c *librariesConsole) resolveLibraryPresentations(ctx context.Context, lib 
 }
 
 func (c *librariesConsole) decorate(ctx context.Context, lib core.Library) libraryDTO {
+	return c.decorateLocalized(ctx, lib, "en")
+}
+
+func localizedConsoleKind(decl plugins.MediaKindMeta, resolve func(string) (string, bool)) plugins.MediaKindMeta {
+	label := func(value, fallback string) string {
+		value = strings.TrimSpace(value)
+		if key, ref := strings.CutPrefix(value, "$t:"); ref {
+			value = ""
+			if resolve != nil {
+				if text, found := resolve(key); found && !strings.HasPrefix(strings.TrimSpace(text), "$t:") {
+					value = strings.TrimSpace(text)
+				}
+			}
+		}
+		if value == "" {
+			return fallback
+		}
+		return value
+	}
+
+	decl.Fields = slices.Clone(decl.Fields)
+	for i := range decl.Fields {
+		decl.Fields[i].Label = label(decl.Fields[i].Label, "")
+	}
+	decl.Levels = slices.Clone(decl.Levels)
+	for i := range decl.Levels {
+		decl.Levels[i].Label = label(decl.Levels[i].Label, "")
+		decl.Levels[i].LabelPlural = label(decl.Levels[i].LabelPlural, "")
+	}
+	return decl
+}
+
+// kindLibraryCounts separates titles from the hierarchy that groups them.
+func kindLibraryCounts(decl plugins.MediaKindMeta, tally map[string]int, stored int) (int, *int) {
+	if len(decl.Levels) == 0 {
+		return stored, nil
+	}
+	root := decl.Levels[0]
+	parents := make(map[string]bool)
+	for _, level := range decl.Levels {
+		if parent := decl.LevelParent(level.Key); parent != "" {
+			parents[parent] = true
+		}
+	}
+	if !parents[root.Key] {
+		return tally[root.Key], nil
+	}
+	hasLaunchable := slices.ContainsFunc(decl.Levels, func(level plugins.KindLevel) bool {
+		return level.Launchable
+	})
+	count := 0
+	for _, level := range decl.Levels {
+		if level.Launchable || !hasLaunchable && !level.Members && !parents[level.Key] {
+			count += tally[level.Key]
+		}
+	}
+	containers := tally[root.Key]
+	return count, &containers
+}
+
+func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Library, locale string) libraryDTO {
 	// A hide fallback with no Show rule cannot admit a title. Report it
 	// immediately, including while catalogue writes invalidate count caches.
 	emptyByPolicy := lib.RulesBroken || (lib.VisibilityDefault == "hide" &&
@@ -207,11 +293,10 @@ func (c *librariesConsole) decorate(ctx context.Context, lib core.Library) libra
 				decl := rec.Decl
 				decl.Label = c.catalogueLabel(ctx, lib.PluginID, decl.Label, lib.Name)
 				decl.Library.Name = c.catalogueLabel(ctx, lib.PluginID, decl.Library.Name, lib.Name)
-				decl.Fields = slices.Clone(decl.Fields)
-				for i, field := range decl.Fields {
-					if slices.Contains(decl.Browse.Sorts, "field:"+field.Key) {
-						decl.Fields[i].Label = c.catalogueLabel(ctx, lib.PluginID, field.Label, field.Key)
-					}
+				if c.app.pluginsRT != nil {
+					decl = localizedConsoleKind(decl, c.app.pluginsRT.mgr.ResolveTextFunc(ctx, lib.PluginID, locale))
+				} else {
+					decl = localizedConsoleKind(decl, nil)
 				}
 				dto.Kind = &decl
 				if tally, err := items.LibraryTally(ctx, lib.ID); err == nil {
@@ -220,11 +305,8 @@ func (c *librariesConsole) decorate(ctx context.Context, lib core.Library) libra
 						stored += v
 					}
 					dto.StoredItems = &stored
-					n := stored
-					if len(decl.Levels) > 0 {
-						n = tally[decl.Levels[0].Key]
-					}
-					dto.ItemCount = &n
+					n, containers := kindLibraryCounts(decl, tally, stored)
+					dto.ItemCount, dto.ContainerCount = &n, containers
 					switch {
 					case n == 0 || emptyByPolicy:
 						dto.NoVisibleTitles = true
@@ -244,6 +326,7 @@ func (c *librariesConsole) decorate(ctx context.Context, lib core.Library) libra
 		if c.app.pluginsRT != nil && c.app.pluginsRT.mgr != nil {
 			if rec, err := c.app.pluginsRT.mgr.Get(ctx, lib.PluginID); err == nil {
 				dto.PluginName = rec.Name
+				dto.AdapterApps = libraryAdapterApps(c.app.cfg.Get(), rec, lib)
 				dto.Logo = c.app.pluginsRT.mgr.CatalogueIconURL(ctx, rec, lib.KindKey)
 			}
 		}
@@ -357,6 +440,9 @@ func (a *App) libraryRecommendationMembers(ctx context.Context, id core.LibraryI
 	if lib.Source != core.LibraryBuiltin && lib.Source != core.LibraryCatalog && lib.Source != core.LibraryCollection {
 		return nil, 0, false, nil
 	}
+	if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
+		return map[core.RatingKey]bool{}, lib.UpdatedAt.UnixNano(), true, nil
+	}
 	if core.IsBuiltinLibrary(lib.ID) && !core.HasLibraryScopedRules(lib.Rules) {
 		return nil, 0, false, nil
 	}
@@ -428,8 +514,59 @@ func (c *librariesConsole) library(w http.ResponseWriter, r *http.Request) (core
 	return lib, true
 }
 
+// childLibraryChoices tests the same stored rating and membership filters used
+// for browsing. An unavailable library stays unselected until the owner checks it.
+func (c *librariesConsole) childLibraryChoices(w http.ResponseWriter, r *http.Request) {
+	rating := strings.TrimSpace(r.URL.Query().Get("rating"))
+	if rating != "" && contentrating.EnforceLevelOf(rating) == contentrating.Unrated {
+		libError(w, http.StatusBadRequest, "Invalid rating limit")
+		return
+	}
+	ctx := core.WithLocalResponse(r.Context())
+	libs, err := c.app.libraries.List(ctx)
+	if err != nil {
+		libError(w, http.StatusInternalServerError, "Could not list libraries")
+		return
+	}
+	choices := make(map[core.LibraryID]string, len(libs))
+	for _, lib := range libs {
+		status := "above"
+		fits, err := c.libraryHasTitleWithinRating(ctx, lib, rating)
+		switch {
+		case err != nil:
+			status = "unknown"
+		case fits:
+			status = "fits"
+		}
+		choices[lib.ID] = status
+	}
+	libJSON(w, http.StatusOK, choices)
+}
+
+func (c *librariesConsole) libraryHasTitleWithinRating(ctx context.Context, lib core.Library, rating string) (bool, error) {
+	if lib.Source == core.LibraryPlugin {
+		items, _, err := c.services()
+		if err != nil {
+			return false, err
+		}
+		policy, err := items.LibraryPolicy(ctx, lib)
+		if err != nil {
+			return false, err
+		}
+		page, err := items.Browse(ctx, pluginitems.BrowseQuery{
+			LibraryID: lib.ID, Policy: policy, AnyLevel: true, MaxContentRating: rating, Limit: 1, NoTotal: true,
+		})
+		return len(page.Items) > 0, err
+	}
+	page, err := c.browseTitles(ctx, lib, core.Filter{MaxContentRating: rating}, core.BrowseQuery{
+		Sort: core.SortKey, Limit: 1, NoTotal: true, CursorPage: true,
+	})
+	return len(page.Items) > 0, err
+}
+
 func (c *librariesConsole) handler() http.Handler {
 	mux := &route.Mux{}
+	mux.HandleFunc("GET /child-setup", c.childLibraryChoices)
 	mux.HandleFunc("POST /list", func(w http.ResponseWriter, r *http.Request) {
 		libs, err := c.app.libraries.List(r.Context())
 		if err != nil {
@@ -579,7 +716,10 @@ func (c *librariesConsole) handler() http.Handler {
 		if !ok {
 			return
 		}
-		libJSON(w, http.StatusOK, c.decorate(r.Context(), lib))
+		// The console sends its selected language as a single language tag.
+		locale, _, _ := strings.Cut(r.Header.Get("Accept-Language"), ",")
+		locale, _, _ = strings.Cut(locale, ";")
+		libJSON(w, http.StatusOK, c.decorateLocalized(r.Context(), lib, strings.TrimSpace(locale)))
 	})
 	mux.HandleFunc("PATCH /{id}", func(w http.ResponseWriter, r *http.Request) {
 		lib, ok := c.library(w, r)
@@ -611,6 +751,20 @@ func (c *librariesConsole) handler() http.Handler {
 		}
 		ctx := r.Context()
 		svc := c.app.libraries
+		if body.PresentApps != nil && len(body.PresentApps.Adapters) > 0 {
+			var apps []libraryAdapterApp
+			if rt := c.app.pluginsRT; rt != nil && rt.mgr != nil {
+				if rec, err := rt.mgr.Get(ctx, lib.PluginID); err == nil {
+					apps = libraryAdapterApps(c.app.cfg.Get(), rec, lib)
+				}
+			}
+			for id := range body.PresentApps.Adapters {
+				if !slices.ContainsFunc(apps, func(app libraryAdapterApp) bool { return app.ID == id }) {
+					libError(w, http.StatusBadRequest, "Adapter is unavailable for this library")
+					return
+				}
+			}
+		}
 		sectionsChanged := false
 		if body.CollectionID != nil {
 			if err := svc.SetCollection(ctx, lib.ID, *body.CollectionID); err != nil {
@@ -852,12 +1006,16 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 				libError(w, 400, "Invalid filter")
 				return
 			}
-			policy, err = items.CompilePolicy(r.Context(), lib.ID, specs, p.Get("ruleFallback"))
+			policy, err = items.PreviewPolicy(r.Context(), lib, specs, p.Get("ruleFallback"))
 			if err != nil {
 				libError(w, 400, "Invalid filter")
 				return
 			}
 			hidden = mode == "hidden"
+		}
+		catalogueLoading, catalogueFailed := false, false
+		if p.Get("ruleVisibility") == "" && p.Get("cursor") == "" && c.app.pluginsRT != nil && c.app.pluginsRT.mgr != nil && lib.PluginID != "" {
+			catalogueLoading, catalogueFailed = c.app.pluginsRT.mgr.PrepareLibraryCatalogues(r.Context(), lib)
 		}
 		facets := parseFacets(r)
 		if q := strings.TrimSpace(p.Get("q")); q != "" {
@@ -873,6 +1031,7 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 			}
 			libJSON(w, http.StatusOK, map[string]any{
 				"items": kindDTOs(page.Items), "total": page.Total, "nextCursor": page.NextCursor,
+				"catalogueLoading": catalogueLoading, "catalogueFailed": catalogueFailed,
 			})
 			return
 		}
@@ -893,6 +1052,7 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 		}
 		out := map[string]any{
 			"items": kindDTOs(page.Items), "total": page.Total, "nextCursor": page.NextCursor,
+			"catalogueLoading": catalogueLoading, "catalogueFailed": catalogueFailed,
 		}
 		if p.Get("ruleVisibility") == "" && p.Get("parent") == "" && len(facets) > 0 && c.app.pluginsRT != nil && c.app.pluginsRT.kindCatalog != nil {
 			if c.app.pluginsRT.kindCatalog.MaybeExpand(r.Context(), lib, frontend.ItemQuery{Filter: core.Filter{Facets: facets}}) {

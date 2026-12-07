@@ -180,7 +180,6 @@ func TestSourceHistoryStalledStorageDoesNotBlockStop(t *testing.T) {
 	events := NewEventBus(nil, active)
 	defer events.Close()
 	history := &stalledSourceHistory{entered: make(chan struct{}), release: make(chan struct{})}
-	defer close(history.release)
 	playback := guardedHistoryPlayback{&fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 2}}
 	b, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy, Events: events, Playback: playback, Transcoder: fakeBrokerTranscoder{}, Progress: &fakeProgress{}, SourceHistory: history, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
 		return &core.Title{Key: k}, nil
@@ -188,7 +187,10 @@ func TestSourceHistoryStalledStorageDoesNotBlockStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer b.Close(ctx)
+	defer func() {
+		close(history.release)
+		b.Close(ctx)
+	}()
 	viewer, device := &core.Viewer{ID: 2}, core.Device{ID: "tv"}
 	plan, err := b.Plan(ctx, frontend.PlanRequest{Viewer: viewer, Device: device, Protocol: "silo", Item: core.MovieKey(1), Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true}}})
 	if err != nil {

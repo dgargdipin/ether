@@ -12,8 +12,8 @@ type LiveGuideExporter interface {
 }
 
 // GuideArtworkSigner binds a signer to an authenticated viewer. The caller
-// supplies only artwork already authorized by LiveGuideExporter for that
-// viewer. Serving a sealed URL still rechecks current artwork policy.
+// supplies only artwork from guide rows already authorized for that viewer.
+// Serving a sealed URL still rechecks current artwork policy.
 type GuideArtworkSigner interface {
 	PrepareGuideArtwork(context.Context, string, int64) (func(ImageGrantRequest) (string, error), error)
 }
