@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:d79cc148da7ffe5aa3e8d0779a9a94620f87fb4a0e09dccc1e2e5c5676f4b437",
+  "claims": [
+    {
+      "id": "claim_4806def3331b447a9c80381ae9a1a898",
+      "statement": "the ether command documents its run, spike, healthcheck, owner, service, cluster, plugin and version subcommands",
+      "evidence": [
+        {
+          "resource": "repo://cmd/ether/main.go#L1-L12",
+          "version": "repo-lines-v1:sha256:ddaad3d1ca1def92b94139613ae3a8c5065e0d8c03803249dc0678b4793a4676:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI0YTZhMjBjYzFiMmQyYmExMmRmODMxMGE3YzY0NDUwNjdjOWFjM2FiNzZlOWU1NWM2ODM2YjNhMDc4MGExOTkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRmMWQwMzZjYmJmM2RmNDZlMjA0NTA3MWUwODIyNDVlY2UyMDRjN2Y1M2VjZjBhNGUwMjJiZmY5YmIyMjhmNDciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImMyYzk0ZDZlYzk0NjYxYzY2NjU2OWZiZjMyYzExN2JkMWVlMDY1NTE0YmY1MjdiZjRjNzlmZTljNjdiNjhkZjYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_f218dfab905c403480b8c48d7cb24e5b",
+      "statement": "make build produces dist/ether, make test runs the race suite and make web builds the console",
+      "evidence": [
+        {
+          "resource": "repo://Makefile#L18-L25",
+          "version": "repo-lines-v1:sha256:d139fe9de92f06f8d9cc44c2249180c2fdfefd38fa48f6c3b778a4275944f9ce:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMzI2M2QwODEzZTI3MmY1NzYxN2M0Y2FhMGIwYzViNDlkOWQxNzcyZTNlNGRlMWJiNzEwOTAyMjNkNDNkOTIzYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOTA3MzU4ZmJhNTJiMGM3OWQzNmJmYjdhYTRhNDcwMTRmN2YzNGE2OTU0ZTJhYTM2ZDhiZGZhMTFiNjQyZWUyNCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYzY4MDZkMWU3YWQ5MjJiYTA3ZmE0ZjZmMjk1NTIyN2U3OTU4MDcyODRiYjliMGFmOTdjMTNkMmEzMmE3ZTk1NCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZTI4MTVjOGZlYjgyYmU2NjExMjI1M2VlN2ViNGFmZDIzNjc1MjQ2ZWJjN2U1MWJkOGM1NWQzM2JiMTZhNWIxZCJ9"
+        },
+        {
+          "resource": "repo://Makefile#L45-L49",
+          "version": "repo-lines-v1:sha256:63c1f95f564276194b2bec44f8487fab44b6e99a091d17e49d33f821fc65d76b:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZTNlMGEzMTA5ZTc0NjEyNjFmNjQxY2EyZjMxNGY2YTRhODY3ODMzMmMzZWEzOWUyNWQ2MDJjMWJmNmVmMTIyZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZDY4NzIzNTYyZDZlYzliY2NiOTZjNWJlMWI0MDhmMDhlNmQ5YzUxZDNiNzhhMmY2YTA3ZjgxZTZhNDc3ZWEwZCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNGYxN2JiMTY1ZWM3ZDZhNjRkOGQ1YzAzMWIxMTg5ZjdlYWMyNjY3MDgxOTBjOGQxMjE2MjNhZWE0N2I1YTEwNiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTcxM2EyYmRkNDZkOGQ5NGE3MjA3Y2U3YzhiZGU0NDNhMzUyMDkwMmI4ZDU4NGYxNjI2YTE1YjBkYzMxYmZjOSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_b26fbc1ffd3d4af89c3e97b600577930",
+      "statement": "app.Serve is the run entry point used by the executable",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/cluster_setup.go#L43-L45",
+          "version": "repo-lines-v1:sha256:790e60f558e2408774a3d68549d3e796c097067c6c4925ebe6753f5b844f9773:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYmQ5ZTc0OWI4MWI4MmNhNTIxODVhMDcwOWZiOTE3YjQ3MTAzNzFkZThjYzIxYjU1MzI0ZDk1YTZkNTk3NmVhYSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDEyY2EzNDVjY2Y3NWJmOWMwODA2YmNlNjk1YmU4ZGU4MDhiNzk5ODQyNTFhN2E1NGQyMDJjZjYxMDFkZDQ1MSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTM3ODg2OWI3OTI0ZTMxNmViMTI5ZDVkYzlkMWVmODAxN2Q3MDFhYmQ2ZGJlNWE2NDNhNjAwMDcwNmQxZThiNyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMmQ0ZDhkNDhiNDE4M2I3YmNiZDkwYjFkNjM3Nzk5NzVmNmNiNmRlOGVkZjczM2Q2YTdkMjMzZjVmMzg2OTdiZCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_33d9e48d38ed4ea3a812bfe39d926a81",
+      "statement": "every protocol adapter implements the frontend.Frontend contract",
+      "evidence": [
+        {
+          "resource": "repo://internal/frontend/frontend.go#L85-L88",
+          "version": "repo-lines-v1:sha256:0346fc8fc634a7af3fea9ca24970a83574049e4a7fa7bd0a9ef003503c76e96c:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiY2ViMzlhYzgyMGI5ZTI1YzkxN2M1ZjcyZDAwZGYwMzExOTBkYWI1NGVkYWViZmIzMTk1ZTIzZTBlMmY5OWM4ZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDEyY2EzNDVjY2Y3NWJmOWMwODA2YmNlNjk1YmU4ZGU4MDhiNzk5ODQyNTFhN2E1NGQyMDJjZjYxMDFkZDQ1MSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZmE0ZTAyODg2Y2I0MWIwOWIxMWQ5OTFmMWZkZjJhNjJmMzU4YWM0ODA2MjNmZTA2YzEwYjU4ZGFlMGFjMGM4YiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiOTMzNWE3MmRkMmE3ZTI2YzAyY2JiMzFmODFkODQ0N2QzOGI3MWYyODk4YTI5NmIwYmM5OTk2MjkwMGQ2ZTRiOSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_2d4871909e3348b59990a071cc2e2da6",
+      "statement": "the resolver selects a release and the session broker admits the play",
+      "evidence": [
+        {
+          "resource": "repo://internal/resolver/resolver.go#L1001-L1010",
+          "version": "repo-lines-v1:sha256:58d03d4ee0b2bd409830cbee4b6d995ec729381fe99fc6d4deed8125fab448b4:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdlMjNmNzdiY2M2ZjdmNDAwNzQxYWE5YTcyMThiYTNkNzE0ZTIwZjNiYTk4MzBkY2FkZjI3NzNjYzE1YzhhNzQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRiOGM0ZjJmNmI4ZjVhZTI2YmJkYzA1ODdlMTJmYjgxODA0YTA4NmRjZTdhMWMwMzkxYjdiY2YwMzkxMzM0NzYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgxZTdmOTk2MzJkNjQ0ODdkMmJlMzFlMjA2YTFiNDk3MDQ1MGExNGZmZmFjMjk3MzA0YTZkZmIxY2RjMWM4MmUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjlmNzFiZjQyYjAxODBlNWZhZDE4ZmJhYzNiNTU1OGFhOTJlYzJkZTczYjQxZTdhNWEyYzJjM2NmMjUyZWE3ZTcifQ"
+        },
+        {
+          "resource": "repo://internal/sessions/broker.go#L590-L600",
+          "version": "repo-lines-v1:sha256:6528546f1c0bf1cce852930bb60bc8c92bbeb8c68851196006070850b2db2f25:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAwNWI1Y2Y0MmMwN2M1NDVjMmI2ZWUxNDVmZmY0OTljNjU4NzM1YWFhYzRhYmQzYTBjNGRjNWU4NzJhYjBhYzYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZlMWI0OWRjNzJmNjMyNjNkYzRmODFkZDIxZGYzZWRiZmU2NWU5NjVlN2FmMjhjNDM4OGFmMjc0NThlZTYwY2YiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkyYjY2NTA2NDg2MGZjZjg2ODQ3ZjUyMGQ1YTE3NzM4ZGQ3YzEyODczMDRjMWVmOGZhOWJmYjZmNDc0YTRiNjYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE4NTg1MTBhODhkYjY5OTA1MjdiNThmZWY3Zjc5MmJlODQ3ZGNjNDA3YTA2OGIzMmQ3NzY4ODQ1M2NlOGE4MWQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_eeb95ae9815c47ec88baaa248e8fa893",
+      "statement": "the default data directory holds config, database and cache",
+      "evidence": [
+        {
+          "resource": "repo://internal/config/config.go#L1256-L1260",
+          "version": "repo-lines-v1:sha256:2b5323be623e39656781ba00b9e905b4a51d324a68e5bddc1f201f97578f0f32:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiN2U4MzNmZTY4ZjI3ZDRlZDQ2NzhhMjU3MTY5NTg2YWY4ZDMxNmZiMzdmMzg3OWVlOWM2ODk5MjQ1ODFiODZmMiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZjFjNjZhZWJiMTZlNjdiNzExNTkwMWM4MWFhNmE1MTdhZGQ3YzJiNmFiM2QyYTdlYmE5MjhhY2NkNDE2ZmJjZSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiN2E1YWU2Njk0NGMyZTg2YzZiYTE0MDQ2ODk4NDRlMzU2YjExYTA4NTBmNzYyMjJmMWIxNmE4ZjUwMTljMTcwYiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMjYwNDcxMDQyOGIxNWEyZjlmNDNkNGQ1MmM1YmM2YzBkNWM3OWIwZGVjYmY4MDdkZDMwMTIyZGYzY2RmMGNmNSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_49e93ef3190f4f10b401216a6d159a2f",
+      "statement": "the container uses /config and /cache volumes and serves the console on port 32400",
+      "evidence": [
+        {
+          "resource": "repo://Dockerfile#L122-L138",
+          "version": "repo-lines-v1:sha256:6285b1c48ed572338baac8f49f0acba7c90e1dfdb87a8d53cf9f69a292d66959:eyJzZWxlY3RlZExpbmVDb3VudCI6MTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZlMThjMTJhZWMwNjRjZjhhYmU5YTJiMGEwY2Y0ZDhjMmNhN2Y5NzBiODk3OTYxN2EzODdhZTgyZTUyYjljZTIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdiNGEzNzA4NTg4M2RjMDI5MWI1ODQ3MTQxYmFkMTY5ZmE3ZmE1YmVmZDNhOGIwNjFjODZlMDAzOGEwOTMxZDkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImRlMzg3Y2EyODJkNmViYjkzM2Y4NmMwNzM2NzE2OWQyYjM1YjFhMWFkNTcwYjI4Yzc2NWFmOTQwZjA2NzFkYWEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_4faa5b86221e40c2bd960061e3bb9f71",
+      "statement": "a docker-compose example is provided for the container deployment",
+      "evidence": [
+        {
+          "resource": "repo://docker-compose.example.yml#L1-L20",
+          "version": "repo-lines-v1:sha256:50352864584f61a3660a59bbebc28bf48e6148737d7cfa2004a989d40276ba89:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZiMDM1ZTQ2NWI2ZWE4ZTRjMWY0M2NlNzU4NGNjYzUwYjI1OTFlNDk1MTBlNDY3YmQyYzlhODUxNjY4NzJiNjEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRhMGQwZmEzOGQ2NWI0ZDhjZWJlNDlmZWNkZDZjNmFjYWIzYzU2ZmY5MGJhZTMyMDUwYzI2ZWY4MDBlM2YwZTkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImY1ZDdjOTQzY2Y5NDc2ZGQ2YTIyZjE3MWNkZDFhMDg4YmFkZDA5MzE2MzMzMmFhZjQ2NTkxYjZiYTNkMmQ0NjIifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-07T08:17:41.304Z"
+  }
+}

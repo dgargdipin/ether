@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:1d29b690679f76c54a3ba8b1ace6462dcf1d4fb853d90db076f91a72ef1a1436",
+  "claims": [
+    {
+      "id": "claim_e288ae5b1f9040b39135102a7b56b2ac",
+      "statement": "the run command delegates to app.Serve with Options",
+      "evidence": [
+        {
+          "resource": "repo://cmd/ether/main.go#L90-L105",
+          "version": "repo-lines-v1:sha256:8f6026ac363d282ad6df7669c4a35739b0e2ead6bd25339a2252ddf5222a6d74:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM5MjM5MWM3MzkxNTc3N2EyM2JhYzUxYzAwMzcyN2U1NjZmMWM2NDRlNGE2MjI3NTNjYWQ4ZTg5OGIyM2Q3NGEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE3NWRmNTJhNGE1OTE3NDJlOGM0ODQxYzU2MjdhMDA3M2NjOTNiM2VlOWM0MTE2NzYzYzYzNzliZTg3ZjUzMjIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImIwMzVmYTQ4MTliMzgzZWU1YzdlODMyMTRiYjIwMjhlMTc1ZmI0ODZmODIyOTUyYmVhOTlkYzU3ZjYzZTBhZjciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUxZWNlYTJmN2QxNDg5MTY1ZWE2MTQ2ZWE5OGIzMWYxMWQ0YWYyMDMxNWY2MTY2ZDQxY2E3NjgxMzlkMTIwYTMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_f8251eb6c40b4d07a89eceb7d2113301",
+      "statement": "app.Serve wraps app construction in a supervisor",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/cluster_setup.go#L43-L45",
+          "version": "repo-lines-v1:sha256:790e60f558e2408774a3d68549d3e796c097067c6c4925ebe6753f5b844f9773:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYmQ5ZTc0OWI4MWI4MmNhNTIxODVhMDcwOWZiOTE3YjQ3MTAzNzFkZThjYzIxYjU1MzI0ZDk1YTZkNTk3NmVhYSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDEyY2EzNDVjY2Y3NWJmOWMwODA2YmNlNjk1YmU4ZGU4MDhiNzk5ODQyNTFhN2E1NGQyMDJjZjYxMDFkZDQ1MSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTM3ODg2OWI3OTI0ZTMxNmViMTI5ZDVkYzlkMWVmODAxN2Q3MDFhYmQ2ZGJlNWE2NDNhNjAwMDcwNmQxZThiNyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMmQ0ZDhkNDhiNDE4M2I3YmNiZDkwYjFkNjM3Nzk5NzVmNmNiNmRlOGVkZjczM2Q2YTdkMjMzZjVmMzg2OTdiZCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_07f186721ea14ed994f2202f1ce466e4",
+      "statement": "startup applies a memory soft limit, takes an instance lock, opens a front door and retries failed construction",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/cluster_setup.go#L52-L90",
+          "version": "repo-lines-v1:sha256:9c95a7de3dfbbd506be2766ba534a7b60e479146d6bbab097b63f74ac94391a9:eyJzZWxlY3RlZExpbmVDb3VudCI6MzksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIxZGQwMDIyZTBjNTEwYzEyMzAxNGZhNjgxMjhkMjgxN2U5YWUyYWY1YzRjYjUxMDk0NjE3NmM3ODc0NDFjZmEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM5MzM5OGY3ZmU3MDRmMTJlNzZmYmVhMGUwMTgzMTM2NzI0YjRiMjU4ZWQ4NDk4NGQ1NzQwODdkN2U5YzczZWYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImM3NTE3ZjMyOTE1NjEwZTllMTJiNTgxYjk2ZTc0MGQ2NTQ4ZmMwOTVjZDlkZDgxOTVkNzI5N2ExZjI4M2I1YTgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImIxMDZmNjM4YzQ1OGZiOWZlOTZiYzViMmM2Mjk1ZjBiYWJkMTU1MDQ5OTk0ZmUzMjYxNzkyZGEwYmJkZWQyZTEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_8252845630044dd18875a25c1198d0f5",
+      "statement": "app.New constructs the config store, database, services and background work",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/app.go#L419-L430",
+          "version": "repo-lines-v1:sha256:62a038ca0e39d77b4562470030c40c779d87c99f7c98955a0c7a69b5aa5575c4:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmZTgwNDFjMzdkMzgxZmVhZmIxMzgyMWYwMmM5MDZiZDU5MGU3MDU0ZjliMThiYjYxZWFmNDI0NTU1N2JjNTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFjMzExZjYzZTdmN2FhN2VlYTc2YWE1MjNkMGZiOWNkYjFkOWQ4YzNiMDRhODA4ZThlM2E2MzBkMTNiZjQ0NjkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjA3ZTcxYjhhMmRhYTUwNjM5Y2NmNTE2MzZkNTM5ZTBmY2QxZjBiMmE4OTVlOWRiNjgwZmYyMTQxNmIwMmIzNjEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImNlNTAzMzA3YzY5MGIxYjEzYjNhYTRlODQwODNhYTBjMjNmMzgwOWZiZWJmNmRmZmYzZTEwMDI4OGU1YWJlMDcifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_45626b33434f4d37ae9dfbe46fae60e1",
+      "statement": "App.Run branches by node role, starts the cluster and private listener, and closes the cluster last",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/app.go#L900-L930",
+          "version": "repo-lines-v1:sha256:69dae86484aaf4758db2bfe0e02e784e882320e8317e5d78d94ddc63afc68398:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBlMTU5ZWNjZDBkOTYzYmU5NWNjMDYzYzNiMTQ4NTQ1MGVjZmFlYjM3YjhkZWExMzE5NmRmZWE5MzJhYjJmOWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMzOTczZWQyM2E2ZDc3ODJkMjg1NWYzZTI1NzE0YzEzOTc2ODJhOTQ2MjM2NzJhZDUzNGJkNjgzZWNhMDBhZjgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjAzODBhZTM5NjhmZWI0OGQ1MjkwYmVkYzI4NDAwODlmOTkzNzYyMmYyYzU0MzJhMDlhY2FiNzYzNzhkOTU3MjQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM0MGExYTBlMjkwZmFlYmE1OWQ1NmM0YzVmMTU0Mjk0MGQwM2IxMTcwYzFhNDg4OGQxNGVlMTllNzg3NjVkNDIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_d640ffa429854bd89c1d379af5da7df8",
+      "statement": "App.Close tears down subsystems in reverse order",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/app.go#L1273-L1285",
+          "version": "repo-lines-v1:sha256:b1f99b5ac0d75be8b5fa557e725abf0b7f27f39eae26ccbb4e54662fb9766c71:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2NzQ1OGUyYzBhMDY5MjVlNjljYjY3MDBiYTUzZmMzYTNjNTZlYzM1Yzc0NzVmMGFhN2U3YmZhZDA2Y2VlODkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY0ZWZjNDk0MThkMjZkY2YxMjliMjJhNmFhMjExMDhjZWVjMzc2NzdhMzJkMDhlOWQ1ZmVlMzVkZGE2NmJiOWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImZjNmFmYzEwNGIzNTQyZWIyODVhNWVlYTEyNmJhYjM4M2Q3NTQ0MGFiZTZhZmU3MjAxNzk2MmVjOGEwODYxZjciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImExNjU1MzdiMjZiN2I0YTMxZjA5OTViZWIzMzEzOTBhODQ1MGI5N2NmOTQzMjBjMTczZDMzMjVkNTcyNjAxZGIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_b082bb9ac0e544e2bc8f9e2bd01aaa0f",
+      "statement": "appWork stops admission, cancels and waits before shutdown completes",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/background.go#L8-L25",
+          "version": "repo-lines-v1:sha256:0a025e731e33abb3c4ff1f483c6f9e6f72a36ca921b8d3c471973261fbcba14c:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdlMjkyZDFlNDg2MmRjZmQxYTUwZWIwNTJkNDI4OWM1NmVjNTNkOGM4OGMwMTA1Mjk0NTJiYTgzZjAyY2NhMTIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRmNTM4MTk3OTYzZDNlNTAwMGNlNzU3ZGQyZTJmYzliZDA1ZDlhM2RiZDQ5YmJjMzg5NTBhZjAwYTNlODJmY2EiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY2ZTI4MjdlZDBmYzEzYzhlMTU5NzdhODcwZDMyZmZmMGNjZWU3YmEyYTVlNmJkM2ZlMDBjYTU2MWQwN2E5NzMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijc1ZGI3ODZiMjgwZjgxMjIzNTkyMjAyYjc3NWE2NDU3ODllNTBjZTczNjQ2M2VhMDg0M2Q2NTQ0NTQ5MmRkNTMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_8ade2c2e571c43b9a237a320283907e5",
+      "statement": "the startup gate answers requests while starting and swaps in the real handler once ready",
+      "evidence": [
+        {
+          "resource": "repo://internal/startup/gate.go#L58-L70",
+          "version": "repo-lines-v1:sha256:fce491c2bb436bde57cb15e822008005a7936992c2b6f8fd3755da82b48cfe9c:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU3MjBkZDBjYzQ1MTczNGJjMGIxOGFhN2FkZTdlNTRlZjEwZTI4ZTEzMTEwYTI0MWYzMzMzYjcyNDEzOWYzYWYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU3MjQyNWQ1NmUzZTlmYThkY2M5NzA2OWU2MWI5OWVhNjA0MjQ5MWY0MTY0NjI3MjUwYjBjNTJkNDVlOTFjMDMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImIyYjdlYTNiZDUxN2RjOTU1OGFkNDU4NDg1YjRhMDI1MDk2NDkzNmE3MWFmM2IxNWY3NTRlMTZjNDU5MDY3ZWYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjZiNDUyZmQ1YjM0OTY5NTMyZjdiZDA3ZDU0YjZlYjE5YmY3ZjE5OGE3NjFiNDc2MjA4Njc0ZjA1ZGYwOTFjN2IifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_4c9576576cab4fbba4da3f9786135820",
+      "statement": "frontendListeners starts protocol instances according to their listener specs",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/frontend_listeners.go#L54-L60",
+          "version": "repo-lines-v1:sha256:cd473f126163801af448ff95bae2cbfbd703be08df4fa09e5257edd978af6b71:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzJiYmVjMjI2ZjNhNjgyYWZlNzc2M2M0NTZjNWFlNWMzNjdlNTFhZjMxNzU1Y2VmNjA0YTM1N2M1NjcxZWQyYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZTA2M2JjZGVhMjg3N2Q4Y2M1MzYyYjhiNWU3Zjc0MTdjNmRkNTg4OGJiNmNlMGNhNzRhY2QxNjNlNWRiNWNjMSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZmUwMDUxMTk1MTFmZjFlZDcyOGU3NjUxMjRmYjhmZTY4YjcwN2FmMWE4OWI3ZjVhYmNkNTQwODUzODZhZWViZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYTAyNTRjODRiNzUzZjgzMjZjZjVjNzViOTQ5OTA0ZmYxZDFhOWIwN2M3Y2QyMzBkMGM4ODQ4ZmY1Nzg0YjBhZSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_78405ab2147a4ec09f453e8d34fa10b2",
+      "statement": "deploymentRuntime carries the role-specific runtime for public/delivery and specialist nodes",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/private_runtime.go#L39-L52",
+          "version": "repo-lines-v1:sha256:16d89ea651e2a204ff14ee9a85d1aa436a38ec86b78fcb5f43004bdd4372fc94:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAzZWVjMTIwZTJjZjYyNTAzOTMzNzUzNzFiNDRhMGU2ZDFmNTU5YzI1NjAwYWU1YmFhNWM3ZDBkMmU5NDMzZGQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI3ZmQ2MjljOTI4ZGZiN2FlNGFmNTZlY2JjN2U3OTdkYmY3YjY2YzI5YmRiMWRkYmU0M2NmNzlmZDkyNmIyZmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImZiOWM3MjQ5ZTNjNzU0NzJlZGRiNTk2MTUwOWQzMjZmMTQ0ZGI3N2Y1YjJlMzBlNmEyYjMzZmJhZGVlMTUyZTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRjZmY2YjY4ODE5YWZlY2FiOGEzZjhhZDE3MWQ5MTJhYzJmMGM3NDJlOGExOTVlMGI5YjllZjFhMmYzOGI4NDUifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-07T08:34:31.692Z"
+  }
+}

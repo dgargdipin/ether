@@ -1,0 +1,150 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:b2f39e07be71721743ddaf0d1bdc7835f6dc99ddf3b165cd05342b0b18deb346",
+  "claims": [
+    {
+      "id": "claim_6ffaf6f26033479fbe45b60a728c559e",
+      "statement": "package admin serves the owner JSON API under /ether/api/ and the embedded React console under /ether/",
+      "evidence": [
+        {
+          "resource": "repo://internal/admin/admin.go#L1-L5",
+          "version": "repo-lines-v1:sha256:6e731ec89f03dd5367ba2a7937d45c68f43896b9d5a6384f6eded85c4ed29a0f:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYjk0ZWRkNDhmOTBmNzkwN2ZmODlhM2NmYjVhMTgwMDhjOTE5OGQ1ZmJhYWRiNzNmZDZjZDAxNmRkZjY4NWE1NSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNTkwN2UzMTUyNzJjNWQ5OGFiMWZlOTNlMzlkNjdiMGM4OWFkMDMwZGNkZjRlOTk2YjUxZjU0Y2ZlNzAzYTE5NyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjAsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYjVlZGM1YTViZTgyYjE1MjQwNTczNWFlYjBmNzdjNjIzY2YyZWUzNDc5YmM5ZGM1ZmU4OTExYjIwY2M3ZmNhZiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_7f89dc25f6ae4f659db558daa36aa5de",
+      "statement": "admin depends on internal/config, internal/core types and the interfaces in its Deps struct, with Config required and wired by internal/app",
+      "evidence": [
+        {
+          "resource": "repo://internal/admin/admin.go#L143-L150",
+          "version": "repo-lines-v1:sha256:5c1df8b86051b17e45479330914cb1fe2ee84164745b68ae5dd9e4b1028b4c3e:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZDljODRjZjhiYzZjN2M2ODVkZDRlM2YxZDAwMmU4MmUwZTUxYmIxOTAwMjg3NTZkZGVmOWVkZTM3YTY5OGU4MSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZTA4Yzc1ZDFjMmY0ZDk3ZmIwOTU2OWY5ZDk0M2I4YmViNzViNjI5NzEzMTk1ZTdmYTBjNTI5NmQ2NDNkZDk1ZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOGU3OWI4ZjA4M2VhYTdhNzNiNTNiZTI0MGE4YzAyZWM3YzFjNmZlMDhiZWFmMmM3MzFmOGJmZDg5ZDA1MmJjMCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZjlkZmNlNGZkZDg3NjhhZDMzNmU3ZmZmMjU3OTgyZDQxNWJkN2Q0MDZlZTIwMjQyZmJjY2Q2MGU4NjYxZmRmNCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_585836ea65ba4093b57c7e9eb4fedba0",
+      "statement": "Handler.Routes folds registered extension routes into the admin mux under /api/<name>",
+      "evidence": [
+        {
+          "resource": "repo://internal/admin/admin.go#L452-L466",
+          "version": "repo-lines-v1:sha256:a82ee554bdbc9515f06aee8e1cb017f91f462ebc78ca6337d7022e705e5202ce:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY3YjM4YTY0MDVlMmY0ZDlmZTNjODZjZjkzYWUxZmFiMmQ5YWI2ZDA0ZDdkY2FjYzI0Y2I3MzJkZTU4MTU4MjIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY3Y2RhODJkYTYwNjIzOGUwNWU2MjM5OTU2OWM1ZWUwMzk5MzQxOTY0OGFlNWQ0M2EyYmY4Y2Q2MzQ3ZjgyNjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjZlYzJhNDczNzEyZWNiOWYxN2E0ZDgwZTI2ODcwNjQ5MGJlNmJkZTU3YjZiYTdkODlhOWQ1NzljMzI0Y2YxMDAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImZhYTU0MDZlN2JiZGNjN2JkN2EyYWVkNDY1ZjViY2ZjNzQ0NjBjZDRjODY2MDk5OGEyMzk1NDc1ODUzYmUwNDMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_b5c258e3432541b395185f0b13614ad2",
+      "statement": "mutating admin requests require the X-Ether-Request: 1 header and a JSON content type, and POST /api/auth/session exchanges an owner X-Plex-Token for a console session",
+      "evidence": [
+        {
+          "resource": "repo://internal/admin/http.go#L145-L150",
+          "version": "repo-lines-v1:sha256:9351e99515dd0e24fbd95d37bf8dcb0cfe574efae32386c5535b55288a81b621:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYzQzYzlhNzliZGI3MDI5Y2EwN2IyOGFlYzU1NDZmMTBhZTBiMDI5ODg3MmVlMjMxYzAzOTZjZGQ5ZDQ3ZDBlYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYjIyZjI5ODQxOWY5YmFlOGQyNTgyYTM2NTkwNjBjNDYyMGU2NzZiOTJiYWZhZTFkYzdlMWNiYjc2NDdkOWVlNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZjA1NWY1YjBhZmViNWM1YWM4YjMzN2ZlOWJhOWY1Yjc0YzNiZjgxMGFiYTk4M2JiYTBmNTlkMmI0NGZkZTVlZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiODRlYWQ3YjkyYzA0ZDNlMWE2NWE4NGY3NjgyODAxNTFiMDk4ZjYyYzNkYzczOTczMDQ2MjEzZmU1MmE1ZDMwZCJ9"
+        },
+        {
+          "resource": "repo://internal/admin/signin.go#L145-L152",
+          "version": "repo-lines-v1:sha256:f9167756489b56fee5e61025ec2082e260bf4b7de9482b0083cabd83a7722ed4:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMjlmN2NjMGFhNDA3NmQ5YzE2YTQyZmYxYjIyZTk1ZjIxNmEwNDgxOWM0YThlZjUxMTZmMzgxMmFiYjEwOWY3MiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZGRlNjE4ZDJjOTRlMWFmZjY2NTU2OWUwYzM5ZWVhNWY1OTk0MjE0OWQ0MTExYzg4ZThmNGMxYWJiZDg5ZTVkMiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZDA4ZWJiMTIyNTI1ODRkNmU0NjJjMTk1ZjdjNGQ2ZjlkZTU2OWMyOWE1MTdiZTI1MzIwZTdjZjE0NWExYzUxOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZjliODM3NTljODkyOGY0MDVkN2UxMWU4OGNmMzMzODEzNWIxNzNkNjY5YzVhOWY3MjRlNTJmMmI5N2I4MTgxMiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_475d13f55649415fb5417abde7d62650",
+      "statement": "operator policy admission is enforced inside handlers via AdmitHTTP and policy comes from ETHER_POLICY_FILE and ETHER_POLICY_* environment variables",
+      "evidence": [
+        {
+          "resource": "repo://internal/operatorpolicy/http.go#L7-L14",
+          "version": "repo-lines-v1:sha256:810ac2fcdf63337c220a7b3f8a24f97af8ed3639fccfa92531a6e233e2b06698:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNGRmYTg2OGIwNWJhZjM1ZGExMzIxZGVhNjE1OTA3YzJjMzg4ZmI4OWMxZTI3ZGYyZWIzNGZkNGUwMTIxOGMwMyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNWM5ZmU2ZGZjNDNjM2RjNTBiMjllNWNkY2ZhMjIzOTRkMDllOGY1MGM0MzhmOTkyOTM3ODMwODY4NGY4OWZlNiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzVkOGM0OGVjYmUxOWUwN2RmODllNDE2YjQ3NjEwODAwNmIwZDNkMzRmMDQxN2M2ZDg0OGE0MTM2MmYyMzg3YyJ9"
+        },
+        {
+          "resource": "repo://internal/operatorpolicy/policy.go#L55-L60",
+          "version": "repo-lines-v1:sha256:2c44f2c441a02e15bc9ddeff609e3e152ee8fead3726a32fbb3c9dd43faf162c:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMWQyNDRjMGM0MzZlYjZkNzQwM2MxZDkyM2Y4NzhhN2I1MGQ5YTJhZWJlMjNkNDg0YTI3NDVkYWY3Mjk4MTI2ZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNGMxNTRjZGFlZjgyYmEzMzg2NmFmODNhMGZiNDYyNzcwOWZkZTBhZGY2YjM1ZWNlMTYzNTVmNDU3ZjU1ZWQ3NCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOTFhNzIxZDJkNWZlNWQ1YzUzYTZjNWU5ZDIyNzcwYmVkZTE5MWI1N2E2ZjAxMjRkMmZjODEzM2FlYzY3NGNkZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMDdhODg0MjZmYTEyZGI5ZTBmYTZmMjk5ODVkMDFhMDU1MDgxNmRkNjg4MDQ5ZGI4YTFhNTU2YThhNTY1ZmQzZiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_654aab5a33b6449a86508ec7b3010cef",
+      "statement": "a settings save builds a candidate from the current config, validates it, rejects environment-locked changes, and persists it via config.Store.Update",
+      "evidence": [
+        {
+          "resource": "repo://internal/admin/config.go#L70-L100",
+          "version": "repo-lines-v1:sha256:7f5efe185eac014a6ed7a3a09634552b5ac3e9318e56c2e84edddf07e696d1f0:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjczNjAzNzcxMmQyYjlhYjM2YWQ0NGU1ZDIzOThmZGQ1ZTM1Yzk0MzBlM2FjYjIyNThhNjA5MWM1NTYwMGUyZDciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU2ODA2ZjE1NWM1YWMxYWUyNzIyY2EwNmYyYWM5Y2FkY2I4ODFiOTEyM2NiNjI0YTNjMTA0NzViNDQ0OWRjMmUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUyNzEzMmJkNmYyZGZlYmRiYWMzYTAwNjM0NjY4MGYzYzlhNTBlNzVlYWFkOTE2NTQ3M2Q1MDhkMjhhYjZmOGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImExNzA5YzVmZjhkNDYzZmVlNjQ0M2I1ZmJlOGM4ZGQ1OGE2MzZhYTMxZTA5ZWI0YTFiN2YxYzgzMzQ3MWQ4ZTMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_aef61bceac70413da330cfdacb422c2a",
+      "statement": "config.Store.Update serializes writes, persists, swaps the in-memory config, bumps the generation and then invokes subscribers",
+      "evidence": [
+        {
+          "resource": "repo://internal/config/config.go#L1769-L1810",
+          "version": "repo-lines-v1:sha256:b151c4cdf8692482bd3febed88deb54bdb8b031ac1a2d2ea5b5489828e5422a1:eyJzZWxlY3RlZExpbmVDb3VudCI6NDIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRmYzg5NDFmMThmZjdlZjFmNDAzMjc5Y2Q3M2NhYjE2NmE1ZWUxYWIzMDZhNWY0OGVmNzMzMTVkMWM1NTBlZTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJmMWI0M2FiN2U2YTRiOTAwMjhiM2NhYjVmMTFhMWMwOWRiYjk1NGZjMjZmMGJkZGE2NTM0MmY5NjM5MThiM2EiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjEzMzkzZTMyMDA1Nzk1Y2U3ZjA3MzQ5ZDIxMTgxNTNjOTVjNjQ2NjUyYzYxMGUyYmQ1MzQwN2UzZjJhNGE2M2IiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijc1ZTk4ZTUyNzljMTE0NjMyNWRjMjQ5NzFjMGY2Zjc5Y2FmMjQxNzBmM2U4NjAzZWY5MjA1ZTlmNDQxZGY1MDkifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_d9a4048f27704f75a97ee04777e45235",
+      "statement": "environment-locked settings are computed per request and a write that changes a locked field is rejected",
+      "evidence": [
+        {
+          "resource": "repo://internal/admin/config.go#L57-L68",
+          "version": "repo-lines-v1:sha256:c8be46cb06b82048ffc8e95cf916b0c01c1792e1241b847022abe1bca5eff934:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBjNWE2OGNhOWRkMGQyMGU3ZTllNzliN2ExOGZkMjJmN2ZkMmE4MDI3NjgyMzE1YmZlNWZjODNhMGU4NDVmOGYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJiZThhNzFjNmIzMDhlYzM2NjE5ZDFhMTBlYTEwM2UyZWE0YTgzMzIyMTRhNmIzNGU3MGUyM2FjYTljNDAwNmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY2YTYzZTQ2N2Q1NjgwOTBiMmNmNjZlY2VkMTJkZWRmOWQ4NTZjMTBmOWM3ZmY4YzAxZTU0NDk0ODA3YjllYTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImFmYTliMDUwNzU0NzQzYjEyMmEzOTgyOGM0YTg2MTVkNzI3ZWExZWIzNjhiM2Y4YmFiMGMyMjUwNjQ0OGJmMWYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_de68ebc195704ce7a72bd5620170a294",
+      "statement": "stored secrets are replaced by the RedactedSecret placeholder on read, and echoing the placeholder back preserves the stored value",
+      "evidence": [
+        {
+          "resource": "repo://internal/admin/admin.go#L58-L58",
+          "version": "repo-lines-v1:sha256:c440c53d1eb2fe2d04aa9447425b441b93a8d10eecd2f10be5ab012b3fbd0570:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYzQ0MGM1M2QxZWIyZmUyZDA0YWE5NDQ3NDI1YjQ0MWI5M2E4ZDEwZWVjZDJmMTBiZTVhYjAxMmIzZmJkMDU3MCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYzQ0MGM1M2QxZWIyZmUyZDA0YWE5NDQ3NDI1YjQ0MWI5M2E4ZDEwZWVjZDJmMTBiZTVhYjAxMmIzZmJkMDU3MCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYjUwYzQ3NzZhZDIyMmY4YmZjM2JmNzkzOTcxMGYwMGI4N2IwMmRiMjk0YjUwMmExNzczMzI4ZTIzYTU5OTdmMyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiODllMjIzN2M5YzAxZWE3YjEyNWNkNWViZGI3NWJjODI1MTEwYTBiNGMzYzQ2M2U4NTQ5NmVmNTkxMmRlMjFmNSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_77638f226e2645bab605706f31489ece",
+      "statement": "go:embed all:dist embeds the console bundle and Vite writes it to ../internal/admin/dist",
+      "evidence": [
+        {
+          "resource": "repo://internal/admin/admin.go#L49-L51",
+          "version": "repo-lines-v1:sha256:db2b39acb0660dd618dda2f92a9d2474e518c2b179fc41063a39d7e617d13750:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMzhjZTgwOGEyMjZmZGY5YTI3YWEyMWNjZjZjOTM0ZTRjMDQzY2FiMGJhYjg4NGY3MmE1OGU4MjU1YTkzMzgyNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTk4ZTU2ZGQ5YjUyOTg3YmFhNTI1OWE5ZjE2ODI2ODhhYTRmYWVkODRlZTNkYWUxYTI4M2JkZDE3NjgzNGExZCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTRhMGU0YTViNTA5MmYyMGZkODlmOTQ0MjU3NTBhMThkNTlmNmU5Y2Q0MjJhNzFjMjg5MDBlYzk1MzBkMTRlYiJ9"
+        },
+        {
+          "resource": "repo://web/vite.config.ts#L29-L32",
+          "version": "repo-lines-v1:sha256:2df7aeda023ac5b63341fc428f36ba8f66e272fc0fd43b7a6fe215369308d6fc:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYzY1Njg5Y2NhMDE0MzcxYmUxM2Q5MzUzYTMzNTQyZjFjYjgwMTAxZjM0MmU2YTU5N2E5MmEwN2VkYTU4MzMwMCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMTk0YTQwZmJmZmI5OGI4ZGU5MzUzYTMwZjYzZTc1NDAwYzk2ODg5YWYyZmJjYWE4Njg1NDE3NTFiNjYzOWQ1NyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYzM3MzdmZmZmY2ZkMGIzNWM2ZDM1ZmZhYzgyODkwMWYxZTZmZmEyYzdiZGUyOTkzNGUyMjViZGE4NTA0ZmExNCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiN2EwZjk5YmEyNDk1ZWVhODFiNGU2NWIyYWM3ODRkY2M3MTllYjc0YTIxMTE5ZTI5ODYxMjY4M2FjYWRhZGUyNSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_7fbde725558941bd890695983265c833",
+      "statement": "a fresh checkout contains only internal/admin/dist/.gitkeep, so a plain go build embeds an unbuilt console and internal/admin/spa.go falls back to placeholder.html",
+      "evidence": [
+        {
+          "resource": "repo://internal/admin/dist/.gitkeep",
+          "version": "repo-file-v1:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "resource": "repo://internal/admin/spa.go#L84-L98",
+          "version": "repo-lines-v1:sha256:61e8fe23033027a8244ceaa773ed9d5da8e796b5212696ba4cd5909b86e25a1d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjczYTFlYjMzNTNjZjQ2ZGU4MjQyMjJhZjNlMjA5ZDMyMTc0NjMwZjliOGZhZGNmOTI1YTBlMDgyODg2NmQ2MWEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVmYTk1N2JjNTEzNGJiMTI2MmRjNzM0NTI5YWE4MjEzZTE1NjM1NDQ1NzlhMGJhZDkwZTMzZjJjOWNlZmZiNWYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQyMTAzZGE5Zjk3YTk4OTdiOTUzNmM5NWYzYWJhNzdjZjdkNDI5N2ExZGVjNzlkZTliNDU5ZjQ3OTAyYzA1NmQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjoxLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_0e936879432649c4b0dcef04ad428744",
+      "statement": "clustered config updates are retried by re-preparing the candidate against the latest stored config",
+      "evidence": [
+        {
+          "resource": "repo://internal/admin/config.go#L70-L72",
+          "version": "repo-lines-v1:sha256:dd85807aa9ee7de600d227bdce9a08ea6d61ef5af72f6e2bc725314f6a6452a7:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzM2MDM3NzEyZDJiOWFiMzZhZDQ0ZTVkMjM5OGZkZDVlMzVjOTQzMGUzYWNiMjI1OGE2MDkxYzU1NjAwZTJkNyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZjE5MTNlOGUxNzdlYzE0MzViZDIwNzcxNTE0Y2YzNjdjMzdiM2VjM2EwZWVhNWRkMTY3NzNmMTU5NTU0NmIwZSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTI3MTMyYmQ2ZjJkZmViZGJhYzNhMDA2MzQ2NjgwZjNjOWE1MGU3NWVhYWQ5MTY1NDczZDUwOGQyOGFiNmY4ZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMjU3YmJlMWE3MTA3NmNmYWFiMTkxYjVhNTQwNTgyZTRkOGFjMjI0MmEzOGJmZDM3Mzk0NGVlMTMyZjM2ZTYxNiJ9"
+        },
+        {
+          "resource": "repo://internal/config/config.go#L1775-L1780",
+          "version": "repo-lines-v1:sha256:04a98b75413485586b71419478e3785775cf2ec2c3b772c3b57478ebe4cdd4e9:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiY2MxODZiYzM1MWExM2JkZGFhN2UzYWQ1NmE5ZGEyY2EwOTY0N2U0ZTMyMzEwOTNhZDAyZThmNmJiNjhiM2FmNyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiY2MxODZiYzM1MWExM2JkZGFhN2UzYWQ1NmE5ZGEyY2EwOTY0N2U0ZTMyMzEwOTNhZDAyZThmNmJiNjhiM2FmNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZGM1ZjM0MTc1M2JjNDI2M2U1NjY1MjE5M2Q0NDY4OWRlNWE2MDg4YjZhNmQyNTkyYmE3ZDBhOGUwNzEyNjliNiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzkyYmY0NWY2ODM2NGQyYTE5ZDVlYjFlOGM2Mzk5ZGQ1NDVkNTQ1MTI3ZjI2YmFlNGZmOWU3OGI0OTFiMDk4YSJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-07T08:17:41.304Z"
+  }
+}

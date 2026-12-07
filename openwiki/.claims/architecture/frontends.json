@@ -1,0 +1,134 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:bc063532f3e6aaf4f880b478087bbd83cd725ff699ce43325284f91093c57d41",
+  "claims": [
+    {
+      "id": "claim_1ca3cd0b0cf548afb28e24f029a863d0",
+      "statement": "every protocol adapter implements Frontend (Describe and Mount) and returns an Instance with Handler, Listeners, Discovery, Status and Close",
+      "evidence": [
+        {
+          "resource": "repo://internal/frontend/frontend.go#L145-L151",
+          "version": "repo-lines-v1:sha256:d5996fa287f9c4b02150cd463279d011f83ff75be4209f250bc4c208cf277594:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNGJhZjQ2NDFlMGE1OTA2YTM5ZTBlN2M0NzQ4NmUyODZjZGIwODE2ZDUzNjJmMTkxMDY1ZjhiZjQxMzM5MDljNCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDEyY2EzNDVjY2Y3NWJmOWMwODA2YmNlNjk1YmU4ZGU4MDhiNzk5ODQyNTFhN2E1NGQyMDJjZjYxMDFkZDQ1MSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYWY0YjA1YjQ4Mjc2NzM1YWMxZThkMDRmMjJjY2U0YWZiMWM0MTk4OWM3NWY3MWZhYmU0OTllZWUyYWNhNmY2YSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMzI3NzNjYmJmNzBjMDVkZDVmM2U4MjAxOWViMTFkZmFmMGMwYTlhYzc5MWU4MjE2Yjg5NmRhNTBiN2QyMTljYSJ9"
+        },
+        {
+          "resource": "repo://internal/frontend/frontend.go#L85-L88",
+          "version": "repo-lines-v1:sha256:0346fc8fc634a7af3fea9ca24970a83574049e4a7fa7bd0a9ef003503c76e96c:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiY2ViMzlhYzgyMGI5ZTI1YzkxN2M1ZjcyZDAwZGYwMzExOTBkYWI1NGVkYWViZmIzMTk1ZTIzZTBlMmY5OWM4ZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDEyY2EzNDVjY2Y3NWJmOWMwODA2YmNlNjk1YmU4ZGU4MDhiNzk5ODQyNTFhN2E1NGQyMDJjZjYxMDFkZDQ1MSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZmE0ZTAyODg2Y2I0MWIwOWIxMWQ5OTFmMWZkZjJhNjJmMzU4YWM0ODA2MjNmZTA2YzEwYjU4ZGFlMGFjMGM4YiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiOTMzNWE3MmRkMmE3ZTI2YzAyY2JiMzFmODFkODQ0N2QzOGI3MWYyODk4YTI5NmIwYmM5OTk2MjkwMGQ2ZTRiOSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_3ae824896b6b4c33889caf11f5e1cd83",
+      "statement": "Descriptor advertises protocol id, name, version, default port, clients, settings schema and path prefix",
+      "evidence": [
+        {
+          "resource": "repo://internal/frontend/frontend.go#L31-L46",
+          "version": "repo-lines-v1:sha256:4f3e10aa01709c44eb6f737f1bef0f4f17e30d23e0714ec194112f621cd49bdb:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk2ZTRjYjNiYmUxY2RhMWVjODNiMjJlY2JlYmEwYjA5NjU3MWExZDcxOWNjY2FhOGM4NTAyYjhmMmVjYWQ2M2MiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZjNzdiNDYyOWU0NmI0MjE5NGYyZWQwZmUyZWJkMDA0MmUwMDM0NzhhN2Y1ZmYyMjNiZTk0YmM1YWVmOGE4ZWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ3NGQ3ZDk4MTlkYjU4YTdhNjc1ZTFhYmVlZTVlYTQyMWZkMmFmNDA0Y2IyZTE2ZDJlYTZjYTgzZGFlMDEzNGMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg1OTI1MjdiMGZhZWJkYzVhZmFkYWRiODFkMDk0OTRhNzFiOTQ5NGQ3MTY5NTUwYTQ5ZjI5ZjcxZTcxZGQ5OTgifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_8e4b8be8f6034b0aac5c246c9b5e74f2",
+      "statement": "Host is the boundary through which frontends reach Experience, ViewerPolicy, Capabilities, Sessions, Versions, LazyStreams and Identity",
+      "evidence": [
+        {
+          "resource": "repo://internal/frontend/frontend.go#L487-L510",
+          "version": "repo-lines-v1:sha256:608edca65a7e3690cb514308dbca84152f83d3a143a1402eafbf3972dbbde2c7:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ3NDllZWYxMTE5NDhhYmI5NzE1YmI3NDQ2YzlkN2FmZWMyM2UzYWFlNjkwMjZmMWU2NjQ2MjNkZmFmMzYwYTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc5ZTkxZTVmMmJlM2NiNTdiODMyNzBhNTRmNzFmMjU1ZWVkZDA4Y2I3OWEyZjQ1NGNhZGVlZGY0YjU0MGQ4ZWEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ1MDRmYjA5MTYwOTM0Yzg4Mjk4YTFhZDU5MmNkODIwOGVkNzI3OTNiNTNhNTRmOTkwZGVjNGU2ZjI5ODg4YmQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijc4OGVlNzFlOTExZDJiYmE5ZWVmYjE2ZTdkNjM3MmQwMjBhMmU0NTU1NzNjY2Q0N2Q2NmM0MzZkYzUzMTZmMTgifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_56e1b6ba3cf84e82b4182273943e705f",
+      "statement": "listener specs become mounts by trimming PathPrefix, and traffic observation places the mount prefix in the request context",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/frontend_listeners.go#L133-L140",
+          "version": "repo-lines-v1:sha256:02aa513f9272be0dae3f6357735f52051f4304d970aa798a460ad2bacc66402b:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZDA1YjU1YmIzY2VmYTc2MGFiMjIyYjg0ZjIzMjQ2ZWI2NmZmNDIzODU0MDdkY2MyNWFjNjliM2FhYjU0YTMwMiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOWIwYjE0Yzc4NzM5ZTc3MTZjZjE3M2EwN2M0MmIzODY3YWUxNjIyNWI1MjY0OWI3ZjcxZTI0MDQ5Y2E0NDEyZCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiODA3ODBlMzljNDRmM2E0MzUxYjJhYjEzM2IyMWQ3NTc5MjA5OTdmMjcyZWFkOWExYWJmNjE2ZTVhNjczOTQxZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZGNjZjc2ZWJmNDhhMmEyM2NhNDFkMjdmMWM4MGU2ZjVkYjBjMGUwNzA3MjI0ODlhNzgxMTg3ZTRjOTQ5NWQ4YiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_dcf150d58bdb4b3c85617033b5247e6c",
+      "statement": "Plex mounts at the shared root while Jellyfin and Emby mount under their protocol prefix with an optional dedicated port",
+      "evidence": [
+        {
+          "resource": "repo://internal/frontends/mediabrowser/frontend.go#L297-L297",
+          "version": "repo-lines-v1:sha256:44236425648a34c813c4dd8c5b0c89daad2b929b7ccda13c4432981f47971267:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNDQyMzY0MjU2NDhhMzRjODEzYzRkZDhjNWIwYzg5ZGFhZDJiOTI5YjdjY2RhMTNjNDQzMjk4MWY0Nzk3MTI2NyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDQyMzY0MjU2NDhhMzRjODEzYzRkZDhjNWIwYzg5ZGFhZDJiOTI5YjdjY2RhMTNjNDQzMjk4MWY0Nzk3MTI2NyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZWE2Yzg1MTA5ODg3NjBhYzhkYzk2MmE1NWE3NTFlY2IxYWIzMTIwNjZiZWU5MTk2NmMwZWNkOTE3ZWUyMjEyZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMmM5MDkyODM1YzQ3NWNkMWE5YzAzOTY4YmM2NTIxZWQwMDQyZmU1Mjc5NDUyZGQwM2ZlMzY3NGE4NmVlZGVjMSJ9"
+        },
+        {
+          "resource": "repo://internal/frontends/plex/frontend.go#L208-L208",
+          "version": "repo-lines-v1:sha256:a86fdb905969dccc6a2c5abb5090588e9bc782b4d1b8b0fbf37ad441f0f54fc1:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYTg2ZmRiOTA1OTY5ZGNjYzZhMmM1YWJiNTA5MDU4OGU5YmM3ODJiNGQxYjhiMGZiZjM3YWQ0NDFmMGY1NGZjMSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYTg2ZmRiOTA1OTY5ZGNjYzZhMmM1YWJiNTA5MDU4OGU5YmM3ODJiNGQxYjhiMGZiZjM3YWQ0NDFmMGY1NGZjMSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMTMxZDc2ZTE0OTZjZWEwNzFjOTFiNTlmNGFjZTBkNGJlYmUzNzVkY2I1MWE3NWNlZTIxMDNkYTNjZmJlMWU3NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZmMxNjVhODA4YjdlNThjYWI0ZjQxMDRhYmQzYzU2MWNmNDM4YzFkMDJjZWM4OTgwMDE2YTE1YWUwZGUxYTZmMSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_ae687b389092424a9e4ad145914a0d58",
+      "statement": "Silo mounts /silo plus /api/v2 and /api/v1, and Vela mounts /vela and /sessions/media",
+      "evidence": [
+        {
+          "resource": "repo://internal/frontends/silo/frontend.go#L172-L172",
+          "version": "repo-lines-v1:sha256:063354e1bfe25bc57c73e81cdd52015e891e4bb798bf908e1ac3f92062751f92:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDYzMzU0ZTFiZmUyNWJjNTdjNzNlODFjZGQ1MjAxNWU4OTFlNGJiNzk4YmY5MDhlMWFjM2Y5MjA2Mjc1MWY5MiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDYzMzU0ZTFiZmUyNWJjNTdjNzNlODFjZGQ1MjAxNWU4OTFlNGJiNzk4YmY5MDhlMWFjM2Y5MjA2Mjc1MWY5MiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMDVhZTAzYzIyODg4NDFmNjU0N2ZlMWVjNjkzOGFhYTlhMzQ2Y2YyYWZiZWYzZWJhYTM0MjdmNTM1NGZiZTU5NiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYmExM2NlZDg1OTdhZmY3MTVlZTAwZTdlZDBiODk5M2YwN2M1N2Q1ODUxOGFjYmViNjk2ODk0YzliNGZmYjI5YiJ9"
+        },
+        {
+          "resource": "repo://internal/frontends/vela/frontend.go#L373-L374",
+          "version": "repo-lines-v1:sha256:bca2e4bb6b3491271b09f6345d37c6714bf234301d27e12a5d56e8bd1fecb5bd:eyJzZWxlY3RlZExpbmVDb3VudCI6MiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMzNlMmFkMGUwOWZmNzg0MjJiYWVhMzEzNDA4N2ZhNTkxMjk1MjlhOWNlZGYwOGNiZTdjYTZlZTFiYjk0ZTRiYiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMmRhZjQ0N2FkMjAwZDAyZjJmZjE4ZmZiMTEzZDQ1ODJhY2FhNDVlODFkNmUwNDVlOTZlN2Q2ZWRjYmRlMDQwNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZWExMjgyYzUyNzgxYzg1YjkzNzc4MWI2NzEwMGViZGEyMTdhN2Q1YmU4Yzc4OTgzMGNkZmNhMTU3NDlkNDVlMCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNjAzMTkwN2ZhZGNkNTBiZDNjYjA5MTZkODc2NmFiNDQxNmEzZmFhMmEzNDhhYzYwYzRkYzlhMTcyNzE3ZjlkOCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_0ac42d2e6bf04ac9a559d8d55cc3b435",
+      "statement": "WebDAV, DLNA and Xtream mount under /webdav, /dlna and /xtream respectively",
+      "evidence": [
+        {
+          "resource": "repo://internal/frontends/dlna/frontend.go#L133-L133",
+          "version": "repo-lines-v1:sha256:e24af8b7bb84b28ff1b3cc439bbafbf0306f418c2e1554f0d37c0182ff653140:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZTI0YWY4YjdiYjg0YjI4ZmYxYjNjYzQzOWJiYWZiZjAzMDZmNDE4YzJlMTU1NGYwZDM3YzAxODJmZjY1MzE0MCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZTI0YWY4YjdiYjg0YjI4ZmYxYjNjYzQzOWJiYWZiZjAzMDZmNDE4YzJlMTU1NGYwZDM3YzAxODJmZjY1MzE0MCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiN2Y0ZmZiOWU0ZTZhOTdlYzM5NWQ1MTg1ZDkxMWYwNjY3YWQwNjkwNDQ5NDFjZGQ3NDBlNjZlMTBjYjc1ZWU1ZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNDkwZmFmYjlhMzQ2M2IwZjlmNjBjMWZmNDZlZTc2ZjFmOWIwY2Y5YTc4MGFjOTMxZDcxOGRlOTE5MDA3YmQ0NSJ9"
+        },
+        {
+          "resource": "repo://internal/frontends/webdav/frontend.go#L80-L80",
+          "version": "repo-lines-v1:sha256:b5f884a109a5963a9d29a5bf38508f1b20ec62e74e578b7d569161c89de0bf32:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYjVmODg0YTEwOWE1OTYzYTlkMjlhNWJmMzg1MDhmMWIyMGVjNjJlNzRlNTc4YjdkNTY5MTYxYzg5ZGUwYmYzMiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYjVmODg0YTEwOWE1OTYzYTlkMjlhNWJmMzg1MDhmMWIyMGVjNjJlNzRlNTc4YjdkNTY5MTYxYzg5ZGUwYmYzMiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiN2Y0ZmZiOWU0ZTZhOTdlYzM5NWQ1MTg1ZDkxMWYwNjY3YWQwNjkwNDQ5NDFjZGQ3NDBlNjZlMTBjYjc1ZWU1ZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYmExM2NlZDg1OTdhZmY3MTVlZTAwZTdlZDBiODk5M2YwN2M1N2Q1ODUxOGFjYmViNjk2ODk0YzliNGZmYjI5YiJ9"
+        },
+        {
+          "resource": "repo://internal/frontends/xtream/frontend.go#L107-L107",
+          "version": "repo-lines-v1:sha256:fb85f51a0db34f04fbf30995ada3056b1f5d4a6971b88966aa76752aa769fdce:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZmI4NWY1MWEwZGIzNGYwNGZiZjMwOTk1YWRhMzA1NmIxZjVkNGE2OTcxYjg4OTY2YWE3Njc1MmFhNzY5ZmRjZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmI4NWY1MWEwZGIzNGYwNGZiZjMwOTk1YWRhMzA1NmIxZjVkNGE2OTcxYjg4OTY2YWE3Njc1MmFhNzY5ZmRjZSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiN2Y0ZmZiOWU0ZTZhOTdlYzM5NWQ1MTg1ZDkxMWYwNjY3YWQwNjkwNDQ5NDFjZGQ3NDBlNjZlMTBjYjc1ZWU1ZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYmExM2NlZDg1OTdhZmY3MTVlZTAwZTdlZDBiODk5M2YwN2M1N2Q1ODUxOGFjYmViNjk2ODk0YzliNGZmYjI5YiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_8460decce2384788b0fc1dfd24885f3d",
+      "statement": "frontends resolve viewers through SurfaceIdentity and must not construct a viewer from untrusted request data",
+      "evidence": [
+        {
+          "resource": "repo://internal/frontend/frontend.go#L153-L158",
+          "version": "repo-lines-v1:sha256:1891b8c95d864443e4d6e9627683f9e2fb4790401d4bf6f47decb47b92d1adac:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiN2YwNWJhM2I2MjI3YjFkNjY1ODZiNTRlMGFkMmY4MTRiNWIwYTM4OWY4YzNiZjY0YTZlNjYxZTNlZTgyYTNmYSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMGFlOWJkMThkYmMyZmMxZWI1ZWFjZjk1MmY4ZTgwZTZlYWRmNzE0MzE1OTgyZmM1MTQ2MGNhZTFmMGI3YzllZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNWJmY2Q1NGNiMDNjN2FhMmZlZDY2YjdlMmU1ZDRlYTQ4NTc0NDIwMGQ5ZWRlNGUyN2IwYmViZDZkOGZiMjE1ZiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMjlkNjVkMDc5YWY5ZGNhMGZhMGE2NTQxYmE4YmNhNjk1ODU0MzAyYTkwNjA3NWZhNTY2MmZjMGMxN2I1ZTc3MyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_304759f34dfd4459aa651585b2df9ad0",
+      "statement": "the frontend kit publishes shared discovery addresses and path prefixes for clients",
+      "evidence": [
+        {
+          "resource": "repo://internal/frontend/kit/clientnet/published.go#L1-L25",
+          "version": "repo-lines-v1:sha256:22d7017b4bd5dd2274ed050f51d493005d84204ff41e0fe83ed0d0b63a9a13e8:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhmNTk3MTIyZDZjMWVmMGRlNzg3ZjExMzkzODk5ZDE4YTRmMzNmMjQ3NWRiN2YwNTZlMDk0MjI2YzNhYjI0ZmQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjViMWVmZTk0NWRlYmNlNjcxNTMzNGY2NmFiYjQ1ZWY0NTA5OGUxOTQ0MTIzNzIxZGEyMGMyMGIzM2FhYzk0NzEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjMwOTExNTViZWMzOTYxZGI5Y2U0ZDViNWQwOGQ1NTI1NzExODMxZjA5N2M1YWU2MjZiNjQyZjU2ZDFkMDY3NGUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_1bf66b62a3134fd5b5d4864890ddeff4",
+      "statement": "protocol conformance is checked against recorded corpora and specs in internal/conform",
+      "evidence": [
+        {
+          "resource": "repo://internal/conform/profiles/silo/silo-apple.json",
+          "version": "repo-file-v1:sha256:6141bed4bafb209d558c1530dbe4e190752163c6846df26238abd7fbe0695b70"
+        },
+        {
+          "resource": "repo://internal/conform/specs/silo-live-policy.json",
+          "version": "repo-file-v1:sha256:57051d16fa259a9a39c123ab952198eb9f3cbd94bdeaadde8f44ee21d6382379"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-07T08:17:41.304Z"
+  }
+}

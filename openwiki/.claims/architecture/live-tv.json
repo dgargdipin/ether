@@ -1,0 +1,146 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:c4249b88c4f324e7ec853f88895d6cb2db8eb018c6c34b92e2a86e6a3a9423cd",
+  "claims": [
+    {
+      "id": "claim_b135f6c7ec774d75b3ea6594b9689b52",
+      "statement": "internal/livetv.Service is the owner of Live TV channels, groups, guides and playback",
+      "evidence": [
+        {
+          "resource": "repo://internal/livetv/service.go#L41-L50",
+          "version": "repo-lines-v1:sha256:683aff69cc48f9f8e4cf0a5c7ebebcbd396775060ac0ce8e7983d7a73d7cc972:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUwODhlMDVmYjZjMmU3ZjJiYmJjMTI2YjQxNWU2OWE5ZTdlMDYzZTFlOWIwNzk4ZmY5MTEzNjU2YmI3NjhiMmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRhNDBiOTgxNTgyYWI1ZDYwNGM0NGQ5ODgxZjk5ZDg2MjY3OGU1MjVhMmFlZTdhMzhmOWIzZWIyYzk0ZDFlZmQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJiZDRmODdmZTRhNzUzZmNiYmIzOTJkMTdhOWU2MDBiZGIzNWQzMGZkYTM0NTQ5OGIxYmJhMjUyOTkxMDc4ZDUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjVlMTQ1NTk4NDI3MTE2NzA5MzQ3Y2RlZjIzMjIyNTQ4Y2EwMzg2OWFlYmE2NWVmYzhmZmIzMjgxZGZmM2NmMTYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_1c3e9d9f6e424454b7af68c10ef229a0",
+      "statement": "plugin and addon Live TV streams integrate through SourceChannels and ParseSourceGuide",
+      "evidence": [
+        {
+          "resource": "repo://internal/livetv/addon_streams.go#L183-L200",
+          "version": "repo-lines-v1:sha256:39d619e3947468ff83676eb8e1afcf553b1ba53984d5d4eda60036fa8eb6ddf3:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVlMzRjZTgwZWQ2Yzc1ZWI2YjBmMmM0MjU3ODMxZjYxNzE5NGZlOTA0ZDJlMDNjZmY5YjRiODRmNTUxZmYyYzIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjExNDAxNmYwYzA0ZWEzYWI4MTFiNjVjYjliODYxYjJkNzA2YWUyNWZjMDU1ZDVmZTA4ZGEzYTMwMjcxNjE5YmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjE1ODdmNzgzZTI2ODUzOWE3YWQzN2ViNTM5NzYzZjc5ZGZlZTYxNjIyYThiNDEyNWJlZjQ3OGJjYzJjM2FjZjkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImM3NTBlMGIwNTk2YjJiYTYyZjEyMTMzNDFlNTNlY2FkNjIzZDkxNGQzYTg2MmUxMjk5YzA3MWRiYzI4ZTQyNjIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_519035eb858944fd9652a30891b5785f",
+      "statement": "guide documents are fetched and parsed by readGuide with bounded filtering",
+      "evidence": [
+        {
+          "resource": "repo://internal/livetv/auth.go#L645-L655",
+          "version": "repo-lines-v1:sha256:41538ce1ec40d4c357ad911a1a210a7061a57db7f7029a26637cbe4f2c5b757b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhiNThkYjc4NzRjZDI5YzQ1MWQzODViYjIwZjlkYTI0Y2I5NzUxYzk2Y2Q4OTRkMDU4ZjZkYWM5Mjc5MjkwODYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNjNGUxMWZhM2EwYzUyNjU4N2Y1NTY1ZjkwMDhmMDk5M2JhOTJlZDJkZThkMDUxNWQ4YjllMjlhOGZjNmZlMWIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY3ODEyY2ZmOGE3NDYwMmFiMWIxZWU4ZTgwNDcxZWMxM2E3NzJkNDU2Mjg4NTI2ZmQ5YTc4M2YxOTAwMTBkNzgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU3M2ZhYWUxZDFjNjg1ODQ5OTI4YjAzYjExYjMwYmU0ZmZlMDcxY2Q5Zjk2YjI5Y2QzZWI3ODU5MmI1NmIzMDUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_17fdc78c11e1425eb8fc6385576c287f",
+      "statement": "AI guide matching is an optional client used to match channels to the guide",
+      "evidence": [
+        {
+          "resource": "repo://internal/livetv/guide_ai.go#L22-L30",
+          "version": "repo-lines-v1:sha256:9f791c2b799a970bb054bb7577bbf62c9a19578882ded8eb09326f28ebf157b7:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNDJjMzNmMmJjMTAxZGZjYTM1NTFiY2UwODY4ZmJmM2NhNzQ5NTNiMzZjNjE2MjcxOWEyOTYyYmI3ZWVkYzliNyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOTUwYzY1NDQyY2RjMjkwNTgwNTM5MDY5NTA3MzUyMzY0ZTc2ZmYzZmNmODcxMThhMzhjNGY5YzM4MTRjMDVhNiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMzE0ZTA0ZmYxMzJlOGY5MzI2N2EzNmFhMzBlMDE1YmFkYjgzZDk2ZTBmODI0MjIyMTdmNmRlMjJlNmU4OTc3YSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_3b56cfad98f8477ea9469f263fca7c4b",
+      "statement": "Live TV access is governed by livetv.Policy and Service.VisibleTo",
+      "evidence": [
+        {
+          "resource": "repo://internal/livetv/channel_access.go#L278-L285",
+          "version": "repo-lines-v1:sha256:3be22c970bab016020fcdfcf4a4f28838a73d26b9bc8ba07f55fb0a64323c15a:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNjEwODVjMzE1ZWM5NzFkN2I4MjM5MzQxZTE4YTg3ZmQ3NmZhMmJhNTY4MGJiNTg0M2Y3NTg0YzRhYjZkYjEzYSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMmNhY2RlZmY2YWJjNGMwNTQ1NGUwNDUxMTU1ZTE5NTQ2ZWVmZGNiOTViNjQ4NzQ2ZjQwMjgzNzUxNGFhMTVhNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYjVlZDg3MDcyYWQyYzc0NjU3OGMxZmRlZmE5NDU2OGNjZWY5YTMzNGY5YzMxNmRiZTgwZDg2YWM5MjYxZjdlZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMGFmODJjNDA2OTJlODM0NDBlOTMyMWZiYzU3ZGUzNThiYWZlNDUzMGQxMjBhZTQ0ZmNlYTMyOWMxMTA4M2I2MCJ9"
+        },
+        {
+          "resource": "repo://internal/livetv/channel_access.go#L73-L85",
+          "version": "repo-lines-v1:sha256:811bec5e98d70f4fe9c454d16fcf37514dd16c16e5df82281714d5ba13195344:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQwODRkMDhkODMyNDFiYTdkYjczNGM1ODcwZTQxNzMzNjQ0NWFkNTg3NmZmNzJmNTEzM2JjZmJhYjQwY2Y0NGUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImM5ZmQ5NWEyYjFkOGRmYTg4NTQwNWY3M2FiMjMyNzhmNzk4MGFjY2NkNjk5Y2YwNWNkNmJhOTEwNmMwZDg4MjciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU4MmY3NWRkODU2YmViNjc2OTRjNjI3Nzg3MDJmZWRkZGMzOGM5NTRjZDYyMTFlODliMWVjMTc5OWE5MzNkNDYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_adde465ad4904c76935d5e6b5536ba89",
+      "statement": "frontends consume Live TV through the shared LiveTV interface and bound guide enrichment with LiveGuidePager",
+      "evidence": [
+        {
+          "resource": "repo://internal/frontend/live_tv.go#L220-L230",
+          "version": "repo-lines-v1:sha256:6da5616f21cea0857d55a6bcd3f2731bc8b6e2d38bedf651aee97f9fc637c847:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFhODAyMDhjZTgwNTBkYzc2YWIzYzI5ZGRjOWFlNWVlM2U3ZjFkNDZlNWY5MGNmMGQ2YTc1Njg3NzJjYWJhMjYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU2ZThlMTNkNzExMmYyM2MxNWFjM2NkM2Y2YzBiMWQzODQ1ZTU5MWZhYjBiYTc0MGMxMDE0NGI5ZGY2NjVlY2EiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjlmNDNkNWIwN2YzODA3Nzg1NjMzYTQ5OWMyMmIzY2I1Y2NhYWFjODZkYTNjOWU0YmZmNjY1ZWI0ZDQ3MDZhNjAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjYxYmUyMzA3NzI2ODI5MTBhZDc5NDQ5ZDU1YzBkZjM5NzE2YWE1YjY5MDA0MjY1MDExYTg5MTliNTUyMjBlM2QifQ"
+        },
+        {
+          "resource": "repo://internal/frontend/live_tv.go#L93-L95",
+          "version": "repo-lines-v1:sha256:7ff7cbb9b7ac657ae04eebea3ae42a095f8c0ebfbd0fd0902f8223d7ec94ac71:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNGQ1YmE5MmFkMmViM2YyMmRhYmU1MTRkN2FlNGVkZjU3ZmZlNGMzZGY2NDQyYzFiYjJhOTg5ZGJmMzRlYTNjMiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYzcxYTg3NDVjYjNkMmExOGIyYzUzNDMxN2I3ODIyYjUyZDVhYmNhOGNkZTY2ODM1YmQ2ZjM1ODhjODZhM2NmNSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZmIyMjYzMjM2NmNmNTU3N2M3MDU3Y2RhNDA3NjY4NTA0NDQ1YjQ2NWIzZmU0MDJkN2U5NmM1NGM0YWJiOGExMiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMjI3NmUzMzNhYTBiNzNmM2E2ZDk1MjM3YTJmYTliOTNkZmQyNjUzMmI1YmIxNzI5Y2FiMWNlMzgzYTdlMzJiMSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_8bc0062fd88b47b9a7a43b34c73db91a",
+      "statement": "a broadcast planner composes the channel output and derives its guide from the same schedule",
+      "evidence": [
+        {
+          "resource": "repo://internal/livetv/broadcast.go#L72-L80",
+          "version": "repo-lines-v1:sha256:b3a7fbdc49a627da07935d0529e03bef1ee9a4a3fb5f98b8361529e2af3c5f76:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiY2ExMWYyMjBhY2NmYzNkNjk0ZGIzY2M5ZmExYTI5ZGM4MDEyNTMxNTc1YmQ3ZDdlZDRhYWZlMGVkMzhmZDlkNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYzZiZDhhZGJmYjQxYTU5NDRjNjNkNGEyZGM1ZmY0ODI3YTkzZDA0ZjA4Y2M1NDI0MTBmZTUzOThhMjkwMDkxOCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTA5NDg3NWRlNjI1M2M4NjQyNjE5NzAwNzRkZmY2NTBjZTIwMDk2MWZmNjU2YjRlNDRhNTM5ZDJiMTBkNTYwYiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYTQzZjU2ODQ2OWUyZTQ3MjY1NDMwOGRjZTMxYzUyMzRjMDg1NWM1ODIwOGUwY2JjMjYwNTIyNWEwNWYyNzk0YiJ9"
+        },
+        {
+          "resource": "repo://internal/livetv/broadcast_schedule.go#L342-L350",
+          "version": "repo-lines-v1:sha256:df27f9666046b17733ed906281847c5d38536aed05457ac42c8d3bef862166ff:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZjQwYTg3ZThkYjQ2NzAwOTk1MWQ2Y2UzMDYxNTNkODM3ZmMxZmQzYTdkNzNlNGZmMDJmZjM1YTczOWZiMjk0YyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNTQ5NWViNDRhZGVhNWQwYjNhYzkwMTNhMjBiNWYxYWY3MDExZmI2ZDRkYWU4NDY4NDEzZDgxYTBmZDczZGI1NSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYTcxMGFmZTRlZTE0M2UzYzk0OGYxMDg0ZDVhYjIzMThiZTNhNWM0ZmRjZWQ4NmYyNDEyOTIxYzU5NGNiOWYzZiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZDEyOGRlNDUwM2ZjMGM4MDNlZWFjYTgxYmVkYTAyMzNkYmUwODIyMTRmNjVlMTg5M2Y5YWExMDlmZDBjOTkzYSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_7bcacf5b64a34796a366772ee4c5a91c",
+      "statement": "StartCatchUp opens start-over playback at an offset through the normal session machinery",
+      "evidence": [
+        {
+          "resource": "repo://internal/livetv/catchup.go#L116-L125",
+          "version": "repo-lines-v1:sha256:b111a10ce60a946f77d8948e29185995e8eea878eb7d3911d746f2ce2436cb0c:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNhZDExMGU2YWYxMmIyNjQ0ODJlNTgxNDIzYzlmOWVlZjk2ZDkzOTkyM2NkOThlN2IyMzFjZDY1ZWNmNmRlYjEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY0NGU2NzBkYThiNTU2YThkYTk1MjFjYjRhMjJlNTY2ZGRjNDQyMjFkMThhYzllMGZmNDE3YWI0YTRiYjY2Y2QiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjM1ZTFlYjE0YmRiODYyYTFjZjk4MWYwNjZmM2UyOTRlNzk3NDVhMDE2ZDlkMDAyMTFmYWM5NDIxNjBlNDY2NjgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjBlZTI4MGM0MjMzNmZmOGMyNTdjOGEzODIxMTJjNTVmMjhiNzk4MzIzNTBlN2VlMzJhYWM0Nzg0NGYwOWM2ZTcifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_fa72cb970a86475c9a1b141831256cda",
+      "statement": "ArchiveURL builds a provider catch-up URL when the source supports archive playback",
+      "evidence": [
+        {
+          "resource": "repo://internal/livetv/archive.go#L180-L185",
+          "version": "repo-lines-v1:sha256:fa226fd375ce969c1f830d8d336226c4fac37c38e769d30350c4f6ad7ee31f54:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiN2FiMTFmODRjYzU5Zjc1ZTU4NjZhMGMxMmZhZmZiODNiOTkzYmVhMzg4YmQzZTA2MmUyODkyNjAyYzU3M2FmMSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZjc5Zjk0YzQ4YjVjM2VkMjM0YzlmNWViNzg5YzI1MTdhNzhjMzhlZmFkNTQ0ODExMzEwYTU0MDg0YzkxYzliNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMGRlZDI0Mjc5NGNlM2Q0MTVmOGNjNmNlNTkwOTc0MTg4ZTI1OWZhYWNlZGE5OTFlZTRmYzY0MmUzZDYzYTcyZCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzkxN2EzNDU0MGFmMTdmNzgwMWJmYmU0ODYxMDkwZTA1MzBkZDBlMmM3N2E4YmFhOWFjNThkZWQ1MTIwNGFiNCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_42b3bd2154144571903ef6d8a5085811",
+      "statement": "Xtream and M3U/playlist sources are parsed by native clients in internal/xtream and internal/playlistimport",
+      "evidence": [
+        {
+          "resource": "repo://internal/playlistimport/parse.go#L1-L20",
+          "version": "repo-lines-v1:sha256:0964aadaf2ccea4925b886c79b54efe08ff7f73e4a1cd3f2ebd56f9cf9fc786a:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjcwNGYwMWE0ODhkZDg3YzE0ODgwOGM0MWE5NTEwZTZjZThhNzIwMmNjNWZjODYxNzA1MGUyODc3ODZhODkxNmEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJmNTI2NDA3NWRjY2Q3ODZmYjcyYjFkOWVkYTYwOTE1NDIzNWZhYmEzMTQ1Zjk5MDk0MmMyMThkMDM2ZTQzZjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjcwYTFkNDYzOTY5OWM4ZGU3NjFmMDQ5ODNkMDc0YjAwZjc2MTU1YWI0MzRmMTg2YjQyMDc4NGMxNmRhYzBjMDAifQ"
+        },
+        {
+          "resource": "repo://internal/xtream/client.go#L95-L105",
+          "version": "repo-lines-v1:sha256:3774cbab62b81b76db9a46185a2aff5f4d8a597f3c3c70bbcd24fb1f2d217922:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc1ZmZhZmViY2UzNTMwOWU5NGYwZTg3NTg3NzUwMmMxZjYzYzhjMzQ3YTM3ZDI3NjYzMTIzYTM1Y2QzNWZkYjYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY3Y2RhODJkYTYwNjIzOGUwNWU2MjM5OTU2OWM1ZWUwMzk5MzQxOTY0OGFlNWQ0M2EyYmY4Y2Q2MzQ3ZjgyNjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjZiZDU3MzEzMzhlNjVjN2IwNzMzNGY4M2YwM2VlY2QxMzZkOGFjOGY4OGMzNzk3MWU3NGJlZDgwNTNhYWQ4YTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjEyOGM1MmM5N2I4MjNlMTE1YWIwZWJkNmFkMTg2NzJmMTFlMjk3N2Y3ZGIyMWE4MTg3YzhjZTMwMzZiZTdiMTEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_8bb72695d3d54a05abe5d38451dd421b",
+      "statement": "On Air graphics are produced by onair.Service from the same guide and schedule",
+      "evidence": [
+        {
+          "resource": "repo://internal/onair/service.go#L108-L118",
+          "version": "repo-lines-v1:sha256:fafa75c882febadaa55ae77e0b1a29fc9395e3e82db4520ccedebfa014619bab:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUwODhlMDVmYjZjMmU3ZjJiYmJjMTI2YjQxNWU2OWE5ZTdlMDYzZTFlOWIwNzk4ZmY5MTEzNjU2YmI3NjhiMmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc5ZDM1NjUwYWNkOTQ2NGY1NDhiZTNlNzNkYzgwMWUyNTcwMDcxNDM4NDNlOGZiMzBjNzg3MDllZDNiNGYzMzAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNjODMyMTMzZjVjOWQ5ZmFiNjc1NDhiMzc4YTk3ZjcyNWIzM2ZlNzcwYmMxYjQ4NGNlZjQyZjFiOTMxYTFhZTYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjAzMGRmZGQ3ZDM3ZGNmMjRlZmQ1ZjA3ZmUxZjhlYzk5NTIxMTQ3MTE5YWUxNGI0MmZlOGEzM2Q1OGMxYzc4NDkifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_8c3fd0abc4b744488400a036c0369217",
+      "statement": "scheduled refresh work uses wall-clock deadlines in internal/schedule",
+      "evidence": [
+        {
+          "resource": "repo://internal/schedule/wall.go#L16-L28",
+          "version": "repo-lines-v1:sha256:039d38acc8aed6eecd412f2ae84cae3aa2248c20cf502460acc71b62829c8932:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY4OTJjYjFkNWUyMTdjZjI3NDY5N2RiMjY2MTZkMzNhYzZlOWEzMjE2ODAwNzAwMDg4NGI1ZDk3YzM4OTMzMDIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdlNTE4NmI2NmM1NWNlNjIwNjU3NjA4MTU4OGFlNzhmNGFiOWZkYzExMjIwZjE4OTgxYzEyODliMzBjZjVmYWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImVmNmNiMTI2YmQzM2IzOWQ4ZGI3NTM3NDk3ZDdmNWZhMGY5MmZhMDdkZGQ5ZjIwYWZmODM0YWU3ZWJjNDcxMWYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImNhMDRlZDFjNjkyMmI2NmMxM2MyYjllMDJhNDkxNWUzZjM4ZTFmZjJlZjkwY2JlMjk4YWM5NDE0MGZjZDI0YzQifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-07T08:17:41.304Z"
+  }
+}

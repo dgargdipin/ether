@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:0dd4c789046e0bfb544d9e950071808f23d69bb93dbedbc6d4cfadebd3a19e84",
+  "claims": [
+    {
+      "id": "claim_035fee89a35e41f1b12cbc376c651d21",
+      "statement": "the image sets ETHER_DATA_DIR, exposes the console/protocol ports and GDM UDP range, declares /config and /cache volumes and runs /usr/lib/ether/entrypoint",
+      "evidence": [
+        {
+          "resource": "repo://Dockerfile#L122-L138",
+          "version": "repo-lines-v1:sha256:6285b1c48ed572338baac8f49f0acba7c90e1dfdb87a8d53cf9f69a292d66959:eyJzZWxlY3RlZExpbmVDb3VudCI6MTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZlMThjMTJhZWMwNjRjZjhhYmU5YTJiMGEwY2Y0ZDhjMmNhN2Y5NzBiODk3OTYxN2EzODdhZTgyZTUyYjljZTIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdiNGEzNzA4NTg4M2RjMDI5MWI1ODQ3MTQxYmFkMTY5ZmE3ZmE1YmVmZDNhOGIwNjFjODZlMDAzOGEwOTMxZDkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImRlMzg3Y2EyODJkNmViYjkzM2Y4NmMwNzM2NzE2OWQyYjM1YjFhMWFkNTcwYjI4Yzc2NWFmOTQwZjA2NzFkYWEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_bb36386310e9422c90a9b455be558d0b",
+      "statement": "Docker deployment recommends host networking for Plex discovery and documents bridge-mode port publishing",
+      "evidence": [
+        {
+          "resource": "repo://docs/install.md#L100-L140",
+          "version": "repo-lines-v1:sha256:fbde5602565061e09cc945ed2f69a84d29a60dee891e855850c1ce93b28346c6:eyJzZWxlY3RlZExpbmVDb3VudCI6NDEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNmYzNmODA0MDVmYTEwYzI3ZGJmYTk1N2RlMjMwYjJmMjBmODgyNWU4NzQzMzI5OTg5NDlkYTcwYmZlYmZjNTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUxODkzNDA5ZmM2MzFiOWNmNGRhM2Y0M2M5M2E3MzkxMWMxYjAzZDI2YzYxODYwOTRlYWU5ODAzZTUxNjZlMDUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY0ZjIzYzg3MGRmN2RhOGE5ZjM4ODlkOWM1MmE0NGYyN2FlZjcyM2ZlMTkzZTQyMWZhNTI0MDhmNmRhNDg1NzYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjUzZDk2NzNmY2YxZTdmZWFkYTdhMDlmZDA4OTQ3NWM1ZmI1NWQ4ODM4OTAyMGVkYTZiZTk1NTUxN2U4YjRlNzIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_22c11be3059b4ddb94c653837b9a34e1",
+      "statement": "settings supplied by the environment are locked in the console and cannot be changed by a config write",
+      "evidence": [
+        {
+          "resource": "repo://internal/admin/config.go#L57-L68",
+          "version": "repo-lines-v1:sha256:c8be46cb06b82048ffc8e95cf916b0c01c1792e1241b847022abe1bca5eff934:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBjNWE2OGNhOWRkMGQyMGU3ZTllNzliN2ExOGZkMjJmN2ZkMmE4MDI3NjgyMzE1YmZlNWZjODNhMGU4NDVmOGYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJiZThhNzFjNmIzMDhlYzM2NjE5ZDFhMTBlYTEwM2UyZWE0YTgzMzIyMTRhNmIzNGU3MGUyM2FjYTljNDAwNmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY2YTYzZTQ2N2Q1NjgwOTBiMmNmNjZlY2VkMTJkZWRmOWQ4NTZjMTBmOWM3ZmY4YzAxZTU0NDk0ODA3YjllYTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImFmYTliMDUwNzU0NzQzYjEyMmEzOTgyOGM0YTg2MTVkNzI3ZWExZWIzNjhiM2Y4YmFiMGMyMjUwNjQ0OGJmMWYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_a951b727cc8c43438ed75cd9afb417d7",
+      "statement": "operator policy is read from ETHER_POLICY_FILE and ETHER_POLICY_* and can disable capabilities such as updates, downloads, plugins and individual frontends",
+      "evidence": [
+        {
+          "resource": "repo://internal/operatorpolicy/policy.go#L15-L32",
+          "version": "repo-lines-v1:sha256:e83f0fbefb98c92d8dcb702ffcf1261bc06214d3a8aee47fd7e5fbdd516638e0:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNhMGRiNzVlOTZhMjhhZGJjOTM1ZmMxZGY2NjkxNjdhYzk0MmZlYTAwNGQ4ZTAwMTkwZTBmYTAyMTBmYzUzMDQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImI1OTVjM2Y1YWE1YWQ4ZWJhMTI1NzAyOWU5YTU5NjkwNGM0ZTE0ZDY0NDNiZDI2MDA5MzY2OTE5OGJmODA1ZjIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjYzYWRiN2I1Y2ViMjUyZDg4N2UxNDEzNzdiMTI0ZDkyY2FkY2IzYTcxODM1MDI1ZTIzZjllNTNjYjI3NzBhMzgifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_524cf05619114a17961fe1acd06fa0fe",
+      "statement": "deploymentRuntime carries role-specific runtime state for cluster node roles",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/private_runtime.go#L39-L52",
+          "version": "repo-lines-v1:sha256:16d89ea651e2a204ff14ee9a85d1aa436a38ec86b78fcb5f43004bdd4372fc94:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAzZWVjMTIwZTJjZjYyNTAzOTMzNzUzNzFiNDRhMGU2ZDFmNTU5YzI1NjAwYWU1YmFhNWM3ZDBkMmU5NDMzZGQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI3ZmQ2MjljOTI4ZGZiN2FlNGFmNTZlY2JjN2U3OTdkYmY3YjY2YzI5YmRiMWRkYmU0M2NmNzlmZDkyNmIyZmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImZiOWM3MjQ5ZTNjNzU0NzJlZGRiNTk2MTUwOWQzMjZmMTQ0ZGI3N2Y1YjJlMzBlNmEyYjMzZmJhZGVlMTUyZTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRjZmY2YjY4ODE5YWZlY2FiOGEzZjhhZDE3MWQ5MTJhYzJmMGM3NDJlOGExOTVlMGI5YjllZjFhMmYzOGI4NDUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_c9882eedb90646c9b1d3c93e80e5d327",
+      "statement": "the updater checks a release feed, downloads an artifact and applies it before restart",
+      "evidence": [
+        {
+          "resource": "repo://internal/updater/apply.go#L171-L180",
+          "version": "repo-lines-v1:sha256:3e6118c928bb30dc4e866f100c6de07335b0169ac878d860d163517915789233:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImUxMWNmZGZiYzhlNWRhNzU2YjA5OTBlYzNiZmU3M2E3NDI4NGFlZDIyNjQ4Mjc2YjJkNjExMTdmNTYzNzAxYjYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM4YzMyMDk1ZWI1NzFmNGQ4NWUwMjlhZTc5NzI1ODM0MzdiYWRmNmQ0OGZhMzliZDJjNTZhMjE4Mjg3MDU3NzUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjBjZTM5ODAyOTBkNmYzYmI4ZjdkNjQ5NDgzZDZhMjdhZmM2ODZjMzNjNjY0N2FiMTE5NDgyNDUxMzBhYTNmNGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImEzNmNjYzAxZmM4ZTdkNGE2MDZmNDdkMDkyNDc5ZjA0NjQ1MjFlOGNhODM1ZDZkZTIyNjZiY2E0MzNhNjFhNzUifQ"
+        },
+        {
+          "resource": "repo://internal/updater/apply.go#L26-L40",
+          "version": "repo-lines-v1:sha256:d835274c4ffab5749f26d3eda47ef3b9f7c7fd88bfbe692a6bbffa569a67c331:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ0MTE1MTM2ZjI3MjllMzk1YmU3ZTg2NWUzMDkxMWViOTRlMThkMWI1ZjQ3MmUyZmQ3YWI2OWMxOGUzNWJjN2YiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY3Y2RhODJkYTYwNjIzOGUwNWU2MjM5OTU2OWM1ZWUwMzk5MzQxOTY0OGFlNWQ0M2EyYmY4Y2Q2MzQ3ZjgyNjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImI5OWViYWVhZjY2MzY5MGJiZWM2ZGVmMjZjNmQ0ZGE2ZjkzYThlMzgwMGNkM2M5MzZmNzZkN2U2M2VmZDJmNDIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjUxNDE0ZWU1NDJjM2MwNTZjY2JlM2Q3YTYzNzNjNmY2MzA1OThjMTg2Mzc1YmFmNmQ4ZTA1MTE3YmViODMwYjQifQ"
+        },
+        {
+          "resource": "repo://internal/updater/client.go#L146-L155",
+          "version": "repo-lines-v1:sha256:0e39c49e557b634432d6514e65a1e92934aeaf748b48f09c0041e816d7631132:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIyZTk1MzJlNzdkN2RkYzRmN2QwYmU2MzE0MTMyZWMxNGQwODM3Mzk0OWUwYWRhZWM1NTJhMjhlYmY4M2QxNjEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY3Y2RhODJkYTYwNjIzOGUwNWU2MjM5OTU2OWM1ZWUwMzk5MzQxOTY0OGFlNWQ0M2EyYmY4Y2Q2MzQ3ZjgyNjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImMyMGMzNmIyZmUxNWJjNWRkMWY1OTQ5Y2M1ZGNkYTgyZTM0ZDkwNjc5ZmMyMzZjY2NkYjFkYzcyM2VhM2ZmN2EiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImJiZjQ0MjY5ZjFlNmJlYmZlZDM5MDM3NTUyNTMyYzkwZTc2NGZmYTVmMmVkOTQyMzQ3NmFlNjIzOGFiNGI5MmQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_c5fc1d1fbc714fb2b0c0bd3638d482c4",
+      "statement": "ether healthcheck probes a running server for service managers and containers",
+      "evidence": [
+        {
+          "resource": "repo://cmd/ether/healthcheck.go#L31-L40",
+          "version": "repo-lines-v1:sha256:8dfcb0f53e6291d926793fa2fb67ac5492ea84051950b480846db8051a1c9002:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM5MDIxYTExOGY0MjNlMWVlM2Y5ZmVhOTNmZTRmNDBmNjRjYTViMDJjMDNmM2FmYTY2MmYyZThlNGRmMjZkMjEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU2ZTI2YjU2YjZhNjViZDg5NThhNzgxZDllMzc4YzU5ODhmNTljNDgyYjY1MmUwNThjZDg3NGI4MzRhOTE4ODEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijg3M2I5OTNhNjI3MWY4ZWFmYmI5OTQ3YTU1ZGJhNzUyZTQwY2M0OTg1MjhhODVhM2UyZmE2NmI4M2YxMTJiYmYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjVlOTg4YWQ4YzU1NDcyMTg5NDE0MTBjZmY5MDI4MWZmMzhkZTk4MzdkY2NiNWE0NzFlYmM0YmI4NDQ1MmFiOWYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_9461897caeda41f5be7552ba7d947214",
+      "statement": "diagnostics.Recorder is a bounded, owner-initiated capture rather than always-on telemetry",
+      "evidence": [
+        {
+          "resource": "repo://internal/diagnostics/recorder.go#L21-L30",
+          "version": "repo-lines-v1:sha256:809030ce3a51bc62e4e54e8903b793af51a0fae4c188ce09782b574f00a29206:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk5M2UyNjY0Yzg3ZjRhODk4ODgzYTUxODFjNGJiZjY1MGRhNmY0ODMyZjM4NTQ0ZDVlZGQ3YzMyNThkNzJkNDkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjEyNjk2YjJkYWZjMTg1NTFhNGNhZmQ5ODJjZWZlZjI4ZWM0ZjQ1MWJlMGUyNTQ4M2JkZjQ1MWMyMTcyMzI5OGUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjRjZWU0ZDJhZDQ5ZmU1MzQxODFkOGUwYjUwNzlmNDYyNDUzMTY5M2EyNWYwMWEwNGU4MzIyMDM0ZmNkZTdmN2UiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjUyOWIyZTUxMmY4YWE3ZWM5ZWYwMmI5YzMyZjg1NWFlMDI3MGFhZjg0ZjQ1OGJkMTRmYzQzNDYyYTUyYmRiNjAifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_5a59ee1c4ab64f709d1a4b9f13ebf276",
+      "statement": "a per-play timeline is exposed at /api/activity/plays/{id}/timeline for debugging a session",
+      "evidence": [
+        {
+          "resource": "repo://internal/stats/timeline.go#L1045-L1050",
+          "version": "repo-lines-v1:sha256:40d0512becca5fa6c806db9e4ec528dcf63a7526d2570b5439a20d7c54593529:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNWM3MTBjMTQ3YmI4MjEwMzcxMjQzMjBlZmI1ZWI1Zjk2MDM4YjUzMmJkOWI3ZWNhOTAxMjIwNmRmYWM2MDI5ZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiN2QzYTA5MmM3ODk2OWEwMmU0ZWRkNzU4Y2Y1MWU5OGIwZDdjYzlhYmJjNDE1YmQwNGU1NjQ2Y2ZhMGRkNmQzOSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNWRlNTg3NTQxNzU5ZTdkODM0M2ZjZTU5YjdmMDllOGIxMTIzMzhlYWIzYWUwZTc4NzEzMjJkOTY0ZDQ2N2ZmYiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiODE2NzUyOGZjNzJmMzc0MDAyZTM0OWQ3OTZmMzFjZjkwNjdkMmQxZGQ1MjZiYmE2ZjIwZDI0ZTI4NGU4YzhkMCJ9"
+        },
+        {
+          "resource": "repo://internal/stats/timeline.go#L69-L75",
+          "version": "repo-lines-v1:sha256:f11bd7ebf810522a7342185d953e855df54507ff3f34321d3866e246e35ef08b:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMWQ2Mjc3ZDgxYTM1MDI3Yzc1NTc4YmVkNzkzY2M5OGQzODI3ZTc4MzVmNjNlZTFkYzNhNGIwODRlMDg0NTFmYiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmI0OTlhODc0MjQ4NDY3ODMwZGFjYTZkZWNjOWVhZTBjNGQzODhjMzkwYzFhODhhODZjYmU0Mzk1N2M0ZmM3OCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOTMwZDhmZWMzMjFiZmE5ZTJmZTBjMWQ5YzRlNWYyYmYwZjgwOGFkZmUxNDZkMDk1OTQ5NTk1NTM5MjcxOWY4YiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZGViMjU0MDg3Y2MyNmJiY2I5N2UyMTI5NjFhZmQyNzA3NWJmN2YxZWY4Y2QxMjY4MWYwNjg1NDFlMzIwYjlmYSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_967112695bc6438da09212bd5431d8d0",
+      "statement": "perfObserver records per-request database cost and budgets for the perf trace",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/perf_observe.go#L62-L70",
+          "version": "repo-lines-v1:sha256:a10b71306b0ce2da23a02841b5ccb696e366c84eaac51264cfec8229efd712b4:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMWY2YjcyOTY5NmQ5YTlmOTEzNDNmMmM2ZTA3MjgwN2NkOGY3YWVmODgyYmMwN2E0MWQxOWFhOTZlMmFmMGI2MiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiM2ZmZjc0ZjY5NDVmZTUyMTA0ZjFmZjU1ZTdlMWI2ZTE2YmNiZTU2OWViMmFkMzQzZWJmMDQ5Y2EwNDM0MjJkZCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMTk3ZWNiZGUwMWFmODU5ODhmNzBjMGMzYjFkMjU3MTEzMDBlOGMwOTQ3ZjI1N2EzNzA5NDYyNGE4ZGE4YzAwZiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZGY0Yzg5NjQzYjA2MmE0MzliMTJjYjViYzFjZjJhZjBiMjllYzU4Njk4N2FjZTc2ZWYxMjMwZDhlNTk0YjQ5NyJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-07T08:17:41.304Z"
+  }
+}

@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:c6dae49a35b72d3370c4d324e2246e72a097dfe8f6f0b49364897448d93a462b",
+  "claims": [
+    {
+      "id": "claim_ce50bc9160a4435a8b2ceb0fe633c05e",
+      "statement": "make test runs the full race-detector suite, make lint checks formatting, modules, vet, golangci-lint and shellcheck, and make build builds the console first",
+      "evidence": [
+        {
+          "resource": "repo://Makefile#L18-L45",
+          "version": "repo-lines-v1:sha256:1ae294a51e60293d8a116ee7bb96b37647f941017ce8222de6059f1b62ef5322:eyJzZWxlY3RlZExpbmVDb3VudCI6MjgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMyNjNkMDgxM2UyNzJmNTc2MTdjNGNhYTBiMGM1YjQ5ZDlkMTc3MmUzZTRkZTFiYjcxMDkwMjIzZDQzZDkyM2MiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImUzZTBhMzEwOWU3NDYxMjYxZjY0MWNhMmYzMTRmNmE0YTg2NzgzMzJjM2VhMzllMjVkNjAyYzFiZjZlZjEyMmUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImM2ODA2ZDFlN2FkOTIyYmEwN2ZhNGY2ZjI5NTUyMjdlNzk1ODA3Mjg0YmI5YjBhZjk3YzEzZDJhMzJhN2U5NTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM1MjlkMGY4Nzg0MzQ3ODI0YzlmYzBjYTY3MjNmNmE3NTIzNDRjNDU4ZTg3MzA4YWRkZWM5ZDczODY4MjkzNDAifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_47b240a1d41540289143c3cd912fb9c8",
+      "statement": "the web console is built into internal/admin/dist by scripts/build-web.sh",
+      "evidence": [
+        {
+          "resource": "repo://scripts/build-web.sh#L1-L15",
+          "version": "repo-lines-v1:sha256:e9036ce6ce6e5715f47d04eeb4862e046147220a592c6dda3902a058e479f69c:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4MDc2ZDNkMjhkMjFlMDIwMTJiMjBlYWY3ZGJmNzU0MDlhNjI3NzEzNDQzOTAyNWYyODJlMzY4ZTMzMDVhYmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY3ZDc2YjgzZjcxZTFmMGJhMWU4M2ZjYTcwNTM3YWRkNjkwOGZhNTg2YWM3N2QyNmU1NjQ5M2ZjYWUwNDEzODAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjZjODA5NTBjOTU2ZWI2YmRlNWFkNmFjNzlmNGVhNTM1YzMwZjRhMjg2YWM3ZjIxOGI2YjZlNzM3MGRkYTE3ZDIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_b9912e0c3cfe40a98c11bc6dbca0bddd",
+      "statement": "the console has separate typecheck, vitest and build scripts",
+      "evidence": [
+        {
+          "resource": "repo://web/package.json#L6-L16",
+          "version": "repo-lines-v1:sha256:af747206cb1ef51c4ae155e370e023604877d2ea547f803577f814001ab6dfb2:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM0ODMzZDU5NDljMDNhNDBjYTk1MjQ5MTYxMGE2NjU5NjQ0YjNhYTQ2NjM2MmY3OTkwMjBkYmYxOTgxNTQ3ZGIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNjY2Y5NmVkODcxMWNmMWQyYTU0ZmYxNTU4YTFjMmFjMDMxOGJiMzdiNWEwYWQ1YjdmYjc3YjhmMjdkYzM5MjAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ1YzRhYmRiYjRjZDFkYjQxYjljYTgxYjEzZTNhYmU2OTQzZTExODZlMTAxYzc5ODc0MDc2NDU0ZmIxOTI3YWEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjViM2I3Nzc4MjdlMDA3NjcyOTRkN2FlNDQ1MmY2MzJjNWFkNGU0MWM1OGNjNmNmNjFiNjQ1NTE0Njg5NWQyNWEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_ebf622c40dbe418aa0a81fc0f892a4d3",
+      "statement": "internal/conform normalizes and compares protocol responses against recorded corpora",
+      "evidence": [
+        {
+          "resource": "repo://internal/conform/compare.go#L1-L20",
+          "version": "repo-lines-v1:sha256:e1c85cd539f55aef17b75a529a6c54af9976098003103edca53ddd3dbc4d7c2e:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc1NTE0M2I2ZDlmM2IyMzhhOTc4ODUwOTYzODFkMTBkMjIwZmJiOTllNWY5N2JiYmI4NjJhM2M1M2ZmZTQ2NDIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwZDk4NmIwZGY3ZTljNDdhYTc4MmIwNjYwOTQ2OWJjOGVlY2E0NzYxMmI4MzhjZjgyOWRkYTRiY2RkZDMzMjkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjMwNzY5ZmE0ODU2N2Q5MzRhZWQ4NmYzOWFhZGM4MTc2MjY4NTgyYWI2YmQ1Y2Y0N2VjMjVmOWU4NDMyMWZlNjMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_53bbcbff954e4b90a13dafabe2f757e6",
+      "statement": "conformdiff records and compares protocol responses and checks offline reference drift",
+      "evidence": [
+        {
+          "resource": "repo://cmd/conformdiff/main.go#L1-L12",
+          "version": "repo-lines-v1:sha256:cc0357ce244b3f5da74dc003726746cc5df93f1af328bf26f9a9f85148de82e3:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAwMjk0NjQzODQxOWQxMTE4OWIyMGRhMWIzYmFmMzM2MTlhMDY0Yzk2Y2VmN2E1NjJiZTU5MjE3ZjNhOGMwZjkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE3MWI3NTYxNzFmZjgyNDBmOTRjY2I4M2RlODM3ZWQ0MjQyNDQ5ZGYzZWNlZjNhMzc2MjUyM2QxZjVhZTAzNDgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg3NjlkMGVkMzhlZGE3NDdkOGJmMDhkZDlkNDA2ZDhlNTAyMDU0YjAyMThlODgxMzIwYzViODRiZjBiMWQzYzYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_acaaa5bac1e54827b8f6dac1e99a35d0",
+      "statement": "plexparity compares Plex responses from offline fixtures and reports missing probes",
+      "evidence": [
+        {
+          "resource": "repo://cmd/plexparity/main.go#L1-L6",
+          "version": "repo-lines-v1:sha256:9925c5d000d89ef48aa29f01b2b4e84c4b1fef4425c442f85e57193a0bbc75be:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMTkzMWU2ZDRmN2RlYjU5MjYxMWQyMDhmYWFkZTgzYmU0OWEwMTBhZmQyZDRjYjU5NDNlN2M4OWU0NGU5ODMyNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZGM5NGRiOTEyODdlZGU2MTRiZmUzYTBlZTJlMmI1Njc0MDBjMzNmYmJiNTU2NjE5OWYxN2I3ZjYyMzVlYzQ2ZCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjAsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNmY5YTNlNmFkZjUyYzZlMDE5Mjg0Y2U0ZmFlZjkzNWRiYjI1MTE2MDlhNWUzZjc0ZDllMzU3ZTYxNTc3Y2FlOCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_0991ff1f83304fd2b106e7285b96b32b",
+      "statement": "perfharness audits database query plans and baselines",
+      "evidence": [
+        {
+          "resource": "repo://internal/perfharness/audit.go#L72-L80",
+          "version": "repo-lines-v1:sha256:da52525a2a6f330d6369c0e497ec05eeb5000a50433ee3aa694c3ab4888b64cc:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMTM4NWY5Njc2OGU0OWY0NDQzZjcxMzk0ZDM2MjAyZTUyMDViYTQ4YWMwNGFhNjNkNDM0ZDQ1ZjdhYjY3MDA2ZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmUxYjQ5ZGM3MmY2MzI2M2RjNGY4MWRkMjFkZjNlZGJmZTY1ZTk2NWU3YWYyOGM0Mzg4YWYyNzQ1OGVlNjBjZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMTYzMTY2ZDQ5N2Y5MjJjNTgwZGUwNjJkOWY4YWRiMWRhY2ZkMGIxMmIwZWY3NmE5NzA1YThiYjVhZjQxNjkzOSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZWIzY2ViZGQ1NmJiN2Y2ZmY2NGRhN2MzMTc3NGE3NDI2YWJmNjNhYmMxZmY2MDRlZDQ2ZjkxOWRjMTUwOWQ1MiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_3811e5e3eed343bbb924fa1abdd8117e",
+      "statement": "scorecard measures read-only HTTP requests against two servers",
+      "evidence": [
+        {
+          "resource": "repo://cmd/scorecard/main.go#L1-L10",
+          "version": "repo-lines-v1:sha256:294c6097e86ee804c2107b2acaab7d6787e68444af29bc3133299e617816051e:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZhODA1NmY5OGY1NzdjNmI3NzJhZTg2MzBlNmQ2MzMwZDhjMmQ2ZWY2ZDY3NzA0MWI4OWY5MmNhZGU5ZDhjMWYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJlZTk1MTIyOGRmZjc5ZmM1OTdmY2MxZjlmZWViYzdmYTA4YWU3OTJlMWY1ZTc5Y2IwYzllMGZiNTg3Y2ZhMzgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjAxYzY0OGYwZTJkNDhjNTE2NzU4MWEyNTYyYWM1YzdjOGU5Zjg5NmVlOGRmZmU1YmNlYTg4YzRkOWM4MDY3ZmEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_350618d35a0145e4a49e8b8c16121e46",
+      "statement": "the updater parses and compares versions",
+      "evidence": [
+        {
+          "resource": "repo://internal/updater/version.go#L40-L50",
+          "version": "repo-lines-v1:sha256:96364ecc8aa4bea8271edbf1f5afee4b95b8998325212b58a7def6ca76428a5a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ2NmE4M2U4YjdmNzRjYThmN2E2ZjM5MjdkYmNhZjNmZjQ5NjJhZDk4ZmIwMzY0NjllZWZlZDk2M2JiMmEzYjciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE0YzI2ZjE5YzY4YjE4NmZmOTE3OTZmNDI2NzNjNmU1NmM2MGI3ZWMyNmMxZWE0OWNjYWZmN2RiNGRhOTdkYTkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijc0NzQwMDFmNzBjYmNiYTRkODRkYjQ5Y2M0MmU2ZjJiMjY5ZjgxODk0NTViMDU5M2QwNGU2YTk2OTZlMmE0MjkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImI1MWE0YTJiZDI4OTkzYjQ3ZjIwYWUxNmY1ZGFiOWZiM2U3Y2IyZTZlMzY1ZDFmMWY1ZDBmYzU4MTMwMTJlNzIifQ"
+        },
+        {
+          "resource": "repo://internal/updater/version.go#L81-L90",
+          "version": "repo-lines-v1:sha256:452474161d9bf1e04250dcedf8cb2025eecd74f513163f1062821aa19c57326e:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA4MjU5MWI0YzAzOTE0Y2U1MDU5NTA2MzM0ZjI0NmFmNDhlNDk3ZjdiNmI1ZWU3MTIxOWQyMzgxOTE3MTdjZDgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQxNTBhYTYxZTE0MzVmNzk0OTQ4NGQ4NTMzODllMzFlYjE2MDE1YjYwYmIxMTRkZjc1MWE4MTEwZWUzNjY3MDQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjMyMWQ4YjJmNzEyYTMxZTg2ZDQxNjM1ZmM1NjdlZjcwMzdmODEwNDdiYzhiZmY0NTQ0MjFkZTQyNjhjOWI4ZGEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRmMGVkMjM3NjkzN2FjZjUzYzIwYWZlZGVhMWJjY2FjM2Q2NWM3ODYwYmYwZDgxNDMxY2Y5NWNhNTgwZTRiOTYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_0d22ea20378b4a47bb6bcd4fd04a5538",
+      "statement": "the update client checks for a newer release",
+      "evidence": [
+        {
+          "resource": "repo://internal/updater/client.go#L146-L155",
+          "version": "repo-lines-v1:sha256:0e39c49e557b634432d6514e65a1e92934aeaf748b48f09c0041e816d7631132:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIyZTk1MzJlNzdkN2RkYzRmN2QwYmU2MzE0MTMyZWMxNGQwODM3Mzk0OWUwYWRhZWM1NTJhMjhlYmY4M2QxNjEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY3Y2RhODJkYTYwNjIzOGUwNWU2MjM5OTU2OWM1ZWUwMzk5MzQxOTY0OGFlNWQ0M2EyYmY4Y2Q2MzQ3ZjgyNjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImMyMGMzNmIyZmUxNWJjNWRkMWY1OTQ5Y2M1ZGNkYTgyZTM0ZDkwNjc5ZmMyMzZjY2NkYjFkYzcyM2VhM2ZmN2EiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImJiZjQ0MjY5ZjFlNmJlYmZlZDM5MDM3NTUyNTMyYzkwZTc2NGZmYTVmMmVkOTQyMzQ3NmFlNjIzOGFiNGI5MmQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_7e3b83bcf560411eb18ad6d205ca935d",
+      "statement": "CI wires the lint/test and conformance workflows",
+      "evidence": [
+        {
+          "resource": "repo://.github/workflows/ci.yml#L1-L20",
+          "version": "repo-lines-v1:sha256:d9097122c881bf26d2561504782a6259bef297c0c91455e2ecc6bef8d1003baf:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA2ZTFiMzJmYTA5MDc5YWUyZjAwMDFmZmYwZWNhMjdiNDk4NTk1N2Q0ZWI0ODU3OTI5YjNjZjA1OGZhYWU1NDEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk0YmE1ZjM5MjQ1YjM1NjY3OWEzY2EwY2ZjZGU3MmY0M2U5NzcwOWY2YWMyZTlmYzQ4NDY0MDIzM2M2OWZiODgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImVjYzlkODcwZmI2OGJmODBlZDUwMWMyOTFiMWM0MWVlOTFiZGNjZjE2ZWUwYjVhMmU1ODkxZmM1MGVlZWZjNGMifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-07T08:17:41.304Z"
+  }
+}

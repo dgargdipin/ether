@@ -1,0 +1,150 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:38d9d8ec73fbb6f9ac1c00b8178d754a4f1a9b850588d2f0f2a096cc10671ebd",
+  "claims": [
+    {
+      "id": "claim_cd61dc3fc4ab4242932a8217fcf931bc",
+      "statement": "local Ether accounts are implemented by identity.Local and are an alternative to a Plex-claimed owner",
+      "evidence": [
+        {
+          "resource": "repo://internal/identity/local.go#L23-L35",
+          "version": "repo-lines-v1:sha256:90ae48b6c14844c394c8702835fc57f726cdc96b12a6e5f2e06fa5d0424aa82b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjExM2JmN2YxNjdiMzdiMmIyNGQ4ZjI3N2E1M2M2MmFiMDU2MjU4YzIzZGI4NmYzNGRhMjBkM2EzNDA4NDA5YWEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY3Y2RhODJkYTYwNjIzOGUwNWU2MjM5OTU2OWM1ZWUwMzk5MzQxOTY0OGFlNWQ0M2EyYmY4Y2Q2MzQ3ZjgyNjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijc3OWY0YjJlN2RmNDNiNWEzMmMzMDZkYTJiMzYxMWRkYTI3ZTZiMzYyMGNjMTFkZWZlYWFhZmI2Njk3NGRlNjciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImYzNTJmNTU0NDM4M2E5MGIyMWQ2MjI1ZDdhNzExZjQwOTUzOTkyMDk2MzdhZDRlZDQ4MjQyMjgzYmU0NzhmNGQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_dccc56b17e614585a6e0eca769c92bf4",
+      "statement": "identity.Grants issues device, login and owner-login grants and resolves a credential plus surface to a viewer",
+      "evidence": [
+        {
+          "resource": "repo://internal/identity/grants.go#L152-L170",
+          "version": "repo-lines-v1:sha256:e71c1462f7fe5bc48b6cc3dcfd2bd59b426b7f02a3dd37bca622e6c9b91f617e:eyJzZWxlY3RlZExpbmVDb3VudCI6MTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg0Y2E0NGVjYjc2Y2QwYTFiMjBjMDIyNWYwNjY5MmYwZjBlODViYjQ1ZjgwMGRjY2ExYzVmMGFkMWJkOTU2MjUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjEzYTE2OGMxNTMwZDJhYWFiNzYyMTBhYjFiOWQ0NjQwODBhODkwY2NiNTU4Njg1OTQ2NmVhMDc5ZTc1OGU2MTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImViYTc1Njg5YmE1ZTFmMjNkNDVhZWNhODNmMDgyYmJmOGRkY2JkNzA4MzI2NWI0MzFmZDE5YTM5ZTM4M2YwOTgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImZlY2YxMDQ1Mjc4OWE2ZTRlNDNmZmIyYjZiNTcxOWNlOGFiZDg5MjdkNzA2MWVkZDc1OTQ0N2JmNzMwODFhZWEifQ"
+        },
+        {
+          "resource": "repo://internal/identity/grants.go#L309-L320",
+          "version": "repo-lines-v1:sha256:8dfc5207102a55ebd6ebeb851ecaef24a03fe6eb34b8396b29b61614fd165bda:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBhYzlmNjczYzZiYmIwNDhmMzFkNjRhZGM1NzkwM2UyODVhNzlhMjUzZWUwODZiYTkzZWUzOWQwYTIwMzlhNDUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY3Y2RhODJkYTYwNjIzOGUwNWU2MjM5OTU2OWM1ZWUwMzk5MzQxOTY0OGFlNWQ0M2EyYmY4Y2Q2MzQ3ZjgyNjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI2MDhkMzFkZTUwNzRhMGY3MjE4YzUwMDdmYWJkZGEyMGZmZmViZDA3NDRjN2NiMzE2OGU2YzJhNmQ4MDI2MDUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImJlNTFhMWYzM2I5MmI4MTAxNDNkZjNlZGFhYjVjMmExMTc3ZmQwMDk5YWRlOTgwOGYwMjEwMTgxZGQ1YzcxYjQifQ"
+        },
+        {
+          "resource": "repo://internal/identity/grants.go#L57-L70",
+          "version": "repo-lines-v1:sha256:c84741c2a534f44e7c874f149d6a27f1f5a1d38646b2af59b082fc6054b3f5c6:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg1NjczMDk4ZTE3NWJjMjAyMWE5ZjgxMTg3NmVlMWMwZTIyZjEzNmIxNWM2NWQ2YTk0NWUzMTVlODAwMGE4YzMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU2M2ZjYjQ0Yjk4ZWMxNDM2Y2ZkYWNiNGYyOGQyM2NhNTZhODc2NmI0ZWIwZmIzMmQyOTU2MmZkNjNiZGU3ODQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjdiMTE0NmM0MWUzZjY1NDAyYjJkMWQzMGMzYjJlZjY1ZGFkZTkzZjliNjNlMmJlZTEwZTY5ZjY4NDE4MzJhZTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjNhYmNmNjExZmYzOThkMTljMjczMGM5YmMwMWY4OWI3NmFjMGZhYTkwOTVkNDU5YmU0NDI2OWRjOGJjNDEzYTAifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_c544acd7c5784fd18a7afa712e78704d",
+      "statement": "device grants bind a device id in addition to the credential",
+      "evidence": [
+        {
+          "resource": "repo://internal/identity/device_grant.go#L14-L25",
+          "version": "repo-lines-v1:sha256:fe60882cc4140451614cfb43688627dbeef9973ce2d05b6c01a3efdcf9507be3:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE4OWM5NzNjZmIwZDJiODljNzM2N2MxOWRiMGY0NGQ5MTA0Yjk2MmFkNThiN2M3M2M1YzhjNTg1NWRiNjNkMmQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIxZjJmOThjZjdlZDMxODVlZjdkNDVlYWJlNjNhZWI5OTYxOGVjZWIzNTQ5YzEyMWUxYWIwODNlYjk0YzU1M2UiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijg4NmQyZGZhMDFmYWRjN2UyOGFhYWE1YTU2YjY5MDM3MDE3MmJkYzNlZTczMDI3YmRjMDAwNjZmNzFkZTRhNjYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhlOTQ0MjMyYTg5NzEwYTQxMDE3YTc4OTYzZGE3YmViODUyNDQ0NWQwNmMwMDNhNTMwZDcwOTVmNDRkNTY1OWIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_6b7bd994c9764b73a1f23aa3b51e0799",
+      "statement": "scoped owner API keys are issued by IssueOwnerAPI with a name, scope and expiry",
+      "evidence": [
+        {
+          "resource": "repo://internal/identity/owner_api.go#L121-L130",
+          "version": "repo-lines-v1:sha256:eb1e3aa3b41a8df2324c9dd0650e736d45d0eac9ccf3f45bde075dafac2e4f1f:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjcxNTc5ZWZjNDYxNDkwZDUwODBiNzI5MTUzYzg3YTAxNmI3Njg0MWNmYWVlOTQzNTgyYjBlZWM0MWIyMmQ3YTAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBkYzNhOTcwOWRmNWZmNGM3MzFlMTA1YzViN2FkNzk5MmMwNjJiMTg0Y2NhOWU0OTlhZmFmMGM5ZDAwYjBlNzgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImNlNTM0NTFkYzA4ZmUzOWZmY2M0ZDQwODVjYmUyZGU1NWVlMjViOWM1NjEzYWI1OWVhOGEzY2YyZDdlMjE5MjAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE4ZDZmMmE2NjAxM2E4NzE3MTk2MjI5YmRlOTgzOTdhMmNiN2RkZWJkNDFlNzg0YTU1YzNiMTMzYTYwMTQ2YjAifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_a44db3a1b8544e3baa762b9efcb1a52e",
+      "statement": "plex.tv share grants contribute FilterMovies, FilterTelevision and AllowSync as defaults",
+      "evidence": [
+        {
+          "resource": "repo://internal/plextv/defaults.go#L23-L30",
+          "version": "repo-lines-v1:sha256:c969d34afc1e37251a4b66d404a9e05944c0fe3690c57fbf2cfd3604b4ef5f3b:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYTY1ZTljMTJmYTY3ZGZiODFlOTJjYzEzMTA2MmY0OTlhOTk1MTM5YTljODY1ZjAyMzVlYWJlNTRiNjg1ODBkZCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMDFjMjdiNGRhN2UwMjJmMDdkODVkZWQxMTgyNGU2ZDA4NWUzNWZkNWE2ODdjNGFhMjA4MjFjZmY1MjI0ODEyMiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiN2FhZjVkZWFmZmFlZWIxMTYzZTUxZmU2MjFhMGQxZWYwMmExZWZhNjFhNmFiNDFiODRkOWVlZjM0ZTEwNGI5NyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_618b7e72745c48bba6ab495572df6e3f",
+      "statement": "Plex friends are synced into Ether viewers through auth.Service.SyncFriends",
+      "evidence": [
+        {
+          "resource": "repo://internal/auth/auth.go#L1506-L1515",
+          "version": "repo-lines-v1:sha256:8ca87e23073abda2ffa13ee672d62ff2c757f2236f161fac93e95cd634fe1e77:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImYwZTUyODRiZTg3OGJkYzNmYjY4MmI0ZDgzNGFlY2U5MjBmYmMxNGI4ODVkOTFkYzA2YzNmMGM2ZDFhMTM3MzUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc4YTViZGRjOWZhYjZmMjUwMGNiOTM0M2FmNTQ5MjdjZWY1ZTQ2YmE2ZWYyMWQzNDJhNTc1MWNjMDEwZjFmMWIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjYxYWJmMDQxMmIyODk0NTgzYWE3NmNjNmZkNGU4NzBhMTQ2ZWQ5MzU5MTY0MzRiZDI4YjEzNzU3NjQ3MTI5MDAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjQwNjMyMTQ5NjM3MjMyYmUzNThmOTZjNjI5MzY1NTkwNzVhNjdlMzYwMjUxNDgzMjEzYjFhMTM2Y2M5NzI5ZGIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_9d93b4f1fb334cd0aadb806f38573827",
+      "statement": "Plex share filter strings are parsed and formatted into structured clauses by internal/sharefilter",
+      "evidence": [
+        {
+          "resource": "repo://internal/sharefilter/sharefilter.go#L10-L30",
+          "version": "repo-lines-v1:sha256:97f4c6ce2cf48cd926503d13b00fff4768e3e8f0a7513e61de76efe69f84a068:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE0MzAwY2ZkNjZkZmYxYjljNjBiMjI5ODIyMWRkY2YwMzRiODg3N2M4ZWU2YzNkMGU3NzkxYzIwZTI0MmY3MTAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY3Y2RhODJkYTYwNjIzOGUwNWU2MjM5OTU2OWM1ZWUwMzk5MzQxOTY0OGFlNWQ0M2EyYmY4Y2Q2MzQ3ZjgyNjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNjNjBhZGM2MTgzNmU3ZjRlMzkyNzc3ZjY1MDMyYTA5NWE2YTU0ZjQzZTgyYjg0NzU3ZTFkYzZiYThjMjczMzQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijc5NTUzY2JkYjQ4MzU2ODY4OTE4YjM0ODgzMzFhM2YyZDQ1NWMyNmM2OGE0YTNkY2E4MGU0OGRmY2ZmYTI4NTMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_20d2cdffec1b4149af8342f0a459f043",
+      "statement": "safety.Policy is the per-viewer document and Service.CanPlay and ForUser evaluate remote, bedtime and effective-policy rules",
+      "evidence": [
+        {
+          "resource": "repo://internal/safety/policy.go#L35-L45",
+          "version": "repo-lines-v1:sha256:c2af0a86edf7aa7466a219d141ed531e25ba63914691cee9eaa6bfd39bdd7994:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE1YmYwNTU2MjI3YzUzMmQyNzRjZjI0YjM4NTViNWMzN2VjYjQ2YmNhN2NiODAwN2RjY2Y2ZWIyYzU1ZmY3NjciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc3ZTZhZjQ4YWIzODczOTQ0NWZmMzAyZWYwNTc5MThjOWM5ZjQ5YjA0Yzg2YzNhMjMxOTA0NmM4YmE0ZmE2MmMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQxZDM3ZDcwMmY5NmI3NWMwYTdjZDY5OGMwZjAxMjE1NmFjMWQyYzVhMzgwNzZkZGIzYzAxNzE3ODFhMGI0YjciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijc5OGViNzhhNGQ4MTFhYWE4YzA5MmVlYjY3MTE2YTY3YmNmNjAyNjcxYjE3MzhkZDNhZDU3MzE2OGIzZjViYTQifQ"
+        },
+        {
+          "resource": "repo://internal/safety/policy.go#L422-L430",
+          "version": "repo-lines-v1:sha256:654b47165bed75c1fd5391bbb58705290bb5d376c89b9ad1da2125c894d3c6aa:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiODczYWVhOWRiYWNmYThiN2ZmNzI5MDNkYmFmZGE5ZjU2MTUzMzM1NmZlMzJjNTQ3NDE2NjYyNzlmYzJhODAyZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYjIyZjI5ODQxOWY5YmFlOGQyNTgyYTM2NTkwNjBjNDYyMGU2NzZiOTJiYWZhZTFkYzdlMWNiYjc2NDdkOWVlNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMDAwODMxZThiZjk5ZDVlYzA5ZTM0ZjIwOTZiNTU1NzU5YzkyNDQ4OWYxY2FjNmIzYWIxNDUzMTcxNmNlOWJlZCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNjQxNTMxOWVlYWUxN2I5YmFlNmM5YzRkYzliODQ5OTkxMDVhNzI2OGExNDYzODdhYWJiYzk1YTMxOGIwYTBiMiJ9"
+        },
+        {
+          "resource": "repo://internal/safety/policy.go#L546-L555",
+          "version": "repo-lines-v1:sha256:fe0bbed7e950a738fd878b3d2fa0abe4bf0fda0f54d4f11aaa20f2c1d4d1bd35:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU0N2QwYzFlMzhkZjNlNDRjMDkxMDU0YTE3MWVhMjNjNWJkOGUzYTc1MzJlODVlNGJjMWE3ZjU0NTlhMWQ4ZmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk5ZDc3MTI3OTc2ZTcyZmFhYmNmNmYzMmQ2Y2U4ZGUyMTI3NDFkMjliOWU0MmJiZGRkNjdmNjkwYTlmNWRhOTgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImJiYmEwODJkODNiMTc1NWNkZTQzODU1ZWQwYjUxZTJmN2I4MjBlYjI0OGI1ZDNiZDVmMDdiYjVkNjQxNGQ2ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjcwOThlYjBlZjc0MzRhOTZjOGJjY2NhYWUxZTNmYjQyOTE5Nzc5MmNlZTk2ZDczYWJhYWU2NWQ4OTQ5M2U1ZTkifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_0a0e9d71a6774af1b9a85a1760a021f8",
+      "statement": "FreshPolicy reads the currently stored policy for a viewer from the database",
+      "evidence": [
+        {
+          "resource": "repo://internal/safety/fresh_policy.go#L14-L20",
+          "version": "repo-lines-v1:sha256:e02ebc1f4c012cba460609198b094a4edd7290d74d8e251473d52ef5ca83462a:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiM2U2YzZlYzIyNWExYTc0ODM2Y2RhNTRjODMyYTMxOGI4MWVhN2YyMDk3OTc0NzU5MGRhZTU4MTg2MzU3NzRjYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDFhNDE4MjRjNDBkMzY2ZjliODkwZThhMjhjOGM2OTA2YzQxMzVhYzk4NzM5OWJmY2IwOTkxOTZkN2FiMmE2MyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZjYxMjNjZTgyNTQ1M2I5ZTRiNjQ3MmMwMTc1NzY5NTIwZjY2NjE1ZGI3NzQyODgyYjNhMDA4ZTIyNmQwNzNjNyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiODVlNDU1ODQyYzk1MjVkZTJiZDk5ZjFiMDkyMWMwYWYzMDI1YjI2MGQwZWUwZjVjMzkwYmI2OTZjOTdiZDA0OCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_f2f1055a1fca4ad5a992fbaa6063e4b2",
+      "statement": "safety.AllowDownloads is the per-viewer download decision layered on the server-wide switch",
+      "evidence": [
+        {
+          "resource": "repo://internal/safety/share.go#L316-L325",
+          "version": "repo-lines-v1:sha256:56ffa3b1e14f55b18dba7289f81dba85ace74032d69cc1309e011991daef0cc8:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU0ZDdmMTg2YzQ4MDliNjdjMmQ3ZjhmNWMzYzlhZjlhMzA0ODY4Yzk4YjM1NzM5NDVlMWFhZjU0OTJjZjU0MzkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQyYTA2NjUzNWM0Njg1YTk5NGUyOTY0NTNmNGU0MzI4Nzc1OTk3MmNjYWVjYTQ1YzE1MGQwZjIxMTI1NTUzYTgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjIwNTA0NDQyYTcxMTEyYWQxMGUwMjFmNjhiYTkwODdiNzU3ZjBlNTQ0N2VkOGM3YjZkZjZmOGZlYTU0NTM3MDMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjA0MDEwODJkN2E0N2VjZWFmNzUwZGJhNjIwNGUzMTQ4ZWQ5YjJlY2UwYzY2NGNiMThmODBhOGI4MWY5ZTUzOGUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_557b591511d741049f7730dd2f231a26",
+      "statement": "viewerpolicy stores a global policy revision that is read and bumped to invalidate dependent caches",
+      "evidence": [
+        {
+          "resource": "repo://internal/viewerpolicy/epoch.go#L150-L153",
+          "version": "repo-lines-v1:sha256:8de726bad3255562ebdc38b93007c5a4107f5ced36fcc2388875768ac7c23c40:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMzY2OGZkOGNlYWFlMjA2YjU1YWVjZmJiODA3Y2EwMWQyNTIyNDY4Y2UzYWJhZmY5M2IyMzIyNDEwYmE1YjI0MiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDEyY2EzNDVjY2Y3NWJmOWMwODA2YmNlNjk1YmU4ZGU4MDhiNzk5ODQyNTFhN2E1NGQyMDJjZjYxMDFkZDQ1MSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZTVmOWY2ZTNlYTQ3MjdmMThmYWY5YzYxMTg4YjcxOTc5ZWE0NmVlN2MxNjIzNmEwOGU2YjI1YWE3NGEzY2M4MCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjAsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSJ9"
+        },
+        {
+          "resource": "repo://internal/viewerpolicy/epoch.go#L86-L95",
+          "version": "repo-lines-v1:sha256:29d84ed68786d7ad28280ed497fe5ab62b0f77a4b1f2d9b7823fd2dff2c4990d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ2OWIxNDI1ZDg2ODVlY2Y2MzMyNzMyMWQ4MmIwZDFhYTYwYjUzN2Q0NGY3ZDIyYjNmZjBkMTU1YjZkNTg1ZGUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY1MjBiMDk2NDk1MDFiNWExODJmYTY3ZGYyZDBjMTE0MDc5MzljMGIxMTM5ZDE2YTg1NmZiM2E4MmUxYTRiZDYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNlNGU0MmY3MDQwMTdiZmYxMWViODYxODQ1ZDMyYTA0MjRhNjc4OGJhMWU3NDQyOGFiMTI2MDJjOGEzZmEyZjIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjZlNzY0MWVjMTAxYWRkZmU4NzE0ZTcxZWJmZmM3MGVkMGM1ODcyNWUyNGJmZmU3OGE5NDhhNjMwZDA5OTBkNTEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_7c87b10755c64e00b0fe1c78dfa8582c",
+      "statement": "content ratings are mapped to a common enforcement level and compared for exceedance",
+      "evidence": [
+        {
+          "resource": "repo://internal/contentrating/enforce.go#L354-L372",
+          "version": "repo-lines-v1:sha256:8f2f2870bb3bd8eced01acf9111274f2416109fab37cef440cd4074a48663878:eyJzZWxlY3RlZExpbmVDb3VudCI6MTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZiNjg2ZTM2NTZlODI5Nzk0YWJkYjJkOTBhZTI4YjY1ODg1OTUxMTg4NjRjZDdmYmY1NDQ2NTk5MzY4ZmE3ZTgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIyMmYyOTg0MTlmOWJhZThkMjU4MmEzNjU5MDYwYzQ2MjBlNjc2YjkyYmFmYWUxZGM3ZTFjYmI3NjQ3ZDllZTciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImVjY2U3YmYzY2ZlYWZmOTllNzAyODBkZmY3YmY5NThjZjhmMGVhY2Y5MzZkZDA1ZWFiMTQ1YzkwZTQwNDI4YTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjY5ZGNkMzJhOGQ5ZDUyNjlmMmFiOWRiNTU4ZTcyMWNhMDk4ZGY5MmNlZTc3MTEwYTZhYmVmM2YzYmZhZjQ2YWYifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-07T08:17:41.304Z"
+  }
+}

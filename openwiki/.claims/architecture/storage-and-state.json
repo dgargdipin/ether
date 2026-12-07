@@ -1,0 +1,144 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:e8deaf520084ea8922f60788a9ba175ef4bc73501738a29b104c3c85f020fa7d",
+  "claims": [
+    {
+      "id": "claim_a86d8a9b104944e4b6f0038bfa1adef0",
+      "statement": "the data directory is chosen per OS by DefaultDataDir and created owner-only by EnsureDataDir",
+      "evidence": [
+        {
+          "resource": "repo://internal/config/config.go#L1256-L1265",
+          "version": "repo-lines-v1:sha256:41a27a6b1722cbbb09ae116ad05355e5ab265c946fd86f4baec2789fdb9c20b7:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdlODMzZmU2OGYyN2Q0ZWQ0Njc4YTI1NzE2OTU4NmFmOGQzMTZmYjM3ZjM4NzllZTljNjg5OTI0NTgxYjg2ZjIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjViYWU5ZWE5ZjM2YzYyNDQ5MzgzYWE5YzVlZDk3YjNkNDAxMGIwZDg4NWQwN2I5ZDk5ODJiMTVhNjY5MmFmYzciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjdhNWFlNjY5NDRjMmU4NmM2YmExNDA0Njg5ODQ0ZTM1NmIxMWEwODUwZjc2MjIyZjFiMTZhOGY1MDE5YzE3MGIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImU3NDMzM2Q5MmIzM2QwYjM1YmIxY2U2YzkzOGY4Zjk1YTU0MTNhNmQyMjg4OWFjMjY0NTY1ZTJmNDc4M2UwMGYifQ"
+        },
+        {
+          "resource": "repo://internal/config/config.go#L1338-L1345",
+          "version": "repo-lines-v1:sha256:e37e46187c93f81d1fbb16aa07cd94757b5057c8faa142b9f7d39065cb974e70:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMzY5YzU3MjdjMTljODQxYmNjOTc0ODNkNjI0MzE4ZDJmZjMyNTRhZTc2YTNjYmQ5OTc1MzlmZjFkOTY3MzdlNyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNjdjZGE4MmRhNjA2MjM4ZTA1ZTYyMzk5NTY5YzVlZTAzOTkzNDE5NjQ4YWU1ZDQzYTJiZjhjZDYzNDdmODI2MyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNTIzNDMzNTRmZWU3NzRjOWMzMjA1YTEwMjFjNTlkMmE3NzhkZWFiZjUyNzUyNWJlMGNjMzk3Y2JmYjFkZmM3ZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTA0YWQ1NjI4NjZiY2VmYmM1MGQzY2RhZmRmNzE3OWQ2OGU2YjI2MzVjNmE1ZDgyMjE5YzAyMzAwN2ZiMmI3ZCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_02eb1fcff76a487ab92b16da4126bf77",
+      "statement": "stored secrets are sealed with the credential key in .credentials-key beside the database",
+      "evidence": [
+        {
+          "resource": "repo://internal/config/credentials.go#L24-L30",
+          "version": "repo-lines-v1:sha256:47148fd6135f0b3bdaa08cab09cd5425feda3715cc13f52faa710867b4ffd587:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiODNkZDI3ZGJkZDM5NTExZjgxY2NiMTI2NzNhOTQ1Mjg3MmRjMGQ5ZGIwMDU3YmMwNmQyOTk4ODYxMzZlYmFiYSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZDBkOTg2YjBkZjdlOWM0N2FhNzgyYjA2NjA5NDY5YmM4ZWVjYTQ3NjEyYjgzOGNmODI5ZGRhNGJjZGRkMzMyOSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNGQ1ZGU2NzM5MGNlMzJiZmZlZjBkZTk2NGMxYzcyMDA5OTVkNjhjYTNlZWNhZGViM2RkMDliODcyYTU0ZWI3NyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNmZjYjAxMzU4NzdmODQ2NzJhYmNmZGQ0MWYyNWM1M2U1MTVkZDUwZDI1ODI1MzczYzNjN2RkM2E1ZGE3NGFmZiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_ce658b9fb653466488bab4fc27da80b1",
+      "statement": "config.Store.Update serializes writers, persists, swaps the in-memory config and notifies subscribers, and saveCfg writes the JSON document",
+      "evidence": [
+        {
+          "resource": "repo://internal/config/config.go#L1769-L1810",
+          "version": "repo-lines-v1:sha256:b151c4cdf8692482bd3febed88deb54bdb8b031ac1a2d2ea5b5489828e5422a1:eyJzZWxlY3RlZExpbmVDb3VudCI6NDIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRmYzg5NDFmMThmZjdlZjFmNDAzMjc5Y2Q3M2NhYjE2NmE1ZWUxYWIzMDZhNWY0OGVmNzMzMTVkMWM1NTBlZTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJmMWI0M2FiN2U2YTRiOTAwMjhiM2NhYjVmMTFhMWMwOWRiYjk1NGZjMjZmMGJkZGE2NTM0MmY5NjM5MThiM2EiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjEzMzkzZTMyMDA1Nzk1Y2U3ZjA3MzQ5ZDIxMTgxNTNjOTVjNjQ2NjUyYzYxMGUyYmQ1MzQwN2UzZjJhNGE2M2IiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijc1ZTk4ZTUyNzljMTE0NjMyNWRjMjQ5NzFjMGY2Zjc5Y2FmMjQxNzBmM2U4NjAzZWY5MjA1ZTlmNDQxZGY1MDkifQ"
+        },
+        {
+          "resource": "repo://internal/config/config.go#L1817-L1830",
+          "version": "repo-lines-v1:sha256:da2a37a8a97bc53e742ca5da92f68173efd9360afb80359c5077c1070b52fc17:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgyM2UxMGU1ZmJkYzNjNjcyZDY5Mzk0OGU2NjJjMzZiZjdlNzI3NTg5ZDU5ODgyYzkwOTc2NmJjMTgwNGFjMzkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA4ZTYwOWQ3YjE2MmU2NGNlZDFhYjg4NjhlMTRiNWMzYmI3MWM3NTJiZjgyYzZjYzcwNWNlN2M4OWIyMjc2NjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijk0NDk4MmFmYTQ5MzEzYzVkYjZmZmU4MjNjZDc0MzI5ZWRiNGM2NjllYjU2YTljYzkxODM0MTNiODdhODgyY2UiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImIxMjlmMzc3OTMwYzAwMzdkYmM5OWQ2NzZiNGE1NzgwZjBlZTVkMWI3MzQ3YzYxODhiNTVkMjQ5M2ZhMmIzNTMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_765b3b399dc34c2bab94e1567d67bdb7",
+      "statement": "config and state files are written atomically by writing a temp file and replacing it",
+      "evidence": [
+        {
+          "resource": "repo://internal/atomicfile/atomic.go#L34-L45",
+          "version": "repo-lines-v1:sha256:10e448c2dc01f448a6ad4e3ec1f844d2d6b2e01c56da49b8fef9fc885de1f833:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFiNzA0MzVlMDI2MDAxMTg5YmFlNTk4ZTViZWZhYzgwNTc5MDYzOTk1MDk1NDRiYWFjNDljNWFlMjAwM2ZlZDciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZlMWI0OWRjNzJmNjMyNjNkYzRmODFkZDIxZGYzZWRiZmU2NWU5NjVlN2FmMjhjNDM4OGFmMjc0NThlZTYwY2YiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImJmYTUyOGY0OTJmZWYwZDYxNmM3N2U2ZjE5M2YzZDhmMGQ5YjVlODYwYjliZGFiNmUxMGIwZmI0MDE2OTM2YzAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjRlNjcyMWIwMDJjMGU1ZDNlYWFhNmU5Y2MyNWNiZWFlNTU1MDQ0YTgwZTE0ZDAzNThhMzI1MTBjYTQ1NzE2ZmQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_2c08b43a315b417ea6dbb03c7ac93693",
+      "statement": "store.Open, OpenPath and OpenWith open the database and run migrations, with OpenWithRetry handling transient startup failures",
+      "evidence": [
+        {
+          "resource": "repo://internal/store/store.go#L290-L325",
+          "version": "repo-lines-v1:sha256:cba7c574ce19d0ed817a287b258291b20ff33bdc1717d0f0a4b9425b6a6af785:eyJzZWxlY3RlZExpbmVDb3VudCI6MzYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhiNGMxY2QxMjFkZTQ0ZDE2NzQ2YWIwZTRmYmMzZjMzOTZiZTRiYmMxZGQ1YzhjMmExZGQzMWJiN2YwYzBjODAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjU1OTRhNGM3NmUzMWJiMDA4Zjk0ZmY0MzAzMmJhOWZhZTkxMDIwZWRjN2E3ODNlOTNkMDY5MGQxM2ZjNmFjNTciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg0MzNkYzY1MTMyYzBiYjYyYjU2NjE5N2IyMDU5NjA0Njg3ZTkzNTIyOWRkYTA1YWVjMjhhNDc1NGZhM2QzOTIifQ"
+        },
+        {
+          "resource": "repo://internal/store/store.go#L717-L725",
+          "version": "repo-lines-v1:sha256:d0ca71fdd4840a5d54bad3a5ef4ec5afee6579f2a6a8df1840a5105f6992a281:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYzFmYTljYzQ2N2ZkODdjZWJjNGZmZDljZjRiM2E0OTA3YWUxNDhiMGM5YTE0ZTUwOTA5YmVlNjdmOGNlNTE5MCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZDQ1OTRjZjc2NzMzZDA4YWViNWYzNjQzMjQ5OGY1YWRlN2MyOGE4MzM3NjY0MjVkMDUyMGJjY2Q3ZDg4YTBkYyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMjg1ZWU3NGM0MDgzNzA2NTRiNjI0M2Q4MTFhNzMxYmQ5ODEzNDdjZGI0NmViOWFhMjk2ZWQ0YTBhNTI0ZjIzZiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzIwZGU0ODQ3NmMyMjM3YTM2NTEyZjBhODkxMDZhZWFkMmI5ZTZmNjUzNWRkNTBiMGM2YjNjYThhNmI2MWZkMyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_caa70b0b351b438f9031a76c02a80996",
+      "statement": "AppliedMigrations reports which migrations have run in the database",
+      "evidence": [
+        {
+          "resource": "repo://internal/store/logical.go#L341-L345",
+          "version": "repo-lines-v1:sha256:091150c5b19e3618490f0adf7c520f85ebc5c76971124e1bc2d6b61b067306b4:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiODRlM2YxZTZhNTE3MTYxYzZjNjFkNWE5MzZhZDU1ZmZmOWQ5NGVlYjhjZTVkODliMTE4ZmI0NjEwYzQ3NGYwZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOTBkMWVlZTAzMTFkMjRjMGEyZWEzYjUxMTc0YWRlYWExNjg1NWUzNjc1ZmFlNjg5MTQ0YTg2MjJiOWNhZjhkMiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNGM2M2U1MTU2MjU0OTdmZDA5MmVjYzY3MjczNTE3NGI2MTQ0OTE1MTMwZDE3YTlhOTA5NjUzMWIyNDkwZGJkOSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTAxZjhmNjZjZjlkNDdkYWZmZDM0YTQ4MGIzNGJkMGRmZmM5OGQ0NGYyYmMwMDRhMGZkZjM3MDVmM2NkZDZlNCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_33ced99a3e20442fb2c181f8c93f10e8",
+      "statement": "a pre-migrate snapshot is written before pending migrations are applied",
+      "evidence": [
+        {
+          "resource": "repo://internal/store/premigrate.go#L170-L180",
+          "version": "repo-lines-v1:sha256:399cb34a70127afdfc2fb66c53e607a03385c7d556899d9e92387670b77ed0da:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU3MzU5Y2NlMTU0ZjRmN2Y4Zjc5ZWM0MDFlN2RmNDkzNDI5ZTgzNjhjZTNiZWM4NzQ5NmVmNDdlNGJmYjNhMGIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY3Y2RhODJkYTYwNjIzOGUwNWU2MjM5OTU2OWM1ZWUwMzk5MzQxOTY0OGFlNWQ0M2EyYmY4Y2Q2MzQ3ZjgyNjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQwNzkyOGY0ODc4M2YwNTI1MjA5MDgxMTgzNDcxMDMzMjQxMzIwNGYxYTkzZGI5NzRhZDEyYWZjYjBmNWJkNzUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImEyMWUwMTU5YzEzOTFiOWNlMDAwZjJiMTEwZTE2M2Q1YzI2MmUyZjYzNzVlZTdmOTkwNDU3ZmUwNGY4ODJlM2IifQ"
+        },
+        {
+          "resource": "repo://internal/store/premigrate.go#L30-L35",
+          "version": "repo-lines-v1:sha256:050c81d318813c4f30c4a9b514ee0c31298dae0aa7badf36871a3016fc007d8d:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMjdhMWZjMDlkOGFjZWRlODIwYzM5ZWM3M2E3ZjVjMDg2NmUxYzJlMWFhMjRmYzI2NzdiYWEwNDEyNzBkYWMxNyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmFmYmEwNTI3YzM5NTNjNGI2ZTBlNWI1NzM5YmE4MzYxMmY4MDUzYmNkYzk0NjY3MzAxOTNjZDFkNTkwYjQwOCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNGU4NWI3NGY2NTc4MzAzYjI4YWRmN2M1YzgwNmQyZWU2Mjk2YWZkYjk0MDU2MTkxNmM3OTFkOGYwNTkxZTQzMiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiOTM5MzFlZmRmNTEyYmRiOGMyNzQxZTc1Njc5ZjBkYWVlNTk4MjhjM2ZkYWIxNGVhYjlmMDViMTg2MWUyMzJjOCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_434a8a16a9464687b707b80cd763bab4",
+      "statement": "finishPreMigrate clears the incomplete marker after a successful upgrade",
+      "evidence": [
+        {
+          "resource": "repo://internal/store/premigrate.go#L271-L275",
+          "version": "repo-lines-v1:sha256:6ec36142deba4f8fdeb23ceefbe0b9b18ea611387184d2579bd2ffb7b6e0751f:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiODg1NmU2ZjU0NWE1NWY0MDdkYjM4MWVmM2I0MTk5Nzg5NDUyZTJlZjA2M2QzZTI3ZTlhMzNjN2MyYjc2YjBlNyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMTE0MTExYWI0YjAzMzVmMjEzNzk3NjI5ZGUyYzAwNGUwZmU3MmViZDBmN2U1ZWVlMjBhM2QyY2UzNWE0ZjE0ZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiY2NhNTdkYjllNGQ2MjUzOWY2NDQzYTMzYjM3NmQwZmJkNTkyNWY2NzRiN2NlYTZmMjYyMzFiOGVhZjdmNGQ3YiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNjBlMmEzNGIyOTgxMGIxZWY2MTgzMDBlOWVjMWY0Nzg0YzFkYTQzYzc3OGY1NzM2NDRlZjYxZTJmMjFhMDk0NyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_1de3f86ed4e143de8b99e1a0b4ef2e09",
+      "statement": "PostgreSQL migrations run through migratePostgresWithLog with a migration gate",
+      "evidence": [
+        {
+          "resource": "repo://internal/store/postgres.go#L135-L142",
+          "version": "repo-lines-v1:sha256:bb465856a45b7d902475050b8ca024c0f969bec65fdc47ed73d8fd5b0c77351b:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMmRjODM1YzdhZGNlYzg0MmI3YmE5MzA1NTRkYzYxODlmZjdmNmQ5MzM0NTYzYTE2NjA0YjI3YTgzYzhkZTgwMSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNjdjZGE4MmRhNjA2MjM4ZTA1ZTYyMzk5NTY5YzVlZTAzOTkzNDE5NjQ4YWU1ZDQzYTJiZjhjZDYzNDdmODI2MyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiN2RjNWQ0MDJmNzhlYjk5YWZmMmI1NzBmYWE5YjA2MTA4OWY3NTg1YWJmNjg3OTcxOTQ0MzI2Mjc5ZDk0YmFmZCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTE0MmRlNzFmZGNhNGQwMDgzZjM1OWMyN2NjYTkzYTdiOTYzNjE2NDc4M2UxOTg4MDcxOGRkMWFkODk5NDFmZiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_bfe08b4cccf945c1a2ad44aae17fc9e2",
+      "statement": "backup.Service creates, lists and restores snapshots, optionally encrypted",
+      "evidence": [
+        {
+          "resource": "repo://internal/backup/backup.go#L281-L290",
+          "version": "repo-lines-v1:sha256:5937d4d8cc5ba963db90ad982613abdbfae06b7039c513c76568602d3582a139:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRhOWMxN2FlMDcxNjUzZjUxOWVkOGU3MmMzZDVlMTk3ZjEyMzViNmVjNjY0MTQ1ZmMyMDkzMjUyMGQ5N2RjYmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY3Y2RhODJkYTYwNjIzOGUwNWU2MjM5OTU2OWM1ZWUwMzk5MzQxOTY0OGFlNWQ0M2EyYmY4Y2Q2MzQ3ZjgyNjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjEzYTA5YzE1YTg2YzliOTFjNTdkOGNjMTgwN2IzNzdiZjZhMzM4YWQ5ZTA5YTc0MjhkOTRhMWNiODc1YjM4NTkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk1NmFmMmZhMGZkZDVmNmQ1NjlkZjc2ZWU3MDY4ZTJlNDQ4MzMwYWFhYjA4ZGZmZmFiMWJmNDE2MzcxYjYxMjkifQ"
+        },
+        {
+          "resource": "repo://internal/backup/backup.go#L384-L390",
+          "version": "repo-lines-v1:sha256:2932a1984e63c7d9a120376cb77d6d00cb140b77b62e107f529cb4901ddac6ca:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiOGU0MDU4M2E4ZGRhNWUxYjRkOGI5MmY0ZmI2NzIyNjUwYjBiMzc3ZDAxMTQyOGExNTM0NWIyNTliNDJiODg5MiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNmUzY2NlYzIxYjJhZGJlMDBkNTQzN2FhNDAwY2FjMzhmOTk5NjRjYzY2YTQxNTFkOTg1ZTZhYWVmODkxMTY2OCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYTAzZjlmMWFmMjMxMTc4NmZiYzMxNWVhMTVhMzA4MDdiMTllNjQ3ZGQ1MjBlNTkwNzZjOWU3ZTllMDY0YWY3ZiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNjRhMGU1M2Y3ODMwYmZhZWYzYmQ4NWViY2Y0NjgyNWI4ZWVlNzk0NjhiOTg1NDNkMjZjMjNmZDg4ZWM3YWMxMyJ9"
+        },
+        {
+          "resource": "repo://internal/backup/backup.go#L66-L80",
+          "version": "repo-lines-v1:sha256:4763fc2da1664e88da65871a64c946ae57ae5d590501c652131a433fcd1b2819:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUwODhlMDVmYjZjMmU3ZjJiYmJjMTI2YjQxNWU2OWE5ZTdlMDYzZTFlOWIwNzk4ZmY5MTEzNjU2YmI3NjhiMmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImExYmNjMjQ2ZGViODVlZDkyNTY4ZGVkMTU1MWUzYzc4ZThkZTUwNjIzYWJhZGE0YzY3ZTdjMmNlOWY2NTljMTgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImE3Mzc4Mjk4NTQzOTZjNmNlNzlkYTUwMWZmMDM4ZmIzYjFmZTAzNTY5NjBmNjJkOWM4ZWI4MzNlMjgzODc1NDQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImViOTUzNGMxMjA5MjZkZGEzNmVjYWYzZTA0MDE0NTk3YWMyOWFmYTJjZTUwM2FlYTUyZWNhMjMyZWY0OTIyMzYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_cf16f1837b8a47438146bca86d7b316c",
+      "statement": "SyncDir flushes directory entries after an atomic replace",
+      "evidence": [
+        {
+          "resource": "repo://internal/atomicfile/atomic.go#L16-L20",
+          "version": "repo-lines-v1:sha256:9ed45fca904c9ead052266d435ea0b1a06ffb4c4baf60800840ad13a4109224f:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYWM5ODhjNmFiM2JiNjJmNTUwNjJiM2Q1MzIwZDdiZDE3OGQxMzM5NWFhMDQwN2QxZjM3NWUxNzRkZTA0YjIyYiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZTI0YzYzNmQ1MDhmZWViODY4ODA5ODFhYTZmM2ZjOWEyMzdiZTgyODkwN2JmOTY3ZDFiMzdkMGQyMGM5ZjQ0NiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZGQzOWM3OTM3MDE4MzlhNDNhZWJjMThlMzQ5ZTI4Yjc5NmNlMzcyYmEzZmVkM2FkNzBhZDAyOTViMDBlMGFiNyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNGM2M2U1MTU2MjU0OTdmZDA5MmVjYzY3MjczNTE3NGI2MTQ0OTE1MTMwZDE3YTlhOTA5NjUzMWIyNDkwZGJkOSJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-07T08:17:41.304Z"
+  }
+}

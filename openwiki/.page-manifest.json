@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "pages": {
+    "/openwiki/architecture/admin-and-console.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:b2f39e07be71721743ddaf0d1bdc7835f6dc99ddf3b165cd05342b0b18deb346",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    },
+    "/openwiki/architecture/catalog-and-experience.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:9dc03639af2be2267337ff273a49de85ad1a65dc51819d5a1a766ec7d8a28bc6",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    },
+    "/openwiki/architecture/debrid-and-usenet.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:f874b7cfddafb9c513d2d38ebab7bf9caac1f1a8e02f013cc1deeb1604789c63",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    },
+    "/openwiki/architecture/frontends.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:bc063532f3e6aaf4f880b478087bbd83cd725ff699ce43325284f91093c57d41",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    },
+    "/openwiki/architecture/identity-and-access.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:38d9d8ec73fbb6f9ac1c00b8178d754a4f1a9b850588d2f0f2a096cc10671ebd",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    },
+    "/openwiki/architecture/live-tv.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:c4249b88c4f324e7ec853f88895d6cb2db8eb018c6c34b92e2a86e6a3a9423cd",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    },
+    "/openwiki/architecture/playback-and-streaming.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:b0d9643410719648ffadcffebf2f0f9d6c41950be63452090a1e53fb7a9fd90f",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    },
+    "/openwiki/architecture/plugins-and-extensibility.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:8a308a47b02625ec702b9ab6a18d30b9e924c660f1e04975a46533d6ac8462f5",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    },
+    "/openwiki/architecture/resolver.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:e695273e2375f98845e4f4e640944d8c75e34c393ccac733f5421c2a1cba208f",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    },
+    "/openwiki/architecture/storage-and-state.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:e8deaf520084ea8922f60788a9ba175ef4bc73501738a29b104c3c85f020fa7d",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    },
+    "/openwiki/architecture/system-overview.md": {
+      "pageVersion": "sha256:1d29b690679f76c54a3ba8b1ace6462dcf1d4fb853d90db076f91a72ef1a1436",
+      "completedBy": "pi",
+      "completedRunId": "bbe5d279-c3e0-4e61-ba54-4be49d6dafe1",
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf"
+    },
+    "/openwiki/development/testing-and-release.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:c6dae49a35b72d3370c4d324e2246e72a097dfe8f6f0b49364897448d93a462b",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    },
+    "/openwiki/integrations/arr-and-indexers.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:82deacd9d133ee6ed4a04d28b85b7795af6184ee9aaa66a863f88b14bb9e6f3f",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    },
+    "/openwiki/operations/deployment-and-observability.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:0dd4c789046e0bfb544d9e950071808f23d69bb93dbedbc6d4cfadebd3a19e84",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    },
+    "/openwiki/quickstart.md": {
+      "gitHead": "f009dc8e70488301e1d7c23fbbb966612664e472",
+      "sourceFingerprint": "sha256:ee8c04ac819aafa1c4ce1be3716e72a7506f7adb9a943bbf94a0d9298990c2bf",
+      "pageVersion": "sha256:d79cc148da7ffe5aa3e8d0779a9a94620f87fb4a0e09dccc1e2e5c5676f4b437",
+      "completedBy": "pi",
+      "completedRunId": "6d5e705b-0cbb-4b7e-88c4-8bec31d0f878"
+    }
+  }
+}

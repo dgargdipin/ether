@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:8a308a47b02625ec702b9ab6a18d30b9e924c660f1e04975a46533d6ac8462f5",
+  "claims": [
+    {
+      "id": "claim_a4440954aa0e4361b52cb394f8ff77d2",
+      "statement": "a plugin manifest is Stremio-add-on compatible and adds an ether block declaring the Ether protocol and extra capabilities",
+      "evidence": [
+        {
+          "resource": "repo://internal/plugins/contract.go#L103-L125",
+          "version": "repo-lines-v1:sha256:49047ada7cdc593ce793b024e2b6eab10fbb10a2a7d80ca6a67e6170992760ba:eyJzZWxlY3RlZExpbmVDb3VudCI6MjMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZlZWVmY2M0ZWJkNGQwZWNkMmExODEzZTRmODEyY2JmMzJjZjliOWQ5ZWFkYmVmZjk3ZTVmOGQ5MDQwOGU1YmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdkYzM4YWI3OGRjZjgzY2ZkZTU2NjBkNzQ0OTk2ODc2Njg3NTVlYmFlMWY4ZjM4NzgzYWM3M2Y2NmM0MzZiNGUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjZlY2NmOGI4ZmIxYWFjNTgxYWM0NGM3ODhhNjQ5ZjI4NDQ4ZWVlNGM1YjVjMzExMTRlMWJjOWE5OTY3ZjIzMGEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjZhNGY1NTQ5MzU5MWQwOGM2NDI3Y2E3OGJjZjVlOWMxMGE1OGJkM2ZiOGI3YTdmMWY2NjM3YjVhOWUzOWQ2NjgifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_0e3c566745c34f2baf3770213bcfcbfb",
+      "statement": "plugins run behind a Runtime interface and call back into Ether through a Host interface",
+      "evidence": [
+        {
+          "resource": "repo://internal/plugins/contract.go#L1433-L1440",
+          "version": "repo-lines-v1:sha256:bf17e88808f9e6d63ee60c2cb2c1ab94982d8394b71ac525f8aeead68c9b098c:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNGYyNGMyMmRlNDRiMmQ1MmYzYjk3ODc5OWIwYzc2ODAyM2ExYmNkZGI0YTY5MGFlZDVjYjg5YWUwZWY3YzRiNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiODkyYzI5ZTBlYTU5NGUzYjJlZTI1NTM0YzFhYWM3MGQ5YjI0ZjBkMGQyMzEyNzMwMDgxNGEyNTgxYWYzY2U4ZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMGY1ZWYzY2U4MWJhMTg5NWMxNTk0NmNlNzQxNjY4NGFhZTQxMGFlZjM2NzAyZjAwM2FjODY4ZDFjNTZkODIzZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTkwNWNiM2ZlZGFmN2QyZTgzMmE0MDQ1OTkwMTZjM2M3MzBiNjZjYWI1NmVkNmIyYTQxMjk4YzQwMjA2MDQzNiJ9"
+        },
+        {
+          "resource": "repo://internal/plugins/contract.go#L1500-L1510",
+          "version": "repo-lines-v1:sha256:e7c103c12c3b2fe6695cce924e030c5ff6364a9b493cd0f8c2935901b38f6e31:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJmYjcyMDk3ODMwNGM3ZGY4Y2JmZjA0YzZjNzk1MmYxZGQ1NDMxOWE2NjA0YzRmYWM5MTYxMTRlYTRjMGJmMzQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRhZWI0MjRlNzJiNWJmOTgxNTIzMmFiMGRjZmIxZTUwYzIwZDk4NDU4YTU2YTI1MGE5YjBkZGQ2YzRlOWM3NzEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjliNjc0ZWJkYWJiNjZjMTk4Nzg3MzIwYjMxNDA4MTVmOGZhM2NhYWEwY2VjZDhkZWY5Y2E3OTQ2MDUxMDhmNTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk5YjUxOWNiMDU2ZDJkMTI3ZmQ3ODgyMGY3YTBlZDViYjUzMzdhNTIxOGExNTIzMmZmODE1MzkyOWRhZWM2ODYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_c29a5dad1ba5469d86dc4f2bd6b11a77",
+      "statement": "an installed plugin record carries grants for viewers, folders, hosts, LAN access and revocations",
+      "evidence": [
+        {
+          "resource": "repo://internal/plugins/store.go#L138-L145",
+          "version": "repo-lines-v1:sha256:42b5ff4dff1e614da4bfe082a97fd7884af5aeaa8282023d5636d2e9624a9d0a:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiODU2NzMwOThlMTc1YmMyMDIxYTlmODExODc2ZWUxYzBlMjJmMTM2YjE1YzY1ZDZhOTQ1ZTMxNWU4MDAwYThjMyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDEyY2EzNDVjY2Y3NWJmOWMwODA2YmNlNjk1YmU4ZGU4MDhiNzk5ODQyNTFhN2E1NGQyMDJjZjYxMDFkZDQ1MSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMDU4MTQ2ZmU4MjA4NDg3NTFmNzNjZjc0M2FmNjVkMWM2YWEwODkzMjFlZWZkYmEzNTczY2E1ZTUzYWZmN2VhYiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYmI5MTA0N2I0MmViYzM4MDc0MTNkZDA3MWIxMzYwMmUwOGJjZjFkODc5NTJhZmZmZjQ4Mjk5MzQ4ZjU0ODlhOSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_44c6c0051efc4f4ca4bdfc5e3d120a6e",
+      "statement": "plugin installation previews and validates a source before committing it with install options",
+      "evidence": [
+        {
+          "resource": "repo://internal/plugins/addons.go#L41-L55",
+          "version": "repo-lines-v1:sha256:50a0e9a774ec909fd6e59aa5a7976246aa2d21f3cf29b581ffe36d6f9d421507:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhmOWM4YjAyZjhkZTRmMzI0NzUxY2E1MTU0NjA4OGU0ZjBhNDVmNGU5YWZiNTNkYjU4ZWVjYTA5NzY0OGRhZTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY0ZWZjNDk0MThkMjZkY2YxMjliMjJhNmFhMjExMDhjZWVjMzc2NzdhMzJkMDhlOWQ1ZmVlMzVkZGE2NmJiOWQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjYwZjBkOWU1MjM2ZWM2NWNlMmZiZmM4Y2I3NDBkMzkxYzlhMTQ0OWYyMmY3MWYxY2ZlY2E0Y2ExNWViNzNmYmMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQ1NWY0MTllMDQyN2RlMjkxYzljMzNjNGQ0MDQ2OWI3YWI1ZWU1NjI4OGY3ZjBjZWVjNmJlYjY4ZmI4NzlmZWQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_43fe95060adb4e1f802526ad4fe864cd",
+      "statement": "plugin-provided screens are hosted through ScreenPush and the screens data contract",
+      "evidence": [
+        {
+          "resource": "repo://internal/plugins/host_screens.go#L14-L20",
+          "version": "repo-lines-v1:sha256:deb168c56991c0f6aa7415a3792e71778bb104be2f7c33c080b654e89e02aa42:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYWM5NTg1NzZiNzk0NTk4MDdmOGE0N2VkOGY3ZTNlNTA5NGNkNTgyMzRiYjNlNTYyM2Y4MzFmNzYyYzBmMzdiNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNjk5MzMyMDg2OGY1OTFhZmE3YTVkYjU3MzFhZDBhYTM4ZDQ2NzViNDNhMTcyNjhlODAwNjVhODYzYWNjYTEwZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNGY4MDQ2YzJkMTliZmRmOWZkMjZjN2JlNWE2ZjM5NTllYWRhZTI0NmM4MWNmNGQzMTE4YmNjZjA1NTc3MWVjYSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMmQ3YjI4ZTIzNDUxMGZiMTQxOGVjMDNiZDk4MmNjYzFiZDIwOGU3NzdkZjdlMmQyNWQwNTM2MzE5MjJjYjIzOSJ9"
+        },
+        {
+          "resource": "repo://internal/screens/data.go#L48-L78",
+          "version": "repo-lines-v1:sha256:4be9934e8cc03a7eb0571118be9327ad066fb4823a5336b8e1e95e6e8db64df0:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ1NmZjMmY3Yjk3ZTYzMTgwMTNkN2Q0ZTJjYjRkYzUxNWZkMWUyNGUxZjg0YjYzMWU4MTY5MTBlNDUzYmIyMjMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI5ZTMwMjlmYTZiNjJiNzU2OThmMGY4NjY0ZWQ5Nzg1NzM4Mzk3OTRiMTYzNzE1NjdkYjQ2MzFhMjFjMTA1N2IiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJkNGE0NmI0ODMzZGQwMTU4NWZmNjY1N2IwZmZiZGUyMTUzMzcyYThhN2UwYzliOWY5NjY2ZWE1YmU1ODUzMmMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk3NzJjOWVmMDE4ZWQ1YmM2ODkwMzJmZmQyMjRiYTZjZWU2ZGQyMGZmNmY5OWM5NTQ5ZmUzYWYyOTgzZmZiNzMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_7f0476be25504d5a9f630ecfb593503f",
+      "statement": "the public plugin contract is carried by the SDK packages in sdk/",
+      "evidence": [
+        {
+          "resource": "repo://sdk/go/host.go#L1-L20",
+          "version": "repo-lines-v1:sha256:3d887681ff08e4bce7ec2cfabbb67d3870fa811ea6b84043e8c044a2372931ce:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRhMzU4ZDI0ZDQwNzM2OGU5ZmYwNWZhOTlmMGQ5Nzg0NTAwNjBkNmQ1MWZjYWY3MTFlM2M0NDQ4ZTIyZjNmMWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwZDk4NmIwZGY3ZTljNDdhYTc4MmIwNjYwOTQ2OWJjOGVlY2E0NzYxMmI4MzhjZjgyOWRkYTRiY2RkZDMzMjkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE3M2MwODgxM2Q0OTE5MzY2YjNiYmY5NThmZGVmMmZiNWIzMWY1NjQzY2U2MjBlMzk3MDhkMmJjNzAyMjQ2MzQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_112c6b5d0bf54ff0a7dc129f3bfd4d67",
+      "statement": "agent.Service owns model turns, budgets, timeouts and thread cancellation",
+      "evidence": [
+        {
+          "resource": "repo://internal/agent/agent.go#L54-L70",
+          "version": "repo-lines-v1:sha256:4fbfe3df319ca5bde71d5db4726257b910f991729a7955652440e29dadba3737:eyJzZWxlY3RlZExpbmVDb3VudCI6MTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUwODhlMDVmYjZjMmU3ZjJiYmJjMTI2YjQxNWU2OWE5ZTdlMDYzZTFlOWIwNzk4ZmY5MTEzNjU2YmI3NjhiMmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE5ZTQyZWQzMjQ0N2ZhODEwODk1ZWRjNDYzYjc1NzkyOGRmZDFjMzdlMGNiZTRmZTdjNzMzMjEzN2I0ZWY2ODAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjcyNWI3NGVhNGQ3NjVjOTE3N2IwY2FjZDI0MTE0MTQzOWE0ZDRhMGRkMTk3ZmE0NDMyZDI1MzQ2YTkxMTdhNDEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg0ODAwMGRkMzIxNWQzZjMzZTlkOGU4Mjg5YTMxNzVjOWQwYjAwOGViNmU3MWQ1Y2FjZjQ1NzcxNzhmNmRiMTQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_949f9c4a84644a3a8db69e2b5562ebc6",
+      "statement": "mcp.Options wires the tool catalogue, approvals, authentication, resources and audit, and write tools without an approval store return an error",
+      "evidence": [
+        {
+          "resource": "repo://internal/mcp/mcp.go#L57-L80",
+          "version": "repo-lines-v1:sha256:d0e97970907e948d1e9671a63425d20f8a5589d270868312408b9b528448cce1:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE4YWMwMmY0ZTdkMzNhNTJkNTZlNjE0YWJjN2Y3NWZhNDg3ODlhZTI2Nzg3YzI4MDc2MWJlYjBkZjdmZDEyYzgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFjMDE5MWEwYTAyNTM0NGQ1M2NjNGE4MDQ2MzE1OTkwMjRiOTFjZWY3MjIxMWI2YWUxMjI5ZjgyODZiMGI3NzgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijg0NzRiNjM2MTY0MTM2OWExYWZmMDRiYmI5MDhhOWJhY2E1YTM0ZTYyODRjYTU3NjQ2YmRjM2VjMDU5NGI5N2EiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjA0M2FmZWRmYmE4MTFmYzYyMjk1YzAxN2QwZGM5ZDBlMmEwYWIzZTg4ZjgyYjdlNGQ1N2VhZDk1NDJjZmRiMjQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_684c86a27e514f6890dc81c1d66fa21c",
+      "statement": "MCP pairing uses an OAuth handler with a per-attempt limiter",
+      "evidence": [
+        {
+          "resource": "repo://internal/mcp/oauth.go#L96-L100",
+          "version": "repo-lines-v1:sha256:059ca4dbd787dad14b8ca871cc34c7e305f13906daf64e6ea8be63cacc30a6c6:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMzhhNDRiYTEyMjk5Yzc4Y2U2YTgzNjc4ODM4MmFlMDQyMmFhMzgyMWY0OGI5YTc5Yjc5MjcwYWQyMmU2MzQ3MSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYjIyYWNlNzNjNDkyY2FjZjliYjlkMjc5ZWI2MDk4NWE0ZDM0M2UwYmJlOGUyNjZmNDhiMzdjZTUxNjQxOWE4YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNWY4YWJlOTRjNDBmNjViNDQyZmM1NDQzYjdlZjIyZDkyOWViNTFkODczZWVjMWI5YWRlYTZlMmM0ZGZjYTkxOSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZWRlMDliNGY5MWIxZTc5ZmQyM2JlYjk3YjNkMjhlYTAwZjNhMDhlOTY0NWIyMGJiMTMwODdkNjE2ZmE0N2Y4NyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_aedd6217164f4cb589d7d092e6340ac0",
+      "statement": "the MCP endpoint rejects requests whose Host or Origin is not allowlisted",
+      "evidence": [
+        {
+          "resource": "repo://internal/mcp/boundary.go#L22-L35",
+          "version": "repo-lines-v1:sha256:a38c6e519471f1fe6026723ed05affd55433b59bb799fdad17a5564dde490d34:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjYwNzMyZmEyOWY4NTA4MjFiYWI1N2Y5OThjNWNhMDBmYjU5OThlMGFhNDI2OWI5OTE0MzVlZmIwNGY0MmM2MjQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImZhMzc0N2I3YmMwY2U1ZWYyMDM0YjAwMzgyMTY5N2ZhYTI1MGUyNjlkOTFiMzNiZjAwNzc1MDVkMjE0ZWMxYzQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjA0MjI1ZTc0ZWNjZDIxN2ZiYjA0NTIyY2ZmZjE4Nzg4NzdkZmEwNTUyMzAxNjRiYjQyM2M3MWU4M2Q3ZDRkNGEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_cfcd79615fd7452a9e125663f68b8643",
+      "statement": "operator policy capabilities include plugins.marketplace, plugins.code and external-commands",
+      "evidence": [
+        {
+          "resource": "repo://internal/operatorpolicy/policy.go#L26-L29",
+          "version": "repo-lines-v1:sha256:ff348a6f8caaa555a12cce91c201ef285fa8a8a91fdacc363a4cd9dee28980ca:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYWE1N2U3YzAwOGU5NDliMzVkMDI2ZGRjNDA5MjZlN2NiODIyZjExYTU3MGU2ZGQzNTFhY2JhOWUwYWY5MjA0YyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiODc5NmUwMWI1ZWJmZGE4MmVkZjM5ZDU0ZTBlNTc0Yzc1OGU5NGY0MDkwZWE4M2Q3MzRkNmU0Yzc4YTFkZDdlOSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYjAxN2QwNTljM2JiMDkwZDQxYWRmYWJlN2ViODExMjg3ZDc0ODk5MjMwNmEwZDcyMzFlYWZlODk3ZjQyYjU2OCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzZmYTIxNmVjZmQxNzcxMzk0NzczMjNiZjljOTVmMDVlN2NmNTkwYWQ5YWZhM2YyMjIwMjA3ZmQzZGQ2MDBlOCJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-07T08:17:41.304Z"
+  }
+}

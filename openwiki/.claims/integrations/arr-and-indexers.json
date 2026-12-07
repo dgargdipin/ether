@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:82deacd9d133ee6ed4a04d28b85b7795af6184ee9aaa66a863f88b14bb9e6f3f",
+  "claims": [
+    {
+      "id": "claim_78806afd28404e8088ddebbbf03ccf5b",
+      "statement": "arrdownload exposes Servarr download-client protocols under /arr-download with category ether",
+      "evidence": [
+        {
+          "resource": "repo://internal/arrdownload/api.go#L1-L25",
+          "version": "repo-lines-v1:sha256:4c9e3200ab3117cf446bffffaef3a8c6f500ce70f23883e31b7f27be659e5e25:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE5NTQzOWQ1MGRkMDkzYjA4NzBkZjMwN2E3Y2FiMWNiN2RhOGI3YjY5YzE0M2FiMDlmOWI5ODM3M2FkNDIyMTgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM3ZGM5MDI3ZTFhYjI3ZDM4MTc0ZmIzYThkYTlkMGU2OGVhYWRmOWYzODZhNzU1ODcxNjQ3OTQyNzAxMjMzOTEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_225ac17d4ed64e98930df23a2ee45069",
+      "statement": "arrdownload implements SABnzbd and qBittorrent-client request shapes",
+      "evidence": [
+        {
+          "resource": "repo://internal/arrdownload/qb.go#L1-L10",
+          "version": "repo-lines-v1:sha256:e19d9b3993ab2e903c678ce2022ae8cd41aaae30c8722a272bbe7cf74868d5c8:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMwMzliNDMxMjFkYTQ2OGU0ZTc1YTI0MWNjYTg2NGUwZThkMmE0NDk3MWE2Mzc5MjE4MDEwNWQzOWViYjBkMmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjliNjA2ZTZkODZhMzFmMmI0NzVhZTA0MmU2OTI5NGZkZjNmYWEwZWQ0YjZiMjc2MTljZmUxYzEwYTk1ZGVlNzYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjBhOWYwZTkxMWVmYThjNTFmYzYzZDc1ZGI2NDExYjUyZTI3NTZkMDhiM2FhYTk1YjZjY2U3YjY4YWQyZDdlOGMifQ"
+        },
+        {
+          "resource": "repo://internal/arrdownload/sab.go#L1-L12",
+          "version": "repo-lines-v1:sha256:9e9b4bf714e253f648b668877bb1c1d1c107c41a007d0873ceb3e3da6b9a8628:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMwMzliNDMxMjFkYTQ2OGU0ZTc1YTI0MWNjYTg2NGUwZThkMmE0NDk3MWE2Mzc5MjE4MDEwNWQzOWViYjBkMmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg3YjRmNWU3ZWQ5OTUyZjU3MzgwN2ZjZTNhOWQ0MGRjMmMwYWIyN2ZkMWIyMGI4YTI4ZjZhYjE0NDAzYTU0NmYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjYxYTUzNDFiZDg4ZDFhOGI2NjNiZTkzNTI3NjhhYzkxMWIyMzEzYmVjN2JhODc2OTE0YjlhMzYyNjEwMTg5ODQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_990c75eab58343ac8dc08b3680e29076",
+      "statement": "Ether registers and removes itself as the download client in Radarr or Sonarr",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/arr_download_registration.go#L87-L110",
+          "version": "repo-lines-v1:sha256:cdd4bf650d8e754ac63d9b4e1678ff17dd90c0695548117ef964ec077c2310e4:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJmMTU1ZGE0ZmZlNzdiNzNmNDFjYTJkYWQwYWVkYTEyMjJmYjllMjgzODhlOWNjMjI1OWVlM2VkMTRiN2MxODciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZmYTQ2OTVhNDVlMzViZWFiMzdmNzA3ZjE2MmY4ZWIyN2NiMzNkN2E5ZjgwOWYxMWY4MTQ3ODdkNjI4NzRkYmQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImYyOTY0MDc5YzNjNWM4MTUyMGVmMzNhMmI5ZDJlMTVhMWI4NGQ3MjgwZGI4NTkwZGNkNjU3NDdlM2UwMTJhNDAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImViYTU0ZjIyMDFmOTcxZjBiNDJhYzQ4YWM1MDIyMTgxYjQ5MDQzMGUwY2I5M2VlMjk2MDhjMjMzYWJhOWVmMGIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_b2e73dc2f4f54519b2b8dd5b10d9871c",
+      "statement": "ResolveArrDownloadSTRM resolves STRM-style imports for Arr",
+      "evidence": [
+        {
+          "resource": "repo://internal/app/arr_download_registration.go#L269-L274",
+          "version": "repo-lines-v1:sha256:541265be8af3f1e352c9eb4a1a1cdaeca2134e24b5b0fcd1946d98ec2f91ed97:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiN2FkMGUzMWNlM2JiZTY0OWQ0ZjA4MWRmOGIwNDE1ODZmZmUyMmQ1NjMzODU2ZDA4ZTc4MjZiZDhmOTE0YmEwOCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDEyY2EzNDVjY2Y3NWJmOWMwODA2YmNlNjk1YmU4ZGU4MDhiNzk5ODQyNTFhN2E1NGQyMDJjZjYxMDFkZDQ1MSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZmQ5NzBmYTExYjY2MmY4OTlkY2E3MjkxYzIxN2VhYTA0NjljODUwMGQyZmExNGNiODBiZjZlYjNjNjBiMjFhYyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjAsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQyN2FlNDFlNDY0OWI5MzRjYTQ5NTk5MWI3ODUyYjg1NSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_e5fee38e69d644ebbfbc79e2a080d9d9",
+      "statement": "indexer kinds are newznab, cardigann, stremio and zilean",
+      "evidence": [
+        {
+          "resource": "repo://internal/config/config.go#L572-L578",
+          "version": "repo-lines-v1:sha256:10201114cb3d6d6a15ed5b8b915afc88cc0da44592ad8f09ec162b65f16aa362:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNmRlZDZjOGE0Njc4YmI5ZDFlNTViNTYzYjdmNGY0NDQ4ZGM1ODM3YmMyNWNlYmE0OTkyODM2ZWNiMjBjZTIxZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMzY4ZGZhZWM4NmU5MDUwY2YwYmJmNzdjYTk3M2VlYzRiMjY1YTNhMGQ1YzA1ZmM1MTFiMDIxODVmYTc3OWE5YSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMzY1ZWMxNTc1YTdhYmM4YWU3ZmUzOTUzMGFjZDQ0NmUxYWFkODRiYjBlY2VmZWFiNTRhZTIzNjczMjMyODk1YSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzk4MTNiNjA2MGZhMjk4YzJhNjQwZmYxYmY3ODM0N2NjMGIyNDZkMmM1MDRhZDc2Nzc5MmY2YzJhMzNmNTgwMSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_a8ef84fd88c74b5c886c56ff5876221a",
+      "statement": "newznab.Manager owns configured indexer clients and newznab.Client handles one indexer API",
+      "evidence": [
+        {
+          "resource": "repo://internal/newznab/client.go#L163-L170",
+          "version": "repo-lines-v1:sha256:146cb8ed97b3c96891b776449fd09e45d3d19c8036ca17f849d4fb1ccc414657:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzVmZmFmZWJjZTM1MzA5ZTk0ZjBlODc1ODc3NTAyYzFmNjNjOGMzNDdhMzdkMjc2NjMxMjNhMzVjZDM1ZmRiNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYjFlYzIwMGRhODBlNWI3ZTM5YjIwNjc2NDQzMDlkZWMwNWJlYTlkYzZiN2M0MDRmMjVmYTJjNmYyMmIwYmM1MyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZGFkY2U1MzAyZGQzOWNjNGJjMWNjZTIwMGE3MzM4MGI1OWM1MWQzZWM2OGQyYzEwY2NmOTllYjQ5NGM4YjNjOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNjFkN2Q2Y2M1ODg2YTBmYjM0OWViMDFjZjUyZDM0OTZkZjQ1ZWU0N2E2YThkNWQ4YmM5NmIyNGRhMmVlNTFmMiJ9"
+        },
+        {
+          "resource": "repo://internal/newznab/manager.go#L112-L120",
+          "version": "repo-lines-v1:sha256:64506c69ab70baf399582716419581b010ae0d907ee79080041a7c12c2428087:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZjY4MmU1ZDI5YmUwNThjOTA0ODIyNmQxOGQ3NDkzYmViZDAzYWNiYjVjMWIzMTk5NjVlY2YxYTgxMjcwNzU5MSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNjdjZGE4MmRhNjA2MjM4ZTA1ZTYyMzk5NTY5YzVlZTAzOTkzNDE5NjQ4YWU1ZDQzYTJiZjhjZDYzNDdmODI2MyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYzcwYTA2NzE1ODZhMTZmNWFiM2VhMWI2ZWVmNzU3OGRmMjAwODUyYjJkMmIwZWVkMWNiNGYyN2FmMWEwN2JmOSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMjM2YTEwMGYwOTM5Y2FmYWNjYzE1MzY2OTMwZTc4ODRhYmY2ZmIzZmM0ZDViMjVjMzYzZjNkMDc4ZTA4ZTM4YSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_51d004abd24142a8be1893b3da8601bd",
+      "statement": "Cardigann definitions declare site, login, search, download, capabilities, delay and torrent/usenet protocol",
+      "evidence": [
+        {
+          "resource": "repo://internal/cardigann/definition.go#L29-L45",
+          "version": "repo-lines-v1:sha256:36fa0997c6e95d2e2154d3ac6ad2d51758e72ac783052200a9b61654e4be6649:eyJzZWxlY3RlZExpbmVDb3VudCI6MTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRkZmVkYTYyOTVkZGZkNjE2NmI2YjQ4MjY5ZjY2NTBlYzU0NmY0MGJjZmY4YjNlMjdlYzE3ZDc4M2Y3ZmUyNzAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU4ZTU4OTExMDU3ZjIxZWU1YzZiZGZlYjE4ZTA1ZmMwNWZmMWU1ZTI5M2U2MThhMDA3Y2Q2MzUwNmRjNzBkYjUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImU0NjQ4ZTIxMjQ2OGFiMjY5N2ZiM2JmOTIyYjIwNDc5ZTQ2MGFmN2QxNGRkZGExNDMyYzBlOGI4YTVkNmJlMjMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE2ODY5YTIyOTc3OGQ1YTFhMmVhYjk1MjM5ODE5MjAzOWJjMTk2YTliMDQxYTQ0OWIzMzc3Y2E4MzUyYjVmZjMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_7270983a887b464d829e417ef78b931d",
+      "statement": "cardigann.Service installs definitions and executes them",
+      "evidence": [
+        {
+          "resource": "repo://internal/cardigann/service.go#L57-L100",
+          "version": "repo-lines-v1:sha256:f30962b0759518c32578ab0f37a6509b17e714d7f6ff480d2881bfb68028e9ec:eyJzZWxlY3RlZExpbmVDb3VudCI6NDQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUwODhlMDVmYjZjMmU3ZjJiYmJjMTI2YjQxNWU2OWE5ZTdlMDYzZTFlOWIwNzk4ZmY5MTEzNjU2YmI3NjhiMmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY1MTBhODk4NWQxNDEwMGFlZDQ0ZWM4MGJmZjVjODYwODlmZjcwMzA3NDg2OGY1ZDAyZTNjYjIwZDQyZDZiZDUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjBlNzlhMjM0NTY5YjI5NmQ4NTVhNjMzYmYxNGVlNjliZTU2MmRhOTY5MjdmMmIxOTFhMjQ5MmE5N2VkNjhkZmYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjNjZTc4OTQ3ODgwNzgyNjFjMjdiOWQxMjNkM2E3MWZhODkxMDY2MzkwZjNlNGFiYjAzMzgzMjZhOTNmYzY0NjAifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_db034500b9c54274b542ffe532cc0248",
+      "statement": "releasehealth tracks subscriptions and blocklists and keys releases for observation",
+      "evidence": [
+        {
+          "resource": "repo://internal/releasehealth/service.go#L129-L147",
+          "version": "repo-lines-v1:sha256:1fa9700a9eba166190ef20cdda2df4fa478b26446f09f42774b6e568585a8bb5:eyJzZWxlY3RlZExpbmVDb3VudCI6MTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMxMDRlZWEzNzVjNzVjOWRlOTA0NGRhOTk2ZGIxOTI0NmFkY2RkZTAzOTBmMmRjM2IzNDExOTEwNzU2NWEzYTgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhlNjRjZmU2YTg4ZDY0YzUzOThmYjRiMTY4NTQwNTgwYTc2OTI4YTQ4MjQ1YmRhZDZiNWE2ODEzZDkzMmVkNWEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImE4N2MwMDUyMWIwMzg2NzkxYTcyNzViMWU1N2RmYzhlNWM4OWViZjkxMTRkOTQyOThhYWU5ZGRlNzBiZjcwYjAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk4OTUxMThjY2E3NWFkOWNjMGE5ZDZhM2M3ODE1MTdkZTEyNDQyYTNlMGQxZmE4YTg3ZmVhYTQwMzkxM2YwZmMifQ"
+        },
+        {
+          "resource": "repo://internal/releasehealth/service.go#L73-L90",
+          "version": "repo-lines-v1:sha256:1d15cbbfddeda21877627a376563239c26c9248dbb7bc5a2042f5bc3069370ed:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUwODhlMDVmYjZjMmU3ZjJiYmJjMTI2YjQxNWU2OWE5ZTdlMDYzZTFlOWIwNzk4ZmY5MTEzNjU2YmI3NjhiMmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE5ZjY4ZWNmMjAxNjY2OWRiMTYwODUyNTEzM2Q0NzVhMjcwYTg1MmNiYWM2YjA4NTE1ZjI0NjUxM2UyM2VkMTYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjA2ZWQ0NzU2YzdmNjJkNGM3YWI5NThhZGQ0ZTQ0YzRhMzJiY2M3MzkwMzM4ZmE4ZTkzMTJjZjQ0NjNmODkzOTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImEwNDRhNDljNWUxOThjYzhiY2ZhNmM3MDg2OTA0N2MwYjZiNWQ5YzU1MWYzODVmMGUyMjk0ZWUxNGI4OGU3NTcifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_0a1e9c59d6784849833359357f497dac",
+      "statement": "Stremio add-ons are served by internal/stremio and act as an indexer kind",
+      "evidence": [
+        {
+          "resource": "repo://internal/stremio/backend.go#L111-L118",
+          "version": "repo-lines-v1:sha256:47c282a77d202d59fe54d51abaa9e09d7e445a6986db2c72bf97904be239424c:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDJkNmFlODdjYjkxNDU0ZGM5ODk0ZTU2MGEwNzc2OWYwOWZkOGRlNGI5MTgxZTY2MWFmNmRiOTZlNjQ0YjBmYSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiY2UwMWM4OGVmMGQwNmIwYTY4ZTZmNTM0ZjYyZGFjYzFmNWIxZjgzN2IzMjQ3MWRhNDJlOWJkZjJjMTMzZjRkZSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMjJhZmIyYjFlMjhhNzBlOTBhYjE1YTkxMDQyZDliNWNlNWZkZDI0NWJjN2Y2ZTZjZjJlMzc0OWNjMmFlODk2YSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNTc0NTQ1NGY1OTZlODM1MTlhMDMzZWVkM2NhMWMwM2NkMjJhYWE0YTViZjE1MzhjZWUxMzcwYTYwZTlkZDVjNyJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-07T08:17:41.304Z"
+  }
+}

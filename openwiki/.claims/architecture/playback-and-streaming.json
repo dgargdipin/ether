@@ -1,0 +1,126 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:b0d9643410719648ffadcffebf2f0f9d6c41950be63452090a1e53fb7a9fd90f",
+  "claims": [
+    {
+      "id": "claim_b9511a9b56c04eb6b4e3d6914ec37208",
+      "statement": "sessions.Broker owns plans, sessions, previews and bounded start slots, and Broker.Plan turns a PlanRequest into a PlayPlan",
+      "evidence": [
+        {
+          "resource": "repo://internal/sessions/broker.go#L282-L302",
+          "version": "repo-lines-v1:sha256:847affddd55e0fbf9e793a166a9d28583f0c28c2e2021edfb7c035c42ae74027:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU3NTllMzdlOWExZWI0MWNhYjg0MjI3MTY5NzQ0YjUwMTA5MGFhYjQ1YzI4NDllOWU4OTFmOTkwYWYwODE4YTYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI0NzY2YjgwOTU2ZDc5MDRjYzczMWQzMWQ1MmI4MDgyMGE2ZDhhMGE2YjExNTc1YmRkOTJhYmI1NjczODY4YzMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImNlYjNmZDI0ZWYwOWY5Y2ZmYjE1MzQwNGFmY2Y2OGFiNTc4ZjE5YjIxOWI4NzM0NjNlNThjOWZkZmExMGRjMTAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjA0OTE3YWY0MDg0MTYxMzI0NmI2ODM2OWNkNGZlNzJiZjkzNzc3OWI2ZDUzMzllOWQ1Y2E2ZjNjNGI1MGYzZTIifQ"
+        },
+        {
+          "resource": "repo://internal/sessions/broker.go#L590-L600",
+          "version": "repo-lines-v1:sha256:6528546f1c0bf1cce852930bb60bc8c92bbeb8c68851196006070850b2db2f25:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAwNWI1Y2Y0MmMwN2M1NDVjMmI2ZWUxNDVmZmY0OTljNjU4NzM1YWFhYzRhYmQzYTBjNGRjNWU4NzJhYjBhYzYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZlMWI0OWRjNzJmNjMyNjNkYzRmODFkZDIxZGYzZWRiZmU2NWU5NjVlN2FmMjhjNDM4OGFmMjc0NThlZTYwY2YiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkyYjY2NTA2NDg2MGZjZjg2ODQ3ZjUyMGQ1YTE3NzM4ZGQ3YzEyODczMDRjMWVmOGZhOWJmYjZmNDc0YTRiNjYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE4NTg1MTBhODhkYjY5OTA1MjdiNThmZWY3Zjc5MmJlODQ3ZGNjNDA3YTA2OGIzMmQ3NzY4ODQ1M2NlOGE4MWQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_2c29098dbe2343efbcec0a0fda81fc5f",
+      "statement": "the broker acquires a gate keyed by viewer and client before admitting a start",
+      "evidence": [
+        {
+          "resource": "repo://internal/sessions/broker.go#L892-L900",
+          "version": "repo-lines-v1:sha256:8f74a95b872b4308283193a4415532c1163b6353cfed49da8f03b9931a5e45ed:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiOWRlZDM2YTIzNGJmMjdlMzQxYWNmNmI5NmZjZDlkYjI4OTQzMzQxNTRmYmNlMWE1Nzc1ZmMzOTM4MTgwNDAxOSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNjdjZGE4MmRhNjA2MjM4ZTA1ZTYyMzk5NTY5YzVlZTAzOTkzNDE5NjQ4YWU1ZDQzYTJiZjhjZDYzNDdmODI2MyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOGU1M2QwMjIxZDVjNjg0MTI1ZmUyOTg0ODE2NmY4ZGYyNzMwNTVkZTA0MmRmNzc4YTVmMzNjM2Y4NmVkNDJhOSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMGRlMTRiNTAyNTEyNWNmMzBhMjJkN2QwOTEyMTMyOWY3NmI0YjIxYjdhMTZmODJlZjRiOGI0Y2Y1YWI0NWIxMiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_561f1182767e4540932ae0c7b3a8025a",
+      "statement": "ServerStreamLimit combines the server stream cap with Usenet connections",
+      "evidence": [
+        {
+          "resource": "repo://internal/playback/playback.go#L842-L850",
+          "version": "repo-lines-v1:sha256:aca5ae0751c16ebe3c10a09c286515d8e17347eaa7a983515155c93b9f7cdd4b:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMmFhYjg4MTBkYmQyOWMzNzMwNDBlMjA2YmI3ZGI2Yjk3NWUzZmQyOGJhNTkzNWE1Y2NlNTIyYjliY2UxOTA4MSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMmY3ZTVhMjRjZmYwZGQ5NGJkNGJlMmFkOGVhNDFhMzQ3OTA3YjQ0OGY1ZTJlMzg1YjNlY2FhNmY0NzRlZTk4NiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYzZmODdmNGU0N2M0NTEzZjczNWE0MTg4OWEwNzhkYWJjMWI3NDJiMWY5ZGFlZGRjYmMxMjFlNjZiZWI0NzBjYSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYTllYjlmMzU5ZTZlMGQwNDNiYmU3ZjY5YTc3MDg3NTM3ZjUxZTMyYTVmMTBiYmQxZTA0OWJhZjg5ZDdmYmZjZiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_c4a17f2c339b45dd81de3e849b54e000",
+      "statement": "playback.Manager opens and probes generations through probeGeneration and probeMedia",
+      "evidence": [
+        {
+          "resource": "repo://internal/playback/failover.go#L1342-L1355",
+          "version": "repo-lines-v1:sha256:c641bd9c88307235506eb68156b424fd28d8db80194ab3b373dc86fa4bb1cfd9:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU4YmY3OWIyZGFjMTBjNDY2YWY2YzYxNDgxZTI2OWIzZmQ2MjUwNjRkMWU1ZjIwNmQ1ZmQyMjBkZjZmODg5NWMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM1YTNjMzE3ZjFmYWEwMDJiMDM3OTJhYWNhN2RlMDFjODBhZDFkNjBjNTAyNmM3NDAzYjM0OWI2ZjFjOGNkYTQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJhNWZmM2I2NzMwYzEzMTYyYTUwZGUzZjhkZTNlMTRkNzQxNTQwYmZhMDQwMDA3ZDQ0NjkzMjhiYTNmODE3NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImNjMmYyZTA1NTk1ZjNjZDk4NmJjMWEzNjYzOWM1YzlkOWJhZjU2YzZiZWNhZjViZjU2YzM5ZGRhZWJmYzY1OGYifQ"
+        },
+        {
+          "resource": "repo://internal/playback/failover.go#L1682-L1690",
+          "version": "repo-lines-v1:sha256:bfa489acf4a9042409e780f0a3f2d13dc53a355a5a0578127cdf17dc4d6ac92e:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNDQ3NGE5YjFlZjFlYzlhNzJmZDdkMDcyZGZiZGFlZjU5M2JiY2RkMzdlOWExMzhjNDQ1Y2UxMGRhYjFjNGQyNyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNjE3ZjI4NjA0NWEyMzAzZTVhNWUyOTBhYzZiMDNjZTU1MWE4OTM1Mjk0ZTgwNDRkM2E1YWFhZGY0NGY0NDZhOCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNmEyZjlmZTRhMDY2YjViM2QwMGY5YTU1ZWM4NTllYThjYWRjNTUwOThmMzgwYTBiMGU4YmY4N2NjYzRmMjU1NiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZGE0MTgyYzdjYjExOGIzODc1OWI3YWVjMTIzMGU1MTYwMzgzNWZkYTNhODI2MDc3N2Q1NTZhMmI0NjI2MmJhNCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_0c77c7b0314b4d64a9133faf6fafcbf5",
+      "statement": "playback outcomes are DecisionDirectPlay, DecisionRemux (copy) and DecisionTranscode",
+      "evidence": [
+        {
+          "resource": "repo://internal/core/interfaces.go#L1225-L1231",
+          "version": "repo-lines-v1:sha256:7b8eb4cb19b7da354fd823d743ee0b6d7f75934daf40cafd372557c8a3dc3d28:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDhiYzg2OTQ4MDAwMDA2NDdmMjhkZTJhZTljYzI3N2VmZTBjNjRiODlkMzhiNGEyOTg2NzQ3NWFiYzJkYWFlMiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmFmYmEwNTI3YzM5NTNjNGI2ZTBlNWI1NzM5YmE4MzYxMmY4MDUzYmNkYzk0NjY3MzAxOTNjZDFkNTkwYjQwOCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMTYzMWI2ZTJjYTA3ZDhiYWYwZWI0NGU3NDlkYmY0OTBiMzkyZTNhNTM0ZWY2MTAyMjc3MTE0NmNkZjlhZjFhMiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNDVlZTI0NTBhZDZlNTM4NGYzYzFlNWM2ZDQ0NzdmYWRlZWMwMTI3ZTZlMWVhYmFlZDVmNGY0MWQwM2M2MTJmZCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_5e894c5cee8247de89cdac320422fe7d",
+      "statement": "transcode.Manager.Decide computes the decision and StartHLS starts the segmented path",
+      "evidence": [
+        {
+          "resource": "repo://internal/transcode/manager.go#L837-L845",
+          "version": "repo-lines-v1:sha256:c71c23dd02139af7a35e86fa7f12b49b9f7f831cfead5a99b719aa22a03ce5e5:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiM2I4OTc5MzhkNGE0Y2NkYTU2NzU5ZTQ2YTNiN2VjYjU0MTc5YmZkNTU0MGU1MWYwMGNhODNhNzBjYzNiOWVhNiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOGZhZWEwYTQ5YzY0MDc1NWM4OGU2NjFiMTlkYTExM2E1YjUyZGI5YjcyODlkNzZlNjZiOTlkN2Y4NWU2OWI5MiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYmM1OWMyMzcwNzIwZDA2NTU1Nzk1MGNjYmZlNTdiZDdkOWQ5ZjRjYTE4ZTViYWFkMzFkNmNkZDU5MDNhNjE0OCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMzhkMzE5OTQ3MDcwMzE0MWJlMjA5ODgzN2ZmZWI1YjIxMTg3YThjNTc3NzU5ODE2ZWJjMjA2OTg1ZTNhZGM1MCJ9"
+        },
+        {
+          "resource": "repo://internal/transcode/manager.go#L952-L960",
+          "version": "repo-lines-v1:sha256:48758f0514beb74d9563868e8dbb537d1637a17634206959ab0236c4934aa1e7:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiM2ZmZDM2NzYzYjEzZjI1YzcyMzFmMzJlOWI2YzBlMTQwODJiZGI2YjI2OGE2ZDE2YzljMDQ0YWUwYTYwYTk5MSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmUxYjQ5ZGM3MmY2MzI2M2RjNGY4MWRkMjFkZjNlZGJmZTY1ZTk2NWU3YWYyOGM0Mzg4YWYyNzQ1OGVlNjBjZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZGZmY2QzMWI0NDhkMGVlMTAxYzY2YmNlMTg3NDZiMjU2YzAwMGVmYTQ0NmNiMWQwNWM2MGU3ZWE2MDQzYWFhOSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYWY5Y2Q4NGZlMDRlYWRhOGRjYmVmYjcxNmE2NjM2YWMzOGUxNmYyMjIwMWM4N2NmNzNhNDc0YzA1ZDcxN2FkOCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_a3fafc82f50b447483e1f79f08065330",
+      "statement": "lazyStreams mints scoped URLs and keeps the capability in every playlist and segment URL",
+      "evidence": [
+        {
+          "resource": "repo://internal/sessions/lazy.go#L134-L140",
+          "version": "repo-lines-v1:sha256:87000c354d29a0b045cd2d27132bfd1f6b21d529268937d38592f668518939ce:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNjMwMGJiYzUyZjgxMTVkOWZlYmIwOWY5NjU0YTNjNGFmNzNkZjVjZGJlZWFlY2QzNjBjMDA3YWJhZGM1NGJiMyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiODQ0ZTI3NGU4MjQwZDNkMzQ4NzdlZThiYzc2NGYyN2NjNjMxMWI3OWExZDIwNjFiMTE5MDQ1NzhlOWE4YWUxNCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiOWEyZWJlMTJmMDA4MDVhNGQ0MDI1MTk5M2U5ZWVmMjZlYTlkODc4MjQ1YzU0YThkMjEzZDg0NWUxZDM2ZDQyYyJ9"
+        },
+        {
+          "resource": "repo://internal/sessions/lazy.go#L41-L50",
+          "version": "repo-lines-v1:sha256:1ce4eeee48ddf4be636e519862ec6e1743d015f0fe95cf942556313dd5af1593:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRiNmE0N2U1NDRlYmIxZTgzZGViMGM3MWUxMzdmMjkyMWRkODU3ZjJkOGIwMjM2NzNjNDVhZGNiYThlYjYxOTYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgwNGQxNzEzOGZjNzE5MWM2MmZkYjExOTA0ZTU1ZTJkMTc4MzUwOGU5NDMyM2YyNWI0MWEwMGU1ZWM0NWRlOGEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImFjMTFiZTRjMTA2YTRkYzRjODMzMTg3ZGM2NDJjYzgxMWJlOWVlNTA3MDBmY2JiZGQ3NWJkZDI4OGZmNTIwYzUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImE5ZDI1NDAyODk5YjcyMWQzN2QxZDJiM2NjYjBmYTk1NjExNGUwYmVhMGNmM2ZhZTkzMTU4NzY1MTZhM2NiYTAifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_0c11c86c1a5948928de0b3aee52c4419",
+      "statement": "stream.Engine serves byte ranges and handles archive volumes and read-ahead",
+      "evidence": [
+        {
+          "resource": "repo://internal/stream/engine.go#L202-L212",
+          "version": "repo-lines-v1:sha256:8e442eeae0bc28e2b27dc6645bd2e7a93b0cba93a545f2a80a2428f1c14f8fb7:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI3NDRlNTU4NWM3OTdlZjRhZmJlZTc0ZmNiMjNhMjE1OTFkNmViODk4ZjMwYzg3Mzg4NmY0NjQyYTIwNDBmMjIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBjMWIzZTkwMDdjOWFkZDhjYjQ5MjU5YWExZGE5ZWQ1NTk3MjE5MWI0Yjk5NTYyM2ZiZWE5YzMxNTZlMjk4YTQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImVlNDZmMTJkZmE3MTgwNjNmYzY0MGIyOTEwZDQ1OWYxM2ZkZWJkOGVjZjIzOGVjY2Q0Nzk4ODEwNDA2YjA1MzYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjAzNjM0ZWQ5ZGE1ZmM0ZDgyNWU4NmZiZGQxY2VhMGJiZTJmOGU4NzdmYzU3Y2M1MDUwY2Y2MzgwNTRiMTZkMjAifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_328a148dfe1f4991a8b79b1f8e19e133",
+      "statement": "segcache.Cache stores HLS segments on disk under a byte budget with pins",
+      "evidence": [
+        {
+          "resource": "repo://internal/segcache/segcache.go#L71-L85",
+          "version": "repo-lines-v1:sha256:3ecf2729b824ad6ed38ea022fea710985a90d7507d2ed171f9cfd627c0108d57:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFiZWE3MjdkZTA4ZDJiN2VhNTM0MjZlZWRiMjkyYmEwNmY3NjYwYjQ2NTNiNGQyMDlmOWVhMmIxZmMzMWEwNzkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc3NTdjOWYzMzA1YmVlNDkyYjk0OTM5Y2VlNjVlZjBmOTZhOWY5NmVjNmFmNDlmMDQ1NTY3NDNlOTdjZTczZjAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImE2NGIwNGI3ODc5MzI4MGU4YzBiMzFlODY2ZmRhZjk3NzBiZDE2ZjE2ZGE2NjNlYTI0NTU3ODM0NmI3OTJhNGIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImI5NDY1OTBmZmZiZDllZjVkMTgzZDM5NWJiMjhjYWUxNjkxNzk5M2FjYzI4MWM1YWRjOTJjOWMzZDBhMjI1MWMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_4ef1bf4dde0a448d972996e2c736620e",
+      "statement": "transcode.Manager owns encoder slots, viewer ordering and subtitle/decoder state",
+      "evidence": [
+        {
+          "resource": "repo://internal/transcode/manager.go#L274-L290",
+          "version": "repo-lines-v1:sha256:84a278dca727781bbfee1ad69f7eb7d425e32a0e5d89303ab0c9a6fc9c6291d4:eyJzZWxlY3RlZExpbmVDb3VudCI6MTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdlN2FmODhhZDdiMWUxNzU2M2UyZTUxODUyMTAwMTU2Nzc1N2MwMzk0OGYzNTdjMTM3ZjIyMDA1YTc5OTgzODciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJlM2E0MzM5MjA2NzczMzM2NzdlMjI4ZjAxMmYxNDdkODA1MDU5MWMyNDc2MjI2NDc0ZWUwZjFjZWJiMDVmMTAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImExNjE3MTk5NTZiZmM3YjFiMjRiNTA3NmI4M2VhYzdiNzNkMTgyOTY1NThjYmRkNmU3MDBhNDY2ZTVjZTliY2UiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjE3OGNkODM3M2U0NjlmYThmMjE4OTEzM2RmNWE5YjIzN2E0MmM3YTAyYmQ2M2M5OGVhOWZlYjRhN2IwYjMyYTkifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-07T08:17:41.304Z"
+  }
+}
