@@ -121,6 +121,11 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden", 403)
 		return
 	}
+	strict := negotiatesDirectDelivery(b.Features)
+	if strict && (!v.IsOwner || v.Delegated) {
+		directDeliveryProblem(w, http.StatusForbidden, frontend.DirectDeliveryOwnerRequired)
+		return
+	}
 	d := device(r)
 	height, _ := strconv.Atoi(strings.TrimSuffix(b.Capabilities.Resolution, "p"))
 	qualityHeight, _ := strconv.Atoi(strings.TrimSuffix(b.Quality, "p"))
@@ -185,6 +190,10 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	cap.Client.HLSTextRenditions = slices.Contains(b.Features, "hls_subtitle_renditions_v1")
 	scope := frontend.VersionScope{Viewer: v, Device: d, Protocol: "silo", Caps: cap.Client}
 	if frontend.IsCatchUpGUID(b.FileID) {
+		if strict {
+			directDeliveryProblem(w, http.StatusConflict, frontend.DirectDeliveryOriginalRequired)
+			return
+		}
 		i.startCatchUp(w, r, v, b, cap.Client)
 		return
 	}
@@ -193,6 +202,10 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	channel, liveFile, err := i.resolveLiveFile(r, v, b.FileID)
 	if err != nil {
 		notFound(w)
+		return
+	}
+	if strict && liveFile {
+		directDeliveryProblem(w, http.StatusConflict, frontend.DirectDeliveryOriginalRequired)
 		return
 	}
 	var offer frontend.SourceOffer
@@ -233,6 +246,10 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Playback unavailable", 422)
 		return
 	}
+	if strict && !direct {
+		directDeliveryProblem(w, http.StatusConflict, frontend.DirectDeliveryOriginalRequired)
+		return
+	}
 	options := frontend.DecideOptions{DirectPlay: direct, DirectStream: hls, AudioStream: -1, SubtitleStream: -1}
 	if mobile && qualityHeight > 0 {
 		options.MaxHeight = qualityHeight
@@ -262,6 +279,10 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		i.playbackError(w, v, err, r.Header.Get("Accept-Language"))
 		return
 	}
+	if strict && plan.Decision.Kind != "directplay" {
+		directDeliveryProblem(w, http.StatusConflict, frontend.DirectDeliveryOriginalRequired)
+		return
+	}
 	session, err := i.host.Sessions.Open(r.Context(), frontend.OpenRequest{Protocol: "silo", PlanID: plan.ID, Viewer: v, Device: d})
 	if err != nil {
 		if writePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
@@ -277,7 +298,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	if liveFile {
 		hydrateLivePlan(&plan, session.Media)
 	}
-	access := frontend.SessionAccess{Viewer: v, Device: d, Protocol: "silo"}
+	access := frontend.SessionAccess{Viewer: v, Device: d, Protocol: "silo", Owner: strict}
 	matchOffer := func() error {
 		if liveFile {
 			return nil
@@ -313,7 +334,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		proto = "hls"
 		mime = "application/vnd.apple.mpegurl"
 	}
-	media, err := i.host.Sessions.StartStream(r.Context(), access, session.ID, frontend.StreamRequest{Format: format, Position: pos})
+	media, err := i.host.Sessions.StartStream(r.Context(), access, session.ID, frontend.StreamRequest{Format: format, Position: pos, RequireProviderRedirect: strict})
 	if err != nil {
 		i.stopFailedAdmission(r.Context(), access, session.ID)
 		i.playbackError(w, v, err, r.Header.Get("Accept-Language"))
@@ -332,6 +353,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	media = siloMediaURL(session.ID, format)
+	media = appendDeliveryMarker(media, strict)
 	if !liveFile {
 		frontend.AddStartupSubtitle(r.Context(), i.host.Sessions, access, session.ID, &plan)
 	}
@@ -477,7 +499,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		output["livePolicy"] = live.LatencyPolicy()
 	}
 	document := map[string]any{"outcome": "playable", "protocol_version": 3, "server_features": siloServerFeatures, "session_id": session.ID, "playback_plan": output}
-	i.rememberPlan(session.ID, playbackPlan{format: format, live: liveFile, baseID: plan.ID, delivery: delivery, requireAuthored: requireAuthoredFidelity, body: document, start: raw, media: plan.Media, hlsRenditions: cap.Client.HLSTextRenditions, audioCopy: plan.Decision.AudioCopy})
+	i.rememberPlan(session.ID, playbackPlan{format: format, live: liveFile, baseID: plan.ID, delivery: delivery, requireAuthored: requireAuthoredFidelity, strict: strict, body: document, start: raw, media: plan.Media, hlsRenditions: cap.Client.HLSTextRenditions, audioCopy: plan.Decision.AudioCopy})
 	reply(w, 201, document)
 }
 
@@ -584,6 +606,9 @@ type playbackPlan struct {
 	replacement     string
 	format          frontend.StreamFormat
 	live            bool
+	// strict is the ether_direct_delivery_only_v1 negotiation this session
+	// was started with. Every issued media URL for it keeps the marker.
+	strict          bool
 	baseID          string
 	delivery        string
 	requireAuthored bool
@@ -851,6 +876,11 @@ func playbackErrorFor(w http.ResponseWriter, policy any, viewer *frontend.Viewer
 	var reqLang *frontend.RequiredAudioLanguageError
 	if errors.As(err, &reqLang) {
 		http.Error(w, reqLang.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	var directOnly *frontend.DirectDeliveryUnavailableError
+	if errors.As(err, &directOnly) {
+		directDeliveryProblem(w, http.StatusConflict, directOnly.Reason)
 		return
 	}
 	if errors.Is(err, frontend.ErrArchiveUnstreamable) {
@@ -1193,9 +1223,9 @@ func (i *instance) playbackReplan(w http.ResponseWriter, r *http.Request) {
 		stream = map[string]any{}
 		plan["stream"] = stream
 	}
-	stream["url"] = siloMediaURL(id, nextFormat)
+	stream["url"] = appendDeliveryMarker(siloMediaURL(id, nextFormat), snap.strict && nextFormat == frontend.StreamDirect)
 	if snap.replacement != "" && nextFormat == frontend.StreamDirect {
-		stream["url"] = siloMediaURL(id, nextFormat) + "?sourceRevision=" + snap.replacement
+		stream["url"] = appendDeliveryMarker(siloMediaURL(id, nextFormat)+"?sourceRevision="+snap.replacement, snap.strict)
 	}
 	if nextFormat == frontend.StreamHLS {
 		stream["protocol"] = "hls"
@@ -1658,7 +1688,7 @@ func (i *instance) replanSelection(w http.ResponseWriter, r *http.Request, b rep
 	plan["plan_attempt_key"] = key
 	if restart {
 		if stream, _ := plan["stream"].(map[string]any); stream != nil {
-			stream["url"] = siloMediaURL(id, snap.format)
+			stream["url"] = appendDeliveryMarker(siloMediaURL(id, snap.format), snap.strict && snap.format == frontend.StreamDirect)
 		}
 		if timeline, _ := plan["timeline"].(map[string]any); timeline != nil {
 			timeline["source_start_seconds"] = b.Position

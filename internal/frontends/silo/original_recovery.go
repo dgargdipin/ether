@@ -34,7 +34,7 @@ func (i *instance) replanRecoveredOriginal(w http.ResponseWriter, r *http.Reques
 	if stream == nil {
 		stream = map[string]any{}
 	}
-	stream["url"] = siloMediaURL(id, frontend.StreamDirect) + "?sourceRevision=" + state.Revision
+	stream["url"] = appendDeliveryMarker(siloMediaURL(id, frontend.StreamDirect)+"?sourceRevision="+state.Revision, snap.strict)
 	stream["protocol"], stream["container"], stream["mime_type"] = "http", state.Media.Container, "video/"+state.Media.Container
 	plan["stream"] = stream
 	plan["timeline"] = map[string]any{
