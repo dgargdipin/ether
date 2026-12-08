@@ -3,6 +3,7 @@ package silo
 import (
 	"bytes"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -44,7 +45,7 @@ func siloHLSResource(resource string) string {
 // in scope, absolute, or carries a query is left alone.
 // requested is the path the app fetched (relative URIs resolve against it);
 // resource is the session path it maps to.
-func siloHLSRewrite(body []byte, requested, resource string) []byte {
+func siloHLSRewrite(body []byte, requested, resource string, authorize func(string) string) []byte {
 	dir := path.Dir(resource)
 	if dir == "." {
 		dir = ""
@@ -66,6 +67,10 @@ func siloHLSRewrite(body []byte, requested, resource string) []byte {
 			return siloHLSName(logical)
 		}
 		return siloHLSDir + siloHLSName(logical)
+	}
+	if authorize != nil {
+		scope := rewrite
+		rewrite = func(uri string) string { return authorize(scope(uri)) }
 	}
 	lines := bytes.Split(body, []byte("\n"))
 	for n, raw := range lines {
@@ -93,6 +98,27 @@ func siloHLSRewrite(body []byte, requested, resource string) []byte {
 	return bytes.Join(lines, []byte("\n"))
 }
 
+// Query credentials are needed on subsequent playlist and segment requests
+// from headerless players. Only name resources within this Silo session.
+func siloHLSQueryAuth(r *http.Request, token string) func(string) string {
+	prefix := "/api/v2/playback/transcode/" + r.PathValue("session") + "/" + siloHLSDir
+	return func(uri string) string {
+		ref, err := url.Parse(uri)
+		if err != nil || ref.Scheme != "" || ref.Host != "" || ref.Path == "" {
+			return uri
+		}
+		resolved := r.URL.ResolveReference(ref)
+		name, ok := strings.CutPrefix(resolved.Path, prefix)
+		if !ok || name == "" || strings.Contains(name, "/") {
+			return uri
+		}
+		query := ref.Query()
+		query.Set("token", token)
+		ref.RawQuery = query.Encode()
+		return ref.String()
+	}
+}
+
 // serveSiloHLS serves a session resource through the app's URL scope:
 // segment/ names are mapped back to session paths, and playlists are
 // rewritten on the way out.
@@ -113,7 +139,12 @@ func serveSiloHLS(w http.ResponseWriter, r *http.Request, requested string, serv
 		_, _ = w.Write(capture.body.Bytes())
 		return
 	}
-	body := siloHLSRewrite(capture.body.Bytes(), requested, resource)
+	var authorize func(string) string
+	if token := siloMediaQueryToken(r); token != "" && len(r.Header.Values("Authorization")) == 0 {
+		w.Header().Set("Cache-Control", "private, no-store")
+		authorize = siloHLSQueryAuth(r, token)
+	}
+	body := siloHLSRewrite(capture.body.Bytes(), requested, resource, authorize)
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)

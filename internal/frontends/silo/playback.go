@@ -756,7 +756,7 @@ func (i *instance) progress(w http.ResponseWriter, r *http.Request) {
 	}
 	access := frontend.SessionAccess{Viewer: v, Device: device(r), Protocol: "silo"}
 	sessionID := r.PathValue("session")
-	if info, ok := i.catchUpSession(r, v, sessionID); ok {
+	if info, ok := i.catchUpSession(access, sessionID); ok {
 		// The airing's watch state is saved after the tune is released or
 		// kept alive; it does not need the session.
 		if stop {
@@ -1041,11 +1041,12 @@ func (i *instance) playbackReplan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("session")
-	if info, ok := i.catchUpSession(r, v, id); ok {
+	access := frontend.SessionAccess{Viewer: v, Device: device(r), Protocol: "silo"}
+	if info, ok := i.catchUpSession(access, id); ok {
 		i.replanCatchUp(w, r, v, info, b)
 		return
 	}
-	if !i.ownsSession(r.Context(), v, device(r), id) {
+	if !i.ownsSession(r.Context(), v, access.Device, id) {
 		problem(w, http.StatusNotFound, "urn:ether:problem:playback-session-not-found", "Playback session not found", "No playback session matches this device.")
 		return
 	}
@@ -1099,7 +1100,6 @@ func (i *instance) playbackReplan(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	access := frontend.SessionAccess{Viewer: v, Device: device(r), Protocol: "silo"}
 	failedKey := b.PlanKey
 	if b.FailedPlan != "" {
 		failedKey = b.FailedPlan
@@ -1300,17 +1300,18 @@ type sessionMedia interface {
 
 func (i *instance) serveSessionMedia(w http.ResponseWriter, r *http.Request, sessionID, resource string) {
 	mediasafety.SetHeaders(w)
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	if i.host.Sessions == nil {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	viewer, _, err := i.deviceViewer(r)
-	if err != nil || viewer == nil {
+	access, err := i.mediaAccess(r)
+	if err != nil || access.Viewer == nil {
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	if _, ok := i.catchUpSession(r, viewer, sessionID); ok {
-		i.catchUpMedia(w, r, viewer, sessionID, resource)
+	if _, ok := i.catchUpSession(access, sessionID); ok {
+		i.catchUpMedia(w, r, access.Viewer, sessionID, resource)
 		return
 	}
 	media, ok := i.host.Sessions.(sessionMedia)
@@ -1318,7 +1319,6 @@ func (i *instance) serveSessionMedia(w http.ResponseWriter, r *http.Request, ses
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	access := frontend.SessionAccess{Viewer: viewer, Device: device(r), Protocol: "silo"}
 	if i.tryServeSessionSubtitleResource(w, r, media, access, sessionID, resource) {
 		return
 	}

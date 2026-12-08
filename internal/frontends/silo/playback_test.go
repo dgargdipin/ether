@@ -235,6 +235,65 @@ func TestMediaRequiresBoundLiveDeviceGrant(t *testing.T) {
 	}
 }
 
+func TestMediaQueryCredentialRetainsDeviceBinding(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 7}
+	identity := frontendtest.GrantDeviceIdentity{
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+			t.Error("media tried to resolve an unbound viewer credential")
+			return viewer, nil
+		}},
+		ResolveGrantDeviceFunc: func(_ context.Context, token, claim string) (*frontend.Viewer, frontend.Device, time.Time, error) {
+			id := map[string]string{"tv-grant": "tv", "phone-grant": "phone", "expired": "tv"}[token]
+			if id == "" || (claim != "" && claim != id) {
+				return nil, frontend.Device{}, time.Time{}, frontend.ErrUnauthorized
+			}
+			expiry := time.Now().Add(time.Minute)
+			if token == "expired" {
+				expiry = time.Now().Add(-time.Minute)
+			}
+			return viewer, frontend.Device{ID: id}, expiry, nil
+		},
+	}
+	sessions := testScopedMedia{frontendtest.Sessions{ServeMediaFunc: func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusPartialContent)
+	}}}
+	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: identity, Sessions: sessions})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const stream = "/api/v2/stream/session"
+	for _, tc := range []struct {
+		name, path, device, auth, profile string
+		want                              int
+	}{
+		{name: "headerless TV", path: stream + "?token=tv-grant", want: 206},
+		{name: "Silo mount", path: "/silo" + stream + "?token=tv-grant", want: 206},
+		{name: "same viewer, other device", path: stream + "?token=phone-grant", want: 404},
+		{name: "wrong claimed device", path: stream + "?token=phone-grant", device: "tv", want: 401},
+		{name: "expired", path: stream + "?token=expired", want: 401},
+		{name: "ambiguous token", path: stream + "?token=tv-grant&token=phone-grant", want: 401},
+		{name: "other query parameter", path: stream + "?api_key=tv-grant", want: 401},
+		{name: "invalid Authorization header", path: stream + "?token=tv-grant", auth: "Basic broken", want: 401},
+		{name: "mismatched profile", path: stream + "?token=tv-grant", profile: "other", want: 401},
+		{name: "control API", path: "/api/v2/playback/capabilities?token=tv-grant", want: 401},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			r.Header.Set("Range", "bytes=0-63")
+			r.Header.Set("X-Silo-Device-Id", tc.device)
+			r.Header.Set("X-Profile-Id", tc.profile)
+			if tc.auth != "" {
+				r.Header.Set("Authorization", tc.auth)
+			}
+			w := httptest.NewRecorder()
+			inst.Handler().ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("status %d, want %d", w.Code, tc.want)
+			}
+		})
+	}
+}
+
 func (fileIDs) Compact(context.Context, string, string, string) (int32, error) { return 1, nil }
 func (fileIDs) Resolve(_ context.Context, s, k string, n int32) (string, error) {
 	if s != "silo" || k != "file" || n != 1 {

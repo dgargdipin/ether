@@ -82,6 +82,44 @@ func (i *instance) deviceViewer(r *http.Request) (*frontend.Viewer, string, erro
 	support.Seen(r, i.host.Support, "silo", v, device(r))
 	return v, token, nil
 }
+
+// mediaAccess is used only by the session media handlers. A native TV player
+// can put its Silo token in the URL when it cannot set headers. The token's
+// stored device must still match the playback session.
+func (i *instance) mediaAccess(r *http.Request) (frontend.SessionAccess, error) {
+	d := device(r)
+	access := frontend.SessionAccess{Device: d, Protocol: "silo"}
+	if len(r.Header.Values("Authorization")) > 0 {
+		v, _, err := i.deviceViewer(r)
+		access.Viewer = v
+		return access, err
+	}
+
+	token := siloMediaQueryToken(r)
+	grants, ok := i.host.Identity.(frontend.GrantDeviceIdentity)
+	if !ok || token == "" {
+		return frontend.SessionAccess{}, frontend.ErrUnauthorized
+	}
+	v, bound, expires, err := grants.ResolveGrantDevice(r.Context(), token, d.ID)
+	if err != nil || v == nil || bound.ID == "" || time.Until(expires) <= 0 {
+		return frontend.SessionAccess{}, frontend.ErrUnauthorized
+	}
+	if id, profile := i.viewerWireID(r.Context(), v.ID), r.Header.Get("X-Profile-Id"); id == "" || (profile != "" && profile != id) {
+		return frontend.SessionAccess{}, frontend.ErrUnauthorized
+	}
+	support.Seen(r, i.host.Support, "silo", v, bound)
+	access.Viewer, access.Device = v, bound
+	return access, nil
+}
+
+func siloMediaQueryToken(r *http.Request) string {
+	tokens := r.URL.Query()["token"]
+	if len(tokens) == 1 {
+		return tokens[0]
+	}
+	return ""
+}
+
 func (i *instance) viewer(r *http.Request) (*frontend.Viewer, string, error) {
 	token, ok := authhdr.Bearer(r.Header.Get("Authorization"))
 	if !ok {

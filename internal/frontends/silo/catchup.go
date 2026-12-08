@@ -251,12 +251,12 @@ func catchUpPlan(info frontend.CatchUpInfo, d frontend.Device, file string, posi
 	return map[string]any{"outcome": "playable", "protocol_version": 3, "server_features": siloServerFeatures, "session_id": info.ID, "playback_plan": plan}
 }
 
-func (i *instance) catchUpSession(r *http.Request, viewer *frontend.Viewer, id string) (frontend.CatchUpInfo, bool) {
+func (i *instance) catchUpSession(access frontend.SessionAccess, id string) (frontend.CatchUpInfo, bool) {
 	h, ok := i.host.LiveTV.(frontend.CatchUpSessionReader)
 	if !ok {
 		return frontend.CatchUpInfo{}, false
 	}
-	return h.LibraryCatchUpSession(frontend.SessionAccess{Viewer: viewer, Device: device(r), Protocol: "silo"}, id)
+	return h.LibraryCatchUpSession(access, id)
 }
 
 func (i *instance) catchUpMedia(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, id, resource string) {
