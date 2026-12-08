@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // velaDirectDeliveryEnabled turns the browser's direct play into a redirect to
@@ -49,12 +51,96 @@ func siloTorBoxEdge(raw string) string {
 	return ""
 }
 
+// strictStreamRejection reports why a negotiated direct-only session cannot
+// serve this start request. Only a plain original-file output is allowed; a
+// conversion would start an encoder or issue an incompatible URL.
+func strictStreamRejection(s *brokerSession, req frontend.StreamRequest) string {
+	if s.live || req.Format != frontend.StreamDirect || req.PrepareOnly || req.AdaptiveHLS ||
+		req.AudioStream != nil || req.SubtitleStream != nil || req.ReencodeVideo ||
+		req.MaxHeight != nil || req.FullTimeline || req.Continuous || req.PrimeOpening || req.LazyStart {
+		return frontend.DirectDeliveryOriginalRequired
+	}
+	return ""
+}
+
+// deliveryMarker reports the ether_delivery=redirect_only request marker. ok
+// is false for an unknown shape, which the caller rejects.
+func deliveryMarker(r *http.Request) (marked, ok bool) {
+	values, present := r.URL.Query()["ether_delivery"]
+	if !present {
+		return false, true
+	}
+	if len(values) != 1 {
+		return false, false
+	}
+	if values[0] != "redirect_only" {
+		return false, false
+	}
+	return true, true
+}
+
+// serveStrictOriginal answers an opted-in Silo original-file request. It never
+// falls through to byte serving: either the provider redirect is written or a
+// bounded problem is.
+func (b *Broker) serveStrictOriginal(w http.ResponseWriter, r *http.Request, s *brokerSession, viewer *core.Viewer, access *frontend.SessionAccess) {
+	if s.live || s.originalReplaced || s.originalFailure || s.format != frontend.StreamDirect {
+		writeDirectDeliveryProblem(w, http.StatusConflict, frontend.DirectDeliveryOriginalRequired)
+		return
+	}
+	if !viewer.IsOwner || viewer.Delegated || access == nil || access.Device.ID != s.public.Device.ID {
+		writeDirectDeliveryProblem(w, http.StatusConflict, frontend.DirectDeliveryOwnerRequired)
+		return
+	}
+	if ok, reason := b.redirectSiloOriginalReason(w, r, s.playID); !ok {
+		writeDirectDeliveryProblem(w, http.StatusConflict, reason)
+	}
+}
+
+// writeDirectDeliveryProblem is the one bounded failure shape for an authorized
+// direct-only request. It never carries the provider URL or host.
+func writeDirectDeliveryProblem(w http.ResponseWriter, status int, reason string) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.Header().Set("X-Ether-Playback-Error", "direct_delivery_unavailable")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"type":   "urn:ether:problem:direct_delivery_unavailable",
+		"code":   "direct_delivery_unavailable",
+		"title":  "Direct delivery unavailable",
+		"status": status,
+		"reason": reason,
+		"detail": directDeliveryDetail(reason),
+	})
+}
+
+func directDeliveryDetail(reason string) string {
+	switch reason {
+	case frontend.DirectDeliveryOwnerRequired:
+		return "Playback on this server requires a device approved by the owner."
+	case frontend.DirectDeliveryOriginalRequired:
+		return "This title cannot be played as its original file."
+	case frontend.DirectDeliveryUnsupportedRequest:
+		return "This media request cannot be delivered directly."
+	case frontend.DirectDeliveryNotNegotiated:
+		return "This session did not negotiate direct delivery."
+	case frontend.DirectDeliveryDisabled:
+		return "Direct delivery is disabled on this server."
+	default:
+		return "The provider link for this file is not available."
+	}
+}
+
 // redirectSiloOriginal runs only after the broker has authorized an owner and
 // their bound device for this exact original-file request. playID is the local
 // source ID, not the public broker session ID.
 func (b *Broker) redirectSiloOriginal(w http.ResponseWriter, r *http.Request, playID string) bool {
+	ok, _ := b.redirectSiloOriginalReason(w, r, playID)
+	return ok
+}
+
+func (b *Broker) redirectSiloOriginalReason(w http.ResponseWriter, r *http.Request, playID string) (bool, string) {
 	if b.deps.SiloOwnerDirectDelivery == nil || !b.deps.SiloOwnerDirectDelivery() {
-		return false
+		return false, frontend.DirectDeliveryDisabled
 	}
 	return b.redirectOriginalFile(w, r, playID, "silo original redirected to provider")
 }
@@ -67,24 +153,25 @@ func (b *Broker) redirectVelaOriginal(w http.ResponseWriter, r *http.Request, pl
 	if b.deps.SiloOwnerDirectDelivery == nil || !b.deps.SiloOwnerDirectDelivery() || !velaDirectDeliveryEnabled() {
 		return false
 	}
-	return b.redirectOriginalFile(w, r, playID, "vela original redirected to provider")
+	ok, _ := b.redirectOriginalFile(w, r, playID, "vela original redirected to provider")
+	return ok
 }
 
-func (b *Broker) redirectOriginalFile(w http.ResponseWriter, r *http.Request, playID, logMsg string) bool {
+func (b *Broker) redirectOriginalFile(w http.ResponseWriter, r *http.Request, playID, logMsg string) (bool, string) {
 	if !siloDirectRequest(r) {
-		return false
+		return false, frontend.DirectDeliveryUnsupportedRequest
 	}
 	d, ok := b.deps.Playback.(core.DirectDeliverer)
 	if !ok {
-		return false
+		return false, frontend.DirectDeliveryProviderUnavailable
 	}
 	link, ok := d.DirectDelivery(playID)
 	if !ok {
-		return false
+		return false, frontend.DirectDeliveryProviderUnavailable
 	}
 	edge := siloTorBoxEdge(link.URL)
 	if edge == "" {
-		return false
+		return false, frontend.DirectDeliveryProviderUnavailable
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -93,5 +180,5 @@ func (b *Broker) redirectOriginalFile(w http.ResponseWriter, r *http.Request, pl
 	if b.deps.Logger != nil {
 		b.deps.Logger.Info(logMsg, "edge", edge)
 	}
-	return true
+	return true, ""
 }

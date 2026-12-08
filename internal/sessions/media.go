@@ -108,7 +108,19 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	if err != nil || !b.currentMediaPolicy(ctx, viewer, s) {
 		return "", core.ErrUnauthorized
 	}
+	if req.RequireProviderRedirect {
+		b.mu.Lock()
+		if live := b.sessions[id]; live != nil {
+			live.requireProviderRedirect = true
+		}
+		b.mu.Unlock()
+		s.requireProviderRedirect = true
+	}
+	strict := s.requireProviderRedirect
 	if s.restored {
+		if strict {
+			return "", &frontend.DirectDeliveryUnavailableError{Reason: frontend.DirectDeliveryOriginalRequired}
+		}
 		if req.AudioStream != nil || req.SubtitleStream != nil {
 			return "", core.ErrNotAvailable
 		}
@@ -149,6 +161,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			return "", frontend.ErrSourceGone
 		}
 	}
+	if strict {
+		if reason := strictStreamRejection(s, req); reason != "" {
+			return "", &frontend.DirectDeliveryUnavailableError{Reason: reason}
+		}
+	}
 	if req.Format != frontend.StreamDirect && req.Format != frontend.StreamHLS && req.Format != frontend.StreamDASH && req.Format != frontend.StreamHTTP {
 		return "", core.ErrNotAvailable
 	}
@@ -176,6 +193,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		// file when the client asked for DirectPlay or DirectStream; Infuse
 		// opens /Videos/{id}/stream?Static=true instead of waiting on HLS.
 		if !s.opts.DirectPlay && !s.opts.DirectStream {
+			if strict {
+				return "", &frontend.DirectDeliveryUnavailableError{Reason: frontend.DirectDeliveryOriginalRequired}
+			}
 			return "", core.ErrNotAvailable
 		}
 		if b.deps.Transcoder != nil {
@@ -1097,6 +1117,29 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		}
 	}
 	tail := parts[2:]
+	if protocol == "silo" {
+		marked, ok := deliveryMarker(r)
+		if !ok {
+			writeDirectDeliveryProblem(w, http.StatusBadRequest, frontend.DirectDeliveryUnsupportedRequest)
+			return
+		}
+		if marked && !s.requireProviderRedirect {
+			writeDirectDeliveryProblem(w, http.StatusConflict, frontend.DirectDeliveryNotNegotiated)
+			return
+		}
+		if s.requireProviderRedirect {
+			switch {
+			case len(tail) >= 2 && tail[0] == "subtitles":
+				// Independently authorized text sidecars keep their normal route.
+			case len(tail) == 1 && tail[0] == "file":
+				b.serveStrictOriginal(w, r, s, viewer, access)
+				return
+			default:
+				writeDirectDeliveryProblem(w, http.StatusConflict, frontend.DirectDeliveryOriginalRequired)
+				return
+			}
+		}
+	}
 	if s.originalFailure && len(tail) == 1 && tail[0] == "file" {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Ether-Playback-Error", "version_unavailable")

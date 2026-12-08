@@ -219,6 +219,11 @@ type brokerSession struct {
 	allowTranscoding      *bool
 	format                frontend.StreamFormat
 	httpExt               string
+	// requireProviderRedirect is the Silo client's negotiated
+	// ether_direct_delivery_only_v1. It is set once under b.mu and kept for
+	// the session's lifetime: conversions are refused and original-file media
+	// is served only as a provider redirect.
+	requireProviderRedirect bool
 	streamPosition        time.Duration
 	adaptiveHLS           bool
 	adaptiveMaxBitrate    int
