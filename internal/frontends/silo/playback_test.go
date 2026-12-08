@@ -267,6 +267,8 @@ func TestMediaQueryCredentialRetainsDeviceBinding(t *testing.T) {
 		want                              int
 	}{
 		{name: "headerless TV", path: stream + "?token=tv-grant", want: 206},
+		{name: "headerless TV with strict marker", path: stream + "?token=tv-grant&ether_delivery=redirect_only", want: 206},
+		{name: "headerless TV with strict marker, other device", path: stream + "?token=phone-grant&ether_delivery=redirect_only", want: 404},
 		{name: "Silo mount", path: "/silo" + stream + "?token=tv-grant", want: 206},
 		{name: "same viewer, other device", path: stream + "?token=phone-grant", want: 404},
 		{name: "wrong claimed device", path: stream + "?token=phone-grant", device: "tv", want: 401},
