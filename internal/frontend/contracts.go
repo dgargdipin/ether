@@ -1313,6 +1313,11 @@ type StreamRequest struct {
 	// ExpectedOriginalRevision is set by a stable media URL resolving to a
 	// direct-file grant. Empty requires the first representation.
 	ExpectedOriginalRevision *string
+	// RequireProviderRedirect is Silo-only: the client negotiated
+	// ether_direct_delivery_only_v1. The broker keeps it for the session's
+	// lifetime, refuses conversions, and serves the original file only as a
+	// provider redirect.
+	RequireProviderRedirect bool
 	// PrepareOnly keeps original-file delivery authorized while preparing HLS.
 	PrepareOnly bool
 

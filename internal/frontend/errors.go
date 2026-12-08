@@ -154,3 +154,23 @@ func (e *NoCompatiblePathError) Unwrap() error {
 	}
 	return ErrNotAvailable
 }
+
+// Direct delivery reasons are bounded codes a client can translate. They never
+// carry a URL, host, account or token.
+const (
+	DirectDeliveryOwnerRequired       = "owner_required"
+	DirectDeliveryOriginalRequired    = "original_file_required"
+	DirectDeliveryUnsupportedRequest  = "unsupported_request"
+	DirectDeliveryNotNegotiated       = "not_negotiated"
+	DirectDeliveryDisabled            = "direct_delivery_disabled"
+	DirectDeliveryProviderUnavailable = "provider_unavailable"
+)
+
+// DirectDeliveryUnavailableError is an authorized request that cannot be
+// delivered as a provider redirect. The stable client-facing code is
+// direct_delivery_unavailable; Reason narrows it.
+type DirectDeliveryUnavailableError struct{ Reason string }
+
+func (e *DirectDeliveryUnavailableError) Error() string {
+	return "direct delivery unavailable: " + e.Reason
+}

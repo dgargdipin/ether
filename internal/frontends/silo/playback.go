@@ -929,6 +929,9 @@ func (i *instance) playbackCapabilities(w http.ResponseWriter, r *http.Request) 
 		state = "not_configured"
 	}
 	features := slices.Clone(siloServerFeatures)
+	if allowed && i.directDeliveryConfigured() {
+		features = append(features, etherDirectDeliveryOnlyFeature)
+	}
 	if i.host.WatchParty != nil {
 		features = append(features, "watch_party_coordinator_v1", "fixed_media_file_v1")
 	}
