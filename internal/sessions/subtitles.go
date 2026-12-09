@@ -178,9 +178,10 @@ func (b *Broker) serveSubtitle(w http.ResponseWriter, r *http.Request, s *broker
 	// and read the subtitle stream, so the bound stays generous; a track
 	// that still cannot extract in time answers 404 as before.
 	started := time.Now()
-	// Detached from the request: a client that gives up must not cancel the
-	// extraction, or the shared cache never warms and every retry restarts.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 240*time.Second)
+	// The waiter stays on the request context (a disconnect leaves here);
+	// the cache's producer job runs detached and bounded, so the extracted
+	// track is still cached for the next caller.
+	ctx, cancel := context.WithTimeout(r.Context(), 240*time.Second)
 	defer cancel()
 	unavailable := func() {
 		if b.deps.Logger != nil {
@@ -397,13 +398,37 @@ func (b *Broker) prewarmSubtitles(s *brokerSession, ps *core.PlaySession) {
 	if len(tracks) == 0 {
 		return
 	}
+	if len(tracks) > prewarmMaxTracks {
+		tracks = tracks[:prewarmMaxTracks]
+	}
+	// Capture the source identity and input together, before scheduling:
+	// a later version switch rewrites s.playID under lock, and warming must
+	// never pair old track metadata with a replacement source.
+	playID := s.playID
+	input := b.deps.Playback.InputURL(playID)
+	baseCtx := b.subtitleContext(context.Background(), playID)
 	go func() {
+		// One shared budget for the whole speculative pass, a small track
+		// cap, and a stop between tracks when the broker closes. Warming is
+		// sequential: the FFmpeg fallback reads the whole file per track.
+		deadline := time.Now().Add(10 * time.Minute)
 		for _, st := range tracks {
-			ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+			if b.isClosed() {
+				return
+			}
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return
+			}
+			timeout := min(240*time.Second, remaining)
+			ctx, cancel := context.WithTimeout(baseCtx, timeout)
 			var buf limitedBuffer
 			buf.limit = 32 << 20
-			_ = b.deps.ExtractSubtitle(b.subtitleContext(ctx, s.playID), b.deps.Playback.InputURL(s.playID), st.Index, st.Codec, &buf)
+			_ = b.deps.ExtractSubtitle(ctx, input, st.Index, st.Codec, &buf)
 			cancel()
 		}
 	}()
 }
+
+// prewarmMaxTracks bounds speculative subtitle warming per session.
+const prewarmMaxTracks = 4

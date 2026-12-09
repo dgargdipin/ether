@@ -6,6 +6,7 @@ import (
 	"context"
 	"strconv"
 	"sync"
+	"time"
 )
 
 // Extracting an embedded text subtitle reads the whole input, since its
@@ -27,6 +28,8 @@ const (
 	subtitleCacheBytes = 64 << 20
 	// subtitleEntryMax is the largest track kept.
 	subtitleEntryMax = 8 << 20
+	// subtitleProducerTimeout bounds one cache-owned extraction job.
+	subtitleProducerTimeout = 5 * time.Minute
 	// Negative index results have no WebVTT bytes, so cap their count.
 	subtitleIndexMissesMax = 4096
 )
@@ -79,29 +82,44 @@ func (c *subtitleCache) extract(ctx context.Context, key string, run func(contex
 	c.m[key] = e
 	c.mu.Unlock()
 
-	var buf bytes.Buffer
-	err := run(ctx, &buf)
-	c.mu.Lock()
-	e.err = err
-	if err != nil || buf.Len() == 0 || buf.Len() > subtitleEntryMax {
-		delete(c.m, key)
-		if err == nil {
+	// The extraction job is owned by the cache, not by whichever caller
+	// started it: it runs on a detached, bounded context so a disconnecting
+	// waiter neither kills the work (the result is cached for the next
+	// caller) nor keeps a zombie producer alive past its budget. Every
+	// caller, including this leader, then waits on its own context.
+	go func() {
+		producerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subtitleProducerTimeout)
+		defer cancel()
+		var buf bytes.Buffer
+		err := run(producerCtx, &buf)
+		c.mu.Lock()
+		e.err = err
+		if err != nil || buf.Len() == 0 || buf.Len() > subtitleEntryMax {
+			delete(c.m, key)
+			if err == nil {
+				e.data = buf.Bytes()
+			}
+		} else {
 			e.data = buf.Bytes()
+			e.elem = c.lru.PushFront(e)
+			c.bytes += len(e.data)
+			for c.bytes > subtitleCacheBytes && c.lru.Len() > 1 {
+				old := c.lru.Remove(c.lru.Back()).(*subtitleEntry)
+				delete(c.m, old.key)
+				c.bytes -= len(old.data)
+			}
 		}
-	} else {
-		e.data = buf.Bytes()
-		e.elem = c.lru.PushFront(e)
-		c.bytes += len(e.data)
-		for c.bytes > subtitleCacheBytes && c.lru.Len() > 1 {
-			old := c.lru.Remove(c.lru.Back()).(*subtitleEntry)
-			delete(c.m, old.key)
-			c.bytes -= len(old.data)
-		}
+		close(e.done)
+		c.mu.Unlock()
+	}()
+
+	select {
+	case <-e.done:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	close(e.done)
-	c.mu.Unlock()
-	if err != nil {
-		return nil, err
+	if e.err != nil {
+		return nil, e.err
 	}
 	return e.data, nil
 }

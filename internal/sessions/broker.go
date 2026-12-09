@@ -1517,6 +1517,12 @@ func (b *Broker) Open(ctx context.Context, req frontend.OpenRequest) (frontend.S
 	b.publish(ctx, sessionEvent("SessionStarted", session, nil))
 	return session, nil
 }
+func (b *Broker) isClosed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
+}
+
 func (b *Broker) access(ctx context.Context, a frontend.SessionAccess, id string) (*brokerSession, *core.Viewer, error) {
 	return b.accessSession(ctx, a, id, true)
 }
