@@ -178,7 +178,7 @@ func (b *Broker) serveSubtitle(w http.ResponseWriter, r *http.Request, s *broker
 	// and read the subtitle stream, so the bound stays generous; a track
 	// that still cannot extract in time answers 404 as before.
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 240*time.Second)
 	defer cancel()
 	unavailable := func() {
 		if b.deps.Logger != nil {
