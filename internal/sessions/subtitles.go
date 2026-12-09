@@ -178,7 +178,9 @@ func (b *Broker) serveSubtitle(w http.ResponseWriter, r *http.Request, s *broker
 	// and read the subtitle stream, so the bound stays generous; a track
 	// that still cannot extract in time answers 404 as before.
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(r.Context(), 240*time.Second)
+	// Detached from the request: a client that gives up must not cancel the
+	// extraction, or the shared cache never warms and every retry restarts.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 240*time.Second)
 	defer cancel()
 	unavailable := func() {
 		if b.deps.Logger != nil {
@@ -374,4 +376,34 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 		return 0, fmt.Errorf("subtitle exceeds limit")
 	}
 	return b.Buffer.Write(p)
+}
+
+// prewarmSubtitles extracts a session's embedded text tracks in the
+// background so a later subtitle selection hits the cache instead of
+// paying remote extraction latency at press time. Sequential per track:
+// indexed reads are cheap when the source edge cooperates, and the
+// FFmpeg fallback reads the whole file, so parallel tracks would only
+// contend for the same source.
+func (b *Broker) prewarmSubtitles(s *brokerSession, ps *core.PlaySession) {
+	if b.deps.ExtractSubtitle == nil || ps == nil {
+		return
+	}
+	var tracks []core.StreamInfo
+	for _, st := range ps.Info.Streams {
+		if st.Type == "subtitle" && !st.External && transcode.IsTextSubtitle(st.Codec) {
+			tracks = append(tracks, st)
+		}
+	}
+	if len(tracks) == 0 {
+		return
+	}
+	go func() {
+		for _, st := range tracks {
+			ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+			var buf limitedBuffer
+			buf.limit = 32 << 20
+			_ = b.deps.ExtractSubtitle(b.subtitleContext(ctx, s.playID), b.deps.Playback.InputURL(s.playID), st.Index, st.Codec, &buf)
+			cancel()
+		}
+	}()
 }

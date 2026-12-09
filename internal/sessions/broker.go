@@ -1509,6 +1509,7 @@ func (b *Broker) Open(ctx context.Context, req frontend.OpenRequest) (frontend.S
 		}
 		b.mu.Unlock()
 	}
+	b.prewarmSubtitles(s, ps)
 	b.finishSuperseded(ctx, superseded, ps.ID)
 	if b.cluster != nil {
 		b.cluster.ownershipChanged(ctx)
