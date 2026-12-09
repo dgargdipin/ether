@@ -173,9 +173,12 @@ func (b *Broker) serveSubtitle(w http.ResponseWriter, r *http.Request, s *broker
 		return
 	}
 	// Embedded extraction can read across a large remote file. Bound the
-	// player-blocking request independently of offline extraction.
+	// player-blocking request independently of offline extraction. Remote
+	// (debrid) sources routinely need longer than a few seconds to seek to
+	// and read the subtitle stream, so the bound stays generous; a track
+	// that still cannot extract in time answers 404 as before.
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	unavailable := func() {
 		if b.deps.Logger != nil {
