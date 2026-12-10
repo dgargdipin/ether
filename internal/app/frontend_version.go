@@ -15,7 +15,7 @@ import (
 // candidate id; broker issuance replaces it before a client-facing handle.
 func frontendVersion(title *core.Title, version core.ReleaseVariant) frontend.Version {
 	offer := experience.VersionOfferFrom(title, version)
-	out := frontend.Version{ID: offer.ID, Name: offer.Name, Edition: offer.Edition, Media: offer.Media, AddedAt: offer.AddedAt, PublishedAt: offer.Publication}
+	out := frontend.Version{ID: offer.ID, Name: offer.Name, Edition: offer.Edition, Media: offer.Media, AddedAt: offer.AddedAt, PublishedAt: offer.Publication, DisplayFacts: version.DisplayFacts}
 	if strings.HasPrefix(version.Release.ID, "lab-") {
 		out.Name = releaseparse.VersionLabelFromMedia(version.Release, version.Info)
 	}

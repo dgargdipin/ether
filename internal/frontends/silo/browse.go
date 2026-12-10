@@ -1142,6 +1142,31 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				if d.Title.DateAdded(time.Now()).IsZero() {
 					delete(item, "added_at")
 				}
+				if estimated && version.DisplayFacts != nil {
+					// Filename-derived display facts: distinguish picker rows
+					// without claiming probed compatibility (clients rank
+					// estimated rows as unknown).
+					facts := version.DisplayFacts
+					if facts.Height > 0 {
+						item["resolution"] = strconv.Itoa(facts.Height) + "p"
+					}
+					if facts.VideoCodec != "" {
+						item["codec_video"] = facts.VideoCodec
+					}
+					if facts.AudioCodec != "" {
+						item["codec_audio"] = facts.AudioCodec
+					}
+					if facts.HDR10 || facts.DolbyVision {
+						item["hdr"] = true
+					}
+					if facts.Container != "" {
+						item["container"] = facts.Container
+					}
+					if facts.Size > 0 {
+						item["file_size"] = facts.Size
+					}
+					item["estimated"] = true
+				}
 				if version.FileName != "" {
 					item["file_name"] = version.FileName
 				}

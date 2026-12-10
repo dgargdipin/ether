@@ -67,6 +67,22 @@ type ReleaseVariant struct {
 	// Info is the expected media info, estimated from the release name until
 	// the release has been probed.
 	Info MediaInfo `json:"info"`
+	// DisplayFacts are filename-derived display hints for an unprobed
+	// variant, set from the representative release's parsed name tokens.
+	// They distinguish picker rows; they are never compatibility evidence.
+	DisplayFacts *VersionDisplayFacts `json:"-"`
+}
+
+// VersionDisplayFacts are the parsed-from-name facts a picker may show for
+// an unprobed variant. Size is set only when a single file is known.
+type VersionDisplayFacts struct {
+	Height      int
+	VideoCodec  string
+	AudioCodec  string
+	HDR10       bool
+	DolbyVision bool
+	Container   string
+	Size        int64
 }
 
 // MaxVariants caps both version-menu modes, including Auto. The resolver

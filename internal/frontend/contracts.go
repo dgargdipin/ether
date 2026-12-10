@@ -637,6 +637,9 @@ type Version struct {
 	// the premiere. It is not a catalogue insertion, observation, or refresh.
 	AddedAt time.Time
 	Media   core.MediaInfo
+	// DisplayFacts are filename-derived picker hints for unprobed versions;
+	// never compatibility evidence.
+	DisplayFacts *core.VersionDisplayFacts `json:"-"`
 	// Markers are ranges for this version's probed timeline. Nil means the
 	// version has no separate timeline yet; a detail-level marker set is not
 	// a substitute when several files are present.

@@ -313,10 +313,12 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 		label := slotLabel(slot)
 		r := core.Release{ID: slot.id(), Name: label, Info: core.ReleaseInfo{Height: height, VideoCodec: "h264", AudioCodec: "aac", Source: core.SourceWEBDL}}
 		var info core.MediaInfo
+		var facts *core.VersionDisplayFacts
 		placeholder := true
 		if i < len(picks) && picks[i].ID != "" {
 			r = picks[i]
 			placeholder = false
+			facts = displayFactsFromRelease(r)
 			if probed, ok := s.probedMediaFor(r); ok {
 				info = probed
 				if slot.Kind == "language" {
@@ -348,7 +350,7 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 				}
 			}
 		}
-		v := core.ReleaseVariant{ID: slot.id(), Label: label, Auto: i == 0, Edition: r.Info.Edition, Release: r, Info: info}
+		v := core.ReleaseVariant{ID: slot.id(), Label: label, Auto: i == 0, Edition: r.Info.Edition, Release: r, Info: info, DisplayFacts: facts}
 		if labels {
 			v.Remembered = i == 0 && autoRemembered
 			if i == 0 && !placeholder {
@@ -376,7 +378,7 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 				info = estimateVariantInfo(req.Title, r, wanted)
 			}
 			availability, note := s.classifyVariantAvailability(ctx, req.Title.Key, r, false, searchWarm)
-			out = append(out, core.ReleaseVariant{ID: r.ID, Label: releaseparse.WithStereoLabel(variantLabel(r, "alt"), releaseparse.StereoLayout(r, "", info)), Release: r, Info: info, DiscFormat: format, Availability: availability, AvailabilityNote: note})
+			out = append(out, core.ReleaseVariant{ID: r.ID, Label: releaseparse.WithStereoLabel(variantLabel(r, "alt"), releaseparse.StereoLayout(r, "", info)), Release: r, Info: info, DiscFormat: format, Availability: availability, AvailabilityNote: note, DisplayFacts: displayFactsFromRelease(r)})
 			added++
 			if added >= 6 {
 				break

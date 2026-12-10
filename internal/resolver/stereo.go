@@ -37,7 +37,7 @@ func (s *Service) appendStereoVersions(ctx context.Context, req core.ResolveRequ
 		availability, note := s.classifyVariantAvailability(ctx, req.Title.Key, r, false, searchWarm)
 		versions = append(versions, core.ReleaseVariant{
 			ID: r.ID, Label: releaseparse.WithStereoLabel(variantLabel(r, "alt"), releaseparse.StereoLayout(r, "", info)), Release: r, Info: info, Edition: r.Info.Edition,
-			Availability: availability, AvailabilityNote: note,
+			Availability: availability, AvailabilityNote: note, DisplayFacts: displayFactsFromRelease(r),
 		})
 		// The explicit slot is available even when there is no Auto pick.
 		break

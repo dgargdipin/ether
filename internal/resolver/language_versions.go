@@ -132,6 +132,7 @@ func (s *Service) insertLanguageVersions(req core.ResolveRequest, vs []core.Rele
 			extra = append(extra, core.ReleaseVariant{
 				ID: rel.ID, Label: variantLabel(rel, "alt"), Edition: rel.Info.Edition, Release: rel,
 				Info: estimateVariantInfo(t, sizedForEpisode(rel), wantedForLanguage(wanted, lang)),
+				DisplayFacts: displayFactsFromRelease(rel),
 			})
 			picks[rel.ID] = lang
 			covered = append(covered, audio...)
