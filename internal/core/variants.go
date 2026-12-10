@@ -75,14 +75,23 @@ type ReleaseVariant struct {
 
 // VersionDisplayFacts are the parsed-from-name facts a picker may show for
 // an unprobed variant. Size is set only when a single file is known.
+// Source/Channels/Atmos/Group/DynamicRange are display-only filename
+// evidence: DynamicRange is an explicit token (SDR, HDR10, HDR10+, HLG, DV,
+// or empty when the name says none) — blank never means SDR, and none of
+// these fields may feed admission or ranking.
 type VersionDisplayFacts struct {
-	Height      int
-	VideoCodec  string
-	AudioCodec  string
-	HDR10       bool
-	DolbyVision bool
-	Container   string
-	Size        int64
+	Height       int
+	VideoCodec   string
+	AudioCodec   string
+	HDR10        bool
+	DolbyVision  bool
+	Container    string
+	Size         int64
+	Source       string
+	Channels     string
+	Atmos        bool
+	Group        string
+	DynamicRange string
 }
 
 // MaxVariants caps both version-menu modes, including Auto. The resolver

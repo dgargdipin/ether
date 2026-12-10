@@ -9,6 +9,30 @@ func siloObservedRange(media frontend.MediaInfo, stream frontend.StreamInfo) str
 	return siloDynamicRange(stream)
 }
 
+// observedRangeToken maps the first video stream's measured range to the
+// display token rows publish (empty when unmeasured).
+func observedRangeToken(media frontend.MediaInfo, streams []frontend.StreamInfo) string {
+	for _, stream := range streams {
+		if stream.Type != "video" {
+			continue
+		}
+		switch siloObservedRange(media, stream) {
+		case "dolby_vision":
+			return "DV"
+		case "hdr10_plus":
+			return "HDR10+"
+		case "hdr10":
+			return "HDR10"
+		case "hlg":
+			return "HLG"
+		case "sdr":
+			return "SDR"
+		}
+		return ""
+	}
+	return ""
+}
+
 // siloDynamicRange returns an empty string when the probe cannot establish a
 // range. Positive enhancement evidence takes precedence over base transfer.
 func siloDynamicRange(s frontend.StreamInfo) string {

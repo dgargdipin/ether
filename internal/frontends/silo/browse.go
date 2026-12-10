@@ -1137,6 +1137,8 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				container, duration, size, bitrate := version.Media.Container, int64(version.Media.Duration.Seconds()), version.Media.Size, version.Media.BitrateKbps
 				if estimated {
 					container, duration, size, bitrate = "", 0, 0, 0
+					// Estimated is a property of the row, not of its facts: a
+					// cold slot with no filename evidence is still estimated.
 				}
 				item := map[string]any{"file_id": id, "resolution": resolution, "codec_video": video, "codec_audio": audio, "hdr": hdr, "container": container, "duration": duration, "file_size": size, "bitrate": bitrate, "added_at": d.Title.DateAdded(time.Now()).UTC().Format("2006-01-02T15:04:05.000Z")}
 				if d.Title.DateAdded(time.Now()).IsZero() {
@@ -1165,7 +1167,64 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 					if facts.Size > 0 {
 						item["file_size"] = facts.Size
 					}
+				}
+				if estimated {
 					item["estimated"] = true
+				}
+				// Filename-derived display facts (display-only, never admission
+				// evidence), published for probed rows too when the name of the
+				// exact representative carries them.
+				if facts := version.DisplayFacts; facts != nil {
+					if facts.Source != "" {
+						item["source_type"] = facts.Source
+					}
+					if estimated && facts.Channels != "" {
+						item["audio_channels"] = facts.Channels
+					}
+					if facts.Atmos {
+						item["atmos"] = true
+					}
+					if facts.Group != "" {
+						item["release_group"] = facts.Group
+					}
+					if estimated && facts.DynamicRange != "" {
+						item["dynamic_range"] = facts.DynamicRange
+					}
+				}
+				if !estimated {
+					// Measured facts outrank filename hints for the same row.
+					if token := observedRangeToken(version.Media, streams); token != "" {
+						item["dynamic_range"] = token
+					}
+					for _, stream := range streams {
+						if stream.Type != "video" {
+							continue
+						}
+						if stream.ProbedDolbyVisionProfile != nil {
+							item["dv_profile"] = *stream.ProbedDolbyVisionProfile
+						}
+						if stream.ProbedDolbyVisionLevel != nil {
+							item["dv_level"] = *stream.ProbedDolbyVisionLevel
+						}
+						break
+					}
+					if chosenAudio >= 0 {
+						ordinal := 0
+						for _, stream := range streams {
+							if stream.Type != "audio" {
+								continue
+							}
+							if ordinal == chosenAudio {
+								if stream.ChannelLayout != "" {
+									item["audio_channels"] = stream.ChannelLayout
+								} else if stream.Channels > 0 {
+									item["audio_channels"] = strconv.Itoa(stream.Channels) + "ch"
+								}
+								break
+							}
+							ordinal++
+						}
+					}
 				}
 				if version.FileName != "" {
 					item["file_name"] = version.FileName
