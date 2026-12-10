@@ -952,6 +952,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				resolution, video, audio := "", "", ""
 				hdr := false
 				audioTracks := []any{}
+				subtitleTracks, sdhTracks, adTracks := 0, 0, 0
 				videoTracks := []any{}
 				audioOrdinal, chosenAudio := 0, -1
 				chosenLanguage := ""
@@ -1133,6 +1134,15 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 						}
 						audioTracks = append(audioTracks, track)
 					}
+					if stream.Type == "subtitle" && !estimated {
+						subtitleTracks++
+						if stream.HearingImpaired != nil && *stream.HearingImpaired {
+							sdhTracks++
+						}
+					}
+					if stream.Type == "audio" && !estimated && stream.VisualImpaired != nil && *stream.VisualImpaired {
+						adTracks++
+					}
 				}
 				container, duration, size, bitrate := version.Media.Container, int64(version.Media.Duration.Seconds()), version.Media.Size, version.Media.BitrateKbps
 				if estimated {
@@ -1141,6 +1151,13 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 					// cold slot with no filename evidence is still estimated.
 				}
 				item := map[string]any{"file_id": id, "resolution": resolution, "codec_video": video, "codec_audio": audio, "hdr": hdr, "container": container, "duration": duration, "file_size": size, "bitrate": bitrate, "added_at": d.Title.DateAdded(time.Now()).UTC().Format("2006-01-02T15:04:05.000Z")}
+				if !estimated {
+					// Subtitle/audio-description availability from the probed
+					// inventory, for the Detail badge row (display only).
+					item["subtitles_available"] = subtitleTracks > 0
+					item["sdh_available"] = sdhTracks > 0
+					item["ad_available"] = adTracks > 0
+				}
 				if d.Title.DateAdded(time.Now()).IsZero() {
 					delete(item, "added_at")
 				}
