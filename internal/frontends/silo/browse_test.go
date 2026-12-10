@@ -536,6 +536,50 @@ func TestDetailWithEstimatedVersionSpec(t *testing.T) {
 	}
 }
 
+// Atmos badge provenance (Lead C9iii): a probed row's atmos comes from the
+// probed audio stream, never the filename.
+func TestWatchAtmosBadgeComesFromProbedStream(t *testing.T) {
+	v := &frontend.Viewer{ID: 1}
+	partCount := 1
+	media := frontend.MediaInfo{Container: "mkv", Duration: time.Minute, Streams: []frontend.StreamInfo{
+		{Type: "video", Codec: "hevc", Width: 3840, Height: 2160},
+		{Type: "audio", Codec: "eac3", Language: "en", Channels: 6, Default: true, Title: "Dolby Atmos"},
+	}}
+	key := frontend.RatingKey(1000000000000002)
+	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return v, nil }}
+	exp := frontendtest.Experience{ItemFunc: func(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error) {
+		return frontend.ItemDetail{
+			Title:    frontend.Title{Key: key, Type: "movie", Title: "Film", Released: time.Unix(10000, 0)},
+			Versions: []frontend.Version{{ID: "cut", Name: "release label", FileName: "Film.Atmos.real.mkv", AddedAt: time.Unix(10000, 0), Media: media, PartCount: &partCount, DisplayFacts: &core.VersionDisplayFacts{Atmos: true}}},
+		}, nil
+	}}
+	sess := frontendtest.Sessions{PlanFunc: func(_ context.Context, r frontend.PlanRequest) (frontend.PlayPlan, error) {
+		return frontend.PlayPlan{Estimated: true, Media: media}, nil
+	}}
+	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Experience: exp, ImageGrants: frontendtest.ImageGrants{}, Sessions: sess, SourceOffers: testSourceOffers{}, VersionHandles: testVersionHandles{}, Capabilities: frontendtest.Capabilities{}, IDs: ids.Codecs{Allocator: fileIDs{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve := func() string {
+		r := httptest.NewRequest("GET", "/api/v2/watch/"+ids.RatingKeyGUID(key), nil)
+		r.Header.Set("Authorization", "Bearer grant")
+		r.Header.Set("X-Silo-Device-Id", "tv")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	if body := serve(); !strings.Contains(body, `"atmos":true`) {
+		t.Fatalf("probed Atmos stream must badge: %s", body)
+	}
+	media.Streams[1].Title = "English"
+	if body := serve(); strings.Contains(body, `"atmos":true`) {
+		t.Fatalf("filename Atmos alone must not badge a probed row: %s", body)
+	}
+}
+
 func TestDiscoverAndNowAvailableUseExperienceRows(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 5}
 	ready := frontend.Title{Key: frontend.RatingKey(1000000000000003), Type: "movie", Title: "Ready"}
