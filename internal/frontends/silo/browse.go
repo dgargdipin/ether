@@ -987,6 +987,13 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 							resolution = strconv.Itoa(stream.Height) + "p"
 						}
 						rangeName := siloObservedRange(version.Media, stream)
+						if estimated {
+							if stream.DolbyVision {
+								rangeName = "dolby_vision"
+							} else if stream.ColorTransfer == "smpte2084" {
+								rangeName = "hdr10"
+							}
+						}
 						hdr = rangeName != "" && rangeName != "sdr"
 						track := map[string]any{"codec": stream.Codec, "color_range": "unknown", "dv_enhancement_layer": "unknown"}
 						if stream.ColorRange != "" {
