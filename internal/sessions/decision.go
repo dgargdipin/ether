@@ -39,7 +39,15 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 		r.Caps.NoVideoTranscode = true
 	}
 	dec := core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: !ps.Info.AudioOnly(), AudioCopy: true, Container: ps.Info.Container, AudioStream: r.Options.AudioStream, SubtitleStream: r.Options.SubtitleStream}
-	if transcoder != nil {
+	// An estimated source means the server probe never reached the file
+	// (CDN edge unreachable from this egress). For a direct-play-only client
+	// the honest decision is a copy: the client probes the file itself
+	// before admission and refuses it there if the facts are unusable. A
+	// transcode decision here can only fail strict delivery negotiation.
+	unverifiedCopy := ps.Info.Estimated && r.Options.DirectPlay && !r.Options.DirectStream
+	if unverifiedCopy {
+		// Keep the direct-play copy decision initialized above.
+	} else if transcoder != nil {
 		dec = transcoder.Decide(ps.Info, r.Caps, r.Options)
 	} else {
 		dec = transcode.Decide(ps.Info, r.Caps, r.Options, transcode.Policy{RemoteMaxBitrateKbps: r.RemoteMaxBitrateKbps})
