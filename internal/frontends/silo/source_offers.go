@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
@@ -13,8 +12,8 @@ import (
 // representative behind a populated explicit slot, else the row's own ID
 // (concrete release, Auto, or placeholder slot).
 func issueRelease(version frontend.Version) string {
-	if core.IsExplicitVersionSlotSelector(version.ID) && version.Representative != "" &&
-		!core.IsExplicitVersionSlotSelector(version.Representative) && !core.IsAutoVersionSelector(version.Representative) {
+	if frontend.IsExplicitVersionSlotSelector(version.ID) && version.Representative != "" &&
+		!frontend.IsExplicitVersionSlotSelector(version.Representative) && !frontend.IsAutoVersionSelector(version.Representative) {
 		return version.Representative
 	}
 	return version.ID
@@ -118,10 +117,10 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 		// row showed, even if the slot menu reranks before Play.
 		if recorder, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
 			for i, version := range versions {
-				if core.IsExplicitVersionSlotSelector(version.ID) && issueIDs[i] != version.ID {
-					recorder.RememberVersionOffer(scope, handles[issueIDs[i]], core.ReleaseVariant{
+				if frontend.IsExplicitVersionSlotSelector(version.ID) && issueIDs[i] != version.ID {
+					recorder.RememberVersionOffer(scope, handles[issueIDs[i]], frontend.ReleaseVariant{
 						ID:      issueIDs[i],
-						Release: core.Release{ID: issueIDs[i]},
+						Release: frontend.Release{ID: issueIDs[i]},
 						Info:    version.Media,
 					})
 				}

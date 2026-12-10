@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -753,9 +752,8 @@ func (i *instance) versionUnavailable(w http.ResponseWriter, err error, reason s
 // Plan/Open failure into the same generic sentence.
 func versionUnavailableDetail(w http.ResponseWriter, err error) {
 	detail := "The selected version cannot be served for this playback request."
-	var picked *core.PickedVersionError
-	if errors.As(err, &picked) {
-		detail = picked.Error()
+	if code, _, message := frontend.PlaybackSourceProblem(err); code == "version_unavailable" && message != "" {
+		detail = message
 	}
 	versionUnavailableWithDetail(w, detail)
 }
