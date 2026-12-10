@@ -245,6 +245,7 @@ type ServiceDeps struct {
 	SetNotInterestedSource  func(context.Context, *core.User, core.RatingKey, bool) error
 	IsWatchlisted           func(context.Context, *core.User, core.RatingKey) (bool, error)
 	WatchlistMembership     func(context.Context, *core.User, core.RatingKey) (frontend.Membership, error)
+	WatchlistOrderedKeys    func(context.Context, *core.User) ([]core.RatingKey, error)
 	SetWatchlistSource      func(context.Context, *core.User, core.RatingKey, bool) error
 	RemoveContinue          func(context.Context, *core.User, core.RatingKey) error
 	CanFavoriteEntity       func(context.Context, *core.User, frontend.FavoriteRef) bool

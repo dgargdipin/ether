@@ -32,3 +32,26 @@ func (s *Service) Membership(ctx context.Context, userID int64, key core.RatingK
 	at := time.Unix(added.Int64, 0).UTC()
 	return true, &at, nil
 }
+
+// OrderedKeys returns the viewer's distinct watchlist keys, most recently
+// added first, across all sources. It backs the collection read directly
+// from the same store Remind/Membership use, independent of Home-row policy.
+func (s *Service) OrderedKeys(ctx context.Context, userID int64) ([]core.RatingKey, error) {
+	if userID <= 0 {
+		return nil, core.ErrUnauthorized
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT item_key FROM watchlist_items WHERE user_id=? GROUP BY item_key ORDER BY MAX(added) DESC, item_key ASC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := []core.RatingKey{}
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}

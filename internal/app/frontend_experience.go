@@ -650,7 +650,12 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			return false, core.ErrNotAvailable
 		}
 		return a.watchlist.Contains(ctx, u.ID, k)
-	}, WatchlistMembership: a.watchlistMembership, SetWatchlistSource: func(ctx context.Context, u *core.User, k core.RatingKey, on bool) error {
+	}, WatchlistMembership: a.watchlistMembership, WatchlistOrderedKeys: func(ctx context.Context, u *core.User) ([]core.RatingKey, error) {
+		if a.watchlist == nil {
+			return nil, core.ErrNotAvailable
+		}
+		return a.watchlist.OrderedKeys(ctx, u.ID)
+	}, SetWatchlistSource: func(ctx context.Context, u *core.User, k core.RatingKey, on bool) error {
 		if a.watchlist == nil {
 			return core.ErrNotAvailable
 		}

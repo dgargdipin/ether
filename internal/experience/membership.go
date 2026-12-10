@@ -53,3 +53,38 @@ func (s *Service) WatchlistItem(ctx context.Context, viewer *core.Viewer, _ core
 }
 
 var _ frontend.MembershipReader = (*Service)(nil)
+
+// WatchlistPage returns one page of the viewer's own watchlist titles,
+// most recently added first, filtered to titles visible to this viewer.
+// The offset counts visible titles only; one extra title reports has_more.
+func (s *Service) WatchlistPage(ctx context.Context, viewer *core.Viewer, _ core.Device, offset, limit int) ([]frontend.Title, bool, error) {
+	ctx = core.WithCatalogViewer(ctx, viewer)
+	v, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return nil, false, err
+	}
+	if s.d.WatchlistOrderedKeys == nil {
+		return nil, false, core.ErrNotAvailable
+	}
+	keys, err := s.d.WatchlistOrderedKeys(ctx, v)
+	if err != nil {
+		return nil, false, err
+	}
+	out := []frontend.Title{}
+	seen := 0
+	for _, key := range keys {
+		t, err := s.item(ctx, v, key)
+		if err != nil {
+			continue
+		}
+		seen++
+		if seen <= offset {
+			continue
+		}
+		out = append(out, *t)
+		if len(out) > limit {
+			return out[:limit], true, nil
+		}
+	}
+	return out, false, nil
+}

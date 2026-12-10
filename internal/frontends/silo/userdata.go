@@ -1,6 +1,7 @@
 package silo
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -125,20 +126,22 @@ func (i *instance) personalList(w http.ResponseWriter, r *http.Request, kind str
 		titles = page.Items
 		more = offset+len(page.Items) < page.Total
 	} else {
-		rows, e := i.snapshotRows(r, frontend.RowRequest{Viewer: v, Device: device(r), Placement: frontend.PlacementHome, Purpose: frontend.RowWatchlist, Limit: 500})
+		// Direct read of the viewer's watchlist store (same rows Remind
+		// writes), not the Home shelf: shelf/cfg policy must not hide
+		// titles the viewer explicitly listed.
+		lister, ok := i.host.Experience.(interface {
+			WatchlistPage(context.Context, *frontend.Viewer, frontend.Device, int, int) ([]frontend.Title, bool, error)
+		})
+		if !ok {
+			http.Error(w, "Unavailable", 503)
+			return
+		}
+		page, hasMore, e := lister.WatchlistPage(r.Context(), v, device(r), offset, limit)
 		if e != nil {
 			http.Error(w, "Unavailable", 503)
 			return
 		}
-		var all []frontend.Title
-		for _, row := range rows {
-			if row.Purpose == frontend.RowWatchlist {
-				all = append(all, rowTitles(row)...)
-			}
-		}
-		start := min(offset, len(all))
-		end := min(start+limit, len(all))
-		titles, more = all[start:end], end < len(all)
+		titles, more = page, hasMore
 	}
 	keys := make([]frontend.RatingKey, 0, len(titles))
 	for _, t := range titles {

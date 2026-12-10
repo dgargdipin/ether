@@ -48,3 +48,32 @@ func TestMembershipSelectsLatestCurrentSourceAndUnknownTime(t *testing.T) {
 		t.Fatal("unknown timestamp", p, ts, e)
 	}
 }
+
+func TestOrderedKeysDedupesSourcesNewestFirstAndIsolatesViewer(t *testing.T) {
+	s, _, _, _, _, now := setup(t)
+	ctx := context.Background()
+	old := core.Title{Key: core.MovieKey(11), Title: "Old", Type: core.TypeMovie}
+	newer := core.Title{Key: core.MovieKey(12), Title: "New", Type: core.TypeMovie}
+	if err := s.upsert(ctx, 1, "manual", old); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(time.Hour)
+	if err := s.upsert(ctx, 1, "trakt", newer); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(time.Hour)
+	if err := s.upsert(ctx, 1, "trakt", old); err != nil { // second source, newest overall
+		t.Fatal(err)
+	}
+	keys, err := s.OrderedKeys(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 2 || keys[0] != old.Key || keys[1] != newer.Key {
+		t.Fatalf("keys=%v", keys)
+	}
+	keys, err = s.OrderedKeys(ctx, 2)
+	if err != nil || len(keys) != 0 {
+		t.Fatalf("viewer isolation keys=%v err=%v", keys, err)
+	}
+}

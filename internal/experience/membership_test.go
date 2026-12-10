@@ -87,3 +87,40 @@ func TestMembershipChecksViewerAndInheritedPolicyBeforeLookup(t *testing.T) {
 		t.Fatal("viewer revocation during read exposed membership", err)
 	}
 }
+
+func TestWatchlistPagePagesVisibleTitlesAfterFiltering(t *testing.T) {
+	ctx := context.Background()
+	a := core.Title{Key: core.ShowKey(11), Type: core.TypeShow, ContentRating: "PG"}
+	b := core.Title{Key: core.ShowKey(12), Type: core.TypeShow, ContentRating: "PG"}
+	hidden := core.Title{Key: core.ShowKey(13), Type: core.TypeShow, ContentRating: "R"}
+	byKey := map[core.RatingKey]*core.Title{a.Key: &a, b.Key: &b, hidden.Key: &hidden}
+	s := &Service{d: ServiceDeps{
+		Active: func(_ context.Context, id int64) (*core.User, error) {
+			return &core.User{ID: id, MaxContentRating: "PG"}, nil
+		},
+		Get: func(_ context.Context, _ *core.User, k core.RatingKey) (*core.Title, error) {
+			if t, ok := byKey[k]; ok {
+				return t, nil
+			}
+			return nil, core.ErrNotFound
+		},
+		Visibility: Visibility{SectionFor: func(core.MediaType) (int, bool) { return 2, true }, GetTitle: func(_ context.Context, k core.RatingKey) (*core.Title, error) {
+			if t, ok := byKey[k]; ok {
+				return t, nil
+			}
+			return nil, core.ErrNotFound
+		}},
+		WatchlistOrderedKeys: func(context.Context, *core.User) ([]core.RatingKey, error) {
+			return []core.RatingKey{hidden.Key, a.Key, b.Key}, nil
+		},
+	}}
+	u := &core.User{ID: 1}
+	page, more, err := s.WatchlistPage(ctx, u, core.Device{ID: "tv"}, 0, 1)
+	if err != nil || more != true || len(page) != 1 || page[0].Key != a.Key {
+		t.Fatalf("first=%v more=%v err=%v", page, more, err)
+	}
+	page, more, err = s.WatchlistPage(ctx, u, core.Device{ID: "tv"}, 1, 1)
+	if err != nil || more != false || len(page) != 1 || page[0].Key != b.Key {
+		t.Fatalf("second=%v more=%v err=%v", page, more, err)
+	}
+}
