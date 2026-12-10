@@ -1198,7 +1198,10 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 					if estimated && facts.Channels != "" {
 						item["audio_channels"] = facts.Channels
 					}
-					if facts.Atmos {
+					// Filename Atmos is a display hint: publish it only on
+					// estimated rows (clients suppress verified badges
+					// there). Probed rows get Atmos below from streams.
+					if estimated && facts.Atmos {
 						item["atmos"] = true
 					}
 					if facts.Group != "" {
@@ -1224,6 +1227,16 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 							item["dv_level"] = *stream.ProbedDolbyVisionLevel
 						}
 						break
+					}
+					for _, stream := range streams {
+						if stream.Type != "audio" {
+							continue
+						}
+						if strings.Contains(strings.ToLower(stream.Title), "atmos") ||
+							strings.Contains(strings.ToLower(stream.Profile), "atmos") {
+							item["atmos"] = true
+							break
+						}
 					}
 					if chosenAudio >= 0 {
 						ordinal := 0
