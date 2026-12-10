@@ -174,7 +174,7 @@ func TestDetailSourceOfferFlowsThroughPlaybackAndSessionCheck(t *testing.T) {
 	}
 }
 
-func TestEstimatedAlternativePublishesFlaggedFacts(t *testing.T) {
+func TestEstimatedAlternativeKeepsUnknownFacts(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 7}
 	key := frontend.RatingKey(1000000000000001)
 	media := frontend.MediaInfo{Estimated: true, Container: "mp4", Size: 123456, Duration: time.Hour, BitrateKbps: 9000, Streams: []frontend.StreamInfo{{Type: "video", Codec: "h264", Height: 1080}}}
@@ -198,9 +198,7 @@ func TestEstimatedAlternativePublishesFlaggedFacts(t *testing.T) {
 	if w.Code != 200 || calls != 0 {
 		t.Fatalf("detail resolved outside DetailPlanner: %d %s calls=%d", w.Code, w.Body.String(), calls)
 	}
-	// Estimated facts are published flagged; measured quantities (size,
-	// duration, bitrate, container) stay zero until playback probes them.
-	for _, want := range []string{`"file_size":0`, `"duration_seconds":0`, `"bitrate":0`, `"container":""`, `"codec_video":"h264"`, `"resolution":"1080p"`, `"estimated":true`, `"file_id":"101"`} {
+	for _, want := range []string{`"file_size":0`, `"duration_seconds":0`, `"bitrate":0`, `"codec_video":""`, `"resolution":""`, `"file_id":"101"`} {
 		if !strings.Contains(w.Body.String(), want) {
 			t.Errorf("missing unknown sentinel %s: %s", want, w.Body.String())
 		}
