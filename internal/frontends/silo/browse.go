@@ -956,10 +956,15 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				audioOrdinal, chosenAudio := 0, -1
 				chosenLanguage := ""
 				choseDefault := false
-				// An unresolved estimate is not a probed source. Required Silo
-				// numbers stay zero and strings stay empty until playback resolves it.
+				// An unresolved estimate is not a probed source: its
+				// container/duration/size/bitrate stay zero below, but the
+				// filename-derived streams (resolution/codecs/HDR) are
+				// published flagged estimated so pickers can tell releases
+				// apart. Logic that needs real facts (audio choice) still
+				// sees no streams for estimates.
 				estimated := version.Media.Estimated
 				streams := version.Media.Streams
+				displayStreams := streams
 				if estimated {
 					streams = nil
 				}
@@ -975,7 +980,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 						wantedAudio, slotAudio, ordered = pos, pos, true
 					}
 				}
-				for si, stream := range streams {
+				for si, stream := range displayStreams {
 					if stream.Type == "video" {
 						video = stream.Codec
 						if stream.Height > 0 {
@@ -1096,7 +1101,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 								chosenAudio = audioOrdinal
 								chosenLanguage = siloAudioLanguage(stream.Language)
 							}
-						} else if chosenAudio < 0 || (stream.Default && !choseDefault) {
+						} else if !estimated && (chosenAudio < 0 || (stream.Default && !choseDefault)) {
 							chosenAudio = audioOrdinal
 							chosenLanguage = siloAudioLanguage(stream.Language)
 							choseDefault = stream.Default
@@ -1139,6 +1144,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 					container, duration, size, bitrate = "", 0, 0, 0
 				}
 				item := map[string]any{"file_id": id, "resolution": resolution, "codec_video": video, "codec_audio": audio, "hdr": hdr, "container": container, "duration": duration, "file_size": size, "bitrate": bitrate, "added_at": d.Title.DateAdded(time.Now()).UTC().Format("2006-01-02T15:04:05.000Z")}
+				if estimated {
+					item["estimated"] = true
+				}
 				if d.Title.DateAdded(time.Now()).IsZero() {
 					delete(item, "added_at")
 				}
