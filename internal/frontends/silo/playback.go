@@ -208,6 +208,11 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		directDeliveryProblem(w, http.StatusConflict, frontend.DirectDeliveryOriginalRequired)
 		return
 	}
+	// One deadline spans offer resolution through the final match, inside
+	// the TV client's 45s start bound, so a stalled candidate cannot hold
+	// the POST open silently until the client gives up.
+	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
+	defer cancel()
 	var offer frontend.SourceOffer
 	var key frontend.RatingKey
 	versionHandle := ""
@@ -216,7 +221,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 			i.versionUnavailable(w, errors.New("source offers are not configured"), "source offers")
 			return
 		}
-		offer, err = i.host.SourceOffers.Resolve(r.Context(), scope, b.FileID)
+		offer, err = i.host.SourceOffers.Resolve(ctx, scope, b.FileID)
 		if err != nil || offer.Target.Item == 0 || (offer.Target.VersionHandle == "") == (offer.Target.DetailSource == "") {
 			if errors.Is(err, frontend.ErrNotFound) {
 				http.NotFound(w, r)
@@ -263,16 +268,16 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		// The live edge is the only start. A file position would seek a tuner.
 		pos = 0
 	} else {
-		pos = i.skipIntroAtStart(r, v, scope, key, versionHandle, pos)
+		pos = i.skipIntroAtStart(r.WithContext(ctx), v, scope, key, versionHandle, pos)
 		b.Position = float64(pos) / float64(time.Second)
 	}
 	// The playback start is the viewer pressing Play.
-	plan, err := i.host.Sessions.Plan(r.Context(), frontend.PlanRequest{Viewer: v, Device: d, Protocol: "silo", Item: key, Channel: channel, Version: versionHandle, DetailSource: offer.Target.DetailSource, ExpectedSourceETag: offer.Target.ETag, Caps: cap.Client, Intent: frontend.PlayIntent{ExactVersion: versionHandle != "", Options: options, AllowTranscoding: &hls, AudioOrdinal: b.Audio, SubtitleOrdinal: b.Subtitle, Position: pos, PlaybackID: b.Attempt, ClientSessionID: b.InstallationID, DeclaredCaps: channel == "" && len(videoCodecs) > 0, ViewerPlay: true}})
+	plan, err := i.host.Sessions.Plan(ctx, frontend.PlanRequest{Viewer: v, Device: d, Protocol: "silo", Item: key, Channel: channel, Version: versionHandle, DetailSource: offer.Target.DetailSource, ExpectedSourceETag: offer.Target.ETag, Caps: cap.Client, Intent: frontend.PlayIntent{ExactVersion: versionHandle != "", Options: options, AllowTranscoding: &hls, AudioOrdinal: b.Audio, SubtitleOrdinal: b.Subtitle, Position: pos, PlaybackID: b.Attempt, ClientSessionID: b.InstallationID, DeclaredCaps: channel == "" && len(videoCodecs) > 0, ViewerPlay: true}})
 	if err != nil {
 		if writePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
 			return
 		}
-		if !errors.Is(err, frontend.ErrSessionBusy) && !errors.Is(err, frontend.ErrTranscodeCapacity) && !errors.Is(err, frontend.ErrTrackNotFound) && !errors.Is(err, frontend.ErrTrackSourceUnavailable) && !errors.Is(err, frontend.ErrVideoTranscodingDisabled) && !errors.As(err, new(*frontend.RequiredAudioLanguageError)) {
+		if !detailedPlaybackError(err, r.Header.Get("Accept-Language")) {
 			i.versionUnavailable(w, err, "plan")
 			return
 		}
@@ -283,12 +288,12 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		directDeliveryProblem(w, http.StatusConflict, frontend.DirectDeliveryOriginalRequired)
 		return
 	}
-	session, err := i.host.Sessions.Open(r.Context(), frontend.OpenRequest{Protocol: "silo", PlanID: plan.ID, Viewer: v, Device: d})
+	session, err := i.host.Sessions.Open(ctx, frontend.OpenRequest{Protocol: "silo", PlanID: plan.ID, Viewer: v, Device: d})
 	if err != nil {
 		if writePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
 			return
 		}
-		if !errors.Is(err, frontend.ErrSessionBusy) && !errors.Is(err, frontend.ErrTranscodeCapacity) && !errors.Is(err, frontend.ErrTrackNotFound) && !errors.Is(err, frontend.ErrTrackSourceUnavailable) && !errors.Is(err, frontend.ErrVideoTranscodingDisabled) && !errors.As(err, new(*frontend.RequiredAudioLanguageError)) {
+		if !detailedPlaybackError(err, r.Header.Get("Accept-Language")) {
 			i.versionUnavailable(w, err, "open")
 			return
 		}
@@ -303,7 +308,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		if liveFile {
 			return nil
 		}
-		current, err := i.host.SourceOffers.Resolve(r.Context(), scope, b.FileID)
+		current, err := i.host.SourceOffers.Resolve(ctx, scope, b.FileID)
 		if err != nil {
 			return err
 		}
@@ -311,9 +316,9 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 			return frontend.ErrSourceGone
 		}
 		if offer.Target.DetailSource != "" {
-			return planner.MatchDetailSession(r.Context(), scope, offer.Target.DetailSource, session.ID)
+			return planner.MatchDetailSession(ctx, scope, offer.Target.DetailSource, session.ID)
 		}
-		return i.host.VersionHandles.MatchSession(r.Context(), scope, versionHandle, session.ID)
+		return i.host.VersionHandles.MatchSession(ctx, scope, versionHandle, session.ID)
 	}
 	if err = matchOffer(); err != nil {
 		i.stopFailedAdmission(r.Context(), access, session.ID)
@@ -868,6 +873,25 @@ func writePlaybackSourceProblem(w http.ResponseWriter, err error, languages ...s
 		"type": "about:blank", "title": msg, "status": status,
 	})
 	return true
+}
+
+// detailedPlaybackError reports whether playbackErrorFor has a specific
+// mapping for err (typed pending/source failures included); anything else
+// keeps the generic version-unavailable problem.
+func detailedPlaybackError(err error, languages ...string) bool {
+	if _, _, seconds := frontend.PlaybackPending(err, languages...); seconds > 0 {
+		return true
+	}
+	if errors.Is(err, frontend.ErrSessionBusy) || errors.Is(err, frontend.ErrTranscodeCapacity) ||
+		errors.Is(err, frontend.ErrTrackNotFound) || errors.Is(err, frontend.ErrTrackSourceUnavailable) ||
+		errors.Is(err, frontend.ErrVideoTranscodingDisabled) || errors.Is(err, frontend.ErrArchiveUnstreamable) ||
+		errors.Is(err, frontend.ErrReleaseRejected) || errors.Is(err, frontend.ErrArticleMissing) ||
+		errors.Is(err, frontend.ErrArticleCorrupt) {
+		return true
+	}
+	var lang *frontend.RequiredAudioLanguageError
+	var direct *frontend.DirectDeliveryUnavailableError
+	return errors.As(err, &lang) || errors.As(err, &direct)
 }
 
 func playbackErrorFor(w http.ResponseWriter, policy any, viewer *frontend.Viewer, err error, languages ...string) {
