@@ -512,6 +512,10 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, payload []b
 		// shared durable block fetch with the engine lifetime.
 		body, _, served, err := f.rangeGet(ctx, 0, min(f.size-1, 65535), false)
 		if err != nil {
+			if isTransportFailure(err) {
+				e.log.Warn("health check unreachable; admitting unverified for client probe", "release", p.Name(), "err", sanitize(err))
+				return true, nil
+			}
 			return false, err
 		}
 		defer body.Close()
@@ -531,6 +535,10 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, payload []b
 	if cached {
 		body, _, _, err := f.rangeGet(ctx, 0, 0, true)
 		if err != nil {
+			if isTransportFailure(err) {
+				e.log.Warn("health check unreachable; admitting unverified for client probe", "release", p.Name(), "err", sanitize(err))
+				return true, nil
+			}
 			return false, err
 		}
 		body.Close()
@@ -542,9 +550,23 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, payload []b
 	// byte (0.3–0.7 s on TorBox, measured on the lab). The rest of the run
 	// arrives on the same connection while the resolver finishes.
 	if _, err := f.block(ctx, 0, fetchDurable, max(1, pinnedHeadBytes/f.e.block), nil, nil); err != nil {
+		if isTransportFailure(err) {
+			e.log.Warn("health check unreachable; admitting unverified for client probe", "release", p.Name(), "err", sanitize(err))
+			return true, nil
+		}
 		return false, err
 	}
 	return true, nil
+}
+
+// isTransportFailure reports a dial/connection failure reaching the CDN
+// edge. The provider link was already acquired successfully, so the file
+// exists; the edge is simply unreachable from this egress right now. That
+// is inconclusive evidence about the file — unlike an HTTP refusal or a
+// failed link acquisition, which stay terminal.
+func isTransportFailure(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
 }
 
 // healthKey is the file key used without a caller-supplied release id.

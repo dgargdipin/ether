@@ -358,6 +358,11 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		frontend.AddStartupSubtitle(r.Context(), i.host.Sessions, access, session.ID, &plan)
 	}
 	source := map[string]any{"media_file_id": b.FileID, "hdr10_plus": false, "dv_enhancement_layer": "unknown"}
+	if plan.Media.Estimated {
+		// The client must probe this file itself before admitting it; the
+		// server could not reach it to verify any facts.
+		source["estimated"] = true
+	}
 	if !plan.Media.Estimated {
 		if plan.Media.Duration > 0 {
 			source["duration_seconds"] = plan.Media.Duration.Seconds()
