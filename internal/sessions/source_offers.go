@@ -132,7 +132,12 @@ func (s *sourceOffers) selector(ctx context.Context, tx *sql.Tx, scope frontend.
 		// Version ids do not expire; the offer's own TTL bounds it.
 		expires = until
 		if !allowed[release] {
-			return offerSelector{}, 0, core.ErrNotFound
+			// A concrete release shown for a slot stays resolvable under its
+			// scoped offer grant even after the slot menu reranks; admission
+			// still rechecks policy and exact-source availability at Plan.
+			if scope.Viewer == nil || s.broker.shownVersionOffer(s.protocol, scope.Viewer.ID, scope.Device.ID, reference).Release.ID != release {
+				return offerSelector{}, 0, core.ErrNotFound
+			}
 		}
 	}
 	if core.RatingKey(item) != target.Item {

@@ -5,8 +5,20 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
+
+// issueRelease names the release a row's handle is minted for: the concrete
+// representative behind a populated explicit slot, else the row's own ID
+// (concrete release, Auto, or placeholder slot).
+func issueRelease(version frontend.Version) string {
+	if core.IsExplicitVersionSlotSelector(version.ID) && version.Representative != "" &&
+		!core.IsExplicitVersionSlotSelector(version.Representative) && !core.IsAutoVersionSelector(version.Representative) {
+		return version.Representative
+	}
+	return version.ID
+}
 
 // Browse lists authorized version selectors only. Opening a leaf source
 // belongs to playback. A catalog item never plans or probes; watch and the
@@ -25,11 +37,14 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 		detail.Versions = []frontend.Version{{ID: frontend.KindAutoVersionID, Name: "Auto", Media: frontend.MediaInfo{Estimated: true}}}
 	}
 	versions := make([]frontend.Version, 0, len(detail.Versions))
-	releases := make([]string, 0, len(detail.Versions))
+	// issueIDs names the release each row's handle is minted for. A populated
+	// explicit slot binds to its displayed concrete representative; Auto
+	// and placeholders keep their logical ID and resolve at Plan time.
+	issueIDs := make([]string, 0, len(detail.Versions))
 	for _, version := range detail.Versions {
 		if version.ID != "" {
 			versions = append(versions, version)
-			releases = append(releases, version.ID)
+			issueIDs = append(issueIDs, issueRelease(version))
 		}
 	}
 	// A plugin library item has no catalogue editions and no detail source:
@@ -47,7 +62,7 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 		for _, version := range listed {
 			if version.ID != "" {
 				versions = append(versions, version)
-				releases = append(releases, version.ID)
+				issueIDs = append(issueIDs, issueRelease(version))
 			}
 		}
 	}
@@ -63,11 +78,11 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 		var handles map[string]string
 		var err error
 		if available, ok := batch.(frontend.AvailableVersionHandleBatch); ok {
-			handles, err = available.IssueAvailable(r.Context(), scope, detail.Title.Key, releases)
+			handles, err = available.IssueAvailable(r.Context(), scope, detail.Title.Key, issueIDs)
 			if errors.Is(err, frontend.ErrNotFound) {
 				err = nil
 			}
-		} else if handles, err = batch.IssueBatch(r.Context(), scope, detail.Title.Key, releases); errors.Is(err, frontend.ErrNotFound) {
+		} else if handles, err = batch.IssueBatch(r.Context(), scope, detail.Title.Key, issueIDs); errors.Is(err, frontend.ErrNotFound) {
 			// The batch refuses every version when one is not in the
 			// authorization listing, and that listing is built from this
 			// surface's play caps while the detail's comes from the device
@@ -77,7 +92,7 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 			// ones the viewer cannot be issued, instead of failing the page
 			// ("Failed to load details" on every already-played title).
 			handles, err = map[string]string{}, nil
-			for _, release := range releases {
+			for _, release := range issueIDs {
 				if handle, e := i.host.VersionHandles.Issue(r.Context(), scope, detail.Title.Key, release); e == nil && handle != "" {
 					handles[release] = handle
 				}
@@ -87,14 +102,31 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 			return nil, nil, err
 		}
 		kept := versions[:0]
-		for _, version := range versions {
-			if handles[version.ID] == "" {
+		keptIDs := issueIDs[:0]
+		for i, version := range versions {
+			if handles[issueIDs[i]] == "" {
 				continue
 			}
 			kept = append(kept, version)
-			targets = append(targets, frontend.SourceOfferTarget{Item: detail.Title.Key, VersionHandle: handles[version.ID]})
+			keptIDs = append(keptIDs, issueIDs[i])
+			targets = append(targets, frontend.SourceOfferTarget{Item: detail.Title.Key, VersionHandle: handles[issueIDs[i]]})
 		}
 		versions = kept
+		issueIDs = keptIDs
+		// Remember the displayed representative behind each concrete handle
+		// (as Vela/Jellyfin do) so Plan and MatchSession bind to the file the
+		// row showed, even if the slot menu reranks before Play.
+		if recorder, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
+			for i, version := range versions {
+				if core.IsExplicitVersionSlotSelector(version.ID) && issueIDs[i] != version.ID {
+					recorder.RememberVersionOffer(scope, handles[issueIDs[i]], core.ReleaseVariant{
+						ID:      issueIDs[i],
+						Release: core.Release{ID: issueIDs[i]},
+						Info:    version.Media,
+					})
+				}
+			}
+		}
 	}
 	if len(targets) == 0 {
 		return i.probedVersion(r, scope, detail)

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -613,9 +614,9 @@ func siloMediaURL(sessionID string, format frontend.StreamFormat) string {
 }
 
 type playbackPlan struct {
-	replacement     string
-	format          frontend.StreamFormat
-	live            bool
+	replacement string
+	format      frontend.StreamFormat
+	live        bool
 	// strict is the ether_direct_delivery_only_v1 negotiation this session
 	// was started with. Every issued media URL for it keeps the marker.
 	strict          bool
@@ -744,17 +745,33 @@ func (i *instance) versionUnavailable(w http.ResponseWriter, err error, reason s
 	if i.host.Log != nil {
 		i.host.Log.Error("silo version unavailable", "reason", reason, "err", err)
 	}
-	versionUnavailable(w)
+	versionUnavailableDetail(w, err)
+}
+
+// versionUnavailableDetail surfaces a typed picked-version reason (which
+// displayed release could not be served) instead of swallowing every
+// Plan/Open failure into the same generic sentence.
+func versionUnavailableDetail(w http.ResponseWriter, err error) {
+	detail := "The selected version cannot be served for this playback request."
+	var picked *core.PickedVersionError
+	if errors.As(err, &picked) {
+		detail = picked.Error()
+	}
+	versionUnavailableWithDetail(w, detail)
 }
 
 func versionUnavailable(w http.ResponseWriter) {
+	versionUnavailableWithDetail(w, "The selected version cannot be served for this playback request.")
+}
+
+func versionUnavailableWithDetail(w http.ResponseWriter, detail string) {
 	requestID, err := controlCommandID()
 	if err != nil {
 		http.Error(w, "Playback unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("X-Request-ID", requestID)
-	problemReply(w, http.StatusServiceUnavailable, map[string]any{"type": "urn:ether:problem:version-unavailable", "title": "Selected version unavailable", "status": http.StatusServiceUnavailable, "detail": "The selected version cannot be served for this playback request.", "instance": "urn:silo:request:" + requestID})
+	problemReply(w, http.StatusServiceUnavailable, map[string]any{"type": "urn:ether:problem:version-unavailable", "title": "Selected version unavailable", "status": http.StatusServiceUnavailable, "detail": detail, "instance": "urn:silo:request:" + requestID})
 }
 
 type progressRequest struct {

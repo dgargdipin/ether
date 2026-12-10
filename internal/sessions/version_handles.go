@@ -409,9 +409,11 @@ func (v *versionHandles) resolveRecord(ctx context.Context, scope frontend.Versi
 	if err != nil {
 		return 0, "", err
 	}
-	// A previously issued concrete Vela handle can be reopened on the issuing
-	// device after its session stops. Source admission still checks policy.
-	knownExact := v.protocol == "vela" && v.broker.shownVersionOffer(v.protocol, scope.Viewer.ID, scope.Device.ID, normalizeVersionHandle(handle)).Release.ID == release
+	// A previously issued concrete handle can be reopened on the issuing
+	// device after its session stops, and after the menu slot that showed it
+	// reranks to another release: the scoped shown offer is proof of prior
+	// issuance. Source admission still checks policy at Plan/Open.
+	knownExact := (v.protocol == "vela" || v.protocol == "silo") && v.broker.shownVersionOffer(v.protocol, scope.Viewer.ID, scope.Device.ID, normalizeVersionHandle(handle)).Release.ID == release
 	if release == "" || len(release) > 512 || (!offered[release] && !knownExact) {
 		return 0, "", core.ErrNotFound
 	}

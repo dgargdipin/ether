@@ -7,6 +7,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/resolver"
 )
 
 // frontendVersion exposes only facts known for this candidate. Resolver names
@@ -16,6 +17,18 @@ import (
 func frontendVersion(title *core.Title, version core.ReleaseVariant) frontend.Version {
 	offer := experience.VersionOfferFrom(title, version)
 	out := frontend.Version{ID: offer.ID, Name: offer.Name, Edition: offer.Edition, Media: offer.Media, AddedAt: offer.AddedAt, PublishedAt: offer.Publication, DisplayFacts: version.DisplayFacts}
+	// A populated explicit slot names its displayed concrete representative
+	// internally so the offer boundary can bind playback to that file
+	// instead of re-resolving the logical slot at start time. Auto stays
+	// distinct; a placeholder slot (Release is the slot itself) has none.
+	if core.IsExplicitVersionSlotSelector(version.ID) {
+		if rep := version.Release.ID; rep != "" && !core.IsExplicitVersionSlotSelector(rep) && !core.IsAutoVersionSelector(rep) {
+			out.Representative = rep
+		}
+	}
+	if out.DisplayFacts == nil && version.Release.ID != "" && !core.IsExplicitVersionSlotSelector(version.Release.ID) {
+		out.DisplayFacts = resolver.DisplayFactsForRelease(version.Release)
+	}
 	if strings.HasPrefix(version.Release.ID, "lab-") {
 		out.Name = releaseparse.VersionLabelFromMedia(version.Release, version.Info)
 	}

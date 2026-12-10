@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -369,5 +370,231 @@ func TestSiloTranscodePlanURL(t *testing.T) {
 	variant := call(http.MethodGet, "/api/v2/playback/transcode/"+sessionID+"/segment/base~index.m3u8", "")
 	if variant.Code != 200 || !strings.Contains(variant.Body.String(), "variant playlist") {
 		t.Fatalf("variant %d %s", variant.Code, variant.Body.String())
+	}
+}
+
+// slotRerankPlayback records the exact release of every prepare so a test
+// can prove a bound offer never substitutes the slot's new representative.
+type slotRerankPlayback struct {
+	*fakePlayback
+	source    localRevisionFile
+	mu        sync.Mutex
+	exactSeen []string
+	withdrawn bool
+}
+
+func (p *slotRerankPlayback) PrepareSurface(ctx context.Context, u *core.User, key core.RatingKey, caps core.ClientCaps, release string, exact bool) (*core.PlaySession, error) {
+	p.mu.Lock()
+	if exact {
+		p.exactSeen = append(p.exactSeen, release)
+	}
+	withdrawn := p.withdrawn
+	p.mu.Unlock()
+	if exact && withdrawn && release == "rel-a" {
+		return nil, core.ErrNotAvailable
+	}
+	ps, err := p.fakePlayback.Prepare(ctx, u, key, caps)
+	if err != nil {
+		return ps, err
+	}
+	ps.Source = p.source
+	id := release
+	if id == "" {
+		id = "rel-b"
+	}
+	ps.Resolution = &core.Resolution{Release: core.Release{ID: id}}
+	ps.Info = core.MediaInfo{Container: "mp4", Duration: 10 * time.Minute, Streams: []core.StreamInfo{{Type: "audio", Codec: "aac", Language: "eng", Channels: 2, Default: true}}}
+	return ps, nil
+}
+
+func (p *slotRerankPlayback) exactOpened() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.exactSeen...)
+}
+
+// TestSiloExplicitOfferSurvivesStopAndSlotRerank binds a populated explicit
+// slot row to its displayed representative at /watch issuance: after the
+// slot menu reranks to another release, Play still opens the shown file,
+// a stop + immediate resume reuses the same file ID, and withdrawing the
+// bound release fails unavailable without substituting or leaking a session.
+func TestSiloExplicitOfferSurvivesStopAndSlotRerank(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	path := filepath.Join(t.TempDir(), "source.mp4")
+	if err := os.WriteFile(path, []byte("original source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	fake := &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 4}
+	playback := &slotRerankPlayback{fakePlayback: fake, source: localRevisionFile{file}}
+	progress := state.New(db, state.Options{})
+	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+	events := NewEventBus(nil, active)
+	defer events.Close()
+	key := core.MovieKey(166)
+	slotID := core.VersionSelectorPrefix + "dGVzdA"
+	var repMu sync.Mutex
+	currentRep := "rel-a"
+	lookup := func(_ context.Context, _ *core.Viewer, _ core.Device, item core.RatingKey) (*core.Title, error) {
+		if item != key {
+			return nil, core.ErrNotFound
+		}
+		return &core.Title{Key: item, Type: core.TypeMovie, Title: "Abzurdah"}, nil
+	}
+	broker, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy,
+		DB: db, Events: events, Playback: playback, Lookup: lookup, MediaLookup: lookup,
+		ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true },
+		BitrateLimit: func(*core.Viewer) int { return 0 }, Progress: progress,
+		OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
+		Variants: func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error) {
+			repMu.Lock()
+			defer repMu.Unlock()
+			return []core.ReleaseVariant{{ID: slotID, Release: core.Release{ID: currentRep, Info: core.ReleaseInfo{Height: 2160}}, Info: core.MediaInfo{Estimated: true, Container: "mkv"}}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close(ctx)
+	handles, err := NewVersionHandles(db, broker, "silo", testVersionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offers, err := NewSourceOffers(db, broker, "silo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer := &core.Viewer{ID: 1}
+	exp := frontendtest.Experience{
+		ItemFunc: func(ctx context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+			if req.Key != key {
+				return frontend.ItemDetail{}, frontend.ErrNotFound
+			}
+			return frontend.ItemDetail{
+				Title: frontend.Title{Key: key, Type: core.TypeMovie, Title: "Abzurdah", Year: 2015},
+				Versions: []frontend.Version{{
+					ID: slotID, Representative: "rel-a",
+					Media:        core.MediaInfo{Estimated: true},
+					DisplayFacts: &core.VersionDisplayFacts{Height: 2160, VideoCodec: "hevc", Source: "remux", Group: "FRAMESTOR", DynamicRange: "DV"},
+				}},
+			}, nil
+		},
+	}
+	inst, err := (silo.Frontend{MachineID: "silo-rerank"}).Mount(ctx, frontend.Host{
+		Identity:       offerAdmissionIdentity{frontendtest.Identity{ResolveFunc: func(context.Context, string) (*core.Viewer, error) { return viewer, nil }}},
+		Experience:     exp,
+		Sessions:       broker,
+		Capabilities:   frontendtest.Capabilities{},
+		SourceOffers:   offers,
+		VersionHandles: handles,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Accept", "application/json")
+		r.Header.Set("Authorization", "Bearer grant")
+		r.Header.Set("X-Silo-Device-Id", "tv")
+		r.Header.Set("X-Silo-Client", "Silo TV")
+		r.Header.Set("X-Silo-Client-Version", "1.0")
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		return w
+	}
+	guid := ids.RatingKeyGUID(key)
+	watch := call(http.MethodGet, "/api/v2/watch/"+guid, "")
+	var watched struct {
+		Versions []struct {
+			FileID string `json:"file_id"`
+		} `json:"versions"`
+	}
+	if watch.Code != 200 || json.Unmarshal(watch.Body.Bytes(), &watched) != nil || len(watched.Versions) != 1 || watched.Versions[0].FileID == "" {
+		t.Fatalf("watch %d %s", watch.Code, watch.Body.String())
+	}
+	for _, want := range []string{`"source_type":"remux"`, `"release_group":"FRAMESTOR"`, `"dynamic_range":"DV"`, `"estimated":true`} {
+		if !strings.Contains(watch.Body.String(), want) {
+			t.Fatalf("watch missing %s: %s", want, watch.Body.String())
+		}
+	}
+	caps := call(http.MethodGet, "/api/v2/playback/capabilities", "")
+	var discovery struct {
+		Installation string `json:"installation_id"`
+	}
+	if caps.Code != 200 || json.Unmarshal(caps.Body.Bytes(), &discovery) != nil || discovery.Installation == "" {
+		t.Fatalf("caps %d %s", caps.Code, caps.Body.String())
+	}
+	play := func(position float64, attempt string) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(map[string]any{
+			"protocol_version": 3, "file_id": watched.Versions[0].FileID,
+			"installation_id": discovery.Installation, "playback_attempt_id": attempt,
+			"start_position": position,
+		})
+		return call(http.MethodPost, "/api/v2/playback/start", string(raw))
+	}
+	startOK := func(position float64, attempt string) string {
+		w := play(position, attempt)
+		var body map[string]any
+		if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+			t.Fatalf("start %s: %d %s", attempt, w.Code, w.Body.String())
+		}
+		plan, _ := body["playback_plan"].(map[string]any)
+		timeline, _ := plan["timeline"].(map[string]any)
+		if timeline["source_start_seconds"] != position {
+			raw, _ := json.Marshal(timeline)
+			t.Fatalf("start %s timeline %s want position %v", attempt, raw, position)
+		}
+		sessionID, _ := body["session_id"].(string)
+		return sessionID
+	}
+	// The slot menu reranks to a different representative after issuance.
+	repMu.Lock()
+	currentRep = "rel-b"
+	repMu.Unlock()
+
+	first := startOK(90, "rerank-1")
+	sample, _ := json.Marshal(map[string]any{
+		"installation_id": discovery.Installation, "position": 90, "sequence": 1, "is_paused": false, "stop_id": "stop-rerank-1",
+	})
+	stopped := call(http.MethodDelete, "/api/v2/playback/"+first, string(sample))
+	if stopped.Code != 200 {
+		t.Fatalf("stop %d %s", stopped.Code, stopped.Body.String())
+	}
+	// Immediate resume on the same file ID still opens the shown release.
+	second := startOK(90, "rerank-2")
+	sample, _ = json.Marshal(map[string]any{
+		"installation_id": discovery.Installation, "position": 95, "sequence": 2, "is_paused": false, "stop_id": "stop-rerank-2",
+	})
+	if stopped := call(http.MethodDelete, "/api/v2/playback/"+second, string(sample)); stopped.Code != 200 {
+		t.Fatalf("stop2 %d %s", stopped.Code, stopped.Body.String())
+	}
+	for _, opened := range playback.exactOpened() {
+		if opened != "rel-a" {
+			t.Fatalf("exact prepare opened %q, want only rel-a (%v)", opened, playback.exactOpened())
+		}
+	}
+	// Withdrawing the bound release fails unavailable: no substitution.
+	playback.mu.Lock()
+	playback.withdrawn = true
+	playback.mu.Unlock()
+	failed := play(90, "rerank-3")
+	if failed.Code != 503 || !strings.Contains(failed.Body.String(), "Selected version unavailable") {
+		t.Fatalf("withdrawn start %d %s", failed.Code, failed.Body.String())
+	}
+	for _, opened := range playback.exactOpened() {
+		if opened != "rel-a" {
+			t.Fatalf("exact prepare opened %q after withdrawal, want only rel-a (%v)", opened, playback.exactOpened())
+		}
+	}
+	if sessions := fake.Sessions(); len(sessions) != 0 {
+		t.Fatalf("leaked playback sessions after stop+failed start: %d", len(sessions))
 	}
 }
