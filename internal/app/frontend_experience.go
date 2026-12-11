@@ -550,6 +550,25 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			if a.cfg != nil {
 				caps = resolver.ApplyClientRulesForTitle(a.cfg.Read().Quality, caps, u, title, a.membershipFor(ctx, title))
 			}
+			// Cycle 5 Item 4 (owner direction): filename facts are the
+			// primary listing source even on a cold first open. For Silo
+			// detail reads, join/start the bounded search refill and wait
+			// up to 3s (the mediabrowser detail budget) so the menu below
+			// ranks from real candidates instead of placeholder slots.
+			// Warm reads return a nil channel and never wait. No probing
+			// happens on this path; play-time admission still decides.
+			if protocol == "silo" && core.ColdDetail(ctx, title.Key) {
+				ctx = core.WithRankedMenuWait(ctx)
+				if done := a.resolver.RefillSearchCache(title); done != nil {
+					timer := time.NewTimer(3 * time.Second)
+					select {
+					case <-done:
+					case <-timer.C:
+					case <-ctx.Done():
+					}
+					timer.Stop()
+				}
+			}
 			versions, err := scorecardVariants(ctx, a, u, title, caps)
 			if err != nil {
 				return frontend.ItemDetail{}, err

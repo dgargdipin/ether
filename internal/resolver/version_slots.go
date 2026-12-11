@@ -106,6 +106,22 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 				}
 			}
 		}
+		// Cycle 5 Item 4: a read that waited for the search refill
+		// (RankedMenuWait) consumes the ranked pool on this request even
+		// when it exceeds the inline bound above, instead of serving
+		// placeholders while the snapshot worker catches up. Cache-only
+		// ranking; large pools beyond the cap stay with the worker.
+		if req.Title != nil && core.RankedMenuWait(ctx) && allPlaceholderSlots(versions) {
+			const maxRankedMenuWaitCandidates = 256
+			if results, ok := s.peekSearchCache(searchCacheKey(searchRequestFor(req.Title))); ok && len(results) > 0 && len(results) <= maxRankedMenuWaitCandidates {
+				dec := decideProfile(s.qualityCfg(), req.Client, req.User, titleTarget(req.Title, s.membershipFor(ctx, req.Title)))
+				if !usesPluginRanking(dec.profile) {
+					if cached, err := s.versionSlotsWithResults(ctx, req, limit, true, results, true); err == nil && !allPlaceholderSlots(cached) {
+						versions = cached
+					}
+				}
+			}
+		}
 		// Establish the configured selectors even when discovery has published
 		// a disc offer before the detail worker has published its snapshot.
 		if len(versions) == 0 {

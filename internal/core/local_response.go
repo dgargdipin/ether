@@ -41,6 +41,23 @@ func ColdDetail(ctx context.Context, key RatingKey) bool {
 	return ok && requested == key
 }
 
+type rankedMenuWaitKey struct{}
+
+// WithRankedMenuWait marks a detail read that may consume the ranked
+// candidate pool on this request (bounded by the caller's refill wait)
+// instead of serving placeholder slots while the snapshot worker ranks
+// in the background. Cycle 5 Item 4: cold first-open must label rows
+// from filename facts, not blank placeholders.
+func WithRankedMenuWait(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rankedMenuWaitKey{}, true)
+}
+
+// RankedMenuWait reports whether this read opted into on-request ranking.
+func RankedMenuWait(ctx context.Context) bool {
+	v, _ := ctx.Value(rankedMenuWaitKey{}).(bool)
+	return v
+}
+
 type noContainerExpandKey struct{}
 
 // WithNoContainerExpand prevents plugin container-on-open expansion for

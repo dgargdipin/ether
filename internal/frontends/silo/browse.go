@@ -943,23 +943,6 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "Unavailable", 503)
 				return
 			}
-			// Cycle 5 Item 4: a factless placeholder menu means the search
-			// cache had no candidates at read time. Kick a background refill
-			// (never blocks this read; no-op when cached or cooling down) so
-			// the next open can label slots from real candidates.
-			factless := true
-			for _, version := range versions {
-				if !version.Media.Estimated || version.DisplayFacts != nil || version.Representative != "" {
-					factless = false
-					break
-				}
-			}
-			if factless {
-				if refiller, ok := i.host.Editions.(frontend.SearchCacheRefiller); ok {
-					title := d.Title
-					refiller.RefillSearchCache(&title)
-				}
-			}
 			items := make([]any, 0, len(versions))
 			groups := make([]any, 0, len(versions))
 			langs, ordered := i.audioPreference(r.Context(), v, d.Title.Language)
