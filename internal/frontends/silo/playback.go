@@ -24,6 +24,18 @@ func (i *instance) installationID() string {
 	return i.id[:8] + "-" + i.id[8:12] + "-" + "4" + i.id[13:16] + "-" + "8" + i.id[17:20] + "-" + i.id[20:]
 }
 
+// traceStartFailure records the exact stage a playback start died at
+// (NV-2 instrument-first: cold first-Play failures previously left only a
+// bare 422 with no stage, release or estimated flag to act on).
+func (i *instance) traceStartFailure(stage string, err error, extra ...any) {
+	if i.host.Log == nil {
+		return
+	}
+	args := []any{"stage", stage, "err", err}
+	args = append(args, extra...)
+	i.host.Log.Error("silo playback start failed", args...)
+}
+
 func installationChanged(w http.ResponseWriter) {
 	problemReply(w, http.StatusConflict, map[string]any{"type": "/problems/installation_changed", "title": "Playback installation changed", "status": http.StatusConflict, "detail": "Refresh playback capabilities before retrying."})
 }
@@ -248,10 +260,12 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		hls = ok && h.Enabled && h.Supported
 	}
 	if !direct && !hls || (liveFile && !hls) {
+		i.traceStartFailure("delivery-selection", nil, "file_id", b.FileID, "direct", direct, "hls", hls, "live", liveFile)
 		http.Error(w, "Playback unavailable", 422)
 		return
 	}
 	if strict && !direct {
+		i.traceStartFailure("strict-delivery", nil, "file_id", b.FileID, "direct", direct, "hls", hls)
 		directDeliveryProblem(w, http.StatusConflict, frontend.DirectDeliveryOriginalRequired)
 		return
 	}
@@ -274,6 +288,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	// The playback start is the viewer pressing Play.
 	plan, err := i.host.Sessions.Plan(ctx, frontend.PlanRequest{Viewer: v, Device: d, Protocol: "silo", Item: key, Channel: channel, Version: versionHandle, DetailSource: offer.Target.DetailSource, ExpectedSourceETag: offer.Target.ETag, Caps: cap.Client, Intent: frontend.PlayIntent{ExactVersion: versionHandle != "", Options: options, AllowTranscoding: &hls, AudioOrdinal: b.Audio, SubtitleOrdinal: b.Subtitle, Position: pos, PlaybackID: b.Attempt, ClientSessionID: b.InstallationID, DeclaredCaps: channel == "" && len(videoCodecs) > 0, ViewerPlay: true}})
 	if err != nil {
+		i.traceStartFailure("plan", err, "file_id", b.FileID, "version_handle", versionHandle, "direct", direct, "hls", hls)
 		if writePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
 			return
 		}
@@ -285,6 +300,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strict && plan.Decision.Kind != "directplay" {
+		i.traceStartFailure("decision", nil, "file_id", b.FileID, "kind", plan.Decision.Kind, "release", plan.ReleaseID, "estimated", plan.Media.Estimated, "direct", direct, "hls", hls)
 		directDeliveryProblem(w, http.StatusConflict, frontend.DirectDeliveryOriginalRequired)
 		return
 	}
@@ -316,6 +332,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	}
 	session, err := i.host.Sessions.Open(ctx, frontend.OpenRequest{Protocol: "silo", PlanID: plan.ID, Viewer: v, Device: d})
 	if err != nil {
+		i.traceStartFailure("open", err, "file_id", b.FileID, "release", plan.ReleaseID, "estimated", plan.Media.Estimated)
 		if writePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
 			return
 		}
@@ -367,6 +384,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	}
 	media, err := i.host.Sessions.StartStream(r.Context(), access, session.ID, frontend.StreamRequest{Format: format, Position: pos, RequireProviderRedirect: strict})
 	if err != nil {
+		i.traceStartFailure("start-stream", err, "file_id", b.FileID, "release", plan.ReleaseID, "estimated", plan.Media.Estimated, "kind", plan.Decision.Kind)
 		i.stopFailedAdmission(r.Context(), access, session.ID)
 		i.playbackError(w, v, err, r.Header.Get("Accept-Language"))
 		return
