@@ -1260,10 +1260,20 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 					item["file_name"] = version.FileName
 				}
 				if playedSource != nil && playedSource.ReleaseDigest != "" {
-					sum := sha256.Sum256([]byte(version.ID))
-					if hex.EncodeToString(sum[:]) == playedSource.ReleaseDigest {
-						if facts, ok := out["user_data"].(map[string]any); ok {
-							facts["last_file_id"] = id
+					// The digest names the concrete release that played. Match it
+					// against the concrete release behind this row (its
+					// representative, or its own id when concrete), never a
+					// logical slot selector that can never digest-match.
+					concrete := version.Representative
+					if concrete == "" && !frontend.IsAutoVersionSelector(version.ID) && !frontend.IsExplicitVersionSlotSelector(version.ID) {
+						concrete = version.ID
+					}
+					if concrete != "" {
+						sum := sha256.Sum256([]byte(concrete))
+						if hex.EncodeToString(sum[:]) == playedSource.ReleaseDigest {
+							if facts, ok := out["user_data"].(map[string]any); ok {
+								facts["last_file_id"] = id
+							}
 						}
 					}
 				}
