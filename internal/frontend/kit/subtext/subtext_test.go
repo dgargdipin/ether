@@ -145,3 +145,55 @@ func TestRenderVTTBoundedCountsEscapingAndFraming(t *testing.T) {
 		t.Fatalf("over limit: got %q, ok %v", got, ok)
 	}
 }
+
+// TestPlacementSettingsFromASSOverrides: alignment/position overrides —
+// lowercase and the uppercase spelling ripped sources use — become
+// spec-syntax WebVTT cue settings; plain cues carry none.
+func TestPlacementSettingsFromASSOverrides(t *testing.T) {
+	cases := []struct{ text, want string }{
+		{`{\an8}top`, "line:0%,start align:center"},
+		{`{\AN8}top`, "line:0%,start align:center"},
+		{`{\an2}bottom`, "align:center"},
+		{`{\pos(192,24)}placed`, "line:8%,center position:50% align:center"},
+		{`{\POS(960,720)}corner`, "line:100%,center position:100% align:center"},
+		{"plain bottom cue", ""},
+	}
+	for _, c := range cases {
+		if got := PlacementSettings(c.text, 384, 288); got != c.want {
+			t.Errorf("PlacementSettings(%q) = %q, want %q", c.text, got, c.want)
+		}
+	}
+	// Explicit resolution (CodecPrivate PlayRes) scales \\pos.
+	if got := PlacementSettings(`{\an8\pos(640,360)}centre`, 1280, 720); got != "line:50%,start position:50% align:center" {
+		t.Errorf("pos with PlayRes = %q", got)
+	}
+}
+
+// TestCueSettingsRoundTrip: VTT timing-line settings parse into
+// Cue.Settings and render back (shift-safe), and SRT bodies carrying
+// literal ASS blocks gain settings instead of losing placement.
+func TestCueSettingsRoundTrip(t *testing.T) {
+	vtt := "WEBVTT\n\n00:00:01.000 --> 00:00:03.000 line:0%,start align:center\nTop\n\n00:00:04.000 --> 00:00:05.000\nBottom\n"
+	cues, err := ParseCues(vtt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cues) != 2 || cues[0].Settings != "line:0%,start align:center" || cues[1].Settings != "" {
+		t.Fatalf("cues = %+v", cues)
+	}
+	if rendered := RenderVTT(cues); !strings.Contains(rendered, "00:00:01.000 --> 00:00:03.000 line:0%,start align:center\nTop") {
+		t.Fatalf("rendered:\n%s", rendered)
+	}
+
+	srt := "1\n00:00:01,000 --> 00:00:03,000\n{\\AN8}CHARLOTTE WAS HER NAME.\n\n2\n00:00:04,000 --> 00:00:05,000\nplain\n"
+	cues, err = ParseCues(srt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cues) != 2 || cues[0].Settings != "line:0%,start align:center" || cues[0].Text != "CHARLOTTE WAS HER NAME." {
+		t.Fatalf("srt cues = %+v", cues)
+	}
+	if rendered := RenderVTT(cues); !strings.Contains(rendered, "line:0%,start align:center") {
+		t.Fatalf("srt rendered:\n%s", rendered)
+	}
+}

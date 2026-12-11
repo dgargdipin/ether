@@ -2401,6 +2401,17 @@ func subtitleArgs(input string, streamIndex int) []string {
 	return append(args, "-i", input, "-map", fmt.Sprintf("0:%d", streamIndex), "-c:s", "webvtt", "-f", "webvtt", "pipe:1")
 }
 
+// subtitleASSArgs extracts the track as ASS instead: FFmpeg's WebVTT
+// encoder drops ASS alignment/\pos placement, while the ASS script keeps
+// the override blocks for ParseASS to convert into cue settings.
+func subtitleASSArgs(input string, streamIndex int) []string {
+	args := []string{"-hide_banner", "-nostdin", "-loglevel", "error"}
+	input = backgroundReadURL(input)
+	args = append(args, inputSafetyArgs(input, false)...)
+	args = append(args, httpInputArgs(input, true)...)
+	return append(args, "-i", input, "-map", fmt.Sprintf("0:%d", streamIndex), "-c:s", "ass", "-f", "ass", "pipe:1")
+}
+
 // subtitleStreamArgs streams one embedded text subtitle stream from from
 // in format ("ass", "srt", or "vtt") on stdout: input seek with -copyts keeps
 // the cue times on the title clock, and every event is written as soon as it

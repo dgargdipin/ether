@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/frontend/kit/subtext"
 )
 
 // MovieHash reads exactly the first and last 64 KiB. Call only on cached
@@ -38,11 +40,13 @@ func MovieHash(r io.ReaderAt, size int64) (string, error) {
 	return fmt.Sprintf("%016x", sum), nil
 }
 
-// ParseASS converts Dialogue events using the declared Format field. Styling,
-// positioning and karaoke effects are deliberately dropped for text fallbacks.
+// ParseASS converts Dialogue events using the declared Format field.
+// Styling and karaoke effects are dropped for text fallbacks; alignment
+// and \pos placement survive as WebVTT cue settings (Cue.Settings).
 func ParseASS(text string) ([]Cue, error) {
 	var out []Cue
 	var fields []string
+	playResX, playResY := 0, 0
 	events := false
 	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
 		line = strings.TrimSpace(line)
@@ -51,6 +55,14 @@ func ParseASS(text string) ([]Cue, error) {
 			continue
 		}
 		if !events {
+			if name, value, ok := strings.Cut(line, ":"); ok {
+				switch strings.ToLower(strings.TrimSpace(name)) {
+				case "playresx":
+					playResX, _ = strconv.Atoi(strings.TrimSpace(value))
+				case "playresy":
+					playResY, _ = strconv.Atoi(strings.TrimSpace(value))
+				}
+			}
 			continue
 		}
 		name, value, ok := strings.Cut(line, ":")
@@ -84,12 +96,13 @@ func ParseASS(text string) ([]Cue, error) {
 				body = parts[i]
 			}
 		}
+		settings := subtext.PlacementSettings(body, playResX, playResY)
 		body = stripASSDrawings(body)
 		body = tagRe.ReplaceAllString(body, "")
 		body = strings.NewReplacer(`\N`, "\n", `\n`, "\n", `\h`, " ").Replace(body)
 		body = CleanCueText(body)
 		if start >= 0 && end > start && strings.TrimSpace(body) != "" {
-			out = append(out, Cue{Start: start, End: end, Text: body})
+			out = append(out, Cue{Start: start, End: end, Text: body, Settings: settings})
 		}
 	}
 	if len(out) == 0 {

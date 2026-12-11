@@ -96,3 +96,31 @@ func TestParseASSCleansCueText(t *testing.T) {
 		t.Fatalf("cues = %+v", cues)
 	}
 }
+
+// TestParseASSKeepsPlacement: a synthetic ASS script with {\\an8} and
+// {\\pos} cues (lowercase and uppercase) renders to WebVTT with line
+// settings, so top/placed cues do not collapse to the bottom.
+func TestParseASSKeepsPlacement(t *testing.T) {
+	ass := "[Script Info]\nPlayResX: 1280\nPlayResY: 720\n\n[Events]\n" +
+		"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+		"Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}Top line\n" +
+		"Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\POS(640,360)}Placed\n" +
+		"Dialogue: 0,0:00:07.00,0:00:09.00,Default,,0,0,0,,Bottom line\n"
+	cues, err := ParseASS(ass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cues) != 3 {
+		t.Fatalf("cues = %+v", cues)
+	}
+	want := []string{"line:0%,start align:center", "line:50%,center position:50% align:center", ""}
+	for i, w := range want {
+		if cues[i].Settings != w {
+			t.Errorf("cue %d settings = %q, want %q", i, cues[i].Settings, w)
+		}
+	}
+	vtt := RenderVTT(cues)
+	if !strings.Contains(vtt, "line:0%,start") || strings.Contains(vtt, "an8") {
+		t.Fatalf("rendered:\n%s", vtt)
+	}
+}

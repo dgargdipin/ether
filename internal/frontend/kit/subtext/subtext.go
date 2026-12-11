@@ -10,10 +10,13 @@ import (
 	"time"
 )
 
-// Cue is one subtitle cue.
+// Cue is one subtitle cue. Settings carries WebVTT cue settings
+// (placement such as "line:0%,start align:center") derived from ASS
+// alignment/position overrides; empty means no authored placement.
 type Cue struct {
 	Start, End time.Duration
 	Text       string
+	Settings   string
 }
 
 // AcceptsUploadFormat is the Plex Web upload format check: case-sensitive
@@ -163,9 +166,18 @@ func ParseCues(text string) ([]Cue, error) {
 		if timeIdx < 0 || timeIdx+1 >= len(lines) {
 			continue
 		}
-		body := strings.TrimSpace(CleanCueText(strings.Join(lines[timeIdx+1:], "\n")))
+		rawBody := strings.Join(lines[timeIdx+1:], "\n")
+		body := strings.TrimSpace(CleanCueText(rawBody))
 		if body == "" || end <= start {
 			continue
+		}
+		settings := ""
+		if isVTT {
+			settings = vttTimingSettings(lines[timeIdx])
+		} else {
+			// SRT bodies ripped from ASS sources carry literal override
+			// blocks; placement survives cleaning as cue settings.
+			settings = PlacementSettings(rawBody, 0, 0)
 		}
 		// A cue left holding only markup (e.g. an empty <c.…> span) has
 		// nothing to show; dropping it keeps players from flashing a
@@ -173,7 +185,7 @@ func ParseCues(text string) ([]Cue, error) {
 		if strings.TrimSpace(htmlTagRe.ReplaceAllString(body, "")) == "" {
 			continue
 		}
-		cues = append(cues, Cue{Start: start, End: end, Text: body})
+		cues = append(cues, Cue{Start: start, End: end, Text: body, Settings: settings})
 	}
 	if len(cues) == 0 {
 		return nil, fmt.Errorf("no subtitle cues found")
@@ -260,17 +272,127 @@ func RenderVTTBounded(cues []Cue, maxBytes int) (string, bool) {
 	for _, c := range cues {
 		start, end := formatTS(c.Start, '.'), formatTS(c.End, '.')
 		text := vttText(c.Text)
-		if len(start)+len(end)+len(text)+len(" --> \n\n\n") > maxBytes-sb.Len() {
+		settings := ""
+		if c.Settings != "" {
+			settings = " " + c.Settings
+		}
+		if len(start)+len(end)+len(settings)+len(text)+len(" --> \n\n\n") > maxBytes-sb.Len() {
 			return "", false
 		}
 		sb.WriteString(start)
 		sb.WriteString(" --> ")
 		sb.WriteString(end)
+		sb.WriteString(settings)
 		sb.WriteByte('\n')
 		sb.WriteString(text)
 		sb.WriteString("\n\n")
 	}
 	return sb.String(), true
+}
+
+var (
+	overrideBlockRe = regexp.MustCompile(`\{([^}]*)\}`)
+	assAlignRe      = regexp.MustCompile(`(?i)^an([1-9])$`)
+	assAlignShortRe = regexp.MustCompile(`(?i)^a([1-9])$`)
+	assPosRe        = regexp.MustCompile(`(?i)^pos\(([\d.]+),([\d.]+)\)`)
+	assMoveRe       = regexp.MustCompile(`(?i)^move\(([\d.]+),([\d.]+),`)
+	vttSettingRe    = regexp.MustCompile(`^(line|position|align|size):[^\s]+$`)
+)
+
+// PlacementSettings converts the ASS alignment/position overrides in text
+// ({\an8}, {\pos(x,y)} — matched case-insensitively, as ripped sources
+// write \AN8/\POS) to WebVTT cue settings with spec syntax
+// ("line:0%,start"). playResX/playResY default to the ASS spec 384x288
+// when unusable. Returns "" when the text carries no placement override.
+func PlacementSettings(text string, playResX, playResY int) string {
+	if playResX <= 0 {
+		playResX = 384
+	}
+	if playResY <= 0 {
+		playResY = 288
+	}
+	alignment := 0
+	var posX, posY float64
+	hasPos := false
+	for _, block := range overrideBlockRe.FindAllStringSubmatch(text, -1) {
+		for _, token := range strings.Split(block[1], "\\") {
+			tag := strings.TrimSpace(token)
+			switch {
+			case assAlignRe.MatchString(tag):
+				alignment, _ = strconv.Atoi(assAlignRe.FindStringSubmatch(tag)[1])
+			case assAlignShortRe.MatchString(tag):
+				alignment, _ = strconv.Atoi(assAlignShortRe.FindStringSubmatch(tag)[1])
+			case assPosRe.MatchString(tag):
+				m := assPosRe.FindStringSubmatch(tag)
+				if x, err1 := strconv.ParseFloat(m[1], 64); err1 == nil {
+					if y, err2 := strconv.ParseFloat(m[2], 64); err2 == nil {
+						posX, posY, hasPos = x, y, true
+					}
+				}
+			case assMoveRe.MatchString(tag):
+				m := assMoveRe.FindStringSubmatch(tag)
+				if x, err1 := strconv.ParseFloat(m[1], 64); err1 == nil {
+					if y, err2 := strconv.ParseFloat(m[2], 64); err2 == nil {
+						posX, posY, hasPos = x, y, true
+					}
+				}
+			}
+		}
+	}
+	alignWord := "center"
+	switch alignment {
+	case 1, 4, 7:
+		alignWord = "start"
+	case 3, 6, 9:
+		alignWord = "end"
+	}
+	pct := func(v float64, of int) int {
+		p := int(math.Round(v / float64(of) * 100))
+		if p < 0 {
+			return 0
+		}
+		if p > 100 {
+			return 100
+		}
+		return p
+	}
+	var settings []string
+	if hasPos {
+		lineAlign := "center"
+		switch {
+		case alignment >= 7:
+			lineAlign = "start"
+		case alignment >= 1 && alignment <= 3:
+			lineAlign = "end"
+		}
+		settings = append(settings,
+			fmt.Sprintf("line:%d%%,%s", pct(posY, playResY), lineAlign),
+			fmt.Sprintf("position:%d%%", pct(posX, playResX)),
+			"align:"+alignWord)
+	} else if alignment >= 7 {
+		settings = append(settings, "line:0%,start", "align:"+alignWord)
+	} else if alignment >= 4 && alignment <= 6 {
+		settings = append(settings, "line:50%,center", "align:"+alignWord)
+	} else if alignment >= 1 {
+		settings = append(settings, "align:"+alignWord)
+	}
+	return strings.Join(settings, " ")
+}
+
+// vttTimingSettings keeps the cue-setting tokens trailing a WebVTT timing
+// line so placement survives a parse/render round trip (timestamp shifts).
+func vttTimingSettings(line string) string {
+	arrow := strings.Index(line, "-->")
+	if arrow < 0 {
+		return ""
+	}
+	var kept []string
+	for _, token := range strings.Fields(line[arrow+3:]) {
+		if vttSettingRe.MatchString(token) {
+			kept = append(kept, token)
+		}
+	}
+	return strings.Join(kept, " ")
 }
 
 // ASSHeader is the script header RenderASS writes: FFmpeg's own header for

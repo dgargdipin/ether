@@ -27,6 +27,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/subtext"
+	"github.com/braedonsaunders/ether/internal/subtitles"
 )
 
 // ErrTooManyTranscodes is returned by StartHLS when config MaxTranscodes
@@ -2039,7 +2040,7 @@ func (m *Manager) ExtractSubtitle(ctx context.Context, inputURL string, streamIn
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return m.extractSubtitle(ctx, inputURL, streamIndex, buf)
+		return m.extractSubtitle(ctx, inputURL, streamIndex, codec, buf)
 	}
 	if source, _ := ctx.Value(subtitleSourceKey{}).(string); source != "" {
 		data, err := m.subtitles.extract(ctx, subtitleCacheKey(source, codec, streamIndex), run)
@@ -2203,9 +2204,22 @@ func (c *byteCounter) Write(b []byte) (int, error) {
 	return n, err
 }
 
-func (m *Manager) extractSubtitle(ctx context.Context, inputURL string, streamIndex int, w io.Writer) error {
+func (m *Manager) extractSubtitle(ctx context.Context, inputURL string, streamIndex int, codec string, w io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
+	if subtitles.IsASSCodec(codec) {
+		// FFmpeg's WebVTT encoder drops ASS alignment/position; extract
+		// the ASS script and convert it here so placement survives as
+		// WebVTT cue settings. Any failure falls back to direct WebVTT.
+		var assBuf bytes.Buffer
+		var assErr tailWriter
+		if err := m.runner.Run(ctx, Command{Path: m.ffmpeg, Args: subtitleASSArgs(inputURL, streamIndex), Stdout: &assBuf, Stderr: &assErr}); err == nil && assBuf.Len() <= 32<<20 {
+			if cues, err := subtitles.ParseASS(assBuf.String()); err == nil {
+				_, err := io.WriteString(w, subtext.RenderVTT(cues))
+				return err
+			}
+		}
+	}
 	var stderr tailWriter
 	err := m.runner.Run(ctx, Command{Path: m.ffmpeg, Args: subtitleArgs(inputURL, streamIndex), Stdout: w, Stderr: &stderr})
 	if err != nil {

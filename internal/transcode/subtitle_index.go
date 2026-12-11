@@ -215,6 +215,9 @@ func indexedSubtitleVTT(ctx context.Context, src io.ReaderAt, size int64, stream
 	}
 	cuesOut := make([]subtitles.Cue, 0, len(out))
 	ass := isASSCodecID(track.codecID)
+	// ASS placement (\an/\pos) becomes WebVTT cue settings before cleanup
+	// strips the override blocks; resolution comes from CodecPrivate.
+	playResX, playResY := assPlayRes(track.private)
 	cleanedBytes := 0
 	for i, line := range lines {
 		text, ok := out[i], out[i] != nil
@@ -225,6 +228,7 @@ func indexedSubtitleVTT(ctx context.Context, src io.ReaderAt, size int64, stream
 		if ass {
 			body = assDialogueText(body)
 		}
+		settings := subtext.PlacementSettings(body, playResX, playResY)
 		body = strings.TrimSpace(subtitles.CleanCueText(body))
 		if body == "" {
 			continue
@@ -241,7 +245,7 @@ func indexedSubtitleVTT(ctx context.Context, src io.ReaderAt, size int64, stream
 		if dur <= 0 {
 			dur = 2 * time.Second
 		}
-		cuesOut = append(cuesOut, subtitles.Cue{Start: start, End: start + dur, Text: body})
+		cuesOut = append(cuesOut, subtitles.Cue{Start: start, End: start + dur, Text: body, Settings: settings})
 	}
 	if len(cuesOut) == 0 {
 		return nil, errNoSubtitleIndex
@@ -698,6 +702,25 @@ func (r *blockReader) block(off int64) ([]byte, uint64, error) {
 		return decoded, dur, nil
 	}
 	return append([]byte(nil), data...), dur, nil
+}
+
+// assPlayRes reads PlayResX/PlayResY from an ASS CodecPrivate header.
+// Zero values mean "use the spec default" (384x288) in PlacementSettings.
+func assPlayRes(private []byte) (int, int) {
+	x, y := 0, 0
+	for _, line := range strings.Split(string(private), "\n") {
+		name, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "playresx":
+			x, _ = strconv.Atoi(strings.TrimSpace(value))
+		case "playresy":
+			y, _ = strconv.Atoi(strings.TrimSpace(value))
+		}
+	}
+	return x, y
 }
 
 func isASSCodecID(id string) bool {
