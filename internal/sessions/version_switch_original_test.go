@@ -515,6 +515,47 @@ func TestSwitchVersionRevisionChangedAfterPinRollsBack(t *testing.T) {
 	}
 }
 
+// Cycle 5 Item 1: the exact-offer delivery pre-check must decide with the
+// client's pinned audio track bound. Deciding unbound fell back to the
+// default TrueHD track, forced a video encode, and rejected a probed
+// remux that direct-plays on its pinned AC3 track (the subfix8 Dune
+// Resume 422 regression; Auto-logical handles skipped the pre-check).
+func TestVersionDeliveryBindsPinnedAudioTrack(t *testing.T) {
+	offer := core.ReleaseVariant{
+		ID: "slot:b", Release: core.Release{ID: "edition-b"}, Availability: core.VersionCached,
+		Info: core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{
+			{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, Profile: "Main 10", BitDepth: 10, DolbyVision: true, DolbyVisionProfile: 8, DolbyVisionCompatibilityID: 1},
+			{Index: 1, Type: "audio", Codec: "truehd", Channels: 8, ChannelLayout: "7.1", Default: true},
+			{Index: 2, Type: "audio", Codec: "ac3", Channels: 6, ChannelLayout: "5.1"},
+		}},
+	}
+	f := newSwitchOriginalFixture(t, nil, nil)
+	f.req.Caps.Containers = []string{"mkv"}
+	f.req.Caps.VideoCodecs = []string{"hevc"}
+	f.req.Caps.AudioCodecs = []string{"aac", "ac3", "eac3", "mp3"}
+	f.req.Caps.HDR10 = true
+	f.req.Caps.DolbyVision = true
+	f.req.Caps.DVProfiles = []int{8}
+	f.req.Caps.NoVideoTranscode = true
+	f.req.Intent.Options.DirectPlay = true
+	f.req.Intent.Options.DirectStream = false
+	noTranscode := false
+	f.req.Intent.AllowTranscoding = &noTranscode
+
+	// Pinned AC3 (audio ordinal 1): the pre-check must admit the offer.
+	pinned := f.req
+	ordinal := 1
+	pinned.Intent.AudioOrdinal = &ordinal
+	if ready, refusal := f.b.CheckVersionDelivery(pinned, offer); !ready || refusal != nil {
+		t.Fatalf("pinned-AC3 delivery = %v, %v; want ready", ready, refusal)
+	}
+	// No pin (cold estimated listing): admission must fall back to a
+	// copyable track of the same file instead of rejecting the release.
+	if ready, refusal := f.b.CheckVersionDelivery(f.req, offer); !ready || refusal != nil {
+		t.Fatalf("unpinned delivery = %v, %v; want ready via same-file audio fallback", ready, refusal)
+	}
+}
+
 func TestVersionDeliveryRejectsCachedIneligiblePinAndSwitch(t *testing.T) {
 	ctx := t.Context()
 	offer := core.ReleaseVariant{

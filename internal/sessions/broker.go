@@ -2567,6 +2567,66 @@ func (b *Broker) admitPlanDecision(ps *core.PlaySession, req *frontend.PlanReque
 }
 
 func (b *Broker) admitPlanReplacement(ps *core.PlaySession, req *frontend.PlanRequest, replacing string) (core.Decision, error) {
+	dec, err := b.admitPlanReplacementOnce(ps, req, replacing)
+	if err == nil || !admissionEncodeBlocked(err, req) || !audioImplicit(req.Intent) || ps.Info.Estimated {
+		return dec, err
+	}
+	// Same-file audio fallback (Cycle 5 Item 1): no audio track was pinned,
+	// and the picked default track forced an encode this client/server does
+	// not allow. Another audio track of the SAME source may copy-play (the
+	// TV pins exactly such a track whenever the listing carries an
+	// inventory). Retry admission per alternate track — same file, never a
+	// different release — preferring tracks in the picked track's language.
+	defaultLang := ""
+	for _, s := range ps.Info.Streams {
+		if s.Type == "audio" && s.Default {
+			defaultLang = s.Language
+			break
+		}
+	}
+	ordered := make([]core.StreamInfo, 0, len(ps.Info.Streams))
+	for _, wantDefaultLang := range []bool{true, false} {
+		for _, s := range ps.Info.Streams {
+			if s.Type != "audio" || s.External || s.ExternalURL != "" {
+				continue
+			}
+			if wantDefaultLang && defaultLang != "" && s.Language != defaultLang {
+				continue
+			}
+			ordered = append(ordered, s)
+		}
+	}
+	for _, s := range ordered {
+		retry := *req
+		retry.Intent.Options.AudioStream = s.Index
+		retry.Intent.AudioSet = true
+		dec2, err2 := b.admitPlanReplacementOnce(ps, &retry, replacing)
+		if err2 == nil {
+			*req = retry
+			return dec2, nil
+		}
+	}
+	return dec, err
+}
+
+// admissionEncodeBlocked reports whether admission failed only because the
+// chosen delivery encodes (video transcoding off, or the client forbade
+// transcoding) — the failures a copyable alternate audio track can cure.
+func admissionEncodeBlocked(err error, req *frontend.PlanRequest) bool {
+	if errors.Is(err, core.ErrVideoTranscodingDisabled) {
+		return true
+	}
+	var path *frontend.NoCompatiblePathError
+	return errors.As(err, &path) && req.Intent.AllowTranscoding != nil && !*req.Intent.AllowTranscoding
+}
+
+// audioImplicit reports whether the client pinned no audio track: retries
+// may choose one, but an explicit ordinal/stream choice is never overridden.
+func audioImplicit(intent frontend.PlayIntent) bool {
+	return intent.AudioOrdinal == nil && !intent.AudioSet
+}
+
+func (b *Broker) admitPlanReplacementOnce(ps *core.PlaySession, req *frontend.PlanRequest, replacing string) (core.Decision, error) {
 	dec, err := b.decideTracks(ps, req)
 	if err != nil {
 		return dec, err

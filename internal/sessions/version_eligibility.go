@@ -21,7 +21,18 @@ func (b *Broker) checkVersionDelivery(req frontend.PlanRequest, variant core.Rel
 		return false, nil
 	}
 	b.stampViewerTranscoding(req.Viewer, &req.Caps)
-	dropStaleTracks(&req.Intent, info)
+	// Decide exactly as Plan will: bind the client's requested audio/subtitle
+	// ordinals against this inventory first. Deciding unbound fell back to
+	// the file's default track (e.g. TrueHD) and rejected as
+	// video-transcoding-disabled a release that direct-plays on the pinned
+	// decodable track (Cycle 5 Item 1). An ordinal this inventory cannot
+	// bind stays unverified here; Plan validates it against the opened
+	// source and names any real refusal.
+	intent := req.Intent
+	if err := bindSourceTracks(&intent, info); err != nil {
+		return false, nil
+	}
+	req.Intent = intent
 	source := &core.PlaySession{
 		Info: info,
 		Resolution: &core.Resolution{
