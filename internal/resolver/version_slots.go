@@ -306,6 +306,37 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 	}
 	stereoCandidates, candidates = splitStereoCandidates(candidates)
 	slots, picks := s.menuSlotPicks(profile, req, limit, langVersions, candidates, auto, titleVC)
+	if labels {
+		// The saved/played release must remain a filled menu row on cold
+		// reads: ranking can drop it (caps, cold cache), which left a title
+		// whose Resume plays the probed remux showing only estimated
+		// placeholders in Versions. Slot0 (Auto) yields when it is empty or
+		// unprobed; otherwise the first empty slot carries it, and the loop
+		// below attaches probed facts only to this matching concrete release.
+		if playedRel, hasPlayed := s.playedReleaseForSlots(req); hasPlayed && len(picks) > 0 {
+			present := false
+			for _, p := range picks {
+				if p.ID == playedRel.ID {
+					present = true
+					break
+				}
+			}
+			if !present {
+				_, slot0Probed := s.probedMediaFor(picks[0])
+				switch {
+				case picks[0].ID == "" || !slot0Probed:
+					picks[0] = playedRel
+				default:
+					for i := 1; i < len(picks); i++ {
+						if picks[i].ID == "" {
+							picks[i] = playedRel
+							break
+						}
+					}
+				}
+			}
+		}
+	}
 	out := make([]core.ReleaseVariant, len(slots))
 	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
 	for i, slot := range slots {
@@ -363,6 +394,23 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 	}
 	out = dedupeVersionSlots(out)
 	out = s.includeVideoCopyVersion(ctx, req, candidates, out, wanted, limit)
+	// includeVideoCopyVersion runs after dedupeVersionSlots and can re-add
+	// the same concrete release under its own id: fold proven duplicates
+	// (same Release.ID) again. Distinct releases stay pickable.
+	{
+		seenRel := make(map[string]bool, len(out))
+		unique := make([]core.ReleaseVariant, 0, len(out))
+		for _, v := range out {
+			if rel := v.Release.ID; rel != "" && !core.IsAutoVersionSelector(rel) && !core.IsExplicitVersionSlotSelector(rel) {
+				if seenRel[rel] {
+					continue
+				}
+				seenRel[rel] = true
+			}
+			unique = append(unique, v)
+		}
+		out = unique
+	}
 	if labels && req.Client.Protocol == "vela" && !req.Client.Download {
 		seen := map[string]bool{}
 		added := 0

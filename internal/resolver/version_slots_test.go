@@ -667,3 +667,50 @@ func TestVersionSlotHonorsIssuedReleaseAfterRerank(t *testing.T) {
 		})
 	}
 }
+
+// NV-1: when ranking fills the menu without the played release (here the
+// 4K tier goes to a different release), a cold read must still carry the
+// played/Auto release as a filled row instead of only placeholders and
+// other estimated slots.
+func TestVersionSlotsColdPlayedReleaseStaysFilled(t *testing.T) {
+	ctx := context.Background()
+	cfg := testCfg()
+	cfg.Resolver.SameQualityAlternatives = 0
+	cfg.Resolver.OfferHigherVersions = true
+	cfg.Resolver.AlternativesPerResolution = true
+	cfg.Quality.Default = "hd"
+	cfg.Quality.Profiles = []core.QualityProfile{{Name: "hd", MaxHeight: 1080}}
+
+	rels := []core.Release{
+		rel("rel-1080", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-FLUX", 4096),
+		rel("rel-4k-a", "The.Signal.1999.2160p.WEB-DL.DV.DDP5.1.HEVC-TOP", 9216),
+		rel("rel-4k-b", "The.Signal.1999.2160p.WEB-DL.HDR10.DDP5.1.HEVC-SECOND", 8192),
+	}
+	db := store.OpenTest(t)
+	// The indexer offers rel-1080 and rel-4k-a only; rel-4k-b is known solely
+	// as the release that played (its record), and ranking prefers rel-4k-a
+	// for the 4K tier.
+	idx := &fakeIndexer{releases: rels[:2]}
+	svc := New(idx, fakeHealth{}, db, cfg, Options{})
+	defer svc.Close()
+
+	user := &core.User{ID: 7, Username: "viewer"}
+	req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps(), User: user}
+	primeSearchCache(t, svc, req.Client)
+	// Auto play of rel-4k-b (no non-Auto selector).
+	req.PlayedRelease = "rel-4k-b"
+	req.PlayedReleaseRecord = &rels[2]
+	slots, err := svc.VersionSlots(ctx, req, core.MaxVariants, true)
+	if err != nil || len(slots) == 0 {
+		t.Fatalf("VersionSlots = %d, %v", len(slots), err)
+	}
+	found := false
+	for _, s := range slots {
+		if s.Release.ID == "rel-4k-b" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("menu lost the played release: %+v", slots)
+	}
+}

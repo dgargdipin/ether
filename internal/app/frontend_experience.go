@@ -556,9 +556,12 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			}
 			for _, version := range versions {
 				if hasResumed {
-					matched := (resumedRel.ID != "" && (version.Release.ID == resumedRel.ID || version.ID == resumedRel.ID)) ||
-						(!core.IsAutoVersionSelector(resumedSelector) && version.ID == resumedSelector) ||
-						(version.Auto && core.IsAutoVersionSelector(resumedSelector))
+					// Probed resume facts attach only to the row whose concrete
+					// release actually played. Matching by selector/Auto would
+					// copy one file's measured facts onto a differently-
+					// represented row (the NV-1/NV-4 readout disagreements).
+					matched := resumedRel.ID != "" &&
+						(resumedRel.ID == version.Release.ID || resumedRel.ID == version.ID)
 					if matched {
 						merged := core.CloneMediaInfo(resumedInfo)
 						merged.Estimated = false
