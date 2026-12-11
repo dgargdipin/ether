@@ -88,6 +88,24 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 				}
 			}
 		}
+		// Cycle 5 Item 4: a snapshot built while the search cache was empty
+		// (or still pending) serves bare placeholders with no candidate
+		// facts. When the cache has since filled, run the labeled cache-only
+		// picker now so populated slots carry their representative's facts
+		// on this read instead of a later one. Bounded like the cold-detail
+		// inline path above (large pools stay with the snapshot worker):
+		// cache-only ranking, and unfilled slots stay blank placeholders.
+		if req.Title != nil && allPlaceholderSlots(versions) {
+			const maxInlineCachedCandidates = 16
+			if results, ok := s.peekSmallSearchCache(searchCacheKey(searchRequestFor(req.Title)), maxInlineCachedCandidates); ok && len(results) > 0 {
+				dec := decideProfile(s.qualityCfg(), req.Client, req.User, titleTarget(req.Title, s.membershipFor(ctx, req.Title)))
+				if !usesPluginRanking(dec.profile) {
+					if cached, err := s.versionSlotsWithResults(ctx, req, limit, true, results, true); err == nil && !allPlaceholderSlots(cached) {
+						versions = cached
+					}
+				}
+			}
+		}
 		// Establish the configured selectors even when discovery has published
 		// a disc offer before the detail worker has published its snapshot.
 		if len(versions) == 0 {
@@ -417,6 +435,37 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 		}
 		out = unique
 	}
+	// The played release must appear as its own filled row even when every
+	// slot ended up occupied (Cycle 5 Item 2): the pick injection above
+	// only replaces an empty/unprobed slot, so a full menu ranked from a
+	// warm cache silently dropped the probed remux the viewer last played.
+	// Append its concrete row (probed facts when cached) without evicting
+	// any distinct probed row.
+	if playedRel, hasPlayed := s.playedReleaseForSlots(req); labels && hasPlayed {
+		present := false
+		for _, v := range out {
+			if v.Release.ID == playedRel.ID {
+				present = true
+				break
+			}
+		}
+		if !present {
+			info, ok := s.probedMediaFor(playedRel)
+			if !ok {
+				info = estimateVariantInfo(req.Title, playedRel, wanted)
+			}
+			if playedRel.Size <= 0 && info.Size > 0 {
+				playedRel.Size = info.Size
+			}
+			availability, note := s.classifyVariantAvailability(ctx, req.Title.Key, playedRel, false, searchWarm)
+			out = append(out, core.ReleaseVariant{
+				ID: playedRel.ID, Release: playedRel, Info: info,
+				Label: releaseparse.WithStereoLabel(variantLabel(playedRel, "alt"), releaseparse.StereoLayout(playedRel, "", info)),
+				Edition: playedRel.Info.Edition, DisplayFacts: displayFactsFromRelease(playedRel),
+				Availability: availability, AvailabilityNote: note,
+			})
+		}
+	}
 	if labels && req.Client.Protocol == "vela" && !req.Client.Download {
 		seen := map[string]bool{}
 		added := 0
@@ -440,6 +489,17 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 		}
 	}
 	return s.appendStereoVersions(ctx, req, out, stereoCandidates, wanted, searchWarm), nil
+}
+
+// allPlaceholderSlots reports whether a menu carries no concrete candidate:
+// every row is a configured slot placeholder (or the menu is empty).
+func allPlaceholderSlots(versions []core.ReleaseVariant) bool {
+	for _, v := range versions {
+		if v.Release.ID != "" && !core.IsExplicitVersionSlotSelector(v.Release.ID) && !core.IsAutoVersionSelector(v.Release.ID) {
+			return false
+		}
+	}
+	return true
 }
 
 // dedupeVersionSlots drops a filled slot whose release is already listed by
