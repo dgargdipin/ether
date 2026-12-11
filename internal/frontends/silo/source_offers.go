@@ -9,10 +9,10 @@ import (
 )
 
 // issueRelease names the release a row's handle is minted for: the concrete
-// representative behind a populated explicit slot, else the row's own ID
-// (concrete release, Auto, or placeholder slot).
+// representative behind a populated slot (explicit or Auto), else the row's
+// own ID (concrete release, logical Auto, or placeholder slot).
 func issueRelease(version frontend.Version) string {
-	if frontend.IsExplicitVersionSlotSelector(version.ID) && version.Representative != "" &&
+	if version.Representative != "" &&
 		!frontend.IsExplicitVersionSlotSelector(version.Representative) && !frontend.IsAutoVersionSelector(version.Representative) {
 		return version.Representative
 	}
@@ -100,6 +100,19 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 		if err != nil {
 			return nil, nil, err
 		}
+		// A populated row whose concrete representative is not issuable under
+		// this listing's caps keeps its logical handle instead of dropping
+		// the row: dropping slot0 Auto would silently promote the next slot to
+		// the default pick. First Play then resolves logically and the start
+		// response's concrete pin binds later restarts.
+		for idx, version := range versions {
+			if handles[issueIDs[idx]] == "" && issueIDs[idx] != version.ID {
+				if handle, e := i.host.VersionHandles.Issue(r.Context(), scope, detail.Title.Key, version.ID); e == nil && handle != "" {
+					handles[version.ID] = handle
+					issueIDs[idx] = version.ID
+				}
+			}
+		}
 		kept := versions[:0]
 		keptIDs := issueIDs[:0]
 		for i, version := range versions {
@@ -117,7 +130,7 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 		// row showed, even if the slot menu reranks before Play.
 		if recorder, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
 			for i, version := range versions {
-				if frontend.IsExplicitVersionSlotSelector(version.ID) && issueIDs[i] != version.ID {
+				if issueIDs[i] != version.ID {
 					recorder.RememberVersionOffer(scope, handles[issueIDs[i]], frontend.ReleaseVariant{
 						ID:      issueIDs[i],
 						Release: frontend.Release{ID: issueIDs[i]},
@@ -137,7 +150,63 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 	if len(offers) != len(versions) {
 		return nil, nil, frontend.ErrSourceGone
 	}
+	versions, offers = i.withBoundVersion(r, scope, detail, versions, offers)
 	return versions, offers, nil
+}
+
+// withBoundVersion guarantees an already-bound concrete file stays findable
+// in a menu re-derived for a restart: when the caller names a file_id that
+// resolves to a concrete release of this item but no listed row carries it
+// (the menu reranked, or a source override projects only logical Auto),
+// that exact row is appended with the facts the resolver currently has for
+// it. It never substitutes another release, and a bound id that does not
+// resolve to this item's concrete release adds nothing.
+func (i *instance) withBoundVersion(r *http.Request, scope frontend.VersionScope, detail frontend.ItemDetail, versions []frontend.Version, offers []frontend.SourceOffer) ([]frontend.Version, []frontend.SourceOffer) {
+	bound := r.URL.Query().Get("file_id")
+	if bound == "" || i.host.SourceOffers == nil || i.host.VersionHandles == nil {
+		return versions, offers
+	}
+	for _, offer := range offers {
+		if offer.ID == bound {
+			return versions, offers
+		}
+	}
+	offer, err := i.host.SourceOffers.Resolve(r.Context(), scope, bound)
+	if err != nil || offer.Target.Item != detail.Title.Key || offer.Target.VersionHandle == "" {
+		return versions, offers
+	}
+	target, err := i.host.VersionHandles.Resolve(r.Context(), scope, offer.Target.VersionHandle)
+	if err != nil || target.Item != detail.Title.Key || target.Release == "" ||
+		frontend.IsAutoVersionSelector(target.Release) || frontend.IsExplicitVersionSlotSelector(target.Release) {
+		return versions, offers
+	}
+	version := frontend.Version{ID: target.Release, Media: frontend.MediaInfo{Estimated: true}}
+	if slots, ok := i.host.Editions.(frontend.VersionSlots); ok {
+		title := detail.Title
+		req := frontend.ResolveRequest{Title: &title, Client: scope.Caps, User: scope.Viewer}
+		if variants, err := slots.VersionSlots(r.Context(), req, frontend.MaxVariants, true); err == nil {
+			for _, variant := range variants {
+				if variant.Release.ID == target.Release {
+					version.Media, version.Name, version.Edition, version.DisplayFacts = variant.Info, variant.Label, variant.Edition, variant.DisplayFacts
+					break
+				}
+			}
+		}
+	}
+	handle, err := i.host.VersionHandles.Issue(r.Context(), scope, detail.Title.Key, target.Release)
+	if err != nil || handle == "" {
+		return versions, offers
+	}
+	if recorder, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
+		recorder.RememberVersionOffer(scope, handle, frontend.ReleaseVariant{
+			ID: target.Release, Release: frontend.Release{ID: target.Release}, Info: version.Media,
+		})
+	}
+	issued, err := i.host.SourceOffers.Issue(r.Context(), scope, frontend.SourceOfferTarget{Item: detail.Title.Key, VersionHandle: handle})
+	if err != nil || issued.ID != bound {
+		return versions, offers
+	}
+	return append(versions, version), append(offers, issued)
 }
 
 // detailOpensSource is an explicit file request. Catalog item browse stays on

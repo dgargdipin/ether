@@ -642,9 +642,9 @@ type Version struct {
 	DisplayFacts *core.VersionDisplayFacts `json:"-"`
 	// Representative is the concrete release a logical slot ID was filled
 	// with when this version was projected (internal only, never serialized).
-	// Empty for Auto, concrete, and placeholder versions. The Silo offer
-	// boundary binds a populated explicit row to this release so playback
-	// cannot silently re-resolve the slot to a different file.
+	// Empty for concrete and placeholder versions. The Silo offer
+	// boundary binds a populated slot row (explicit or Auto) to this release
+	// so playback cannot silently re-resolve the slot to a different file.
 	Representative string `json:"-"`
 	// Markers are ranges for this version's probed timeline. Nil means the
 	// version has no separate timeline yet; a detail-level marker set is not

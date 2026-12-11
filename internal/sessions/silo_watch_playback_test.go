@@ -598,3 +598,235 @@ func TestSiloExplicitOfferSurvivesStopAndSlotRerank(t *testing.T) {
 		t.Fatalf("leaked playback sessions after stop+failed start: %d", len(sessions))
 	}
 }
+
+// TestSiloAutoOfferPinsConcreteFile is the NV-5 binding in both Auto shapes:
+// a populated Auto row (slot0 filled with rel-a) issues a concrete handle, so
+// after the slot reranks to rel-b a track-switch restart still opens rel-a
+// and a withdrawn rel-a fails unavailable with no substitution; a placeholder
+// Auto first Play returns a concrete effective_media_file_id for the file
+// actually opened, and restarting with that pin opens the same file exactly.
+func TestSiloAutoOfferPinsConcreteFile(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	path := filepath.Join(t.TempDir(), "source.mp4")
+	if err := os.WriteFile(path, []byte("original source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	fake := &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 4}
+	playback := &slotRerankPlayback{fakePlayback: fake, source: localRevisionFile{file}}
+	progress := state.New(db, state.Options{})
+	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+	events := NewEventBus(nil, active)
+	defer events.Close()
+	key := core.MovieKey(177)
+	var repMu sync.Mutex
+	currentRep := "rel-a"
+	key2 := core.MovieKey(178)
+	lookup := func(_ context.Context, _ *core.Viewer, _ core.Device, item core.RatingKey) (*core.Title, error) {
+		if item != key && item != key2 {
+			return nil, core.ErrNotFound
+		}
+		return &core.Title{Key: item, Type: core.TypeMovie, Title: "Auto Pin"}, nil
+	}
+	broker, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy,
+		DB: db, Events: events, Playback: playback, Lookup: lookup, MediaLookup: lookup,
+		ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true },
+		BitrateLimit: func(*core.Viewer) int { return 0 }, Progress: progress,
+		OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
+		Variants: func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error) {
+			repMu.Lock()
+			defer repMu.Unlock()
+			return []core.ReleaseVariant{{ID: core.KindAutoVersionID, Release: core.Release{ID: currentRep, Info: core.ReleaseInfo{Height: 2160}}, Info: core.MediaInfo{Estimated: true, Container: "mkv"}}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close(ctx)
+	handles, err := NewVersionHandles(db, broker, "silo", testVersionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offers, err := NewSourceOffers(db, broker, "silo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer := &core.Viewer{ID: 1}
+	// placeholder toggles the projected Auto row between logical and populated.
+	var rowMu sync.Mutex
+	placeholder := false
+	exp := frontendtest.Experience{
+		ItemFunc: func(ctx context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+			if req.Key != key && req.Key != key2 {
+				return frontend.ItemDetail{}, frontend.ErrNotFound
+			}
+			rep := "rel-a"
+			rowMu.Lock()
+			if placeholder {
+				rep = ""
+			}
+			rowMu.Unlock()
+			return frontend.ItemDetail{
+				Title: frontend.Title{Key: req.Key, Type: core.TypeMovie, Title: "Auto Pin", Year: 2024},
+				Versions: []frontend.Version{{
+					ID: core.KindAutoVersionID, Representative: rep,
+					Media: core.MediaInfo{Estimated: true},
+				}},
+			}, nil
+		},
+	}
+	inst, err := (silo.Frontend{MachineID: "silo-auto-pin"}).Mount(ctx, frontend.Host{
+		Identity:       offerAdmissionIdentity{frontendtest.Identity{ResolveFunc: func(context.Context, string) (*core.Viewer, error) { return viewer, nil }}},
+		Experience:     exp,
+		Sessions:       broker,
+		Capabilities:   frontendtest.Capabilities{},
+		SourceOffers:   offers,
+		VersionHandles: handles,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Accept", "application/json")
+		r.Header.Set("Authorization", "Bearer grant")
+		r.Header.Set("X-Silo-Device-Id", "tv")
+		r.Header.Set("X-Silo-Client", "Silo TV")
+		r.Header.Set("X-Silo-Client-Version", "1.0")
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		return w
+	}
+	guid := ids.RatingKeyGUID(key)
+	watchFileID := func(itemGUID string) string {
+		w := call(http.MethodGet, "/api/v2/watch/"+itemGUID, "")
+		var watched struct {
+			Versions []struct {
+				FileID string `json:"file_id"`
+			} `json:"versions"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &watched) != nil || len(watched.Versions) != 1 || watched.Versions[0].FileID == "" {
+			t.Fatalf("watch %d %s", w.Code, w.Body.String())
+		}
+		return watched.Versions[0].FileID
+	}
+	caps := call(http.MethodGet, "/api/v2/playback/capabilities", "")
+	var discovery struct {
+		Installation string `json:"installation_id"`
+	}
+	if caps.Code != 200 || json.Unmarshal(caps.Body.Bytes(), &discovery) != nil || discovery.Installation == "" {
+		t.Fatalf("caps %d %s", caps.Code, caps.Body.String())
+	}
+	play := func(fileID, attempt string) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(map[string]any{
+			"protocol_version": 3, "file_id": fileID,
+			"installation_id": discovery.Installation, "playback_attempt_id": attempt,
+			"start_position": 90,
+		})
+		return call(http.MethodPost, "/api/v2/playback/start", string(raw))
+	}
+	startOK := func(fileID, attempt string) (sessionID, effective string) {
+		w := play(fileID, attempt)
+		var body map[string]any
+		if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+			t.Fatalf("start %s: %d %s", attempt, w.Code, w.Body.String())
+		}
+		plan, _ := body["playback_plan"].(map[string]any)
+		effective, _ = plan["effective_media_file_id"].(string)
+		sessionID, _ = body["session_id"].(string)
+		return sessionID, effective
+	}
+	stop := func(sessionID, tag string) {
+		sample, _ := json.Marshal(map[string]any{
+			"installation_id": discovery.Installation, "position": 95, "sequence": 1, "is_paused": false, "stop_id": tag,
+		})
+		if w := call(http.MethodDelete, "/api/v2/playback/"+sessionID, string(sample)); w.Code != 200 {
+			t.Fatalf("stop %s %d %s", tag, w.Code, w.Body.String())
+		}
+	}
+
+	// Populated Auto: watch issues the concrete rel-a handle; after the menu
+	// reranks to rel-b, restart on that file id still opens rel-a exactly.
+	populatedID := watchFileID(guid)
+	repMu.Lock()
+	currentRep = "rel-b"
+	repMu.Unlock()
+	sess, effective := startOK(populatedID, "auto-pop-1")
+	if effective != populatedID {
+		t.Fatalf("populated Auto effective = %q, want requested %q", effective, populatedID)
+	}
+	stop(sess, "stop-auto-pop-1")
+	sess, _ = startOK(populatedID, "auto-pop-2")
+	stop(sess, "stop-auto-pop-2")
+	for _, opened := range playback.exactOpened() {
+		if opened != "rel-a" {
+			t.Fatalf("populated Auto opened %q, want only rel-a (%v)", opened, playback.exactOpened())
+		}
+	}
+	// Withdrawn bound file: typed unavailable, no substitution.
+	playback.mu.Lock()
+	playback.withdrawn = true
+	playback.mu.Unlock()
+	if w := play(populatedID, "auto-pop-3"); w.Code != 503 || !strings.Contains(w.Body.String(), "Selected version unavailable") {
+		t.Fatalf("withdrawn populated Auto start %d %s", w.Code, w.Body.String())
+	}
+	playback.mu.Lock()
+	playback.withdrawn = false
+	playback.mu.Unlock()
+
+	// Placeholder Auto: first Play is logical, so the start must return a
+	// concrete effective pin for the file actually opened (rel-b in the fake),
+	// and a restart with that pin opens rel-b exactly.
+	rowMu.Lock()
+	placeholder = true
+	rowMu.Unlock()
+	logicalID := watchFileID(ids.RatingKeyGUID(key2))
+	if logicalID == populatedID {
+		t.Fatalf("placeholder Auto reissued the concrete handle, want a distinct logical id")
+	}
+	sess, pin := startOK(logicalID, "auto-place-1")
+	if pin == "" || pin == logicalID {
+		t.Fatalf("placeholder Auto effective = %q, want a new concrete pin (requested %q)", pin, logicalID)
+	}
+	stop(sess, "stop-auto-place-1")
+	// The placeholder menu projects only logical Auto, but a watch naming the
+	// bound pin must still carry that exact row so a restart can find it.
+	boundWatch := call(http.MethodGet, "/api/v2/watch/"+ids.RatingKeyGUID(key2)+"?file_id="+pin, "")
+	var boundBody struct {
+		Versions []struct {
+			FileID string `json:"file_id"`
+		} `json:"versions"`
+	}
+	if boundWatch.Code != 200 || json.Unmarshal(boundWatch.Body.Bytes(), &boundBody) != nil {
+		t.Fatalf("bound watch %d %s", boundWatch.Code, boundWatch.Body.String())
+	}
+	foundPin := false
+	for _, v := range boundBody.Versions {
+		if v.FileID == pin {
+			foundPin = true
+		}
+	}
+	if !foundPin {
+		t.Fatalf("bound watch missing pin row %q in %s", pin, boundWatch.Body.String())
+	}
+	sess, effective2 := startOK(pin, "auto-place-2")
+	stop(sess, "stop-auto-place-2")
+	if effective2 != pin {
+		t.Fatalf("pin restart effective = %q, want %q", effective2, pin)
+	}
+	opened := playback.exactOpened()
+	if len(opened) == 0 || opened[len(opened)-1] != "rel-b" {
+		t.Fatalf("pin restart opened %v, want last exactly rel-b", opened)
+	}
+	if sessions := fake.Sessions(); len(sessions) != 0 {
+		t.Fatalf("leaked playback sessions: %d", len(sessions))
+	}
+}

@@ -17,11 +17,11 @@ import (
 func frontendVersion(title *core.Title, version core.ReleaseVariant) frontend.Version {
 	offer := experience.VersionOfferFrom(title, version)
 	out := frontend.Version{ID: offer.ID, Name: offer.Name, Edition: offer.Edition, Media: offer.Media, AddedAt: offer.AddedAt, PublishedAt: offer.Publication, DisplayFacts: version.DisplayFacts}
-	// A populated explicit slot names its displayed concrete representative
-	// internally so the offer boundary can bind playback to that file
-	// instead of re-resolving the logical slot at start time. Auto stays
-	// distinct; a placeholder slot (Release is the slot itself) has none.
-	if core.IsExplicitVersionSlotSelector(version.ID) {
+	// A populated slot (explicit or Auto slot0) names its displayed concrete
+	// representative internally so the offer boundary can bind playback to
+	// that file instead of re-resolving the logical slot at start time. A
+	// placeholder slot (Release is the slot itself) has none and stays logical.
+	if (core.IsExplicitVersionSlotSelector(version.ID) || core.IsAutoVersionSelector(version.ID)) && version.ID != "" {
 		if rep := version.Release.ID; rep != "" && !core.IsExplicitVersionSlotSelector(rep) && !core.IsAutoVersionSelector(rep) {
 			out.Representative = rep
 		}

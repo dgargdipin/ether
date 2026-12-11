@@ -40,3 +40,23 @@ func TestFrontendVersionKeepsReleaseIdentityOffTheWire(t *testing.T) {
 		t.Fatal("published time aliased the release")
 	}
 }
+
+// A populated Auto slot (slot0 filled with a concrete release) names that
+// representative internally, exactly like a populated explicit slot, so the
+// offer boundary binds playback to the shown file. A placeholder Auto slot
+// (its Release is the slot itself) stays logical.
+func TestFrontendVersionPopulatedAutoNamesRepresentative(t *testing.T) {
+	title := &core.Title{}
+	populated := core.ReleaseVariant{ID: core.KindAutoVersionID, Label: "Auto", Release: core.Release{ID: "rel-a"}, Info: core.MediaInfo{Estimated: true}}
+	if got := frontendVersion(title, populated); got.Representative != "rel-a" {
+		t.Fatalf("populated Auto representative = %q, want rel-a", got.Representative)
+	}
+	placeholder := core.ReleaseVariant{ID: core.KindAutoVersionID, Label: "Auto", Release: core.Release{ID: core.KindAutoVersionID}, Info: core.MediaInfo{Estimated: true}}
+	if got := frontendVersion(title, placeholder); got.Representative != "" {
+		t.Fatalf("placeholder Auto representative = %q, want empty", got.Representative)
+	}
+	plain := core.ReleaseVariant{ID: "rel-b", Label: "1080p", Release: core.Release{ID: "rel-b"}, Info: core.MediaInfo{Estimated: true}}
+	if got := frontendVersion(title, plain); got.Representative != "" {
+		t.Fatalf("concrete row representative = %q, want empty", got.Representative)
+	}
+}

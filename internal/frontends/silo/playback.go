@@ -288,6 +288,32 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		directDeliveryProblem(w, http.StatusConflict, frontend.DirectDeliveryOriginalRequired)
 		return
 	}
+	// The effective file id names the concrete file actually opened. When the
+	// requested offer was logical (Auto/placeholder/detail), mint its durable
+	// concrete pin now — before Open — so a track-switch restart reopens this
+	// exact file instead of re-resolving the menu. Any failure keeps the
+	// requested id; session matching below stays tied to the original offer.
+	effectiveFileID := b.FileID
+	if !liveFile && plan.ReleaseID != "" && i.host.VersionHandles != nil && i.host.SourceOffers != nil {
+		requestedConcrete := false
+		if versionHandle != "" {
+			if target, terr := i.host.VersionHandles.Resolve(ctx, scope, versionHandle); terr == nil && target.Release == plan.ReleaseID {
+				requestedConcrete = true
+			}
+		}
+		if !requestedConcrete {
+			if handle, herr := i.host.VersionHandles.Issue(ctx, scope, key, plan.ReleaseID); herr == nil && handle != "" {
+				if recorder, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
+					recorder.RememberVersionOffer(scope, handle, frontend.ReleaseVariant{
+						ID: plan.ReleaseID, Release: frontend.Release{ID: plan.ReleaseID}, Info: plan.Media,
+					})
+				}
+				if issued, ierr := i.host.SourceOffers.Issue(ctx, scope, frontend.SourceOfferTarget{Item: key, VersionHandle: handle}); ierr == nil && issued.ID != "" {
+					effectiveFileID = issued.ID
+				}
+			}
+		}
+	}
 	session, err := i.host.Sessions.Open(ctx, frontend.OpenRequest{Protocol: "silo", PlanID: plan.ID, Viewer: v, Device: d})
 	if err != nil {
 		if writePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
@@ -362,7 +388,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	if !liveFile {
 		frontend.AddStartupSubtitle(r.Context(), i.host.Sessions, access, session.ID, &plan)
 	}
-	source := map[string]any{"media_file_id": b.FileID, "hdr10_plus": false, "dv_enhancement_layer": "unknown"}
+	source := map[string]any{"media_file_id": effectiveFileID, "hdr10_plus": false, "dv_enhancement_layer": "unknown"}
 	if plan.Media.Estimated {
 		// The client must probe this file itself before admitting it; the
 		// server could not reach it to verify any facts.
@@ -497,7 +523,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	if !plan.Decision.VideoCopy && plan.Decision.MaxHeight > 0 {
 		encodeHeight = plan.Decision.MaxHeight
 	}
-	output := map[string]any{"protocol_version": 3, "plan_id": plan.ID, "session_id": session.ID, "delivery": delivery, "plan_attempt_key": plan.ID, "stream": stream, "timeline": timeline, "selected_tracks": selected, "effective_recipe": recipe, "claims": map[string]any{"video": map[string]any{"hdr10": hdr10, "hdr10_plus": hdr10Plus, "hlg": hlg, "dolby_vision": dv}, "audio": audioClaim, "subtitles": map[string]any{"ass_styling_preserved": assStylingPreserved, "bitmap_overlay": false, "bitmap_sidecar": false}}, "subtitle": subtitle, "transformations": siloTransformations(plan), "applied_quirks": []any{}, "runtime_corrections": []any{}, "degradation_warnings": []any{}, "decision_reason": plan.Decision.Reason, "requested_media_file_id": b.FileID, "effective_media_file_id": b.FileID, "source": source, "subtitle_fidelity_policy": fidelityPolicy, "available_qualities": qualities}
+	output := map[string]any{"protocol_version": 3, "plan_id": plan.ID, "session_id": session.ID, "delivery": delivery, "plan_attempt_key": plan.ID, "stream": stream, "timeline": timeline, "selected_tracks": selected, "effective_recipe": recipe, "claims": map[string]any{"video": map[string]any{"hdr10": hdr10, "hdr10_plus": hdr10Plus, "hlg": hlg, "dolby_vision": dv}, "audio": audioClaim, "subtitles": map[string]any{"ass_styling_preserved": assStylingPreserved, "bitmap_overlay": false, "bitmap_sidecar": false}}, "subtitle": subtitle, "transformations": siloTransformations(plan), "applied_quirks": []any{}, "runtime_corrections": []any{}, "degradation_warnings": []any{}, "decision_reason": plan.Decision.Reason, "requested_media_file_id": b.FileID, "effective_media_file_id": effectiveFileID, "source": source, "subtitle_fidelity_policy": fidelityPolicy, "available_qualities": qualities}
 	if active := siloActiveQuality(b.Quality, qualities, plan.Decision.VideoCopy, encodeHeight); active != "" {
 		output["active_quality"] = active
 	}
