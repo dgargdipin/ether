@@ -1448,6 +1448,19 @@ func (i *instance) finishDetailResponse(w http.ResponseWriter, r *http.Request, 
 			}
 			watch["user_data"] = map[string]any{"played": st.ViewCount > 0, "watched_count": st.ViewCount, "unplayed_count": 0, "in_progress_count": inProgress, "is_in_progress": st.ViewOffset > 0, "position_seconds": st.ViewOffset.Seconds(), "duration_seconds": st.Duration.Seconds()}
 		}
+		// The detail rollup's last_file_id (matched above by concrete
+		// release) must survive into the watch payload: the rebuilt
+		// user_data above would otherwise drop the chooser's preference.
+		if ud, ok := out["user_data"].(map[string]any); ok {
+			if last, ok := ud["last_file_id"]; ok {
+				cur, _ := watch["user_data"].(map[string]any)
+				if cur == nil {
+					cur = map[string]any{}
+					watch["user_data"] = cur
+				}
+				cur["last_file_id"] = last
+			}
+		}
 		reply(w, 200, watch)
 		return
 	}

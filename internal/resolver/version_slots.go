@@ -392,7 +392,13 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 		}
 		out[i] = v
 	}
-	out = dedupeVersionSlots(out)
+	keepID := ""
+	if labels {
+		if playedRel, hasPlayed := s.playedReleaseForSlots(req); hasPlayed {
+			keepID = playedRel.ID
+		}
+	}
+	out = dedupeVersionSlotsKeep(out, keepID)
 	out = s.includeVideoCopyVersion(ctx, req, candidates, out, wanted, limit)
 	// includeVideoCopyVersion runs after dedupeVersionSlots and can re-add
 	// the same concrete release under its own id: fold proven duplicates
@@ -438,11 +444,18 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 
 // dedupeVersionSlots drops a filled slot whose release is already listed by
 // an earlier slot: the same release from two indexers (two IDs, one exact
-// size), including a remembered or pinned pick that resolves to it.
+// size), including a remembered or pinned pick that resolves to it. The
+// played release (keepID) is never the one dropped for a size collision:
+// an earlier same-size entry yields to it.
 func dedupeVersionSlots(in []core.ReleaseVariant) []core.ReleaseVariant {
+	return dedupeVersionSlotsKeep(in, "")
+}
+
+func dedupeVersionSlotsKeep(in []core.ReleaseVariant, keepID string) []core.ReleaseVariant {
 	out := in[:0]
 	seenID := map[string]bool{}
 	seenSize := map[int64]bool{}
+	bySize := map[int64]int{}
 	for _, v := range in {
 		placeholder := v.Release.ID == "" || strings.HasPrefix(v.Release.ID, core.VersionSelectorPrefix)
 		if !placeholder {
@@ -450,12 +463,34 @@ func dedupeVersionSlots(in []core.ReleaseVariant) []core.ReleaseVariant {
 			if size <= 0 || v.Info.Estimated {
 				size = v.Release.Size
 			}
-			if seenID[v.Release.ID] || (size > 0 && seenSize[size]) {
+			if seenID[v.Release.ID] {
 				continue
+			}
+			if size > 0 && seenSize[size] {
+				if keepID == "" || v.Release.ID != keepID {
+					continue
+				}
+				// The played release wins the size collision: evict the
+				// earlier same-size entry's slot instead of dropping it.
+				evict := bySize[size]
+				evicted := out[evict]
+				out = append(out[:evict], out[evict+1:]...)
+				seenID[evicted.Release.ID] = false
+				bySize = map[int64]int{}
+				for i, kept := range out {
+					ks := kept.Info.Size
+					if ks <= 0 || kept.Info.Estimated {
+						ks = kept.Release.Size
+					}
+					if ks > 0 {
+						bySize[ks] = i
+					}
+				}
 			}
 			seenID[v.Release.ID] = true
 			if size > 0 {
 				seenSize[size] = true
+				bySize[size] = len(out)
 			}
 		}
 		out = append(out, v)

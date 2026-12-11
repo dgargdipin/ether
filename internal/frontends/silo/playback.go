@@ -318,6 +318,11 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !requestedConcrete {
+			// No concrete pin could be minted for the file actually opened:
+			// say so with an empty effective id rather than echoing the
+			// logical requested id, which a client would trust as a restart
+			// pin and could reopen a different release on a track switch.
+			effectiveFileID = ""
 			if handle, herr := i.host.VersionHandles.Issue(ctx, scope, key, plan.ReleaseID); herr == nil && handle != "" {
 				if recorder, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
 					recorder.RememberVersionOffer(scope, handle, frontend.ReleaseVariant{
@@ -364,6 +369,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 		return i.host.VersionHandles.MatchSession(ctx, scope, versionHandle, session.ID)
 	}
 	if err = matchOffer(); err != nil {
+		i.traceStartFailure("match-offer", err, "file_id", b.FileID, "release", plan.ReleaseID, "estimated", plan.Media.Estimated)
 		i.stopFailedAdmission(r.Context(), access, session.ID)
 		i.versionUnavailable(w, err, "match offer")
 		return
@@ -392,6 +398,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	// Admission finishes only after stream preparation and one last exact
 	// selector check. Later expiry does not revoke the independent session.
 	if err = matchOffer(); err != nil {
+		i.traceStartFailure("match-offer-after-stream", err, "file_id", b.FileID, "release", plan.ReleaseID, "estimated", plan.Media.Estimated)
 		i.stopFailedAdmission(r.Context(), access, session.ID)
 		i.versionUnavailable(w, err, "match offer after stream")
 		return
@@ -406,7 +413,11 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	if !liveFile {
 		frontend.AddStartupSubtitle(r.Context(), i.host.Sessions, access, session.ID, &plan)
 	}
-	source := map[string]any{"media_file_id": effectiveFileID, "hdr10_plus": false, "dv_enhancement_layer": "unknown"}
+	mediaFileID := effectiveFileID
+	if mediaFileID == "" {
+		mediaFileID = b.FileID
+	}
+	source := map[string]any{"media_file_id": mediaFileID, "hdr10_plus": false, "dv_enhancement_layer": "unknown"}
 	if plan.Media.Estimated {
 		// The client must probe this file itself before admitting it; the
 		// server could not reach it to verify any facts.

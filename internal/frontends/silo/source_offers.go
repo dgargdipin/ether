@@ -110,6 +110,11 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 				if handle, e := i.host.VersionHandles.Issue(r.Context(), scope, detail.Title.Key, version.ID); e == nil && handle != "" {
 					handles[version.ID] = handle
 					issueIDs[idx] = version.ID
+					// The row now opens by its logical selector, so it must
+					// not keep advertising the dropped representative's
+					// measured facts or digest identity.
+					versions[idx].Representative = ""
+					versions[idx].Media.Estimated = true
 				}
 			}
 		}
@@ -141,7 +146,15 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 		}
 	}
 	if len(targets) == 0 {
-		return i.probedVersion(r, scope, detail)
+		versions, offers, err := i.probedVersion(r, scope, detail)
+		if err != nil {
+			return nil, nil, err
+		}
+		if offers == nil {
+			return versions, offers, nil
+		}
+		v2, o2 := i.withBoundVersion(r, scope, detail, versions, offers)
+		return v2, o2, nil
 	}
 	offers, err := i.host.SourceOffers.IssueBatch(r.Context(), scope, targets)
 	if err != nil {
@@ -193,9 +206,16 @@ func (i *instance) withBoundVersion(r *http.Request, scope frontend.VersionScope
 			}
 		}
 	}
-	handle, err := i.host.VersionHandles.Issue(r.Context(), scope, detail.Title.Key, target.Release)
-	if err != nil || handle == "" {
-		return versions, offers
+	handle := ""
+	if listed, ok := i.host.VersionHandles.(frontend.ListedVersionHandles); ok {
+		handle = listed.ListedHandle(scope, detail.Title.Key, target.Release)
+	}
+	if handle == "" {
+		var herr error
+		handle, herr = i.host.VersionHandles.Issue(r.Context(), scope, detail.Title.Key, target.Release)
+		if herr != nil || handle == "" {
+			return versions, offers
+		}
 	}
 	if recorder, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
 		recorder.RememberVersionOffer(scope, handle, frontend.ReleaseVariant{
@@ -319,5 +339,6 @@ func (i *instance) pluginVersions(r *http.Request, scope frontend.VersionScope, 
 	if err != nil || len(offers) != len(kept) {
 		return nil, nil, nil
 	}
-	return kept, offers, nil
+	v2, o2 := i.withBoundVersion(r, scope, detail, kept, offers)
+	return v2, o2, nil
 }
