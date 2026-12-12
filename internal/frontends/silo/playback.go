@@ -1934,6 +1934,16 @@ func (i *instance) siloTracks(in siloTrackInputs) (selected, subtitle map[string
 		entry := map[string]any{"track_id": trackID, "combined_index": ordinal, "source": "embedded", "codec": track.Codec, "language": track.Language, "label": track.Title, "forced": track.Forced, "default": track.Default, "hearing_impaired": false, "delivery": "burn_in_only"}
 		if track.External {
 			entry["source"] = "external"
+		} else {
+			// Deterministic client join key (schema inventory row fields):
+			// the absolute stream index names the /subtitles/{n}.vtt artifact,
+			// and the container track id is the Matroska TrackNumber the TV's
+			// own extractor keys on — pool position alone can shift when the
+			// container holds a track the extractor cannot read.
+			entry["stream_index"] = track.Index
+			if track.ContainerTrackID > 0 {
+				entry["container_track_id"] = strconv.Itoa(track.ContainerTrackID)
+			}
 		}
 		isEmbeddedASS := !track.External && frontend.IsASSSubtitleCodec(track.Codec)
 		// Availability is resolved when the client requests the artifact. Do

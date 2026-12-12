@@ -1214,6 +1214,8 @@ func TestEmbeddedSubtitleNeedsNoWholeFileArtifact(t *testing.T) {
 	}
 	if row := direct["inventory"].([]any)[0].(map[string]any); !strings.Contains(row["url"].(string), "embedded_stream_index=4") {
 		t.Fatalf("inventory row does not name its stream: %+v", row)
+	} else if row["stream_index"] != float64(4) || row["container_track_id"] != "5" {
+		t.Fatalf("inventory row lacks deterministic join keys: %+v", row)
 	}
 	kind = core.DecisionTranscode
 	hls := start()
